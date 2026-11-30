@@ -78,7 +78,7 @@ jobs:
           go build -trimpath -o /tmp/anvil-agents ./cmd/anvil-agents
           govulncheck -mode=binary /tmp/anvil-agents
       - name: gosec
-        uses: securego/gosec@93e445306112a2b3c6700b07f29e1236badbd919 # master
+        uses: securego/gosec@d33c626dee2cdb3ecf02a6944cd2c48b98ac4abb # master
         with:
           args: >-
             -no-fail=false
