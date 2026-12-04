@@ -23,11 +23,18 @@ pub use discovery::{
 };
 pub use error::{CategorizerError, Result};
 pub use harness_categorizer::HarnessCategorizer;
-pub use model_factory::{DEFAULT_MODEL, LlmProviderStatus, build_live_openai_model};
+pub use model_factory::{
+    DEFAULT_MODEL, LlmProviderStatus, build_live_openai_model, build_outbound_instant_model,
+};
 pub use outbound::{
-    HarnessOutboundComposer, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
-    OutboundComposer, OutboundDelivery, OutboundDeliveryMode, OutboundDestination, OutboundItem,
-    OutboundKind, OutboundPublisher,
+    ChatWidget, ComposedOutboundOutput, HarnessOutboundComposer, OUTBOUND_GUIDANCE_VERSION,
+    OUTBOUND_SHARED_GUIDANCE, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
+    OutboundComposeContext, OutboundComposer, OutboundDelivery, OutboundDeliveryMode,
+    OutboundDeliveryTelemetry, OutboundDestination, OutboundGuidanceStamp, OutboundItem,
+    OutboundKind, OutboundPublisher, ProjectQueueReceiptWidget, QueueReceiptStatus,
+    ReceiptActionKind, ReceiptLedgerEntry, StackReceiptHint, StackReceiptVerifier,
+    StrictOutboundCompose, StrictReceiptDraft, VerifiedProjectStackInfo, VerifiedReceiptAnchor,
+    contains_internal_leak, sanitize_plain_text, validate_fast_path_item,
 };
 pub use pipeline::BurstPipeline;
 pub use ports::{

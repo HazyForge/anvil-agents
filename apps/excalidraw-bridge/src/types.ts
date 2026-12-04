@@ -598,6 +598,37 @@ export interface VizEvent {
   [key: string]: unknown;
 }
 
+export type QueueReceiptStatus = "queued" | "in_progress" | "updated" | "waiting_to_start";
+
+export interface ProjectQueueReceiptWidget {
+  kind: "project_queue_receipt";
+  version: 1;
+  receipt_key: string;
+  supersedes_key?: string;
+  project_id: string;
+  project_name: string;
+  status: QueueReceiptStatus;
+  goal: string;
+  understood: string;
+  next_step: string;
+  stack_revision: number;
+}
+
+export type ChatWidget = ProjectQueueReceiptWidget;
+
+export interface OutboundDeliveryTelemetry {
+  queue_wait_ms: number;
+  verify_ms: number;
+  model_ms: number;
+  end_to_end_ms: number;
+  fast_path_downgraded?: boolean;
+  downgrade_reason?: string | null;
+  anchors_offered?: number;
+  anchors_rejected?: number;
+  widgets_emitted?: number;
+  requires_reply_preserved?: boolean;
+}
+
 export interface ChatMessageItem {
   id: string;
   seq: number;
@@ -612,6 +643,8 @@ export interface ChatMessageItem {
   model?: string | null;
   requires_reply?: boolean;
   sources?: string[];
+  widgets?: ChatWidget[];
+  telemetry?: OutboundDeliveryTelemetry | null;
 }
 
 export type ServerWireMsg =

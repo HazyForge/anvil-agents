@@ -171,6 +171,51 @@ pub struct OutboundItemViz {
     pub requires_reply: bool,
 }
 
+/// Validated, inert, read-only inline project queue receipt carried on `VizEvent::OutboundDelivered`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectQueueReceiptViz {
+    pub version: u8,
+    pub receipt_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_key: Option<String>,
+    pub project_id: String,
+    pub project_name: String,
+    /// `"queued"`, `"in_progress"`, `"updated"`, or `"waiting_to_start"`.
+    pub status: String,
+    pub goal: String,
+    pub understood: String,
+    pub next_step: String,
+    pub stack_revision: u64,
+}
+
+/// Strictly typed read-only Chat widget union carried on `VizEvent::OutboundDelivered`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatWidgetViz {
+    ProjectQueueReceipt(ProjectQueueReceiptViz),
+}
+
+/// Non-blocking latency & fidelity telemetry carried on `VizEvent::OutboundDelivered`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundDeliveryTelemetryViz {
+    pub queue_wait_ms: u64,
+    pub verify_ms: u64,
+    pub model_ms: u64,
+    pub end_to_end_ms: u64,
+    #[serde(default)]
+    pub fast_path_downgraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+    #[serde(default)]
+    pub anchors_offered: usize,
+    #[serde(default)]
+    pub anchors_rejected: usize,
+    #[serde(default)]
+    pub widgets_emitted: usize,
+    #[serde(default)]
+    pub requires_reply_preserved: bool,
+}
+
 /// Typed visualization event emitted by the real `anvil-messages` & `anvil-projects` runtime
 /// (or in-browser WASM simulator) into [`IsoSceneEngine`](crate::scene::IsoSceneEngine).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,10 +418,10 @@ pub enum VizEvent {
         error: String,
         item_count: usize,
     },
-    /// Shared Outbound Chat Bus delivered a passthrough, composed, or fallback update to local Chat.
+    /// Shared Outbound Chat Bus delivered a validated fast-path, instant-cleanup, composed, or fallback update to local Chat.
     OutboundDelivered {
         batch_id: String,
-        /// `"passthrough"`, `"composed"`, or `"fallback_originals"`.
+        /// `"validated_fast_path"`, `"instant_cleanup"`, `"composed"`, `"passthrough"`, `"timeout_fallback"`, or `"fallback_originals"`.
         mode: String,
         items: Vec<OutboundItemViz>,
         composed: bool,
@@ -395,6 +440,10 @@ pub enum VizEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         burst_id: Option<String>,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        widgets: Vec<ChatWidgetViz>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<OutboundDeliveryTelemetryViz>,
     },
     /// Real LLM categorization failed (surfaced explicitly — never faked).
     CategorizationFailed {

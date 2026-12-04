@@ -8,12 +8,13 @@ use tokio::sync::broadcast;
 
 use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
 use crate::error::Result;
+use crate::outbound::OUTBOUND_SHARED_GUIDANCE;
 use crate::ports::{ResponseSpeaker, SpeakerOutput};
 use crate::types::CategorizerEvent;
 
 const GENERAL_ANSWER_PROMPT: &str = r#"You are Anvil Agents' General AI (`Q` lane) answering both general conceptual questions and cross-project workspace questions.
 You ALWAYS receive the live `GlobalProjectContext` below (every tracked project, its rolling summary, active work item, prioritized queued todo stack, and recent finished tasks).
-- When the user asks about their tracked projects, todo stacks, or what is currently queued/active (e.g. "what are the projects?", "what's on the stack?"), answer directly and accurately from `GlobalProjectContext`—listing each tracked project, its summary, and its active/queued todos cleanly using plain-text bullet points (avoid raw Markdown tables).
+- When the user asks about their tracked projects, todo stacks, or what is currently queued/active (e.g. "what are the projects?", "what's on the stack?"), answer directly and accurately from `GlobalProjectContext`—listing each tracked project, its summary, and its active/queued work cleanly using plain-text bullet points (avoid raw Markdown tables).
 - When the user asks a general conceptual or technical question unrelated to the workspace, answer concisely and accurately (2-5 crisp sentences).
 - Never fabricate projects, tasks, or workspace mutations not present in `GlobalProjectContext`."#;
 
@@ -21,7 +22,11 @@ const PROJECT_QUESTION_PROMPT: &str = r#"You are Anvil Agents answering a non-mu
 Answer STRICTLY from the provided project context (summary, active/queued stack, and local KB). If the exact UI step or implementation detail is not recorded in the project's KB yet, say so honestly in 1-2 crisp sentences and offer to queue a quick investigation task or check the codebase—never hallucinate UI buttons or code you haven't seen."#;
 
 const CLARIFY_PROMPT: &str = r#"You are Anvil Agents asking a single short, natural clarifying question in the chat window before mutating any project state.
-Ask ONLY what is needed (1-2 crisp sentences) so the user can reply immediately (e.g., project name and purpose, or which tracked project/task they mean)."#;
+Acknowledge briefly what you understood, make clear nothing is queued yet, and ask ONLY what is needed (1-2 crisp sentences) so the user can reply immediately (e.g., project name and purpose, or which tracked project/task they mean)."#;
+
+fn with_shared_outbound_guidance(base_system: &str) -> String {
+    format!("{base_system}\n\n{OUTBOUND_SHARED_GUIDANCE}")
+}
 
 /// Real LLM-backed outbound chat responder built on bare [`harness::Harness`].
 pub struct HarnessResponder<M: Model + Clone + 'static> {
@@ -39,8 +44,10 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
         user_prompt: String,
         hook_meta: Option<(HarnessFactoryId, &str, ToolDescriptor, CapabilitySink)>,
     ) -> Result<SpeakerOutput> {
+        // Inject shared Output Bus guidance into the static system prompt, cleanly separate from per-chat history.
+        let guided_system = with_shared_outbound_guidance(system);
         let mut builder = Harness::builder(self.model.clone())
-            .system_prompt(system)
+            .system_prompt(guided_system)
             .max_turns(2);
         if let Some((factory, call_id, desc, sink)) = hook_meta {
             builder = builder.hook(MiniFactoryCapabilityHook::new(factory, call_id, desc, sink));

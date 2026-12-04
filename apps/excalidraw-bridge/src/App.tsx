@@ -7,6 +7,7 @@ import type { ConveyorMotionMode } from "./conveyorRender";
 import { FileDiffModal } from "./FileDiffModal";
 import { AdoptRepoModal } from "./AdoptRepoModal";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
 import { IsoMotionOverlay, useIsoMotion } from "./iso-motion";
 import { pickStoryboard } from "./showcase/storyboards";
 import { createStudioHost } from "./showcase/studioHost";
@@ -21,6 +22,7 @@ import type {
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
   LlmProviderStatus,
+  OutboundDeliveryTelemetry,
   PartCatalogEntry,
   RecordedSimulation,
   RenderScene,
@@ -579,6 +581,11 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
       items.some((i) => Boolean(i.requires_reply)) ||
       lane === "unsure" ||
       lane === "bus_clarify";
+    const widgets = parseChatWidgets(ev.widgets);
+    const telemetry =
+      ev.telemetry && typeof ev.telemetry === "object"
+        ? (ev.telemetry as OutboundDeliveryTelemetry)
+        : null;
     return {
       id,
       seq,
@@ -593,6 +600,8 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
       model,
       requires_reply,
       sources,
+      widgets: widgets.length > 0 ? widgets : undefined,
+      telemetry,
     };
   }
   return null;
@@ -1075,6 +1084,8 @@ export default function App() {
   const [unreadReplies, setUnreadReplies] = useState(0);
   const [floatingReply, setFloatingReply] = useState<ChatMessageItem | null>(null);
   const [quickReplyInput, setQuickReplyInput] = useState("");
+  const [textFallbackPreview, setTextFallbackPreview] = useState(false);
+  const [runningReceiptDemo, setRunningReceiptDemo] = useState(false);
 
   const [snapToast, setSnapToast] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -2486,6 +2497,18 @@ export default function App() {
       const mod = m.model ? ` · ${m.model}` : " · unknown";
       return `bus · ${n}${mod}`;
     }
+    if (m.delivery_mode === "validated_fast_path") {
+      if (m.lane === "unsure") return "? clarify · fast path";
+      if (m.lane === "general") return "Q general · fast path";
+      return m.project_id ? `${m.project_id} · fast path` : "bus · fast path";
+    }
+    if (m.delivery_mode === "instant_cleanup") {
+      const mod = m.model ? ` · ${m.model}` : "";
+      return m.project_id ? `${m.project_id} · cleanup${mod}` : `bus · cleanup${mod}`;
+    }
+    if (m.delivery_mode === "timeout_fallback") {
+      return m.project_id ? `${m.project_id} · timeout fallback` : "bus · timeout fallback";
+    }
     if (m.delivery_mode === "fallback_originals") {
       return m.project_id ? `${m.project_id} · fallback` : "bus · fallback";
     }
@@ -2499,6 +2522,21 @@ export default function App() {
     if (m.delivery_mode === "passthrough") return `${m.lane ?? "bus"} · direct`;
     return m.lane ?? "system";
   };
+
+  const handleRunQueueReceiptsDemo = useCallback(async () => {
+    if (runningReceiptDemo) return;
+    setActionError(null);
+    setRunningReceiptDemo(true);
+    setPromptsOpen(false);
+    try {
+      const res = await bridgeApi.runQueueReceiptsDemo();
+      showToast(`Queue Receipts demo finished (${res.delivered_count} real Output Bus turns)`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningReceiptDemo(false);
+    }
+  }, [runningReceiptDemo, showToast]);
 
   return (
     <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""}`}>
@@ -3301,6 +3339,30 @@ export default function App() {
                   </div>
                 )}
 
+                {!showcaseMode && (
+                  <div className="receipt-demo-bar">
+                    <button
+                      className="btn primary"
+                      disabled={!connectedToRustServer || runningReceiptDemo}
+                      onClick={() => void handleRunQueueReceiptsDemo()}
+                      title="Runs 5 real turns through ProjectRegistry + Output Bus AI Factory (fast path, grouped receipt, amend dedup, raw worker blocker cleanup, and multi-project compose)"
+                    >
+                      {runningReceiptDemo ? "Running Demo…" : "▶ Run Queue Receipts Demo"}
+                    </button>
+                    <label
+                      className="receipt-demo-toggle"
+                      title="Hide typed receipt cards to inspect the standalone plain-text fallback"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={textFallbackPreview}
+                        onChange={(e) => setTextFallbackPreview(e.target.checked)}
+                      />
+                      <span>Text fallback only</span>
+                    </label>
+                  </div>
+                )}
+
                 <details
                   className="chat-quick-bar"
                   style={showcaseMode ? { display: "none" } : undefined}
@@ -3637,6 +3699,16 @@ export default function App() {
                                   {formatLaneTag(m)}
                                 </span>
                                 <span>a{m.seq}</span>
+                                {m.telemetry && (
+                                  <span
+                                    className="chat-telemetry-chip"
+                                    title={`queue=${m.telemetry.queue_wait_ms}ms · verify=${m.telemetry.verify_ms}ms · model=${m.telemetry.model_ms}ms · widgets=${m.telemetry.widgets_emitted ?? 0}`}
+                                  >
+                                    {m.telemetry.model_ms === 0
+                                      ? "0ms LLM"
+                                      : `${m.telemetry.model_ms}ms LLM`}
+                                  </span>
+                                )}
                                 {linkedRoute && (
                                   <button
                                     className="chat-route-link"
@@ -3651,7 +3723,16 @@ export default function App() {
                             )}
                           </div>
                           <div className="chat-bubble">
-                            {isAssistant ? <ChatMarkdown content={m.content} /> : m.content}
+                            {isAssistant ? (
+                              <>
+                                <ChatMarkdown content={m.content} />
+                                {!textFallbackPreview && m.widgets && m.widgets.length > 0 && (
+                                  <ChatWidgetList widgets={m.widgets} />
+                                )}
+                              </>
+                            ) : (
+                              m.content
+                            )}
                           </div>
                         </div>
                       );

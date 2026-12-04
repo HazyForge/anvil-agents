@@ -4,14 +4,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anvil_categorizer::{
-    BurstCategorizer, BurstPipeline, CategorizerEvent, ClauseSubject, HarnessCategorizer,
-    HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder, LlmProviderStatus,
-    LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
-    OutboundComposer, OutboundDelivery, OutboundItem, OutboundPublisher, ProjectDiscoverer,
-    ProjectDiscoverySource, ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker,
-    RouteAction, build_live_openai_model,
+    BurstCategorizer, BurstPipeline, CategorizerEvent, ChatWidget, ClauseSubject,
+    HarnessCategorizer, HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder,
+    LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent,
+    OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundGuidanceStamp, OutboundItem,
+    OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource, ProjectFloorTrigger,
+    ProjectStackOrganizer, ReceiptActionKind, ResponseSpeaker, RouteAction, StackReceiptHint,
+    StackReceiptVerifier, build_live_openai_model, build_outbound_instant_model,
 };
-use anvil_iso::{BurstFlushReason, FsTreeEntryViz, OutboundItemViz, VizEvent};
+use anvil_iso::{
+    BurstFlushReason, ChatWidgetViz, FsTreeEntryViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
+    ProjectQueueReceiptViz, VizEvent,
+};
 use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
     MessageIngress, Sender, SqliteHistoryStore,
@@ -225,6 +229,7 @@ type OrganizerFactory = Arc<
 >;
 
 struct RuntimeInner {
+    history: Arc<dyn HistoryStore>,
     ingress: MessageIngress,
     registry: ProjectRegistry,
     outbound_bus: OutboundChatBus,
@@ -288,8 +293,11 @@ impl LiveBridge {
                                 Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
                             )) as Arc<dyn ProjectDiscoverer>
                         });
+                    let comp_model = build_outbound_instant_model()
+                        .map(|(m, _)| m)
+                        .unwrap_or_else(|_| model.clone());
                     let comp: Arc<dyn OutboundComposer> =
-                        Arc::new(HarnessOutboundComposer::new(model));
+                        Arc::new(HarnessOutboundComposer::new(comp_model));
                     (Some(cat), Some(resp), Some(factory), Some(comp), disc, status)
                 }
                 Err(err) => (
@@ -400,9 +408,11 @@ impl LiveBridge {
             MessageIngress::spawn(Arc::clone(&history_store), burst_config.to_burst_config())
                 .map_err(|e| format!("spawn message ingress: {e}"))?;
 
-        let outbound_bus = OutboundChatBus::spawn(
+        let receipt_verifier: Arc<dyn StackReceiptVerifier> = Arc::new(registry.clone());
+        let outbound_bus = OutboundChatBus::spawn_with_verifier(
             Arc::clone(&history_store),
             composer,
+            Some(receipt_verifier),
             OutboundBatchConfig::default(),
         )
         .map_err(|e| format!("spawn outbound chat bus: {e}"))?;
@@ -447,6 +457,7 @@ impl LiveBridge {
         );
 
         Ok(RuntimeInner {
+            history: history_store,
             ingress,
             registry,
             outbound_bus,
@@ -2170,6 +2181,302 @@ impl LiveBridge {
     pub async fn flush_outbound(&self) -> Vec<OutboundDelivery> {
         let bus = self.outbound_bus().await;
         bus.flush_now().await
+    }
+
+    async fn emit_demo_user_turn(
+        &self,
+        content: &str,
+        project_id: Option<&str>,
+    ) -> Result<(), String> {
+        let history = self.inner.read().await.history.clone();
+        let stored = history
+            .append(InboundMessage::user(content))
+            .await
+            .map_err(|e| format!("append demo user turn: {e}"))?;
+        let viz = VizEvent::HistoryMessageSeeded {
+            seq: stored.seq,
+            id: stored.id.to_string(),
+            sender: "user".to_string(),
+            project_id: project_id.map(str::to_string),
+            content: stored.content,
+        };
+        self.event_log.write().await.push(viz.clone());
+        let reg = self.registry().await;
+        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: viz,
+            global_context_prompt,
+            global_context,
+        });
+        Ok(())
+    }
+
+    /// Live end-to-end showcase of the Output Bus AI Factory & Verified Project-Stack Queue Receipts:
+    /// runs real `ProjectRegistry` commits, real `OutboundChatBus` verification/dedup/validation,
+    /// and real `HarnessOutboundComposer` LLM calls across 5 distinct turns:
+    /// 1. Understood, needs clarification (`ValidatedFastPath`, 0ms extra LLM, plain text, 0 widgets)
+    /// 2. Multi-item queued goal (`wi-1` + `wi-2` folded into 1 verified receipt via `InstantCleanup`)
+    /// 3. Follow-up amendment on same goal (`Updated` / dedup — never duplicates `Queued`)
+    /// 4. Raw uninstructed independent worker blocker (`InstantCleanup`, strips jargon, plain text)
+    /// 5. Two related updates + multi-project grouped turn (`Composed`, 1 progress relay + 2 verified cards)
+    pub async fn run_queue_receipts_demo(&self) -> Result<Vec<OutboundDelivery>, String> {
+        self.reset().await?;
+        let reg = self.registry().await;
+        let bus = self.outbound_bus().await;
+
+        // Register 3 realistic projects so ProjectRegistry supplies genuine verified project names & states.
+        reg.register_project(
+            Project::new("pulsecheck", "Pulsecheck")
+                .with_aliases(["pulse check"])
+                .with_summary("Zero-dependency Rust CLI for parsing service=ok|down health tables")
+                .with_workspace(
+                    WorkspaceBinding::local("/workspace/pulsecheck")
+                        .with_git_verified(true)
+                        .with_branch("main"),
+                ),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        reg.register_project(
+            Project::new("hazy-trade", "Hazy Trade")
+                .with_aliases(["hazy trade"])
+                .with_summary("Rust trading engine and paper-trading price feed monitor")
+                .with_workspace(
+                    WorkspaceBinding::local("/workspace/hazy-trade")
+                        .with_git_verified(true)
+                        .with_branch("main"),
+                ),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let ht_item = reg
+            .enqueue(
+                &ProjectId::new("hazy-trade"),
+                NewWorkItem::new(
+                    "Verify paper-trading price feed",
+                    "Check live Binance testnet feed connectivity and reconnect behavior",
+                ),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = reg.claim_next(&ProjectId::new("hazy-trade")).await;
+        let _ = ht_item;
+
+        // `notes-cli` intentionally has `git_repo: Missing` to show verified `WaitingToStart`.
+        reg.register_project(
+            Project::new("notes-cli", "Notes CLI")
+                .with_aliases(["notes cli"])
+                .with_summary("Local markdown notes CLI"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut all_deliveries = Vec::new();
+
+        // ── TURN 1: Understood, needs clarification -> ValidatedFastPath (0ms extra LLM, plain text, no widget)
+        self.emit_demo_user_turn(
+            "I want to build a tiny Rust CLI that parses `service=ok|down` lines and prints an aligned health table with unit tests.",
+            None,
+        )
+        .await?;
+        bus.publish(
+            OutboundItem::question(
+                "lookback_ai",
+                "I understand you want a small Rust CLI that parses `service=ok|down` lines into an aligned health table with unit tests—nothing is queued yet. Should I put this on Pulsecheck or create a new project?",
+            )
+            .with_lane("unsure")
+            .with_burst("demo-b1")
+            .with_requires_reply(true)
+            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        all_deliveries.extend(bus.flush_now().await);
+
+        // ── TURN 2: Multi-item queued goal (wi-1 + wi-2 grouped into ONE verified receipt via InstantCleanup)
+        self.emit_demo_user_turn(
+            "Put it on Pulsecheck — build the `service=ok|down` parser + aligned health table, and also add a `--json` flag, both with unit tests.",
+            Some("pulsecheck"),
+        )
+        .await?;
+        let pc_w1 = reg
+            .enqueue(
+                &ProjectId::new("pulsecheck"),
+                NewWorkItem::new(
+                    "Build service=ok|down parser and aligned table CLI",
+                    "Parse service=ok|down lines, render aligned table, add unit tests",
+                )
+                .with_priority(5),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let pc_w2 = reg
+            .enqueue(
+                &ProjectId::new("pulsecheck"),
+                NewWorkItem::new(
+                    "Add --json output flag with unit tests",
+                    "Support --json structured output matching parsed rows, add unit tests",
+                )
+                .with_priority(3),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        bus.publish(
+            OutboundItem::progress_report(
+                "project:pulsecheck",
+                format!(
+                    "Queued {} (p=5) and {} (p=3) on pulsecheck: parser + aligned table CLI and --json output flag, both with unit tests. Stack ready for codex builder.",
+                    pc_w1.id, pc_w2.id
+                ),
+            )
+            .with_lane("project")
+            .with_project("pulsecheck")
+            .with_burst("demo-b2")
+            .with_receipt_hint(StackReceiptHint {
+                project_id: "pulsecheck".to_string(),
+                work_ids: vec![pc_w1.id.to_string(), pc_w2.id.to_string()],
+                action: ReceiptActionKind::Enqueued,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        all_deliveries.extend(bus.flush_now().await);
+
+        // ── TURN 3: Follow-up amendment on same goal (Updated / dedup — never re-emits `Queued`)
+        self.emit_demo_user_turn(
+            "Actually pretty-print the `--json` output too.",
+            Some("pulsecheck"),
+        )
+        .await?;
+        let _ = reg
+            .amend_queued(
+                &ProjectId::new("pulsecheck"),
+                &pc_w2.id,
+                "Support pretty-printed --json structured output with unit tests",
+                Some("Add pretty-printed --json flag with unit tests".to_string()),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        bus.publish(
+            OutboundItem::progress_report(
+                "project:pulsecheck",
+                format!(
+                    "Updated queued {} on pulsecheck: pretty-print --json output as well.",
+                    pc_w2.id
+                ),
+            )
+            .with_lane("project")
+            .with_project("pulsecheck")
+            .with_burst("demo-b3")
+            .with_receipt_hint(StackReceiptHint {
+                project_id: "pulsecheck".to_string(),
+                work_ids: vec![pc_w2.id.to_string()],
+                action: ReceiptActionKind::Updated,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        all_deliveries.extend(bus.flush_now().await);
+
+        // ── TURN 4: Raw uninstructed independent agent blocker -> InstantCleanup (plain text, no widget)
+        bus.publish(
+            OutboundItem::blocker(
+                "worker:hazy-trade",
+                "[hazy-trade/wi-1] ERROR binance_testnet auth 401 token_expired at src/feed.rs:118; lease-hazy-trade-9c2a paused; replay_mode fallback available — need user choice whether to refresh creds or switch to replay mode",
+            )
+            .with_lane("background")
+            .with_project("hazy-trade")
+            .with_requires_reply(true),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        all_deliveries.extend(bus.flush_now().await);
+
+        // ── TURN 5: Two related updates + multi-project grouped turn -> Composed (1 relay + 2 verified cards)
+        self.emit_demo_user_turn(
+            "Also on Notes CLI queue designing its markdown CLI flags (don't start building yet), and on Pulsecheck queue returning exit code 2 on malformed lines.",
+            None,
+        )
+        .await?;
+        // Promote wi-1 to active on Pulsecheck so Pulsecheck's verified next step reflects running work!
+        let _ = reg.claim_next(&ProjectId::new("pulsecheck")).await;
+        let pc_w3 = reg
+            .enqueue(
+                &ProjectId::new("pulsecheck"),
+                NewWorkItem::new(
+                    "Return exit code 2 on malformed lines",
+                    "Return exit code 2 on malformed service=ok|down input lines with unit tests",
+                )
+                .with_priority(0),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let nc_w1 = reg
+            .enqueue(
+                &ProjectId::new("notes-cli"),
+                NewWorkItem::new(
+                    "Design markdown notes CLI flags",
+                    "Draft the CLI flag structure for local markdown notes without starting implementation yet",
+                )
+                .with_priority(0),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Publish 3 compatible updates into the same bus batch window!
+        bus.publish(
+            OutboundItem::progress_report(
+                "worker:pulsecheck",
+                "wi-1 table formatter finished; cargo test 14/14 passing; moving on to --json flag wi-2 next",
+            )
+            .with_lane("background")
+            .with_project("pulsecheck"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        bus.publish(
+            OutboundItem::progress_report(
+                "project:pulsecheck",
+                format!(
+                    "Queued {} on pulsecheck: return exit code 2 on malformed input lines with unit test.",
+                    pc_w3.id
+                ),
+            )
+            .with_lane("project")
+            .with_project("pulsecheck")
+            .with_burst("demo-b5")
+            .with_receipt_hint(StackReceiptHint {
+                project_id: "pulsecheck".to_string(),
+                work_ids: vec![pc_w3.id.to_string()],
+                action: ReceiptActionKind::Enqueued,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        bus.publish(
+            OutboundItem::question(
+                "project:notes-cli",
+                format!(
+                    "Queued {} on notes-cli: design markdown notes CLI flags. git_repo is missing — ask the user whether to link an existing folder or create a scratch workspace when ready to build.",
+                    nc_w1.id
+                ),
+            )
+            .with_lane("project")
+            .with_project("notes-cli")
+            .with_burst("demo-b5")
+            .with_requires_reply(true)
+            .with_receipt_hint(StackReceiptHint {
+                project_id: "notes-cli".to_string(),
+                work_ids: vec![nc_w1.id.to_string()],
+                action: ReceiptActionKind::Enqueued,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        all_deliveries.extend(bus.flush_now().await);
+
+        Ok(all_deliveries)
     }
 
     pub async fn burst_config(&self) -> BurstConfigDto {
@@ -4382,6 +4689,38 @@ fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
             project_id: d.project_id,
             burst_id: d.burst_id,
             content: d.content,
+            widgets: d
+                .widgets
+                .into_iter()
+                .map(|w| match w {
+                    ChatWidget::ProjectQueueReceipt(r) => {
+                        ChatWidgetViz::ProjectQueueReceipt(ProjectQueueReceiptViz {
+                            version: r.version,
+                            receipt_key: r.receipt_key,
+                            supersedes_key: r.supersedes_key,
+                            project_id: r.project_id,
+                            project_name: r.project_name,
+                            status: r.status.as_str().to_string(),
+                            goal: r.goal,
+                            understood: r.understood,
+                            next_step: r.next_step,
+                            stack_revision: r.stack_revision,
+                        })
+                    }
+                })
+                .collect(),
+            telemetry: Some(OutboundDeliveryTelemetryViz {
+                queue_wait_ms: d.telemetry.queue_wait_ms,
+                verify_ms: d.telemetry.verify_ms,
+                model_ms: d.telemetry.model_ms,
+                end_to_end_ms: d.telemetry.end_to_end_ms,
+                fast_path_downgraded: d.telemetry.fast_path_downgraded,
+                downgrade_reason: d.telemetry.downgrade_reason,
+                anchors_offered: d.telemetry.anchors_offered,
+                anchors_rejected: d.telemetry.anchors_rejected,
+                widgets_emitted: d.telemetry.widgets_emitted,
+                requires_reply_preserved: d.telemetry.requires_reply_preserved,
+            }),
         },
         OutboundBusEvent::FactoryCapabilityStarted {
             factory_id,

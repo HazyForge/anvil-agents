@@ -61,6 +61,7 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/projects/open-in-editor", post(project_open_in_editor))
         .route("/api/outbound/publish", post(publish_outbound))
         .route("/api/outbound/flush", post(flush_outbound))
+        .route("/api/demos/queue-receipts", post(run_queue_receipts_demo))
         .route("/api/reset", post(reset_all))
         .route("/ws", get(ws_upgrade))
         .layer(cors)
@@ -723,6 +724,20 @@ async fn publish_outbound(
 async fn flush_outbound(State(bridge): State<LiveBridge>) -> Json<Value> {
     let delivered = bridge.flush_outbound().await;
     Json(json!({ "ok": true, "delivered_count": delivered.len() }))
+}
+
+async fn run_queue_receipts_demo(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.run_queue_receipts_demo().await {
+        Ok(deliveries) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "delivered_count": deliveries.len(),
+                "deliveries": deliveries,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
 }
 
 #[derive(Deserialize)]

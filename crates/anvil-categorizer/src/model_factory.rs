@@ -27,10 +27,30 @@ pub struct LlmProviderStatus {
 ///
 /// Never falls back to fake heuristics — returns `Err(CategorizerError::NotConfigured(_))` if neither exists.
 pub fn build_live_openai_model() -> Result<(OpenAiResponsesModel, LlmProviderStatus)> {
+    build_live_openai_model_with_override(None)
+}
+
+/// Construct the dedicated low-latency instant model socket for the Output Bus AI factory
+/// (`HarnessOutboundComposer`).
+///
+/// Uses `OUTBOUND_COMPOSER_MODEL` when explicitly set so the Output Bus can target a faster
+/// instant tier independently of the main reasoning/categorizer model, and falls back cleanly
+/// to the primary live model when unset.
+pub fn build_outbound_instant_model() -> Result<(OpenAiResponsesModel, LlmProviderStatus)> {
+    let override_model = env_non_empty("OUTBOUND_COMPOSER_MODEL");
+    build_live_openai_model_with_override(override_model.as_deref())
+}
+
+fn build_live_openai_model_with_override(
+    model_override: Option<&str>,
+) -> Result<(OpenAiResponsesModel, LlmProviderStatus)> {
     if let Ok(api_key) = std::env::var("OPENAI_API_KEY")
         && !api_key.trim().is_empty()
     {
-        let model_name = env_non_empty("OPENAI_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let model_name = model_override
+            .map(str::to_string)
+            .or_else(|| env_non_empty("OPENAI_MODEL"))
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
         let mut builder = OpenAiResponsesModel::builder(api_key, &model_name);
         if let Some(ep) = env_non_empty("OPENAI_RESPONSES_URL") {
             builder = builder.endpoint(ep);
@@ -57,7 +77,9 @@ pub fn build_live_openai_model() -> Result<(OpenAiResponsesModel, LlmProviderSta
     if let Some(path) = codex_auth_path
         && path.is_file()
     {
-        let model_name = env_non_empty("HARNESS_OAUTH_MODEL")
+        let model_name = model_override
+            .map(str::to_string)
+            .or_else(|| env_non_empty("HARNESS_OAUTH_MODEL"))
             .or_else(|| env_non_empty("OPENAI_MODEL"))
             .or_else(|| path.parent().and_then(read_codex_config_model))
             .unwrap_or_else(|| DEFAULT_CODEX_OAUTH_MODEL.to_string());

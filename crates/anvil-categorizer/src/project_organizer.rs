@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::error::Result;
+use crate::outbound::StackReceiptHint;
 use crate::types::{CategorizerEvent, ClauseIntent};
 
 /// Request passed to a project's unified Floor Agent after the Burst Belt categorizes a clause.
@@ -81,6 +82,9 @@ pub struct ProjectOrganizerOutput {
     pub tool_calls_executed: usize,
     pub mutated_stack: bool,
     pub published_to_outbound: bool,
+    /// Committed work-item receipt hint (populated ONLY after verified `ProjectRegistry` mutations
+    /// during a `UserDirective` run, never on background checkpoints).
+    pub accepted_receipt_hint: Option<StackReceiptHint>,
 }
 
 /// Pluggable Project Floor Agent port that organizes the Outside Stack, checks properties, and

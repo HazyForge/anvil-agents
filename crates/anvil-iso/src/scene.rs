@@ -1356,6 +1356,8 @@ impl IsoSceneEngine {
                 project_id,
                 burst_id,
                 content,
+                widgets: _,
+                telemetry: _,
             } => {
                 if let Some(r) = &mut self.responder_state {
                     r.active = false;

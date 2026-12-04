@@ -29,7 +29,8 @@ pub const DEFAULT_REDRAW_JSON: &str =
     include_str!("../../../assets/excalidraw/anvil-agents-iso-redraw.excalidraw");
 
 pub use events::{
-    BurstFlushReason, FileDiffPreviewViz, FsTreeEntryViz, OutboundItemViz, VizEvent, VizEventKind,
+    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz,
+    OutboundDeliveryTelemetryViz, OutboundItemViz, ProjectQueueReceiptViz, VizEvent, VizEventKind,
 };
 pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};

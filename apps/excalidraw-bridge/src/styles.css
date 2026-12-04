@@ -1232,6 +1232,161 @@ label.field-label {
   border-color: #f59e0b;
 }
 
+/* Output Bus demo bar & verified inline Project Queue Receipt cards */
+.receipt-demo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  flex-wrap: wrap;
+}
+
+.receipt-demo-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: #475569;
+  cursor: pointer;
+  user-select: none;
+}
+
+.chat-telemetry-chip {
+  font-size: 9px;
+  color: #64748b;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  padding: 0 5px;
+}
+
+.chat-widget-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.queue-receipt-card {
+  border: 1px solid #cbd5e1;
+  border-left: 3px solid #15803d;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.queue-receipt-card.status-in_progress {
+  border-left-color: #0284c7;
+  background: #f0f9ff;
+}
+
+.queue-receipt-card.status-updated {
+  border-left-color: #6366f1;
+  background: #eef2ff;
+}
+
+.queue-receipt-card.status-waiting_to_start {
+  border-left-color: #d97706;
+  background: #fffbeb;
+}
+
+.queue-receipt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.queue-receipt-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.queue-receipt-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #15803d;
+}
+
+.queue-receipt-card.status-in_progress .queue-receipt-dot {
+  background: #0284c7;
+}
+
+.queue-receipt-card.status-updated .queue-receipt-dot {
+  background: #6366f1;
+}
+
+.queue-receipt-card.status-waiting_to_start .queue-receipt-dot {
+  background: #d97706;
+}
+
+.queue-receipt-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  letter-spacing: 0.01em;
+  background: #dcfce7;
+  color: #166534;
+}
+
+.queue-receipt-badge.status-in_progress {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.queue-receipt-badge.status-updated {
+  background: #e0e7ff;
+  color: #3730a3;
+}
+
+.queue-receipt-badge.status-waiting_to_start {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.queue-receipt-goal {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  line-height: 1.3;
+}
+
+.queue-receipt-understood {
+  font-size: 11px;
+  color: #334155;
+  line-height: 1.4;
+}
+
+.queue-receipt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+  font-size: 10px;
+  color: #475569;
+}
+
+.queue-receipt-supersedes {
+  font-size: 9.5px;
+  color: #4f46e5;
+  font-weight: 600;
+}
+
 /* Markdown formatting inside assistant chat bubbles & reply toasts */
 .chat-md {
   display: flex;

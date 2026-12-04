@@ -375,6 +375,8 @@ fn outbound_bus_shows_passthrough_idle_composer_and_grouped_composer_model_box()
             project_id: Some("scout".into()),
             burst_id: None,
             content: "Scout preflight passed for 14 leads.".into(),
+            widgets: Vec::new(),
+            telemetry: None,
         }
     );
 
@@ -488,6 +490,8 @@ fn outbound_bus_shows_passthrough_idle_composer_and_grouped_composer_model_box()
             project_id: None,
             burst_id: None,
             content: "Combined update for scout and hazy-trade.".into(),
+            widgets: Vec::new(),
+            telemetry: None,
         }
     );
 

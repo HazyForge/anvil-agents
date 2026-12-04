@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
     CategorizerEvent, OutboundItem, OutboundPublisher, ProjectFloorTrigger, ProjectOrganizeRequest,
-    ProjectOrganizerOutput, ProjectStackOrganizer, Result,
+    ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind, Result, StackReceiptHint,
 };
 use anvil_messages::BurstId;
 use anvil_projects::{
@@ -199,6 +199,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         project_id: ProjectId,
         source_message_ids: Vec<String>,
         user_prompt: String,
+        is_user_directive: bool,
         registry: &ProjectRegistry,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> Result<ProjectOrganizerOutput> {
@@ -208,10 +209,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let dispatched_in_run = Arc::new(AtomicBool::new(false));
         let inspect_calls_in_run = Arc::new(AtomicUsize::new(0));
         let last_action_summary = Arc::new(Mutex::new(None));
+        let accepted_mutations: Arc<Mutex<Vec<(String, ReceiptActionKind)>>> =
+            Arc::new(Mutex::new(Vec::new()));
 
         let hook = ProjectAgentVizHook {
             call_id,
-            burst_id,
+            burst_id: burst_id.clone(),
             project_id: project_id.to_string(),
             events: events.clone(),
             tool_calls_executed: Arc::clone(&tool_calls_executed),
@@ -239,6 +242,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let reg = registry.clone();
             let pid = project_id.clone();
             let src_msgs = source_message_ids.clone();
+            let accepted = Arc::clone(&accepted_mutations);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::AddTodo,
@@ -257,6 +261,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let reg = reg.clone();
                     let pid = pid.clone();
                     let src_msgs = src_msgs.clone();
+                    let accepted = Arc::clone(&accepted);
                     async move {
                         let title = args["title"].as_str().unwrap_or("").trim().to_string();
                         let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
@@ -270,10 +275,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             )
                             .await
                         {
-                            Ok(item) => Ok(ToolOutput::text(format!(
-                                "Queued {} (p={}) on {}: \"{}\"",
-                                item.id, item.priority, pid, item.title
-                            ))),
+                            Ok(item) => {
+                                if is_user_directive
+                                    && let Ok(mut guard) = accepted.lock()
+                                {
+                                    guard.push((item.id.to_string(), ReceiptActionKind::Enqueued));
+                                }
+                                Ok(ToolOutput::text(format!(
+                                    "Queued {} (p={}) on {}: \"{}\"",
+                                    item.id, item.priority, pid, item.title
+                                )))
+                            }
                             Err(e) => Ok(ToolOutput::error(format!("add_todo failed: {e}"))),
                         }
                     }
@@ -284,6 +296,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         {
             let reg = registry.clone();
             let pid = project_id.clone();
+            let accepted = Arc::clone(&accepted_mutations);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::ReprioritizeTodo,
@@ -302,6 +315,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 move |args: Value, _ctx: RunContext| {
                     let reg = reg.clone();
                     let pid = pid.clone();
+                    let accepted = Arc::clone(&accepted);
                     async move {
                         let wid = args["work_id"].as_str().unwrap_or("").trim().to_string();
                         let priority = args["priority"].as_i64().unwrap_or(0) as i32;
@@ -317,10 +331,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             )
                             .await
                         {
-                            Ok(item) => Ok(ToolOutput::text(format!(
-                                "Reorganized {} on {} to p={}: \"{}\"",
-                                item.id, pid, item.priority, item.title
-                            ))),
+                            Ok(item) => {
+                                if is_user_directive
+                                    && let Ok(mut guard) = accepted.lock()
+                                {
+                                    guard.push((item.id.to_string(), ReceiptActionKind::Updated));
+                                }
+                                Ok(ToolOutput::text(format!(
+                                    "Reorganized {} on {} to p={}: \"{}\"",
+                                    item.id, pid, item.priority, item.title
+                                )))
+                            }
                             Err(e) => Ok(ToolOutput::error(format!("reprioritize_todo failed: {e}"))),
                         }
                     }
@@ -332,6 +353,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let reg = registry.clone();
             let pid = project_id.clone();
             let src_msgs = source_message_ids;
+            let accepted = Arc::clone(&accepted_mutations);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::SteerWork,
@@ -349,6 +371,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let reg = reg.clone();
                     let pid = pid.clone();
                     let src_msgs = src_msgs.clone();
+                    let accepted = Arc::clone(&accepted);
                     async move {
                         let wid = args["work_id"]
                             .as_str()
@@ -357,10 +380,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(WorkItemId::new);
                         let directive = args["directive"].as_str().unwrap_or("").trim().to_string();
                         match reg.steer(&pid, wid.as_ref(), directive, src_msgs).await {
-                            Ok(item) => Ok(ToolOutput::text(format!(
-                                "Steered {} on {} ({})",
-                                item.id, pid, item.title
-                            ))),
+                            Ok(item) => {
+                                if is_user_directive
+                                    && let Ok(mut guard) = accepted.lock()
+                                {
+                                    guard.push((item.id.to_string(), ReceiptActionKind::Updated));
+                                }
+                                Ok(ToolOutput::text(format!(
+                                    "Steered {} on {} ({})",
+                                    item.id, pid, item.title
+                                )))
+                            }
                             Err(e) => Ok(ToolOutput::error(format!("steer_work failed: {e}"))),
                         }
                     }
@@ -1470,6 +1500,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         // --- 4. Outbound Chat Bus Tool (when OutboundPublisher is wired) ---
         if let Some(outbound) = self.outbound.clone() {
             let pid = project_id.clone();
+            let bid = burst_id.to_string();
+            let accepted = Arc::clone(&accepted_mutations);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::PublishUpdate,
@@ -1487,6 +1519,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 move |args: Value, _ctx: RunContext| {
                     let outbound = Arc::clone(&outbound);
                     let pid = pid.clone();
+                    let bid = bid.clone();
+                    let accepted = Arc::clone(&accepted);
                     async move {
                         let kind = args["kind"].as_str().unwrap_or("progress_report");
                         let content = args["content"].as_str().unwrap_or("").trim().to_string();
@@ -1495,7 +1529,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         }
                         let requires_reply = args["requires_reply"].as_bool().unwrap_or(kind == "question");
                         let source = format!("project:{pid}");
-                        let item = match kind {
+                        let mut item = match kind {
                             "blocker" => OutboundItem::blocker(source, content),
                             "question" => OutboundItem::question(source, content),
                             "result" => OutboundItem::result(source, content),
@@ -1503,8 +1537,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         }
                         .with_lane("project")
                         .with_project(pid.to_string())
+                        .with_burst(bid)
                         .with_requires_reply(requires_reply)
                         .with_title(format!("Project Floor ({pid})"));
+                        if is_user_directive
+                            && let Some(hint) = snapshot_receipt_hint(&pid, &accepted)
+                        {
+                            item = item.with_receipt_hint(hint);
+                        }
                         match outbound.publish(item).await {
                             Ok(id) => Ok(ToolOutput::text(format!(
                                 "Published {kind} ({id}) onto Outbound Chat Bus."
@@ -1571,6 +1611,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
                     mutated_stack: mutated_stack.load(Ordering::SeqCst),
                     published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
+                    accepted_receipt_hint: if is_user_directive {
+                        snapshot_receipt_hint(&project_id, &accepted_mutations)
+                    } else {
+                        None
+                    },
                 });
             }
             Err(err) => return Err(err.into()),
@@ -1603,6 +1648,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
             mutated_stack: mutated_stack.load(Ordering::SeqCst),
             published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
+            accepted_receipt_hint: if is_user_directive {
+                snapshot_receipt_hint(&project_id, &accepted_mutations)
+            } else {
+                None
+            },
         })
     }
 
@@ -1745,6 +1795,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             req.project_id,
             req.source_message_ids,
             user_prompt,
+            true,
             registry,
             events,
         )
@@ -1809,6 +1860,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         project_id.clone(),
                         Vec::new(),
                         prompt,
+                        false,
                         registry,
                         events,
                     )
@@ -1906,6 +1958,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         project_id.clone(),
                         Vec::new(),
                         prompt,
+                        false,
                         registry,
                         events,
                     )
@@ -1991,6 +2044,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         project_id.clone(),
                         Vec::new(),
                         prompt,
+                        false,
                         registry,
                         events,
                     )
@@ -2431,4 +2485,29 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         out
     }
+}
+
+fn snapshot_receipt_hint(
+    project_id: &ProjectId,
+    accepted: &Arc<Mutex<Vec<(String, ReceiptActionKind)>>>,
+) -> Option<StackReceiptHint> {
+    let guard = accepted.lock().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    let mut work_ids = Vec::with_capacity(guard.len());
+    let mut action = ReceiptActionKind::Updated;
+    for (wid, kind) in guard.iter() {
+        if !work_ids.contains(wid) {
+            work_ids.push(wid.clone());
+        }
+        if *kind == ReceiptActionKind::Enqueued {
+            action = ReceiptActionKind::Enqueued;
+        }
+    }
+    Some(StackReceiptHint {
+        project_id: project_id.to_string(),
+        work_ids,
+        action,
+    })
 }

@@ -186,5 +186,7 @@ export const bridgeApi = {
     batchable?: boolean;
   }) => postJson<{ ok: boolean; item_id: string }>("/api/outbound/publish", req),
   flushOutbound: () => postJson<{ ok: boolean; delivered_count: number }>("/api/outbound/flush"),
+  runQueueReceiptsDemo: () =>
+    postJson<{ ok: boolean; delivered_count: number }>("/api/demos/queue-receipts"),
   reset: () => postJson("/api/reset"),
 };

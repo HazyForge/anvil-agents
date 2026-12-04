@@ -7,7 +7,9 @@ use tokio::task::JoinHandle;
 
 use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
 use crate::error::Result;
-use crate::outbound::{OutboundChatBus, OutboundItem};
+use crate::outbound::{
+    OutboundChatBus, OutboundGuidanceStamp, OutboundItem, ReceiptActionKind, StackReceiptHint,
+};
 use crate::ports::{BurstCategorizer, ResponseSpeaker, WorkspaceAdopter};
 use crate::project_organizer::{ProjectOrganizeRequest, ProjectStackOrganizer};
 use crate::types::{
@@ -281,6 +283,7 @@ impl BurstPipeline {
                     };
 
                     let mut already_published = false;
+                    let mut accepted_receipt_hint = None;
                     let summary_text = if let Some(organizer) = &self.project_organizer {
                         let configured_model = organizer.model_name().map(str::to_string);
                         let _ = self.events.send(CategorizerEvent::ResponderStarted {
@@ -312,6 +315,7 @@ impl BurstPipeline {
                         match organizer.organize(req, &self.registry, &self.events).await {
                             Ok(out) => {
                                 already_published = out.published_to_outbound;
+                                accepted_receipt_hint = out.accepted_receipt_hint;
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
@@ -341,16 +345,18 @@ impl BurstPipeline {
                     };
 
                     if !already_published {
-                        outbound_items.push(
-                            OutboundItem::progress_report(
-                                format!("project:{project_id}"),
-                                summary_text,
-                            )
-                            .with_lane("project")
-                            .with_project(project_id.to_string())
-                            .with_burst(burst_id.to_string())
-                            .with_title(format!("Project Agent ({project_id})")),
-                        );
+                        let mut item = OutboundItem::progress_report(
+                            format!("project:{project_id}"),
+                            summary_text,
+                        )
+                        .with_lane("project")
+                        .with_project(project_id.to_string())
+                        .with_burst(burst_id.to_string())
+                        .with_title(format!("Project Agent ({project_id})"));
+                        if let Some(hint) = accepted_receipt_hint {
+                            item = item.with_receipt_hint(hint);
+                        }
+                        outbound_items.push(item);
                     }
                 }
                 RouteAction::QueuedWork {
@@ -374,7 +380,12 @@ impl BurstPipeline {
                         .with_project(project_id.to_string())
                         .with_work(work_item.id.to_string())
                         .with_burst(burst_id.to_string())
-                        .with_title(format!("Queued {}", work_item.id)),
+                        .with_title(format!("Queued {}", work_item.id))
+                        .with_receipt_hint(StackReceiptHint {
+                            project_id: project_id.to_string(),
+                            work_ids: vec![work_item.id.to_string()],
+                            action: ReceiptActionKind::Enqueued,
+                        }),
                     );
                 }
                 RouteAction::SteeredWork {
@@ -394,7 +405,12 @@ impl BurstPipeline {
                         .with_project(project_id.to_string())
                         .with_work(work_item.id.to_string())
                         .with_burst(burst_id.to_string())
-                        .with_title(format!("Steered {}", work_item.id)),
+                        .with_title(format!("Steered {}", work_item.id))
+                        .with_receipt_hint(StackReceiptHint {
+                            project_id: project_id.to_string(),
+                            work_ids: vec![work_item.id.to_string()],
+                            action: ReceiptActionKind::Updated,
+                        }),
                     );
                 }
                 RouteAction::AmendedWork {
@@ -413,7 +429,12 @@ impl BurstPipeline {
                         .with_project(project_id.to_string())
                         .with_work(work_item.id.to_string())
                         .with_burst(burst_id.to_string())
-                        .with_title(format!("Updated {}", work_item.id)),
+                        .with_title(format!("Updated {}", work_item.id))
+                        .with_receipt_hint(StackReceiptHint {
+                            project_id: project_id.to_string(),
+                            work_ids: vec![work_item.id.to_string()],
+                            action: ReceiptActionKind::Updated,
+                        }),
                     );
                 }
                 RouteAction::CancelledWork {
@@ -522,7 +543,8 @@ impl BurstPipeline {
                             .with_lane("project")
                             .with_project(project_id.to_string())
                             .with_burst(burst_id.to_string())
-                            .with_title(format!("Project Q&A ({project_id})")),
+                            .with_title(format!("Project Q&A ({project_id})"))
+                            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
                     );
                 }
                 RouteAction::RoutedGeneral { question } => {
@@ -581,7 +603,8 @@ impl BurstPipeline {
                         OutboundItem::result("general_q", answer)
                             .with_lane("general")
                             .with_burst(burst_id.to_string())
-                            .with_title("General Q Answer"),
+                            .with_title("General Q Answer")
+                            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
                     );
                 }
                 RouteAction::RoutedUnsure {
@@ -661,7 +684,8 @@ impl BurstPipeline {
                             .with_lane("unsure")
                             .with_burst(burst_id.to_string())
                             .with_requires_reply(true)
-                            .with_title("Clarification Question"),
+                            .with_title("Clarification Question")
+                            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
                     );
                 }
                 RouteAction::DroppedFluff { .. } => {
