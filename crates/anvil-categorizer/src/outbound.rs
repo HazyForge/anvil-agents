@@ -20,52 +20,27 @@ use crate::error::{CategorizerError, Result};
 use crate::ports::SpeakerOutput;
 use crate::types::strict_openai_schema;
 
-/// Current version of the shared Output Bus user-facing guidance housed with this factory.
-///
-/// Bumping this version immediately invalidates any producer's cached fast-path stamp so
-/// messages degrade safely into the instant cleanup pass until the producer updates.
-pub const OUTBOUND_GUIDANCE_VERSION: &str = "outbound-guide/v1";
-
-/// Versioned shared guidance housed with the Output Bus AI factory and injected into eligible
-/// producers' static system prompts—strictly separate from per-chat history.
-pub const OUTBOUND_SHARED_GUIDANCE: &str = r#"Shared Output Bus Guidance (outbound-guide/v1):
-- Write directly to the end user in clear, natural, concise plain language.
-- NEVER surface internal work item IDs (`wi-1`, `wi-2`), lease IDs (`lease-...`), `stack_rev`, or worker/harness names (`codex`, `pi`, `claude`) unless the user explicitly asked for them.
-- Preserve every blocker, error condition, and actionable user question clearly with an explicit ask (`?`).
-- Never claim work is queued unless a project stack actually accepted it; keep clarification turns honest that nothing is queued yet.
-- Never invent outcomes, completed tests, or state changes not present in the source facts."#;
-
+/// Wording guidance housed exclusively inside the Output Bus AI factory so upstream workers and
+/// specialized agents stay focused on their tasks and publish structured facts only.
 const OUTBOUND_COMPOSER_PROMPT: &str = r#"You are Anvil Agents' Output Bus AI Factory Composer.
-Your job is fast, faithful user-facing relay into local Chat—combining or cleaning up typed outbound updates and deciding when an inline Project Queue Receipt widget adds value.
+Every user-facing status update, answer, blocker, and question passes through you—even a single update.
+Your job is fast, faithful, natural relay into local Chat from structured agent facts and app-verified stack anchors.
 
-Rules:
-1. ALWAYS produce a standalone readable `text` field (plain text / light Markdown, no raw tables) so non-widget surfaces, text fallback mode, and chat history stay completely clear.
-2. NEVER mention internal work item IDs (`wi-1`, `wi-2`), lease IDs (`lease-...`), `stack_rev`, raw file/line tracebacks, or coding harness/worker names unless the user explicitly asked for them.
-3. Group internal work items under the user's real goal. Do not fabricate completed work, passing tests, or queue states.
-4. Preserve EVERY distinct blocker, failure reason, and actionable question the user needs to answer—never bury or soften a question.
-5. Inline `receipts` decision:
-   - You may ONLY emit a receipt referencing an `anchor_id` explicitly provided under `App-Verified Receipt Anchors` below.
-   - If NO anchors are provided (e.g., independent worker progress/blocker updates, Q&A, or clarifications), ALWAYS return `"receipts": []`.
-   - When an anchor IS provided and confirms a newly queued / active / waiting goal, emit ONE crisp receipt for that `anchor_id` (short `goal` title <= 72 chars + 1-sentence `understood` summary <= 160 chars) and keep `text` concise (1 natural lead-in sentence so it complements rather than duplicates the card).
-   - For minor steering/amendment updates (`is_update=true`) where a card would add clutter, prefer plain text with `"receipts": []` unless scope materially changed.
-   - Never contradict the anchor's verified status or next step."#;
-
-/// Runtime-only provenance stamp proving an internal producer loaded [`OUTBOUND_SHARED_GUIDANCE`]
-/// into its static system prompt. Not constructible from untrusted external JSON payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OutboundGuidanceStamp {
-    version: &'static str,
-}
-
-impl OutboundGuidanceStamp {
-    pub const CURRENT: Self = Self {
-        version: OUTBOUND_GUIDANCE_VERSION,
-    };
-
-    pub const fn version(self) -> &'static str {
-        self.version
-    }
-}
+Strict rules:
+1. ALWAYS produce a standalone readable `text` field (plain text / light Markdown, no raw tables) so plain-text surfaces, text fallback mode, and chat history remain completely clear.
+2. NEVER surface internal work item IDs (`wi-1`, `wi-2`), lease IDs (`lease-...`), `stack_rev`, raw file/line tracebacks, or coding harness/worker names (`codex`, `pi`, `claude`) unless the user explicitly asked for them.
+3. SOURCE ATTRIBUTION & COMPLETION HONESTY:
+   - Preserve each distinct source/project and its facts clearly.
+   - NEVER imply another agent's or another project's work is complete when only one source reported progress or completion.
+   - NEVER invent completed tasks, passing tests, or queue states not stated in the structured facts or verified anchors.
+4. Preserve EVERY blocker, failure reason, and actionable question/choice the user needs to answer—never bury, soften, or omit a required reply.
+5. Keep clarification turns ("understood, nothing queued yet") distinct from actually queued work—NEVER claim work is queued unless an app-verified anchor confirms it.
+6. Inline `receipts` decision:
+   - You may ONLY emit a receipt referencing an `anchor_id` explicitly listed under `App-Verified Receipt Anchors` below.
+   - If NO anchors are provided (e.g., independent worker progress/blockers, Q&A, or clarifications), ALWAYS return `"receipts": []`.
+   - When an anchor confirms a newly queued / active / waiting goal, emit ONE crisp receipt for that `anchor_id` (short `goal` <= 72 chars + 1-sentence `understood` <= 160 chars) and keep `text` concise so it complements rather than repeats the card.
+   - For minor steering/amendment updates (`is_update=true`) where a card would add noise, prefer concise plain text with `"receipts": []` unless scope materially changed.
+   - Never contradict an anchor's verified status or next step."#;
 
 /// Typed classification for an outbound update published onto the shared [`OutboundChatBus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +62,15 @@ impl OutboundKind {
         }
     }
 
+    pub fn human_label(self) -> &'static str {
+        match self {
+            Self::ProgressReport => "progress update",
+            Self::Blocker => "blocker",
+            Self::Question => "question",
+            Self::Result => "update",
+        }
+    }
+
     pub fn short_badge(self) -> &'static str {
         match self {
             Self::ProgressReport => "PROG",
@@ -97,20 +81,145 @@ impl OutboundKind {
     }
 }
 
-/// Destination for outbound delivery. Only `LocalChat` exists in this iteration,
-/// but all batching, history scoping, and dedup are keyed by `OutboundDestination`.
+/// Destination for outbound delivery. All batching, history scoping, receipt dedup, and
+/// composition are strictly isolated per [`OutboundDestination`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboundDestination {
     #[default]
     LocalChat,
+    /// Distinct chat session/channel; never batched or mixed with `LocalChat` or any other `Chat`.
+    Chat(String),
 }
 
 impl OutboundDestination {
-    pub fn as_str(&self) -> &'static str {
+    pub fn key(&self) -> String {
         match self {
-            Self::LocalChat => "local_chat",
+            Self::LocalChat => "local_chat".to_string(),
+            Self::Chat(id) => format!("chat:{id}"),
         }
+    }
+}
+
+/// Structured fact record published by an agent onto the Output Bus.
+///
+/// Agents publish structured facts, results, blockers, and questions; ONLY the Output Bus AI
+/// composer turns them into user-facing Chat prose (and on composer failure, ONLY the bus
+/// synthesizes a sanitized fallback from verified metadata + these structured facts—never raw prose).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundFacts {
+    /// Short topic/task subject (e.g., "Health table formatter", "Binance testnet auth").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Concise observed facts or results attributable strictly to this source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<String>,
+    /// Explicit blocker reason when `kind == OutboundKind::Blocker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+    /// Explicit question the user needs to answer when `requires_reply == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// Optional explicit options for the user to choose from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// True ONLY if this specific source completed its own scoped step (never implies other work is done).
+    #[serde(default)]
+    pub scope_completed: bool,
+}
+
+impl OutboundFacts {
+    pub fn is_empty(&self) -> bool {
+        self.subject
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && self.facts.iter().all(|f| f.trim().is_empty())
+            && self
+                .blocker
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .question
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self.choices.iter().all(|c| c.trim().is_empty())
+    }
+
+    pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
+        self
+    }
+
+    pub fn with_fact(mut self, fact: impl Into<String>) -> Self {
+        let f = fact.into();
+        if !f.trim().is_empty() {
+            self.facts.push(f);
+        }
+        self
+    }
+
+    pub fn with_facts<I, S>(mut self, facts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for f in facts {
+            let s = f.into();
+            if !s.trim().is_empty() {
+                self.facts.push(s);
+            }
+        }
+        self
+    }
+
+    pub fn with_blocker(mut self, blocker: impl Into<String>) -> Self {
+        self.blocker = Some(blocker.into());
+        self
+    }
+
+    pub fn with_question(mut self, question: impl Into<String>) -> Self {
+        self.question = Some(question.into());
+        self
+    }
+
+    pub fn with_choices<I, S>(mut self, choices: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for c in choices {
+            let s = c.into();
+            if !s.trim().is_empty() {
+                self.choices.push(s);
+            }
+        }
+        self
+    }
+
+    pub fn with_scope_completed(mut self, completed: bool) -> Self {
+        self.scope_completed = completed;
+        self
+    }
+
+    /// Compact summary string used only for internal event previews (never forwarded raw to Chat).
+    pub fn compact_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(sub) = self.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(sub.to_string());
+        }
+        if let Some(b) = self.blocker.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!("Blocker: {b}"));
+        }
+        for f in &self.facts {
+            let t = f.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+        }
+        if let Some(q) = self.question.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(q.to_string());
+        }
+        parts.join(" · ")
     }
 }
 
@@ -250,7 +359,6 @@ pub struct OutboundComposeContext {
     /// `(project_id, project_name, current_goal_summary)` ONLY for projects referenced by `items`.
     pub scoped_project_goals: Vec<(String, String, Option<String>)>,
     pub verified_anchors: Vec<VerifiedReceiptAnchor>,
-    pub is_single_cleanup: bool,
 }
 
 /// Structured output returned by an [`OutboundComposer`].
@@ -423,8 +531,11 @@ fn default_compose_timeout_ms() -> u64 {
     6000
 }
 
-/// A typed outbound item published by any Anvil component (General `Q`, `?` Lookback,
-/// Project AI, Router, coding agent, or independent background worker) onto the shared bus.
+/// A typed outbound update published by any Anvil component onto the shared [`OutboundChatBus`].
+///
+/// Producers publish structured facts (`facts`), results, blockers, and questions—never directly
+/// writing to Chat. Every item goes through the Output Bus AI composer; on composer failure,
+/// `content` (raw agent prose) is NEVER forwarded directly to Chat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundItem {
     pub id: String,
@@ -441,7 +552,13 @@ pub struct OutboundItem {
     pub kind: OutboundKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Optional raw producer note/draft fed ONLY as untrusted input to the Output Bus composer
+    /// (NEVER forwarded directly to Chat, even on composer failure).
+    #[serde(default)]
     pub content: String,
+    /// Structured facts, blockers, results, and questions published by the producer.
+    #[serde(default)]
+    pub facts: OutboundFacts,
     #[serde(default)]
     pub requires_reply: bool,
     #[serde(default)]
@@ -449,9 +566,6 @@ pub struct OutboundItem {
     /// Whether this item may be grouped with other compatible items arriving in the same batching window.
     #[serde(default = "default_true")]
     pub batchable: bool,
-    /// Runtime-stamped shared guidance version when an eligible producer loaded [`OUTBOUND_SHARED_GUIDANCE`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guidance_version: Option<String>,
     /// Internal stack-acceptance hint verified against `ProjectRegistry` at flush time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_hint: Option<StackReceiptHint>,
@@ -465,15 +579,7 @@ impl OutboundItem {
         content: impl Into<String>,
     ) -> Self {
         let src = source_component.into();
-        let lane = if src == "general_q" {
-            "general".to_string()
-        } else if src == "lookback_ai" {
-            "unsure".to_string()
-        } else if src.starts_with("project:") {
-            "project".to_string()
-        } else {
-            "background".to_string()
-        };
+        let lane = default_lane_for_source(&src);
         let requires_reply = matches!(kind, OutboundKind::Question | OutboundKind::Blocker);
         Self {
             id: format!("out-{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -485,13 +591,25 @@ impl OutboundItem {
             kind,
             title: None,
             content: content.into(),
+            facts: OutboundFacts::default(),
             requires_reply,
             destination: OutboundDestination::LocalChat,
             batchable: true,
-            guidance_version: None,
             receipt_hint: None,
             created_at: Utc::now(),
         }
+    }
+
+    /// Preferred constructor: publish structured facts, results, blockers, or questions with zero raw prose.
+    pub fn from_facts(
+        source_component: impl Into<String>,
+        kind: OutboundKind,
+        facts: OutboundFacts,
+    ) -> Self {
+        let summary = facts.compact_summary();
+        let mut item = Self::new(source_component, kind, summary);
+        item.facts = facts;
+        item
     }
 
     pub fn progress_report(
@@ -538,19 +656,26 @@ impl OutboundItem {
         self
     }
 
+    pub fn with_facts(mut self, facts: OutboundFacts) -> Self {
+        if self.content.trim().is_empty() {
+            self.content = facts.compact_summary();
+        }
+        self.facts = facts;
+        self
+    }
+
     pub fn with_requires_reply(mut self, requires_reply: bool) -> Self {
         self.requires_reply = requires_reply;
         self
     }
 
-    pub fn with_batchable(mut self, batchable: bool) -> Self {
-        self.batchable = batchable;
+    pub fn with_destination(mut self, destination: OutboundDestination) -> Self {
+        self.destination = destination;
         self
     }
 
-    /// Stamp trusted runtime guidance provenance proving the producer received [`OUTBOUND_SHARED_GUIDANCE`].
-    pub fn with_guidance_stamp(mut self, stamp: OutboundGuidanceStamp) -> Self {
-        self.guidance_version = Some(stamp.version().to_string());
+    pub fn with_batchable(mut self, batchable: bool) -> Self {
+        self.batchable = batchable;
         self
     }
 
@@ -560,40 +685,46 @@ impl OutboundItem {
         self
     }
 
-    /// Two outbound items are compatible for grouping when both opt into batching
-    /// and target the same destination (`LocalChat`), even across different components or kinds.
+    /// Two outbound items are compatible for grouping ONLY when both opt into batching
+    /// and target the exact same [`OutboundDestination`]. Unrelated chats never combine.
     pub fn is_compatible_with(&self, other: &Self) -> bool {
         self.batchable && other.batchable && self.destination == other.destination
     }
 }
 
-/// How an outbound batch was delivered into local Chat.
+fn default_lane_for_source(src: &str) -> String {
+    if src == "general_q" {
+        "general".to_string()
+    } else if src == "lookback_ai" {
+        "unsure".to_string()
+    } else if src.starts_with("project:") {
+        "project".to_string()
+    } else {
+        "background".to_string()
+    }
+}
+
+/// How an outbound batch was delivered into Chat.
+///
+/// Solo passthrough and validated fast-path shortcuts are intentionally absent: EVERY batch
+/// goes through the Output Bus AI composer, or falls back to a bus-synthesized verified-facts summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboundDeliveryMode {
-    /// Legacy solo passthrough (when no composer is configured or raw single cleanup is disabled).
-    Passthrough,
-    /// Solo guidance-stamped item passed bus validation — 0 extra LLM calls while still bus-owned.
-    ValidatedFastPath,
-    /// Solo raw/uninstructed, validator-downgraded, or receipt-eligible item relayed by the instant model.
-    InstantCleanup,
-    /// Two or more compatible items grouped and composed via one instant-model call.
+    /// Every normal batch (1 item or 2+ compatible items) composed by ONE Output Bus AI call.
     Composed,
-    /// Composer call exceeded `compose_timeout_ms` — sanitized deterministic fallback delivered.
+    /// Composer exceeded `compose_timeout_ms` — bus synthesized sanitized fallback from verified facts only.
     TimeoutFallback,
-    /// Composer LLM call errored or unavailable — originals delivered with deterministic sanitation.
-    FallbackOriginals,
+    /// Composer errored or unavailable — bus synthesized sanitized fallback from verified facts only.
+    ComposerFallback,
 }
 
 impl OutboundDeliveryMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Passthrough => "passthrough",
-            Self::ValidatedFastPath => "validated_fast_path",
-            Self::InstantCleanup => "instant_cleanup",
             Self::Composed => "composed",
             Self::TimeoutFallback => "timeout_fallback",
-            Self::FallbackOriginals => "fallback_originals",
+            Self::ComposerFallback => "composer_fallback",
         }
     }
 }
@@ -628,12 +759,9 @@ pub struct OutboundBatchConfig {
     pub max_window_ms: u64,
     /// Maximum items coalesced into one composed outbound update.
     pub max_items: usize,
-    /// Hard wall-clock timeout for Output Bus instant-model cleanup/compose before deterministic fallback.
+    /// Hard wall-clock timeout for the Output Bus composer call before verified-facts fallback.
     #[serde(default = "default_compose_timeout_ms")]
     pub compose_timeout_ms: u64,
-    /// Default raw/uninstructed solo items to an instant-model cleanup pass when a composer is configured.
-    #[serde(default = "default_true")]
-    pub instant_cleanup_raw_singles: bool,
 }
 
 impl Default for OutboundBatchConfig {
@@ -643,7 +771,6 @@ impl Default for OutboundBatchConfig {
             max_window_ms: 2000,
             max_items: 6,
             compose_timeout_ms: default_compose_timeout_ms(),
-            instant_cleanup_raw_singles: true,
         }
     }
 }
@@ -664,7 +791,7 @@ impl OutboundBatchConfig {
     }
 }
 
-/// Delivery receipt emitted when an outbound reply reaches Chat.
+/// Delivery receipt emitted when an outbound reply reaches Chat exclusively through [`OutboundChatBus`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundDelivery {
     pub batch_id: String,
@@ -685,6 +812,7 @@ pub struct OutboundDelivery {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_id: Option<String>,
+    pub destination: OutboundDestination,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widgets: Vec<ChatWidget>,
@@ -703,7 +831,7 @@ pub enum OutboundBusEvent {
         quiet_window_ms: u64,
         max_window_ms: u64,
     },
-    /// One or more items entered the Output Bus AI factory (instant cleanup or multi-item compose).
+    /// Compatible batch entered the Output Bus AI composer (1 item or 2+ items).
     ComposeStarted {
         batch_id: String,
         call_id: String,
@@ -722,7 +850,7 @@ pub enum OutboundBusEvent {
         item_count: usize,
         output_preview: String,
     },
-    /// Composer LLM call timed out or failed; the bus falls back to sanitized originals.
+    /// Composer LLM call timed out or failed; bus synthesizes a verified-facts fallback (never raw prose).
     ComposeFailed {
         batch_id: String,
         call_id: String,
@@ -731,7 +859,7 @@ pub enum OutboundBusEvent {
         error: String,
         item_count: usize,
     },
-    /// Outbound update persisted directly to local Chat (`HistoryStore`) without entering input ingress.
+    /// Outbound update persisted directly to Chat (`HistoryStore`) exclusively by the bus.
     BatchDelivered(OutboundDelivery),
     /// Real hook, contract, or tool execution began on the Outbound Composer mini harness factory.
     FactoryCapabilityStarted {
@@ -754,16 +882,14 @@ pub enum OutboundBusEvent {
     },
 }
 
-/// Shared publish abstraction implemented by [`OutboundChatBus`] so any Anvil component
-/// (pipeline handlers, background project agents, monitors, HTTP endpoints) can publish
-/// typed updates to local Chat independently of user requests finishing.
+/// Shared publish abstraction implemented by [`OutboundChatBus`].
+/// Producers hold ONLY this write-to-bus handle; they cannot compose or deliver directly to Chat.
 #[async_trait]
 pub trait OutboundPublisher: Send + Sync {
     async fn publish(&self, item: OutboundItem) -> Result<String>;
 }
 
-/// Pluggable LLM composer invoked by the Output Bus AI factory for instant cleanup,
-/// verified receipt composition, and multi-item same-chat grouping.
+/// Pluggable low-latency LLM composer invoked for EVERY compatible batch in [`OutboundChatBus`].
 #[async_trait]
 pub trait OutboundComposer: Send + Sync {
     /// Configured model identifier if known (`None` renders explicitly as `unknown`).
@@ -844,9 +970,8 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
             format!("scoped prompt built ({} chars)", prompt.len()),
         );
 
-        let system_prompt = format!("{OUTBOUND_COMPOSER_PROMPT}\n\n{OUTBOUND_SHARED_GUIDANCE}");
         let mut builder = Harness::builder(self.model.clone())
-            .system_prompt(system_prompt)
+            .system_prompt(OUTBOUND_COMPOSER_PROMPT)
             .hook(JsonSchemaHook::new(
                 "anvil_outbound_compose",
                 self.schema.clone(),
@@ -915,7 +1040,6 @@ impl<M: Model + Clone + 'static> OutboundComposer for HarnessOutboundComposer<M>
             history_tail: history_tail.to_vec(),
             scoped_project_goals: Vec::new(),
             verified_anchors: Vec::new(),
-            is_single_cleanup: items.len() == 1,
         };
         let res = self.run_structured_compose(&ctx, "compose", None).await?;
         Ok(SpeakerOutput {
@@ -942,7 +1066,6 @@ impl<M: Model + Clone + 'static> OutboundComposer for HarnessOutboundComposer<M>
             history_tail: history_tail.to_vec(),
             scoped_project_goals: Vec::new(),
             verified_anchors: Vec::new(),
-            is_single_cleanup: items.len() == 1,
         };
         let res = self.run_structured_compose(&ctx, call_id, events).await?;
         Ok(SpeakerOutput {
@@ -966,17 +1089,13 @@ impl<M: Model + Clone + 'static> OutboundComposer for HarnessOutboundComposer<M>
 fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
-        "## Destination Scope\nchat_destination=`{}` | mode=`{}`\n\n",
-        ctx.destination.as_str(),
-        if ctx.is_single_cleanup {
-            "instant_cleanup"
-        } else {
-            "grouped_compose"
-        }
+        "## Destination Scope\nchat_destination=`{}` | batch_size={}\n\n",
+        ctx.destination.key(),
+        ctx.items.len()
     ));
 
     if !ctx.history_tail.is_empty() {
-        prompt.push_str("## Recent Same-Chat Context (most relevant prior turns)\n");
+        prompt.push_str("## Recent Same-Chat Context (strictly this destination)\n");
         for m in ctx.history_tail.iter().rev().take(4).rev() {
             prompt.push_str(&format!("- [{}] {}\n", m.sender, m.content.trim()));
         }
@@ -984,7 +1103,7 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
     }
 
     if !ctx.scoped_project_goals.is_empty() {
-        prompt.push_str("## Current Goal Context (ONLY for projects in this batch)\n");
+        prompt.push_str("## Current Goal Context (ONLY projects referenced in this batch)\n");
         for (pid, pname, goal) in &ctx.scoped_project_goals {
             match goal {
                 Some(g) => prompt.push_str(&format!("- {pname} (`{pid}`): current goal = \"{g}\"\n")),
@@ -995,7 +1114,7 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
     }
 
     prompt.push_str(&format!(
-        "## Outbound Items To Relay ({} item(s))\n",
+        "## Structured Agent Updates To Compose ({} item(s))\n",
         ctx.items.len()
     ));
     for (idx, item) in ctx.items.iter().enumerate() {
@@ -1011,12 +1130,35 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
         if item.requires_reply {
             prompt.push_str(" requires_reply=true");
         }
-        if let Some(title) = &item.title {
-            prompt.push_str(&format!(" title=\"{title}\""));
+        prompt.push_str(&format!(
+            " source_scope_completed={}",
+            item.facts.scope_completed
+        ));
+        prompt.push('\n');
+
+        if !item.facts.is_empty() {
+            if let Some(sub) = &item.facts.subject {
+                prompt.push_str(&format!("   subject: {}\n", sub.trim()));
+            }
+            if let Some(b) = &item.facts.blocker {
+                prompt.push_str(&format!("   blocker: {}\n", b.trim()));
+            }
+            for f in &item.facts.facts {
+                if !f.trim().is_empty() {
+                    prompt.push_str(&format!("   fact: {}\n", f.trim()));
+                }
+            }
+            if let Some(q) = &item.facts.question {
+                prompt.push_str(&format!("   question: {}\n", q.trim()));
+            }
+            if !item.facts.choices.is_empty() {
+                prompt.push_str(&format!("   choices: {}\n", item.facts.choices.join(" | ")));
+            }
+        } else if !item.content.trim().is_empty() {
+            // Untrusted raw note from legacy/uninstructed caller — must be rewritten cleanly.
+            prompt.push_str(&format!("   unstructured_note: {}\n", item.content.trim()));
         }
         prompt.push('\n');
-        prompt.push_str(item.content.trim());
-        prompt.push_str("\n\n");
     }
 
     prompt.push_str("## App-Verified Receipt Anchors\n");
@@ -1042,9 +1184,62 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
     }
 
     prompt.push_str(
-        "Return strict JSON `{ \"text\": ..., \"receipts\": [...] }`: crisp, human-friendly relay with zero internal work/lease/worker IDs, preserving every blocker and user question faithfully.",
+        "Return strict JSON `{ \"text\": ..., \"receipts\": [...] }`: preserve each source/project attribution and all blockers/questions without leaking internal IDs or implying uncompleted work is finished.",
     );
     prompt
+}
+
+/// Private capability sink owned EXCLUSIVELY by [`OutboundChatBus`] so no other component
+/// in `anvil-categorizer` can append `Sender::Assistant` messages directly to `HistoryStore`.
+struct BusChatDeliverySink {
+    history: Arc<dyn HistoryStore>,
+}
+
+impl BusChatDeliverySink {
+    fn new(history: Arc<dyn HistoryStore>) -> Self {
+        Self { history }
+    }
+
+    async fn recent_for_destination(
+        &self,
+        destination: &OutboundDestination,
+        limit: usize,
+    ) -> Vec<StoredMessage> {
+        let dest_key = destination.key();
+        let raw_recent = self.history.recent(limit).await.unwrap_or_default();
+        raw_recent
+            .into_iter()
+            .filter(|m| {
+                m.metadata
+                    .get("destination")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|d| d == dest_key)
+                    .unwrap_or(*destination == OutboundDestination::LocalChat)
+            })
+            .collect()
+    }
+
+    async fn deliver_assistant_message(
+        &self,
+        destination: &OutboundDestination,
+        content: String,
+        widgets: &[ChatWidget],
+        ledger_entries: &[ReceiptLedgerEntry],
+    ) -> std::result::Result<StoredMessage, anvil_messages::MessageError> {
+        let mut msg = InboundMessage::new(Sender::Assistant, content)
+            .with_metadata("destination", serde_json::json!(destination.key()));
+        if !widgets.is_empty()
+            && let Ok(val) = serde_json::to_value(widgets)
+        {
+            msg = msg.with_metadata("widgets", val);
+        }
+        if !ledger_entries.is_empty()
+            && let Ok(val) = serde_json::to_value(ledger_entries)
+        {
+            msg = msg.with_metadata("receipt_ledger", val);
+        }
+        self.history.append(msg).await
+    }
 }
 
 enum OutboundCommand {
@@ -1053,10 +1248,12 @@ enum OutboundCommand {
     Shutdown(oneshot::Sender<Vec<OutboundDelivery>>),
 }
 
-/// Shared Outbound Chat Bus & Output Bus AI Factory orchestrator:
-/// - Owns destination partitioning, per-destination ordering, bounded batching, validation,
-///   verified queue-receipt anchoring, persistence to [`HistoryStore`], and delivery events.
-/// - Never blocks producers (`publish()` returns immediately via unbounded channel).
+/// Shared Outbound Chat Bus & Output Bus AI Factory — the SOLE delivery path for assistant Chat updates:
+/// - Every compatible batch (1 item or 2+ items) goes through ONE low-latency Output Bus composer call.
+/// - Zero solo passthrough or fast-path shortcuts.
+/// - Strictly isolates unrelated [`OutboundDestination`] chats in batching, history, and dedup.
+/// - On composer timeout or failure, ONLY the bus synthesizes a sanitized fallback from verified
+///   metadata & structured [`OutboundFacts`] — NEVER forwarding raw agent prose (`item.content`).
 /// - Never feeds delivered output back into `MessageIngress` / `BurstHandle` / `Categorizer`.
 #[derive(Clone)]
 pub struct OutboundChatBus {
@@ -1089,9 +1286,10 @@ impl OutboundChatBus {
         let (tx, rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(256);
         let events_bg = events.clone();
+        let sink = BusChatDeliverySink::new(history);
 
         tokio::spawn(run_outbound_bus_loop(
-            history,
+            sink,
             composer,
             verifier,
             config,
@@ -1121,9 +1319,9 @@ impl OutboundChatBus {
 
     /// Non-blocking publish onto the shared bus (returns its unique item ID immediately).
     pub async fn publish(&self, item: OutboundItem) -> Result<String> {
-        if item.content.trim().is_empty() {
+        if item.content.trim().is_empty() && item.facts.is_empty() {
             return Err(CategorizerError::Outbound(
-                "outbound item content must not be empty".to_string(),
+                "outbound item must provide structured facts or non-empty content".to_string(),
             ));
         }
         let id = item.id.clone();
@@ -1160,7 +1358,7 @@ impl OutboundPublisher for OutboundChatBus {
 }
 
 /// Partition pending items into compatible groups preserving arrival order.
-/// All `batchable` items sharing the same destination group together; different destinations never mix.
+/// Unrelated destinations (`LocalChat` vs `Chat("other")`) NEVER share a group.
 fn partition_compatible_groups(items: Vec<OutboundItem>) -> Vec<Vec<OutboundItem>> {
     let mut groups: Vec<Vec<OutboundItem>> = Vec::new();
     for item in items {
@@ -1177,7 +1375,7 @@ fn partition_compatible_groups(items: Vec<OutboundItem>) -> Vec<Vec<OutboundItem
 }
 
 async fn run_outbound_bus_loop(
-    history: Arc<dyn HistoryStore>,
+    sink: BusChatDeliverySink,
     composer: Option<Arc<dyn OutboundComposer>>,
     verifier: Option<Arc<dyn StackReceiptVerifier>>,
     config: OutboundBatchConfig,
@@ -1209,7 +1407,7 @@ async fn run_outbound_bus_loop(
                         quiet_deadline = None;
                         max_deadline = None;
                         let _ = deliver_pending(
-                            &history,
+                            &sink,
                             composer.as_deref(),
                             verifier.as_deref(),
                             config,
@@ -1247,7 +1445,7 @@ async fn run_outbound_bus_loop(
                 quiet_deadline = None;
                 max_deadline = None;
                 let _ = deliver_pending(
-                    &history,
+                    &sink,
                     composer.as_deref(),
                     verifier.as_deref(),
                     config,
@@ -1271,7 +1469,7 @@ async fn run_outbound_bus_loop(
                             quiet_deadline = None;
                             max_deadline = None;
                             let _ = deliver_pending(
-                                &history,
+                                &sink,
                                 composer.as_deref(),
                                 verifier.as_deref(),
                                 config,
@@ -1287,7 +1485,7 @@ async fn run_outbound_bus_loop(
                         quiet_deadline = None;
                         max_deadline = None;
                         let delivered = deliver_pending(
-                            &history,
+                            &sink,
                             composer.as_deref(),
                             verifier.as_deref(),
                             config,
@@ -1299,7 +1497,7 @@ async fn run_outbound_bus_loop(
                     Some(OutboundCommand::Shutdown(reply)) => {
                         let batch = std::mem::take(&mut pending);
                         let delivered = deliver_pending(
-                            &history,
+                            &sink,
                             composer.as_deref(),
                             verifier.as_deref(),
                             config,
@@ -1312,7 +1510,7 @@ async fn run_outbound_bus_loop(
                     None => {
                         let batch = std::mem::take(&mut pending);
                         let _ = deliver_pending(
-                            &history,
+                            &sink,
                             composer.as_deref(),
                             verifier.as_deref(),
                             config,
@@ -1327,33 +1525,8 @@ async fn run_outbound_bus_loop(
     }
 }
 
-/// Deterministic bus-side validator guarding the narrow fast path.
-/// A self-declared flag alone is never sufficient: provenance must match `OUTBOUND_GUIDANCE_VERSION`
-/// AND content must pass leak/fidelity checks.
-pub fn validate_fast_path_item(item: &OutboundItem) -> std::result::Result<(), &'static str> {
-    if item.guidance_version.as_deref() != Some(OUTBOUND_GUIDANCE_VERSION) {
-        return Err("uninstructed_or_stale_guidance");
-    }
-    if item.receipt_hint.is_some() {
-        return Err("has_receipt_hint");
-    }
-    let text = item.content.trim();
-    let char_len = text.chars().count();
-    if text.is_empty() || char_len > 1400 {
-        return Err("length_out_of_bounds");
-    }
-    if contains_internal_leak(text) {
-        return Err("leaked_internal_token");
-    }
-    if (item.kind == OutboundKind::Question || item.requires_reply) && !contains_actionable_ask(text)
-    {
-        return Err("missing_actionable_ask");
-    }
-    Ok(())
-}
-
 async fn deliver_pending(
-    history: &Arc<dyn HistoryStore>,
+    sink: &BusChatDeliverySink,
     composer: Option<&dyn OutboundComposer>,
     verifier: Option<&dyn StackReceiptVerifier>,
     config: OutboundBatchConfig,
@@ -1384,19 +1557,9 @@ async fn deliver_pending(
             .num_milliseconds()
             .max(0) as u64;
 
-        // 1. Read same-destination chat tail & prior receipt ledger (never cross-chat).
+        // 1. Read strictly same-destination chat tail & receipt ledger (never mixes unrelated chats).
         let verify_started = Instant::now();
-        let raw_recent = history.recent(12).await.unwrap_or_default();
-        let same_dest_history: Vec<StoredMessage> = raw_recent
-            .into_iter()
-            .filter(|m| {
-                m.metadata
-                    .get("destination")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|d| d == destination.as_str())
-                    .unwrap_or(destination == OutboundDestination::LocalChat)
-            })
-            .collect();
+        let same_dest_history = sink.recent_for_destination(&destination, 12).await;
         let prior_ledger = extract_receipt_ledger(&same_dest_history);
 
         // 2. Fold stack receipt hints per project and verify live against `ProjectRegistry`.
@@ -1406,101 +1569,10 @@ async fn deliver_pending(
             build_scoped_project_goals(&group, verifier, &prior_ledger, &verified_anchors).await;
         let verify_ms = verify_started.elapsed().as_millis() as u64;
 
-        // 3. Decide fast path vs. instant cleanup vs. multi-item compose.
-        if group.len() == 1 && verified_anchors.is_empty() {
-            let item = &group[0];
-            match validate_fast_path_item(item) {
-                Ok(()) => {
-                    let item_owned = group.into_iter().next().expect("non-empty group");
-                    let telemetry = OutboundDeliveryTelemetry {
-                        queue_wait_ms,
-                        verify_ms,
-                        model_ms: 0,
-                        end_to_end_ms: queue_wait_ms + flush_started.elapsed().as_millis() as u64,
-                        fast_path_downgraded: false,
-                        downgrade_reason: None,
-                        anchors_offered: 0,
-                        anchors_rejected: 0,
-                        widgets_emitted: 0,
-                        requires_reply_preserved: true,
-                    };
-                    if let Some(d) = deliver_single_unchanged(
-                        history,
-                        events,
-                        batch_id,
-                        item_owned,
-                        OutboundDeliveryMode::ValidatedFastPath,
-                        false,
-                        None,
-                        telemetry,
-                    )
-                    .await
-                    {
-                        out.push(d);
-                    }
-                    continue;
-                }
-                Err(reason) => {
-                    let had_guidance_claim = item.guidance_version.is_some();
-                    if composer.is_none() || !config.instant_cleanup_raw_singles {
-                        let item_owned = group.into_iter().next().expect("non-empty group");
-                        let telemetry = OutboundDeliveryTelemetry {
-                            queue_wait_ms,
-                            verify_ms,
-                            model_ms: 0,
-                            end_to_end_ms: queue_wait_ms
-                                + flush_started.elapsed().as_millis() as u64,
-                            fast_path_downgraded: had_guidance_claim,
-                            downgrade_reason: had_guidance_claim.then(|| reason.to_string()),
-                            anchors_offered: 0,
-                            anchors_rejected: 0,
-                            widgets_emitted: 0,
-                            requires_reply_preserved: true,
-                        };
-                        if let Some(d) = deliver_single_unchanged(
-                            history,
-                            events,
-                            batch_id,
-                            item_owned,
-                            OutboundDeliveryMode::Passthrough,
-                            false,
-                            None,
-                            telemetry,
-                        )
-                        .await
-                        {
-                            out.push(d);
-                        }
-                        continue;
-                    }
-                    // Fall through to InstantCleanup via the Output Bus AI factory!
-                    let delivered = run_composer_and_deliver(
-                        history,
-                        composer,
-                        config,
-                        events,
-                        batch_id,
-                        destination,
-                        group,
-                        same_dest_history,
-                        scoped_project_goals,
-                        verified_anchors,
-                        queue_wait_ms,
-                        verify_ms,
-                        flush_started,
-                        had_guidance_claim,
-                        had_guidance_claim.then(|| reason.to_string()),
-                    )
-                    .await;
-                    out.extend(delivered);
-                    continue;
-                }
-            }
-        }
-
-        // 2+ compatible items OR >= 1 verified receipt anchor -> invoke Output Bus AI Composer!
-        let delivered = run_composer_and_deliver(
-            history,
+        // 3. MANDATORY Output Bus composer path for EVERY compatible batch (1 or N items).
+        //    No solo passthrough or fast-path shortcuts exist.
+        if let Some(delivery) = run_composer_and_deliver(
+            sink,
             composer,
             config,
             events,
@@ -1513,11 +1585,11 @@ async fn deliver_pending(
             queue_wait_ms,
             verify_ms,
             flush_started,
-            false,
-            None,
         )
-        .await;
-        out.extend(delivered);
+        .await
+        {
+            out.push(delivery);
+        }
     }
 
     out
@@ -1525,7 +1597,7 @@ async fn deliver_pending(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_composer_and_deliver(
-    history: &Arc<dyn HistoryStore>,
+    sink: &BusChatDeliverySink,
     composer: Option<&dyn OutboundComposer>,
     config: OutboundBatchConfig,
     events: &broadcast::Sender<OutboundBusEvent>,
@@ -1538,10 +1610,7 @@ async fn run_composer_and_deliver(
     queue_wait_ms: u64,
     verify_ms: u64,
     flush_started: Instant,
-    fast_path_downgraded: bool,
-    downgrade_reason: Option<String>,
-) -> Vec<OutboundDelivery> {
-    let is_single_cleanup = group.len() == 1;
+) -> Option<OutboundDelivery> {
     let call_id = format!("compose-{batch_id}");
     let configured_model = composer.and_then(|c| c.model_name()).map(str::to_string);
     let anchors_offered = verified_anchors.len();
@@ -1557,9 +1626,8 @@ async fn run_composer_and_deliver(
         destination: destination.clone(),
         items: group.clone(),
         history_tail: same_dest_history,
-        scoped_project_goals,
+        scoped_project_goals: scoped_project_goals.clone(),
         verified_anchors: verified_anchors.clone(),
-        is_single_cleanup,
     };
 
     let model_started = Instant::now();
@@ -1576,12 +1644,33 @@ async fn run_composer_and_deliver(
             Ok(Err(e)) => Err((false, e.to_string())),
             Err(_) => Err((
                 true,
-                format!("outbound composer timed out after {}ms", config.compose_timeout_ms),
+                format!(
+                    "outbound composer timed out after {}ms",
+                    config.compose_timeout_ms
+                ),
             )),
         },
         None => Err((false, "no outbound composer LLM configured".to_string())),
     };
     let model_ms = model_started.elapsed().as_millis() as u64;
+
+    let any_requires_reply = group.iter().any(|i| i.requires_reply);
+    let unique_project = {
+        let first_pid = group.first().and_then(|i| i.project_id.clone());
+        if first_pid.is_some() && group.iter().all(|i| i.project_id == first_pid) {
+            first_pid
+        } else {
+            None
+        }
+    };
+    let burst_id = group.iter().find_map(|i| i.burst_id.clone());
+    let lane = if group.len() == 1 {
+        group[0].lane.clone()
+    } else if any_requires_reply {
+        "bus_clarify".to_string()
+    } else {
+        "bus".to_string()
+    };
 
     match compose_res {
         Ok(composed) => {
@@ -1600,80 +1689,48 @@ async fn run_composer_and_deliver(
                 output_preview: content.clone(),
             });
 
-            let mut msg = InboundMessage::new(Sender::Assistant, content)
-                .with_metadata("destination", serde_json::json!(destination.as_str()));
-            if !widgets.is_empty()
-                && let Ok(val) = serde_json::to_value(&widgets)
-            {
-                msg = msg.with_metadata("widgets", val);
-            }
-            if !ledger_entries.is_empty()
-                && let Ok(val) = serde_json::to_value(&ledger_entries)
-            {
-                msg = msg.with_metadata("receipt_ledger", val);
-            }
+            let stored = sink
+                .deliver_assistant_message(&destination, content, &widgets, &ledger_entries)
+                .await
+                .ok()?;
 
-            if let Ok(stored) = history.append(msg).await {
-                let any_requires_reply = group.iter().any(|i| i.requires_reply);
-                let requires_reply_preserved =
-                    !any_requires_reply || contains_actionable_ask(&stored.content);
-                let unique_project = {
-                    let first_pid = group.first().and_then(|i| i.project_id.clone());
-                    if first_pid.is_some() && group.iter().all(|i| i.project_id == first_pid) {
-                        first_pid
-                    } else {
-                        None
-                    }
-                };
-                let burst_id = group.iter().find_map(|i| i.burst_id.clone());
-                let lane = if is_single_cleanup {
-                    group[0].lane.clone()
-                } else if any_requires_reply {
-                    "bus_clarify".to_string()
-                } else {
-                    "bus".to_string()
-                };
-                let mode = if is_single_cleanup {
-                    OutboundDeliveryMode::InstantCleanup
-                } else {
-                    OutboundDeliveryMode::Composed
-                };
-                let telemetry = OutboundDeliveryTelemetry {
-                    queue_wait_ms,
-                    verify_ms,
-                    model_ms,
-                    end_to_end_ms: queue_wait_ms + flush_started.elapsed().as_millis() as u64,
-                    fast_path_downgraded,
-                    downgrade_reason,
-                    anchors_offered,
-                    anchors_rejected,
-                    widgets_emitted: widgets.len(),
-                    requires_reply_preserved,
-                };
+            let requires_reply_preserved =
+                !any_requires_reply || contains_actionable_ask(&stored.content);
+            let telemetry = OutboundDeliveryTelemetry {
+                queue_wait_ms,
+                verify_ms,
+                model_ms,
+                end_to_end_ms: queue_wait_ms + flush_started.elapsed().as_millis() as u64,
+                fast_path_downgraded: false,
+                downgrade_reason: None,
+                anchors_offered,
+                anchors_rejected,
+                widgets_emitted: widgets.len(),
+                requires_reply_preserved,
+            };
 
-                let delivery = OutboundDelivery {
-                    batch_id,
-                    mode,
-                    items: group,
-                    composed: !is_single_cleanup,
-                    fallback_used: false,
-                    fallback_error: None,
-                    model: actual_model,
-                    input_tokens: composed.input_tokens,
-                    output_tokens: composed.output_tokens,
-                    message_id: stored.id.to_string(),
-                    seq: stored.seq,
-                    lane,
-                    project_id: unique_project,
-                    burst_id,
-                    content: stored.content,
-                    widgets,
-                    telemetry,
-                };
-                let _ = events.send(OutboundBusEvent::BatchDelivered(delivery.clone()));
-                return vec![delivery];
-            }
-            Vec::new()
+            let delivery = OutboundDelivery {
+                batch_id,
+                mode: OutboundDeliveryMode::Composed,
+                items: group,
+                composed: true,
+                fallback_used: false,
+                fallback_error: None,
+                model: actual_model,
+                input_tokens: composed.input_tokens,
+                output_tokens: composed.output_tokens,
+                message_id: stored.id.to_string(),
+                seq: stored.seq,
+                lane,
+                project_id: unique_project,
+                burst_id,
+                destination,
+                content: stored.content,
+                widgets,
+                telemetry,
+            };
+            let _ = events.send(OutboundBusEvent::BatchDelivered(delivery.clone()));
+            Some(delivery)
         }
         Err((timed_out, err)) => {
             let _ = events.send(OutboundBusEvent::ComposeFailed {
@@ -1687,103 +1744,195 @@ async fn run_composer_and_deliver(
             let mode = if timed_out {
                 OutboundDeliveryMode::TimeoutFallback
             } else {
-                OutboundDeliveryMode::FallbackOriginals
+                OutboundDeliveryMode::ComposerFallback
             };
 
-            // Deterministic fallback: sanitize raw ANSI/control chars, preserve all blockers/questions,
-            // append app-verified plain-text status note if an anchor existed, and emit widgets: [].
-            let mut anchor_by_project: HashMap<&str, &VerifiedReceiptAnchor> = HashMap::new();
-            for a in &verified_anchors {
-                anchor_by_project.insert(a.project_id.as_str(), a);
-            }
-
-            let mut out = Vec::new();
-            for (idx, mut item) in group.into_iter().enumerate() {
-                let fb_batch_id = if idx == 0 {
-                    format!("{batch_id}-fb{idx}")
-                } else {
-                    format!("{batch_id}-fb{idx}")
-                };
-                item.content = sanitize_fallback_text(&item.content);
-                if let Some(pid) = item.project_id.as_deref()
-                    && let Some(anchor) = anchor_by_project.remove(pid)
-                {
-                    item.content.push_str(&format!(
-                        "\n\n{} — {} ({}).",
-                        anchor.project_name,
-                        anchor.status.display_label(),
-                        anchor.next_step
-                    ));
-                }
-                let telemetry = OutboundDeliveryTelemetry {
-                    queue_wait_ms,
-                    verify_ms,
-                    model_ms,
-                    end_to_end_ms: queue_wait_ms + flush_started.elapsed().as_millis() as u64,
-                    fast_path_downgraded,
-                    downgrade_reason: downgrade_reason.clone(),
-                    anchors_offered,
-                    anchors_rejected: 0,
-                    widgets_emitted: 0,
-                    requires_reply_preserved: true,
-                };
-                if let Some(d) = deliver_single_unchanged(
-                    history,
-                    events,
-                    fb_batch_id,
-                    item,
-                    mode,
-                    true,
-                    Some(err.clone()),
-                    telemetry,
-                )
+            // HARD INVARIANT: On composer failure, ONLY the bus synthesizes a sanitized fallback
+            // strictly from app-verified project/stack anchors & sanitized structured `OutboundFacts`.
+            // Raw agent prose (`item.content`) is NEVER forwarded to Chat!
+            let fallback_content = build_verified_fallback_text(
+                &group,
+                &verified_anchors,
+                &scoped_project_goals,
+            );
+            let stored = sink
+                .deliver_assistant_message(&destination, fallback_content, &[], &[])
                 .await
-                {
-                    out.push(d);
-                }
-            }
-            out
+                .ok()?;
+
+            let requires_reply_preserved =
+                !any_requires_reply || contains_actionable_ask(&stored.content);
+            let telemetry = OutboundDeliveryTelemetry {
+                queue_wait_ms,
+                verify_ms,
+                model_ms,
+                end_to_end_ms: queue_wait_ms + flush_started.elapsed().as_millis() as u64,
+                fast_path_downgraded: false,
+                downgrade_reason: None,
+                anchors_offered,
+                anchors_rejected: 0,
+                widgets_emitted: 0,
+                requires_reply_preserved,
+            };
+
+            let delivery = OutboundDelivery {
+                batch_id,
+                mode,
+                items: group,
+                composed: false,
+                fallback_used: true,
+                fallback_error: Some(err),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                message_id: stored.id.to_string(),
+                seq: stored.seq,
+                lane,
+                project_id: unique_project,
+                burst_id,
+                destination,
+                content: stored.content,
+                widgets: Vec::new(),
+                telemetry,
+            };
+            let _ = events.send(OutboundBusEvent::BatchDelivered(delivery.clone()));
+            Some(delivery)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn deliver_single_unchanged(
-    history: &Arc<dyn HistoryStore>,
-    events: &broadcast::Sender<OutboundBusEvent>,
-    batch_id: String,
-    item: OutboundItem,
-    mode: OutboundDeliveryMode,
-    fallback_used: bool,
-    fallback_error: Option<String>,
-    telemetry: OutboundDeliveryTelemetry,
-) -> Option<OutboundDelivery> {
-    // Persist directly to HistoryStore (Sender::Assistant) — NEVER feed back into MessageIngress!
-    let msg = InboundMessage::new(Sender::Assistant, item.content.clone())
-        .with_metadata("destination", serde_json::json!(item.destination.as_str()));
-    let stored = history.append(msg).await.ok()?;
+/// Bus-only deterministic fallback synthesizer.
+///
+/// Builds sanitized, source-attributed plain text EXCLUSIVELY from:
+/// 1. App-verified project names & verified [`VerifiedReceiptAnchor`] statuses/next steps
+/// 2. Sanitized structured [`OutboundFacts`] fields (`subject`, `facts`, `blocker`, `question`, `choices`)
+///
+/// Raw untrusted `item.content` prose is NEVER read or forwarded here.
+fn build_verified_fallback_text(
+    group: &[OutboundItem],
+    verified_anchors: &[VerifiedReceiptAnchor],
+    scoped_project_goals: &[(String, String, Option<String>)],
+) -> String {
+    let project_names: HashMap<&str, &str> = scoped_project_goals
+        .iter()
+        .map(|(pid, pname, _)| (pid.as_str(), pname.as_str()))
+        .collect();
+    let mut anchors_by_project: HashMap<&str, &VerifiedReceiptAnchor> = HashMap::new();
+    for a in verified_anchors {
+        anchors_by_project.insert(a.project_id.as_str(), a);
+    }
 
-    let delivery = OutboundDelivery {
-        batch_id,
-        mode,
-        lane: item.lane.clone(),
-        project_id: item.project_id.clone(),
-        burst_id: item.burst_id.clone(),
-        items: vec![item],
-        composed: false,
-        fallback_used,
-        fallback_error,
-        model: None,
-        input_tokens: 0,
-        output_tokens: 0,
-        message_id: stored.id.to_string(),
-        seq: stored.seq,
-        content: stored.content,
-        widgets: Vec::new(),
-        telemetry,
-    };
-    let _ = events.send(OutboundBusEvent::BatchDelivered(delivery.clone()));
-    Some(delivery)
+    let mut sections: Vec<String> = Vec::with_capacity(group.len() + 1);
+    for item in group {
+        let project_label = item.project_id.as_deref().map(|pid| {
+            project_names
+                .get(pid)
+                .copied()
+                .unwrap_or(pid)
+                .to_string()
+        });
+        let anchor_note = item
+            .project_id
+            .as_deref()
+            .and_then(|pid| anchors_by_project.remove(pid))
+            .map(|a| {
+                format!(
+                    "{} ({})",
+                    a.status.display_label(),
+                    a.next_step
+                )
+            });
+
+        let mut lines: Vec<String> = Vec::new();
+        let header = match (&project_label, item.kind) {
+            (Some(name), OutboundKind::Blocker) => format!("**{name}** (blocker):"),
+            (Some(name), OutboundKind::Question) => format!("**{name}** (needs reply):"),
+            (Some(name), _) => format!("**{name}**:"),
+            (None, OutboundKind::Question) => "**Clarification needed:**".to_string(),
+            (None, OutboundKind::Blocker) => "**Blocker:**".to_string(),
+            (None, _) => "**Update:**".to_string(),
+        };
+
+        let mut detail_parts: Vec<String> = Vec::new();
+        if let Some(sub) = item
+            .facts
+            .subject
+            .as_deref()
+            .map(|s| sanitize_plain_text(s, 100))
+            .filter(|s| !s.is_empty())
+        {
+            detail_parts.push(sub);
+        }
+        if let Some(b) = item
+            .facts
+            .blocker
+            .as_deref()
+            .map(|s| sanitize_plain_text(s, 220))
+            .filter(|s| !s.is_empty())
+        {
+            detail_parts.push(format!("Blocked: {b}."));
+        }
+        for raw_fact in &item.facts.facts {
+            let clean = sanitize_plain_text(raw_fact, 220);
+            if !clean.is_empty() {
+                detail_parts.push(clean);
+            }
+        }
+        if let Some(status_line) = anchor_note {
+            detail_parts.push(format!("Status: {status_line}."));
+        }
+        if let Some(q) = item
+            .facts
+            .question
+            .as_deref()
+            .map(|s| sanitize_plain_text(s, 240))
+            .filter(|s| !s.is_empty())
+        {
+            detail_parts.push(q);
+        }
+        if !item.facts.choices.is_empty() {
+            let clean_choices: Vec<String> = item
+                .facts
+                .choices
+                .iter()
+                .map(|c| sanitize_plain_text(c, 80))
+                .filter(|c| !c.is_empty())
+                .collect();
+            if !clean_choices.is_empty() {
+                detail_parts.push(format!("Options: {}.", clean_choices.join(" / ")));
+            }
+        }
+
+        if detail_parts.is_empty() {
+            // Item carried no structured facts and no verified stack anchor — never forward raw `item.content`!
+            if item.requires_reply {
+                detail_parts.push(format!(
+                    "Reported a {} that needs your input (formatted details temporarily unavailable while the reply composer recovers—please reply or retry).",
+                    item.kind.human_label()
+                ));
+            } else {
+                detail_parts.push(format!(
+                    "Reported a {} (formatted summary temporarily unavailable while the reply composer recovers).",
+                    item.kind.human_label()
+                ));
+            }
+        }
+
+        lines.push(format!("{header} {}", detail_parts.join(" ")));
+        sections.push(lines.join("\n"));
+    }
+
+    // Include any verified anchors that didn't match an individual item's project_id directly.
+    for (_, anchor) in anchors_by_project {
+        sections.push(format!(
+            "**{}**: {} ({}).",
+            anchor.project_name,
+            anchor.status.display_label(),
+            anchor.next_step
+        ));
+    }
+
+    sections.join("\n\n")
 }
 
 async fn build_verified_anchors(
@@ -1812,7 +1961,6 @@ async fn build_verified_anchors(
             .entry(pid.to_string())
             .or_insert_with(|| (Vec::new(), hint.action, item.burst_id.clone()));
         entry.0.extend(hint.work_ids.iter().cloned());
-        // If any item in the batch enqueued new work, prefer `Enqueued` over `Updated`.
         if hint.action == ReceiptActionKind::Enqueued {
             entry.1 = ReceiptActionKind::Enqueued;
         }
@@ -1832,8 +1980,7 @@ async fn build_verified_anchors(
             continue;
         };
 
-        // Dedup against recent receipt ledger in this same destination:
-        // 1) Exact same (project_id, verified_work_ids, stack_revision) -> suppress duplicate!
+        // Dedup against recent receipt ledger in this exact destination:
         let exact_dup = prior_ledger.iter().any(|prev| {
             prev.project_id == verified.project_id
                 && prev.stack_revision == verified.stack_revision
@@ -1843,7 +1990,6 @@ async fn build_verified_anchors(
             continue;
         }
 
-        // 2) Overlapping open work item on same project -> mark as Updated superseding prior receipt.
         let overlapping_prior = prior_ledger.iter().rev().find(|prev| {
             prev.project_id == verified.project_id
                 && prev
@@ -1866,7 +2012,7 @@ async fn build_verified_anchors(
             .unwrap_or_else(|| verified.verified_open_work_ids.join("+"));
         let receipt_key = format!(
             "{}:{}:{}:r{}",
-            destination.as_str(),
+            destination.key(),
             verified.project_id,
             key_basis,
             verified.stack_revision
@@ -1898,7 +2044,12 @@ async fn build_scoped_project_goals(
 ) -> Vec<(String, String, Option<String>)> {
     let mut touched_projects: BTreeSet<String> = BTreeSet::new();
     for item in group {
-        if let Some(pid) = item.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pid) = item
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             touched_projects.insert(pid.to_string());
         }
     }
@@ -1914,7 +2065,11 @@ async fn build_scoped_project_goals(
             .find(|e| e.project_id == pid)
             .map(|e| e.goal.clone());
         if let Some(a) = anchors.iter().find(|a| a.project_id == pid) {
-            out.push((pid, a.project_name.clone(), recent_goal.or(a.prior_goal.clone())));
+            out.push((
+                pid,
+                a.project_name.clone(),
+                recent_goal.or(a.prior_goal.clone()),
+            ));
             continue;
         }
         if let Some(v) = verifier
@@ -2013,38 +2168,6 @@ fn extract_receipt_ledger(history: &[StoredMessage]) -> Vec<ReceiptLedgerEntry> 
     entries
 }
 
-/// Detect internal scheduler/worker tokens that must not bypass the Output Bus cleanup pass.
-pub fn contains_internal_leak(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if text.contains('\x1b')
-        || lower.contains("lease-")
-        || lower.contains("stack_rev")
-        || lower.contains("tool_calls")
-        || lower.contains("traceback (most recent")
-        || text.trim_start().starts_with('{')
-    {
-        return true;
-    }
-
-    // Match word-bounded `wi-<digits>` (e.g. `wi-1`, `wi-12`, `[pulsecheck/wi-2]`).
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        if bytes[i] == b'w'
-            && bytes[i + 1] == b'i'
-            && bytes[i + 2] == b'-'
-            && bytes[i + 3].is_ascii_digit()
-        {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            if prev_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 fn contains_actionable_ask(text: &str) -> bool {
     if text.contains('?') {
         return true;
@@ -2056,14 +2179,16 @@ fn contains_actionable_ask(text: &str) -> bool {
         "could you",
         "let me know",
         "please confirm",
+        "please reply",
         "reply with",
         "which ",
+        "options:",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
 }
 
-/// Strip HTML angle brackets, control chars, newlines, and accidental `wi-N` / `lease-*` tokens.
+/// Strip ANSI escapes, HTML angle brackets, control chars, newlines, and internal `wi-N` / `lease-*` tokens.
 pub fn sanitize_plain_text(raw: &str, max_chars: usize) -> String {
     let stripped_ansi = strip_ansi_escapes(raw);
     let mut clean = String::with_capacity(stripped_ansi.len());
@@ -2088,15 +2213,6 @@ pub fn sanitize_plain_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn sanitize_fallback_text(raw: &str) -> String {
-    let stripped = strip_ansi_escapes(raw);
-    let filtered: String = stripped
-        .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
-        .collect();
-    filtered.trim().to_string()
-}
-
 fn strip_ansi_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -2118,13 +2234,15 @@ fn strip_ansi_escapes(s: &str) -> String {
 fn scrub_internal_ids(s: &str) -> String {
     s.split_whitespace()
         .filter(|tok| {
-            let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+            let clean =
+                tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
             let lower = clean.to_ascii_lowercase();
             let is_wi = lower
                 .strip_prefix("wi-")
                 .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
             let is_lease = lower.starts_with("lease-");
-            !(is_wi || is_lease)
+            let is_stack_rev = lower.starts_with("stack_rev");
+            !(is_wi || is_lease || is_stack_rev)
         })
         .collect::<Vec<_>>()
         .join(" ")

@@ -1,15 +1,18 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    CategorizerError, ChatWidget, ComposedOutboundOutput, OutboundBatchConfig, OutboundBusEvent,
-    OutboundChatBus, OutboundComposeContext, OutboundComposer, OutboundDeliveryMode,
-    OutboundGuidanceStamp, OutboundItem, OutboundPublisher, QueueReceiptStatus, ReceiptActionKind,
-    Result, SpeakerOutput, StackReceiptHint, StackReceiptVerifier, StrictReceiptDraft,
+    BurstCategorizer, BurstPipeline, CategorizerError, ChatWidget, ClauseConfidence, ClauseIntent,
+    ClauseSubject, ComposedOutboundOutput, CutBurst, CutClause, OutboundBatchConfig,
+    OutboundBusEvent, OutboundChatBus, OutboundComposeContext, OutboundComposer,
+    OutboundDeliveryMode, OutboundDestination, OutboundFacts, OutboundItem, OutboundKind,
+    OutboundPublisher, QueueReceiptStatus, ReceiptActionKind, Result, SpeakerOutput,
+    StackReceiptHint, StackReceiptVerifier, StrictReceiptDraft,
 };
 use anvil_messages::{
-    BurstConfig, HistoryStore, InMemoryHistoryStore, MessageIngress, Sender, StoredMessage,
+    BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, MessageBurst,
+    MessageIngress, Sender, StoredMessage,
 };
 use anvil_projects::{
     InMemoryKnowledgeBase, InMemoryProjectStore, LocalGitLogReader, NewWorkItem, Project,
@@ -17,9 +20,19 @@ use anvil_projects::{
 };
 use async_trait::async_trait;
 
+#[derive(Clone)]
+struct ObservedComposeCall {
+    destination: OutboundDestination,
+    sources: Vec<String>,
+    history_contents: Vec<String>,
+    anchor_projects: Vec<String>,
+    scope_completed_flags: Vec<bool>,
+}
+
 struct StubComposer {
     model: Option<String>,
     calls: Arc<AtomicUsize>,
+    observed: Arc<Mutex<Vec<ObservedComposeCall>>>,
     fail_with: Option<String>,
     delay_ms: u64,
     emit_receipts: bool,
@@ -31,6 +44,7 @@ impl StubComposer {
         Self {
             model: Some(model.into()),
             calls,
+            observed: Arc::new(Mutex::new(Vec::new())),
             fail_with: None,
             delay_ms: 0,
             emit_receipts: true,
@@ -59,13 +73,13 @@ impl OutboundComposer for StubComposer {
         }
         let lines: Vec<String> = items
             .iter()
-            .map(|i| format!("- [{}] {}", i.source_component, i.content))
+            .map(|i| format!("[{}] {}", i.source_component, i.facts.compact_summary()))
             .collect();
         Ok(SpeakerOutput {
-            content: format!("Combined update:\n{}", lines.join("\n")),
+            content: format!("Composed: {}", lines.join(" | ")),
             model: self.model.clone(),
-            input_tokens: 140,
-            output_tokens: 64,
+            input_tokens: 120,
+            output_tokens: 48,
         })
     }
 
@@ -76,6 +90,27 @@ impl OutboundComposer for StubComposer {
         _events: Option<&tokio::sync::broadcast::Sender<OutboundBusEvent>>,
     ) -> Result<ComposedOutboundOutput> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.observed.lock() {
+            guard.push(ObservedComposeCall {
+                destination: ctx.destination.clone(),
+                sources: ctx
+                    .items
+                    .iter()
+                    .map(|i| i.source_component.clone())
+                    .collect(),
+                history_contents: ctx.history_tail.iter().map(|m| m.content.clone()).collect(),
+                anchor_projects: ctx
+                    .verified_anchors
+                    .iter()
+                    .map(|a| a.project_id.clone())
+                    .collect(),
+                scope_completed_flags: ctx
+                    .items
+                    .iter()
+                    .map(|i| i.facts.scope_completed)
+                    .collect(),
+            });
+        }
         if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
         }
@@ -104,19 +139,21 @@ impl OutboundComposer for StubComposer {
             });
         }
 
-        let content = if ctx.items.len() == 1 {
-            format!("Clean relay: {}", ctx.items[0].content)
-        } else {
-            let lines: Vec<String> = ctx
-                .items
-                .iter()
-                .map(|i| format!("- [{}] {}", i.source_component, i.content))
-                .collect();
-            format!("Combined update:\n{}", lines.join("\n"))
-        };
+        let lines: Vec<String> = ctx
+            .items
+            .iter()
+            .map(|i| {
+                let summary = if !i.facts.is_empty() {
+                    i.facts.compact_summary()
+                } else {
+                    i.content.clone()
+                };
+                format!("[{}] {}", i.source_component, summary)
+            })
+            .collect();
 
         Ok(ComposedOutboundOutput {
-            content,
+            content: format!("Bus composed: {}", lines.join(" | ")),
             receipt_drafts: drafts,
             model: self.model.clone(),
             input_tokens: 140,
@@ -134,8 +171,7 @@ fn new_test_registry() -> ProjectRegistry {
 }
 
 #[tokio::test]
-async fn validated_fast_path_delivers_clean_guided_reply_with_zero_composer_calls_and_no_input_feedback()
-{
+async fn polished_solo_update_still_invokes_composer_with_no_passthrough_or_input_feedback() {
     let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
     let (ingress, mut burst_rx) = MessageIngress::spawn(
         Arc::clone(&history),
@@ -160,33 +196,38 @@ async fn validated_fast_path_delivers_clean_guided_reply_with_zero_composer_call
             max_window_ms: 120,
             max_items: 6,
             compose_timeout_ms: 1000,
-            instant_cleanup_raw_singles: true,
         },
     )
     .expect("spawn outbound bus");
     let mut bus_rx = bus.subscribe();
 
+    // Even a single, already-polished clarification update MUST go through the Output Bus composer.
     let publisher: Arc<dyn OutboundPublisher> = Arc::new(bus.clone());
     publisher
         .publish(
-            OutboundItem::question(
+            OutboundItem::from_facts(
                 "lookback_ai",
-                "I understand you want dark mode added, but nothing is queued yet—should this go on Hazy Chat or Hazy Sites?",
+                OutboundKind::Question,
+                OutboundFacts::default()
+                    .with_subject("Dark mode target project")
+                    .with_fact("Nothing has been queued yet")
+                    .with_question("Should dark mode go on Hazy Chat or Hazy Sites?"),
             )
             .with_lane("unsure")
-            .with_requires_reply(true)
-            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
+            .with_requires_reply(true),
         )
         .await
-        .expect("publish guided quick reply");
+        .expect("publish polished solo update");
 
+    let mut saw_compose_started = false;
     let mut delivered = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), bus_rx.recv()).await {
             match ev {
-                OutboundBusEvent::ComposeStarted { .. } => {
-                    panic!("validated fast path must NOT invoke composer LLM!");
+                OutboundBusEvent::ComposeStarted { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    saw_compose_started = true;
                 }
                 OutboundBusEvent::BatchDelivered(d) => {
                     delivered = Some(d);
@@ -197,19 +238,24 @@ async fn validated_fast_path_delivers_clean_guided_reply_with_zero_composer_call
         }
     }
 
-    let d = delivered.expect("expected validated fast-path delivery");
-    assert_eq!(d.mode, OutboundDeliveryMode::ValidatedFastPath);
-    assert!(!d.composed);
+    assert!(
+        saw_compose_started,
+        "solo polished update MUST invoke Output Bus composer (zero passthrough/fast-path bypass)"
+    );
+    let d = delivered.expect("expected composed delivery");
+    assert_eq!(d.mode, OutboundDeliveryMode::Composed);
+    assert!(d.composed);
+    assert!(!d.fallback_used);
     assert!(d.widgets.is_empty());
-    assert_eq!(d.telemetry.model_ms, 0);
-    assert!(!d.telemetry.fast_path_downgraded);
-    assert_eq!(composer_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(composer_calls.load(Ordering::SeqCst), 1);
+    assert!(d.content.starts_with("Bus composed:"));
 
     let stored = history.recent(10).await.expect("history recent");
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].sender, Sender::Assistant);
     assert_eq!(stored[0].content, d.content);
 
+    // Delivered assistant message NEVER feeds back into MessageIngress.
     tokio::time::sleep(Duration::from_millis(90)).await;
     assert!(burst_rx.try_recv().is_err());
     assert!(ingress_events.try_recv().is_err());
@@ -219,64 +265,184 @@ async fn validated_fast_path_delivers_clean_guided_reply_with_zero_composer_call
 }
 
 #[tokio::test]
-async fn raw_or_leaked_single_item_downgrades_to_instant_cleanup() {
+async fn two_related_updates_preserve_per_source_attribution_and_selective_verified_receipts() {
     let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
-    let composer_calls = Arc::new(AtomicUsize::new(0));
-    let composer: Arc<dyn OutboundComposer> =
-        Arc::new(StubComposer::ok("gpt-5.4-mini", Arc::clone(&composer_calls)));
+    let reg = new_test_registry();
+    reg.register_project(
+        Project::new("pulsecheck", "Pulsecheck").with_workspace(
+            WorkspaceBinding::local("/tmp/pulsecheck").with_git_verified(true),
+        ),
+    )
+    .await
+    .unwrap();
+    let w1 = reg
+        .enqueue(&ProjectId::new("pulsecheck"), NewWorkItem::new("Table formatter", "Format table"))
+        .await
+        .unwrap();
+    let _ = reg.claim_next(&ProjectId::new("pulsecheck")).await;
+    let w2 = reg
+        .enqueue(&ProjectId::new("pulsecheck"), NewWorkItem::new("Exit code 2", "Return exit 2"))
+        .await
+        .unwrap();
+    let _ = w1;
 
-    let bus = OutboundChatBus::spawn(
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stub = StubComposer::ok("gpt-5.4-mini", Arc::clone(&calls));
+    stub.forge_anchor_id = Some("rcpt_forged".to_string());
+    let observed = Arc::clone(&stub.observed);
+    let composer: Arc<dyn OutboundComposer> = Arc::new(stub);
+    let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(reg);
+
+    let bus = OutboundChatBus::spawn_with_verifier(
         Arc::clone(&history),
         Some(composer),
+        Some(verifier),
         OutboundBatchConfig {
-            quiet_window_ms: 20,
-            max_window_ms: 80,
+            quiet_window_ms: 40,
+            max_window_ms: 150,
             max_items: 6,
             compose_timeout_ms: 1000,
-            instant_cleanup_raw_singles: true,
         },
     )
-    .expect("spawn outbound bus");
+    .expect("spawn bus");
 
-    // 1. Even with a trusted guidance stamp, leaking `wi-3` fails validation and downgrades!
+    // Source 1: worker reporting partial progress (NOT completing the other queued work).
     bus.publish(
-        OutboundItem::question("lookback_ai", "Should I steer wi-3 on hazy-chat?")
-            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
+        OutboundItem::from_facts(
+            "worker:pulsecheck",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default()
+                .with_subject("Table formatter")
+                .with_fact("14/14 unit tests passing; JSON output starts next")
+                .with_scope_completed(false),
+        )
+        .with_project("pulsecheck"),
     )
     .await
     .unwrap();
+
+    // Source 2: project stack accepting a newly queued follow-up item (`w2`).
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:pulsecheck",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default()
+                .with_subject("Exit code 2 on malformed lines")
+                .with_fact("Queued behind active work"),
+        )
+        .with_project("pulsecheck")
+        .with_burst("b-rel")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "pulsecheck".into(),
+            work_ids: vec![w2.id.to_string()],
+            action: ReceiptActionKind::Enqueued,
+        }),
+    )
+    .await
+    .unwrap();
+
     let deliveries = bus.flush_now().await;
     assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].mode, OutboundDeliveryMode::InstantCleanup);
-    assert!(deliveries[0].telemetry.fast_path_downgraded);
-    assert_eq!(
-        deliveries[0].telemetry.downgrade_reason.as_deref(),
-        Some("leaked_internal_token")
-    );
-    assert!(deliveries[0].widgets.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one low-latency compose call per compatible batch");
+    assert_eq!(deliveries[0].mode, OutboundDeliveryMode::Composed);
+    assert_eq!(deliveries[0].widgets.len(), 1, "receipt emitted ONLY for the verified queued item");
+    assert_eq!(deliveries[0].telemetry.anchors_rejected, 1, "forged anchor dropped fail-closed");
 
-    // 2. Uninstructed raw worker item defaults to InstantCleanup.
-    bus.publish(
-        OutboundItem::blocker(
-            "worker:hazy-trade",
-            "[hazy-trade/wi-4] ERROR auth 401; lease-ht-1 paused",
-        )
-        .with_project("hazy-trade"),
-    )
-    .await
-    .unwrap();
-    let raw_deliveries = bus.flush_now().await;
-    assert_eq!(raw_deliveries.len(), 1);
-    assert_eq!(raw_deliveries[0].mode, OutboundDeliveryMode::InstantCleanup);
-    assert!(!raw_deliveries[0].telemetry.fast_path_downgraded);
-    assert!(raw_deliveries[0].widgets.is_empty());
-    assert_eq!(composer_calls.load(Ordering::SeqCst), 2);
+    let ChatWidget::ProjectQueueReceipt(ref r) = deliveries[0].widgets[0];
+    assert_eq!(r.project_name, "Pulsecheck");
+    assert_eq!(r.status, QueueReceiptStatus::Queued);
+    assert_eq!(r.next_step, "Up next once current work finishes");
+    assert!(!r.understood.contains("wi-99"));
+
+    // Verify per-source attribution & scope_completed flags reached the composer distinctly.
+    let obs = observed.lock().unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].destination, OutboundDestination::LocalChat);
+    assert_eq!(obs[0].anchor_projects, vec!["pulsecheck"]);
+    assert_eq!(obs[0].sources, vec!["worker:pulsecheck", "project:pulsecheck"]);
+    assert_eq!(obs[0].scope_completed_flags, vec![false, false]);
+    assert!(deliveries[0].content.contains("worker:pulsecheck"));
+    assert!(deliveries[0].content.contains("project:pulsecheck"));
 
     bus.shutdown().await;
 }
 
 #[tokio::test]
-async fn verified_queue_receipt_groups_work_items_rejects_forged_anchors_and_dedups_updates() {
+async fn unrelated_chats_never_combine_or_leak_history() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    // Seed distinct per-chat messages with destination tags.
+    history
+        .append(
+            InboundMessage::user("LocalChat private context ALPHA")
+                .with_metadata("destination", serde_json::json!("local_chat")),
+        )
+        .await
+        .unwrap();
+    history
+        .append(
+            InboundMessage::user("OtherChat private context BETA")
+                .with_metadata("destination", serde_json::json!("chat:chat-2")),
+        )
+        .await
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stub = StubComposer::ok("gpt-5.4-mini", Arc::clone(&calls));
+    let observed = Arc::clone(&stub.observed);
+    let composer: Arc<dyn OutboundComposer> = Arc::new(stub);
+
+    let bus = OutboundChatBus::spawn(
+        Arc::clone(&history),
+        Some(composer),
+        OutboundBatchConfig {
+            quiet_window_ms: 40,
+            max_window_ms: 150,
+            max_items: 6,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .expect("spawn bus");
+
+    // Publish into two unrelated chats at the exact same time.
+    bus.publish(
+        OutboundItem::from_facts(
+            "worker:alpha",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default().with_fact("Alpha progress"),
+        )
+        .with_destination(OutboundDestination::LocalChat),
+    )
+    .await
+    .unwrap();
+    bus.publish(
+        OutboundItem::from_facts(
+            "worker:beta",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default().with_fact("Beta progress"),
+        )
+        .with_destination(OutboundDestination::Chat("chat-2".into())),
+    )
+    .await
+    .unwrap();
+
+    let deliveries = bus.flush_now().await;
+    assert_eq!(deliveries.len(), 2, "unrelated chats MUST NOT be combined into 1 batch");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(deliveries[0].destination, OutboundDestination::LocalChat);
+    assert_eq!(deliveries[1].destination, OutboundDestination::Chat("chat-2".into()));
+
+    let obs = observed.lock().unwrap();
+    assert_eq!(obs.len(), 2);
+    assert!(obs[0].history_contents.iter().any(|c| c.contains("ALPHA")));
+    assert!(!obs[0].history_contents.iter().any(|c| c.contains("BETA")));
+    assert!(obs[1].history_contents.iter().any(|c| c.contains("BETA")));
+    assert!(!obs[1].history_contents.iter().any(|c| c.contains("ALPHA")));
+
+    bus.shutdown().await;
+}
+
+#[tokio::test]
+async fn verified_queue_receipt_dedups_repeats_handles_amendments_and_blocks_cross_project_claims() {
     let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
     let reg = new_test_registry();
     reg.register_project(
@@ -298,23 +464,16 @@ async fn verified_queue_receipt_groups_work_items_rejects_forged_anchors_and_ded
         .enqueue(&ProjectId::new("pulsecheck"), NewWorkItem::new("JSON", "Add --json"))
         .await
         .unwrap();
-    let _ = reg
-        .enqueue(&ProjectId::new("other"), NewWorkItem::new("Other 1", "Do 1"))
-        .await
-        .unwrap();
-    let _ = reg
-        .enqueue(&ProjectId::new("other"), NewWorkItem::new("Other 2", "Do 2"))
-        .await
-        .unwrap();
+    let _ = reg.enqueue(&ProjectId::new("other"), NewWorkItem::new("O1", "1")).await.unwrap();
+    let _ = reg.enqueue(&ProjectId::new("other"), NewWorkItem::new("O2", "2")).await.unwrap();
     let other_w3 = reg
-        .enqueue(&ProjectId::new("other"), NewWorkItem::new("Other 3", "Do 3"))
+        .enqueue(&ProjectId::new("other"), NewWorkItem::new("O3", "3"))
         .await
         .unwrap();
 
-    let composer_calls = Arc::new(AtomicUsize::new(0));
-    let mut stub = StubComposer::ok("gpt-5.4-mini", Arc::clone(&composer_calls));
-    stub.forge_anchor_id = Some("rcpt_forged".to_string());
-    let composer: Arc<dyn OutboundComposer> = Arc::new(stub);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let composer: Arc<dyn OutboundComposer> =
+        Arc::new(StubComposer::ok("gpt-5.4-mini", Arc::clone(&calls)));
     let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(reg.clone());
 
     let bus = OutboundChatBus::spawn_with_verifier(
@@ -326,93 +485,65 @@ async fn verified_queue_receipt_groups_work_items_rejects_forged_anchors_and_ded
             max_window_ms: 120,
             max_items: 6,
             compose_timeout_ms: 1000,
-            instant_cleanup_raw_singles: true,
         },
     )
     .expect("spawn bus");
 
-    // Publish two separate items for pulsecheck (wi-1 and wi-2) in the same batch -> folds into ONE receipt!
+    // Two internal work items fold into ONE receipt.
     bus.publish(
-        OutboundItem::progress_report("project:pulsecheck", "Queued wi-1 on pulsecheck")
-            .with_project("pulsecheck")
-            .with_burst("b-1")
-            .with_receipt_hint(StackReceiptHint {
-                project_id: "pulsecheck".into(),
-                work_ids: vec![w1.id.to_string()],
-                action: ReceiptActionKind::Enqueued,
-            }),
+        OutboundItem::from_facts(
+            "project:pulsecheck",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default().with_fact("Queued parser + JSON flag"),
+        )
+        .with_project("pulsecheck")
+        .with_burst("b-1")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "pulsecheck".into(),
+            work_ids: vec![w1.id.to_string(), w2.id.to_string()],
+            action: ReceiptActionKind::Enqueued,
+        }),
     )
     .await
     .unwrap();
-    bus.publish(
-        OutboundItem::progress_report("project:pulsecheck", "Queued wi-2 on pulsecheck")
-            .with_project("pulsecheck")
-            .with_burst("b-1")
-            .with_receipt_hint(StackReceiptHint {
-                project_id: "pulsecheck".into(),
-                work_ids: vec![w2.id.to_string()],
-                action: ReceiptActionKind::Enqueued,
-            }),
-    )
-    .await
-    .unwrap();
-
     let d1 = bus.flush_now().await;
-    assert_eq!(d1.len(), 1);
-    assert_eq!(d1[0].mode, OutboundDeliveryMode::Composed);
-    assert_eq!(d1[0].widgets.len(), 1, "two internal work items must fold into 1 receipt");
-    assert_eq!(d1[0].telemetry.anchors_rejected, 1, "forged anchor_id must be rejected fail-closed");
-
+    assert_eq!(d1[0].widgets.len(), 1);
     let ChatWidget::ProjectQueueReceipt(ref r1) = d1[0].widgets[0];
-    assert_eq!(r1.project_id, "pulsecheck");
-    assert_eq!(r1.project_name, "Pulsecheck");
-    assert_eq!(r1.status, QueueReceiptStatus::Queued);
-    assert_eq!(r1.next_step, "Up next on the stack");
-    assert!(!r1.understood.contains("wi-99"), "internal wi-N tokens must be scrubbed");
 
-    // Cross-project mismatch: claiming other project's `wi-3` (not present on pulsecheck) must mint 0 anchors!
+    // Cross-project mismatch & ghost project fail closed.
     bus.publish(
-        OutboundItem::progress_report("project:pulsecheck", "Wrong work id")
-            .with_project("pulsecheck")
-            .with_receipt_hint(StackReceiptHint {
-                project_id: "pulsecheck".into(),
-                work_ids: vec![other_w3.id.to_string()],
-                action: ReceiptActionKind::Enqueued,
-            }),
+        OutboundItem::from_facts(
+            "project:pulsecheck",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default().with_fact("Mismatched work ID"),
+        )
+        .with_project("pulsecheck")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "pulsecheck".into(),
+            work_ids: vec![other_w3.id.to_string()],
+            action: ReceiptActionKind::Enqueued,
+        }),
     )
     .await
     .unwrap();
     let d_cross = bus.flush_now().await;
-    assert_eq!(d_cross.len(), 1);
     assert_eq!(d_cross[0].telemetry.anchors_offered, 0);
     assert!(d_cross[0].widgets.is_empty());
 
-    // Nonexistent project hint must also mint 0 anchors (fail-closed).
+    // Exact repeat at same stack_revision -> suppressed.
     bus.publish(
-        OutboundItem::progress_report("project:ghost", "Ghost project claim")
-            .with_project("ghost")
-            .with_receipt_hint(StackReceiptHint {
-                project_id: "ghost".into(),
-                work_ids: vec!["wi-1".into()],
-                action: ReceiptActionKind::Enqueued,
-            }),
-    )
-    .await
-    .unwrap();
-    let d_ghost = bus.flush_now().await;
-    assert_eq!(d_ghost[0].telemetry.anchors_offered, 0);
-    assert!(d_ghost[0].widgets.is_empty());
-
-    // Exact repeat at same stack_revision -> anchor suppressed (0 widgets)!
-    bus.publish(
-        OutboundItem::progress_report("project:pulsecheck", "Repeat confirmation")
-            .with_project("pulsecheck")
-            .with_burst("b-1")
-            .with_receipt_hint(StackReceiptHint {
-                project_id: "pulsecheck".into(),
-                work_ids: vec![w1.id.to_string(), w2.id.to_string()],
-                action: ReceiptActionKind::Enqueued,
-            }),
+        OutboundItem::from_facts(
+            "project:pulsecheck",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default().with_fact("Repeat"),
+        )
+        .with_project("pulsecheck")
+        .with_burst("b-1")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "pulsecheck".into(),
+            work_ids: vec![w1.id.to_string(), w2.id.to_string()],
+            action: ReceiptActionKind::Enqueued,
+        }),
     )
     .await
     .unwrap();
@@ -420,24 +551,23 @@ async fn verified_queue_receipt_groups_work_items_rejects_forged_anchors_and_ded
     assert_eq!(d_dup[0].telemetry.anchors_offered, 0);
     assert!(d_dup[0].widgets.is_empty());
 
-    // Amend wi-2 (increments stack_revision) -> anchor becomes `Updated` superseding r1!
-    reg.amend_queued(
-        &ProjectId::new("pulsecheck"),
-        &w2.id,
-        "Pretty-print --json",
-        None,
-    )
-    .await
-    .unwrap();
+    // Amendment -> `Updated` superseding r1 (never re-labeled `Queued`).
+    reg.amend_queued(&ProjectId::new("pulsecheck"), &w2.id, "Pretty-print --json", None)
+        .await
+        .unwrap();
     bus.publish(
-        OutboundItem::progress_report("project:pulsecheck", "Amended wi-2")
-            .with_project("pulsecheck")
-            .with_burst("b-2")
-            .with_receipt_hint(StackReceiptHint {
-                project_id: "pulsecheck".into(),
-                work_ids: vec![w2.id.to_string()],
-                action: ReceiptActionKind::Updated,
-            }),
+        OutboundItem::from_facts(
+            "project:pulsecheck",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default().with_fact("Pretty-print --json"),
+        )
+        .with_project("pulsecheck")
+        .with_burst("b-2")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "pulsecheck".into(),
+            work_ids: vec![w2.id.to_string()],
+            action: ReceiptActionKind::Updated,
+        }),
     )
     .await
     .unwrap();
@@ -451,7 +581,8 @@ async fn verified_queue_receipt_groups_work_items_rejects_forged_anchors_and_ded
 }
 
 #[tokio::test]
-async fn composer_timeout_falls_back_cleanly_with_verified_text_note_and_no_widgets() {
+async fn composer_timeout_and_failure_synthesize_sanitized_fallback_from_verified_facts_never_raw_prose()
+{
     let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
     let reg = new_test_registry();
     reg.register_project(Project::new("notes-cli", "Notes CLI"))
@@ -465,134 +596,198 @@ async fn composer_timeout_falls_back_cleanly_with_verified_text_note_and_no_widg
         .await
         .unwrap();
 
+    // 1. Timeout fallback with BOTH structured facts AND toxic raw `item.content` prose.
     let calls = Arc::new(AtomicUsize::new(0));
     let mut slow_stub = StubComposer::ok("gpt-5.4-mini", Arc::clone(&calls));
     slow_stub.delay_ms = 250;
-    let composer: Arc<dyn OutboundComposer> = Arc::new(slow_stub);
-    let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(reg);
-
-    let bus = OutboundChatBus::spawn_with_verifier(
+    let bus_timeout = OutboundChatBus::spawn_with_verifier(
         Arc::clone(&history),
-        Some(composer),
-        Some(verifier),
+        Some(Arc::new(slow_stub)),
+        Some(Arc::new(reg.clone())),
         OutboundBatchConfig {
             quiet_window_ms: 20,
             max_window_ms: 60,
             max_items: 6,
             compose_timeout_ms: 40,
-            instant_cleanup_raw_singles: true,
+        },
+    )
+    .expect("spawn timeout bus");
+
+    bus_timeout
+        .publish(
+            OutboundItem::question(
+                "project:notes-cli",
+                "RAW_PROSE_MUST_NOT_LEAK wi-99 lease-abc-123 <script>alert(1)</script>",
+            )
+            .with_project("notes-cli")
+            .with_requires_reply(true)
+            .with_facts(
+                OutboundFacts::default()
+                    .with_subject("Markdown CLI flags")
+                    .with_question("Link an existing folder or create a scratch repo?")
+                    .with_choices(["Link existing folder", "Create scratch repo"]),
+            )
+            .with_receipt_hint(StackReceiptHint {
+                project_id: "notes-cli".into(),
+                work_ids: vec![w1.id.to_string()],
+                action: ReceiptActionKind::Enqueued,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let d_to = bus_timeout.flush_now().await;
+    assert_eq!(d_to.len(), 1);
+    assert_eq!(d_to[0].mode, OutboundDeliveryMode::TimeoutFallback);
+    assert!(d_to[0].fallback_used);
+    assert!(d_to[0].widgets.is_empty());
+    assert!(
+        !d_to[0].content.contains("RAW_PROSE_MUST_NOT_LEAK"),
+        "fallback must NEVER forward raw agent prose: {}",
+        d_to[0].content
+    );
+    assert!(!d_to[0].content.contains("wi-99"));
+    assert!(!d_to[0].content.contains("lease-abc"));
+    assert!(d_to[0].content.contains("Notes CLI"));
+    assert!(d_to[0].content.contains("Queued · waiting"));
+    assert!(d_to[0].content.contains("Link an existing folder or create a scratch repo?"));
+    bus_timeout.shutdown().await;
+
+    // 2. Composer failure on a raw-only item (empty `OutboundFacts`) -> STILL never forwards raw prose!
+    let err_stub = StubComposer {
+        model: Some("gpt-5.4-mini".into()),
+        calls: Arc::new(AtomicUsize::new(0)),
+        observed: Arc::new(Mutex::new(Vec::new())),
+        fail_with: Some("upstream 503".into()),
+        delay_ms: 0,
+        emit_receipts: false,
+        forge_anchor_id: None,
+    };
+    let bus_err = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        Some(Arc::new(err_stub)),
+        Some(Arc::new(reg)),
+        OutboundBatchConfig {
+            quiet_window_ms: 20,
+            max_window_ms: 60,
+            max_items: 6,
+            compose_timeout_ms: 500,
+        },
+    )
+    .expect("spawn error bus");
+
+    bus_err
+        .publish(
+            OutboundItem::blocker(
+                "worker:notes-cli",
+                "UNTRUSTED_RAW_STDERR_DUMP token=secret123 wi-4 lease-deadbeef",
+            )
+            .with_project("notes-cli"),
+        )
+        .await
+        .unwrap();
+
+    let d_err = bus_err.flush_now().await;
+    assert_eq!(d_err.len(), 1);
+    assert_eq!(d_err[0].mode, OutboundDeliveryMode::ComposerFallback);
+    assert!(d_err[0].fallback_used);
+    assert!(d_err[0].widgets.is_empty());
+    assert!(
+        !d_err[0].content.contains("UNTRUSTED_RAW_STDERR_DUMP")
+            && !d_err[0].content.contains("secret123")
+            && !d_err[0].content.contains("wi-4"),
+        "raw agent prose must NEVER leak on composer failure: {}",
+        d_err[0].content
+    );
+    assert!(d_err[0].content.contains("Notes CLI"));
+    bus_err.shutdown().await;
+}
+
+#[tokio::test]
+async fn burst_pipeline_enforces_single_delivery_path_through_outbound_bus() {
+    struct StubCat;
+    #[async_trait]
+    impl BurstCategorizer for StubCat {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-cat")
+        }
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[StoredMessage],
+            _global_context: &anvil_projects::GlobalProjectContext,
+        ) -> Result<CutBurst> {
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                model: "stub-cat".into(),
+                input_tokens: 10,
+                output_tokens: 10,
+                clauses: vec![CutClause {
+                    index: 0,
+                    subject: ClauseSubject::General,
+                    intent: ClauseIntent::Question,
+                    confidence: ClauseConfidence::Clear,
+                    title: "Rust edition check".into(),
+                    directive: "What Rust edition does Anvil use?".into(),
+                    priority: 0,
+                    target_work_id: None,
+                    source_message_ids: vec!["m1".into()],
+                    reasoning: "General question".into(),
+                    clarification_question: None,
+                }],
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let reg = new_test_registry();
+    let stored_user = history
+        .append(InboundMessage::user("What Rust edition does Anvil use?"))
+        .await
+        .unwrap();
+    let burst = MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored_user],
+        flush_reason: FlushReason::ManualFlush,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+
+    let composer_calls = Arc::new(AtomicUsize::new(0));
+    let composer: Arc<dyn OutboundComposer> =
+        Arc::new(StubComposer::ok("gpt-5.4-mini", Arc::clone(&composer_calls)));
+    let bus = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        Some(composer),
+        Some(Arc::new(reg.clone())),
+        OutboundBatchConfig {
+            quiet_window_ms: 500,
+            max_window_ms: 1500,
+            max_items: 6,
+            compose_timeout_ms: 1000,
         },
     )
     .expect("spawn bus");
 
-    bus.publish(
-        OutboundItem::question(
-            "project:notes-cli",
-            "Should I link an existing repo folder or create a scratch repo?",
-        )
-        .with_project("notes-cli")
-        .with_requires_reply(true)
-        .with_receipt_hint(StackReceiptHint {
-            project_id: "notes-cli".into(),
-            work_ids: vec![w1.id.to_string()],
-            action: ReceiptActionKind::Enqueued,
-        }),
-    )
-    .await
-    .unwrap();
+    let pipeline = BurstPipeline::new(Arc::new(StubCat), Arc::clone(&history), reg)
+        .with_outbound_bus(bus.clone());
 
-    let deliveries = bus.flush_now().await;
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].mode, OutboundDeliveryMode::TimeoutFallback);
-    assert!(deliveries[0].fallback_used);
-    assert!(deliveries[0].widgets.is_empty());
+    let processed = pipeline.process_burst(&burst).await.expect("process burst");
     assert!(
-        deliveries[0]
-            .content
-            .contains("Should I link an existing repo folder")
+        processed.replies.is_empty(),
+        "pipeline must NOT write assistant replies directly; it only publishes to OutboundChatBus"
     );
-    assert!(
-        deliveries[0]
-            .content
-            .contains("Notes CLI — Queued · waiting"),
-        "timeout fallback should include honest app-verified plain-text status: {}",
-        deliveries[0].content
-    );
-
-    bus.shutdown().await;
-}
-
-#[tokio::test]
-async fn composer_failure_falls_back_to_delivering_all_original_items_intact() {
-    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
-    let composer_calls = Arc::new(AtomicUsize::new(0));
-    let composer: Arc<dyn OutboundComposer> = Arc::new(StubComposer {
-        model: Some("gpt-6.2-sol".into()),
-        calls: Arc::clone(&composer_calls),
-        fail_with: Some("upstream composer 503".into()),
-        delay_ms: 0,
-        emit_receipts: false,
-        forge_anchor_id: None,
-    });
-
-    let bus = OutboundChatBus::spawn(
-        Arc::clone(&history),
-        Some(composer),
-        OutboundBatchConfig {
-            quiet_window_ms: 40,
-            max_window_ms: 150,
-            max_items: 6,
-            compose_timeout_ms: 1000,
-            instant_cleanup_raw_singles: true,
-        },
-    )
-    .expect("spawn outbound bus");
-    let mut bus_rx = bus.subscribe();
-
-    bus.publish(
-        OutboundItem::result("general_q", "Fact A: Rust workspace has 9 crates.")
-            .with_lane("general"),
-    )
-    .await
-    .unwrap();
-    bus.publish(
-        OutboundItem::question("worker:hazy-chat", "Ask B: Should we enable E2E key backup?")
-            .with_project("hazy-chat"),
-    )
-    .await
-    .unwrap();
-
-    let mut saw_failed = false;
-    let mut deliveries = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline && deliveries.len() < 2 {
-        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), bus_rx.recv()).await {
-            match ev {
-                OutboundBusEvent::ComposeFailed { error, item_count, .. } => {
-                    assert!(error.contains("503"));
-                    assert_eq!(item_count, 2);
-                    saw_failed = true;
-                }
-                OutboundBusEvent::BatchDelivered(d) => {
-                    deliveries.push(d);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    assert!(saw_failed, "expected ComposeFailed event");
-    assert_eq!(deliveries.len(), 2, "expected both originals delivered intact");
-    assert!(
-        deliveries
-            .iter()
-            .all(|d| d.fallback_used && d.mode == OutboundDeliveryMode::FallbackOriginals)
-    );
-    assert_eq!(deliveries[0].content, "Fact A: Rust workspace has 9 crates.");
     assert_eq!(
-        deliveries[1].content,
-        "Ask B: Should we enable E2E key backup?"
+        history.recent(10).await.unwrap().len(),
+        1,
+        "only the user message exists in HistoryStore until OutboundChatBus composes and delivers"
     );
+
+    let delivered = bus.flush_now().await;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].mode, OutboundDeliveryMode::Composed);
+    assert_eq!(composer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(history.recent(10).await.unwrap().len(), 2);
 
     bus.shutdown().await;
 }

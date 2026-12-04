@@ -27,14 +27,13 @@ pub use model_factory::{
     DEFAULT_MODEL, LlmProviderStatus, build_live_openai_model, build_outbound_instant_model,
 };
 pub use outbound::{
-    ChatWidget, ComposedOutboundOutput, HarnessOutboundComposer, OUTBOUND_GUIDANCE_VERSION,
-    OUTBOUND_SHARED_GUIDANCE, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
-    OutboundComposeContext, OutboundComposer, OutboundDelivery, OutboundDeliveryMode,
-    OutboundDeliveryTelemetry, OutboundDestination, OutboundGuidanceStamp, OutboundItem,
-    OutboundKind, OutboundPublisher, ProjectQueueReceiptWidget, QueueReceiptStatus,
+    ChatWidget, ComposedOutboundOutput, HarnessOutboundComposer, OutboundBatchConfig,
+    OutboundBusEvent, OutboundChatBus, OutboundComposeContext, OutboundComposer, OutboundDelivery,
+    OutboundDeliveryMode, OutboundDeliveryTelemetry, OutboundDestination, OutboundFacts,
+    OutboundItem, OutboundKind, OutboundPublisher, ProjectQueueReceiptWidget, QueueReceiptStatus,
     ReceiptActionKind, ReceiptLedgerEntry, StackReceiptHint, StackReceiptVerifier,
     StrictOutboundCompose, StrictReceiptDraft, VerifiedProjectStackInfo, VerifiedReceiptAnchor,
-    contains_internal_leak, sanitize_plain_text, validate_fast_path_item,
+    sanitize_plain_text,
 };
 pub use pipeline::BurstPipeline;
 pub use ports::{

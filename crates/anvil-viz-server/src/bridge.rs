@@ -7,10 +7,10 @@ use anvil_categorizer::{
     BurstCategorizer, BurstPipeline, CategorizerEvent, ChatWidget, ClauseSubject,
     HarnessCategorizer, HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder,
     LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent,
-    OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundGuidanceStamp, OutboundItem,
-    OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource, ProjectFloorTrigger,
-    ProjectStackOrganizer, ReceiptActionKind, ResponseSpeaker, RouteAction, StackReceiptHint,
-    StackReceiptVerifier, build_live_openai_model, build_outbound_instant_model,
+    OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundFacts, OutboundItem,
+    OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
+    ProjectFloorTrigger, ProjectStackOrganizer, ReceiptActionKind, ResponseSpeaker, RouteAction,
+    StackReceiptHint, StackReceiptVerifier, build_live_openai_model, build_outbound_instant_model,
 };
 use anvil_iso::{
     BurstFlushReason, ChatWidgetViz, FsTreeEntryViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
@@ -2211,20 +2211,19 @@ impl LiveBridge {
         Ok(())
     }
 
-    /// Live end-to-end showcase of the Output Bus AI Factory & Verified Project-Stack Queue Receipts:
-    /// runs real `ProjectRegistry` commits, real `OutboundChatBus` verification/dedup/validation,
-    /// and real `HarnessOutboundComposer` LLM calls across 5 distinct turns:
-    /// 1. Understood, needs clarification (`ValidatedFastPath`, 0ms extra LLM, plain text, 0 widgets)
-    /// 2. Multi-item queued goal (`wi-1` + `wi-2` folded into 1 verified receipt via `InstantCleanup`)
+    /// Live end-to-end showcase of the single-path Output Bus AI Factory & Verified Queue Receipts:
+    /// runs real `ProjectRegistry` commits, real `OutboundChatBus` verification/dedup, and real
+    /// `HarnessOutboundComposer` LLM calls across 5 distinct turns:
+    /// 1. Polished solo clarification (`lookback_ai` structured facts) STILL invokes the Output Bus composer (`Composed`, 0 widgets)
+    /// 2. Multi-item queued goal (`wi-1` + `wi-2` folded into 1 verified receipt via `Composed`)
     /// 3. Follow-up amendment on same goal (`Updated` / dedup — never duplicates `Queued`)
-    /// 4. Raw uninstructed independent worker blocker (`InstantCleanup`, strips jargon, plain text)
-    /// 5. Two related updates + multi-project grouped turn (`Composed`, 1 progress relay + 2 verified cards)
+    /// 4. Independent worker blocker with structured facts (`Composed`, preserves blocker & choices, 0 widgets)
+    /// 5. Two related updates + multi-project grouped turn (`Composed` 3→1, strict source attribution, never implies other work is done, 2 selective verified cards)
     pub async fn run_queue_receipts_demo(&self) -> Result<Vec<OutboundDelivery>, String> {
         self.reset().await?;
         let reg = self.registry().await;
         let bus = self.outbound_bus().await;
 
-        // Register 3 realistic projects so ProjectRegistry supplies genuine verified project names & states.
         reg.register_project(
             Project::new("pulsecheck", "Pulsecheck")
                 .with_aliases(["pulse check"])
@@ -2250,7 +2249,7 @@ impl LiveBridge {
         )
         .await
         .map_err(|e| e.to_string())?;
-        let ht_item = reg
+        let _ = reg
             .enqueue(
                 &ProjectId::new("hazy-trade"),
                 NewWorkItem::new(
@@ -2261,7 +2260,6 @@ impl LiveBridge {
             .await
             .map_err(|e| e.to_string())?;
         let _ = reg.claim_next(&ProjectId::new("hazy-trade")).await;
-        let _ = ht_item;
 
         // `notes-cli` intentionally has `git_repo: Missing` to show verified `WaitingToStart`.
         reg.register_project(
@@ -2274,27 +2272,34 @@ impl LiveBridge {
 
         let mut all_deliveries = Vec::new();
 
-        // ── TURN 1: Understood, needs clarification -> ValidatedFastPath (0ms extra LLM, plain text, no widget)
+        // ── TURN 1: Polished solo clarification STILL invokes the Output Bus composer (zero fast-path bypass!)
         self.emit_demo_user_turn(
             "I want to build a tiny Rust CLI that parses `service=ok|down` lines and prints an aligned health table with unit tests.",
             None,
         )
         .await?;
         bus.publish(
-            OutboundItem::question(
+            OutboundItem::from_facts(
                 "lookback_ai",
-                "I understand you want a small Rust CLI that parses `service=ok|down` lines into an aligned health table with unit tests—nothing is queued yet. Should I put this on Pulsecheck or create a new project?",
+                OutboundKind::Question,
+                OutboundFacts::default()
+                    .with_subject("Project target clarification")
+                    .with_facts([
+                        "Understood goal: Rust CLI parsing `service=ok|down` lines into an aligned health table with unit tests",
+                        "Nothing has been queued yet",
+                    ])
+                    .with_question("Should I put this on Pulsecheck or create a new project?")
+                    .with_choices(["Add to Pulsecheck", "Create a new project"]),
             )
             .with_lane("unsure")
             .with_burst("demo-b1")
-            .with_requires_reply(true)
-            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
+            .with_requires_reply(true),
         )
         .await
         .map_err(|e| e.to_string())?;
         all_deliveries.extend(bus.flush_now().await);
 
-        // ── TURN 2: Multi-item queued goal (wi-1 + wi-2 grouped into ONE verified receipt via InstantCleanup)
+        // ── TURN 2: Multi-item queued goal (wi-1 + wi-2 folded into ONE verified receipt via Composed)
         self.emit_demo_user_turn(
             "Put it on Pulsecheck — build the `service=ok|down` parser + aligned health table, and also add a `--json` flag, both with unit tests.",
             Some("pulsecheck"),
@@ -2323,12 +2328,15 @@ impl LiveBridge {
             .await
             .map_err(|e| e.to_string())?;
         bus.publish(
-            OutboundItem::progress_report(
+            OutboundItem::from_facts(
                 "project:pulsecheck",
-                format!(
-                    "Queued {} (p=5) and {} (p=3) on pulsecheck: parser + aligned table CLI and --json output flag, both with unit tests. Stack ready for codex builder.",
-                    pc_w1.id, pc_w2.id
-                ),
+                OutboundKind::ProgressReport,
+                OutboundFacts::default()
+                    .with_subject("Health parser, table CLI, and --json output")
+                    .with_facts([
+                        "Accepted onto Pulsecheck stack: `service=ok|down` parser + aligned health table with unit tests",
+                        "Accepted onto Pulsecheck stack: `--json` output flag with unit tests",
+                    ]),
             )
             .with_lane("project")
             .with_project("pulsecheck")
@@ -2343,7 +2351,7 @@ impl LiveBridge {
         .map_err(|e| e.to_string())?;
         all_deliveries.extend(bus.flush_now().await);
 
-        // ── TURN 3: Follow-up amendment on same goal (Updated / dedup — never re-emits `Queued`)
+        // ── TURN 3: Follow-up amendment on same goal (Updated / dedup — never duplicates `Queued`)
         self.emit_demo_user_turn(
             "Actually pretty-print the `--json` output too.",
             Some("pulsecheck"),
@@ -2359,12 +2367,12 @@ impl LiveBridge {
             .await
             .map_err(|e| e.to_string())?;
         bus.publish(
-            OutboundItem::progress_report(
+            OutboundItem::from_facts(
                 "project:pulsecheck",
-                format!(
-                    "Updated queued {} on pulsecheck: pretty-print --json output as well.",
-                    pc_w2.id
-                ),
+                OutboundKind::ProgressReport,
+                OutboundFacts::default()
+                    .with_subject("JSON output formatting")
+                    .with_fact("Updated queued `--json` output goal to use pretty-printed JSON"),
             )
             .with_lane("project")
             .with_project("pulsecheck")
@@ -2379,11 +2387,17 @@ impl LiveBridge {
         .map_err(|e| e.to_string())?;
         all_deliveries.extend(bus.flush_now().await);
 
-        // ── TURN 4: Raw uninstructed independent agent blocker -> InstantCleanup (plain text, no widget)
+        // ── TURN 4: Independent worker blocker with structured facts -> Composed (plain text, 0 widgets)
         bus.publish(
-            OutboundItem::blocker(
+            OutboundItem::from_facts(
                 "worker:hazy-trade",
-                "[hazy-trade/wi-1] ERROR binance_testnet auth 401 token_expired at src/feed.rs:118; lease-hazy-trade-9c2a paused; replay_mode fallback available — need user choice whether to refresh creds or switch to replay mode",
+                OutboundKind::Blocker,
+                OutboundFacts::default()
+                    .with_subject("Paper-trading price feed verification")
+                    .with_blocker("Binance testnet rejected authentication with HTTP 401 (expired API token)")
+                    .with_fact("Execution paused waiting for user decision; local replay mode is available")
+                    .with_question("Should I wait for refreshed credentials or switch to replay mode?")
+                    .with_choices(["Refresh credentials", "Switch to replay mode"]),
             )
             .with_lane("background")
             .with_project("hazy-trade")
@@ -2393,13 +2407,12 @@ impl LiveBridge {
         .map_err(|e| e.to_string())?;
         all_deliveries.extend(bus.flush_now().await);
 
-        // ── TURN 5: Two related updates + multi-project grouped turn -> Composed (1 relay + 2 verified cards)
+        // ── TURN 5: Two related updates + multi-project grouped turn -> Composed (strict attribution + 2 selective cards)
         self.emit_demo_user_turn(
             "Also on Notes CLI queue designing its markdown CLI flags (don't start building yet), and on Pulsecheck queue returning exit code 2 on malformed lines.",
             None,
         )
         .await?;
-        // Promote wi-1 to active on Pulsecheck so Pulsecheck's verified next step reflects running work!
         let _ = reg.claim_next(&ProjectId::new("pulsecheck")).await;
         let pc_w3 = reg
             .enqueue(
@@ -2424,11 +2437,17 @@ impl LiveBridge {
             .await
             .map_err(|e| e.to_string())?;
 
-        // Publish 3 compatible updates into the same bus batch window!
         bus.publish(
-            OutboundItem::progress_report(
+            OutboundItem::from_facts(
                 "worker:pulsecheck",
-                "wi-1 table formatter finished; cargo test 14/14 passing; moving on to --json flag wi-2 next",
+                OutboundKind::ProgressReport,
+                OutboundFacts::default()
+                    .with_subject("Health table formatter step")
+                    .with_facts([
+                        "Health table formatter implemented with 14/14 unit tests passing",
+                        "Pretty-printed `--json` flag is NOT finished yet and starts next",
+                    ])
+                    .with_scope_completed(false),
             )
             .with_lane("background")
             .with_project("pulsecheck"),
@@ -2436,12 +2455,12 @@ impl LiveBridge {
         .await
         .map_err(|e| e.to_string())?;
         bus.publish(
-            OutboundItem::progress_report(
+            OutboundItem::from_facts(
                 "project:pulsecheck",
-                format!(
-                    "Queued {} on pulsecheck: return exit code 2 on malformed input lines with unit test.",
-                    pc_w3.id
-                ),
+                OutboundKind::ProgressReport,
+                OutboundFacts::default()
+                    .with_subject("Exit code 2 on malformed lines")
+                    .with_fact("Queued malformed-line exit code 2 + unit test behind current Pulsecheck work"),
             )
             .with_lane("project")
             .with_project("pulsecheck")
@@ -2455,12 +2474,17 @@ impl LiveBridge {
         .await
         .map_err(|e| e.to_string())?;
         bus.publish(
-            OutboundItem::question(
+            OutboundItem::from_facts(
                 "project:notes-cli",
-                format!(
-                    "Queued {} on notes-cli: design markdown notes CLI flags. git_repo is missing — ask the user whether to link an existing folder or create a scratch workspace when ready to build.",
-                    nc_w1.id
-                ),
+                OutboundKind::Question,
+                OutboundFacts::default()
+                    .with_subject("Design markdown CLI flags")
+                    .with_facts([
+                        "Queued designing local markdown CLI flags without starting implementation",
+                        "No repository folder is linked to Notes CLI yet",
+                    ])
+                    .with_question("When you are ready to build Notes CLI, should I link an existing folder or create a scratch workspace?")
+                    .with_choices(["Link existing folder", "Create scratch workspace"]),
             )
             .with_lane("project")
             .with_project("notes-cli")
@@ -2486,7 +2510,13 @@ impl LiveBridge {
     pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
         let ingress = self.ingress().await;
         let msg = match sender.as_deref() {
-            Some("assistant") => InboundMessage::new(Sender::Assistant, content),
+            // ENFORCED IN CODE: producers cannot bypass OutboundChatBus by posting `sender="assistant"`.
+            Some("assistant") => {
+                return Err(
+                    "Direct assistant chat delivery is forbidden; publish structured facts onto OutboundChatBus instead."
+                        .to_string(),
+                );
+            }
             Some("system") => InboundMessage::new(Sender::System, content),
             Some(other) if !other.is_empty() && other != "user" => {
                 InboundMessage::new(Sender::External(other.to_string()), content)

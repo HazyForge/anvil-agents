@@ -2493,34 +2493,26 @@ export default function App() {
     m: Pick<ChatMessageItem, "lane" | "project_id" | "delivery_mode" | "composed_count" | "model">
   ) => {
     if (m.delivery_mode === "composed") {
-      const n = m.composed_count && m.composed_count >= 2 ? `${m.composed_count}→1` : "grouped";
-      const mod = m.model ? ` · ${m.model}` : " · unknown";
-      return `bus · ${n}${mod}`;
-    }
-    if (m.delivery_mode === "validated_fast_path") {
-      if (m.lane === "unsure") return "? clarify · fast path";
-      if (m.lane === "general") return "Q general · fast path";
-      return m.project_id ? `${m.project_id} · fast path` : "bus · fast path";
-    }
-    if (m.delivery_mode === "instant_cleanup") {
       const mod = m.model ? ` · ${m.model}` : "";
-      return m.project_id ? `${m.project_id} · cleanup${mod}` : `bus · cleanup${mod}`;
+      if (m.composed_count && m.composed_count >= 2) {
+        return `bus · ${m.composed_count}→1${mod}`;
+      }
+      if (m.lane === "unsure") return `? clarify · composed${mod}`;
+      if (m.lane === "general") return `Q general · composed${mod}`;
+      if (m.project_id) return `${m.project_id} · composed${mod}`;
+      return `bus · composed${mod}`;
     }
     if (m.delivery_mode === "timeout_fallback") {
       return m.project_id ? `${m.project_id} · timeout fallback` : "bus · timeout fallback";
     }
-    if (m.delivery_mode === "fallback_originals") {
-      return m.project_id ? `${m.project_id} · fallback` : "bus · fallback";
+    if (m.delivery_mode === "composer_fallback" || m.delivery_mode === "fallback_originals") {
+      return m.project_id ? `${m.project_id} · verified fallback` : "bus · verified fallback";
     }
     if (m.lane === "unsure") return "? clarify";
-    if (m.lane === "general")
-      return m.delivery_mode === "passthrough" ? "Q general · direct" : "Q general";
+    if (m.lane === "general") return "Q general";
     if (m.lane === "new_project") return m.project_id ? `new · ${m.project_id}` : "new project";
-    if (m.project_id) {
-      return m.delivery_mode === "passthrough" ? `${m.project_id} · direct` : m.project_id;
-    }
-    if (m.delivery_mode === "passthrough") return `${m.lane ?? "bus"} · direct`;
-    return m.lane ?? "system";
+    if (m.project_id) return m.project_id;
+    return m.lane ?? "bus";
   };
 
   const handleRunQueueReceiptsDemo = useCallback(async () => {
@@ -3345,7 +3337,7 @@ export default function App() {
                       className="btn primary"
                       disabled={!connectedToRustServer || runningReceiptDemo}
                       onClick={() => void handleRunQueueReceiptsDemo()}
-                      title="Runs 5 real turns through ProjectRegistry + Output Bus AI Factory (fast path, grouped receipt, amend dedup, raw worker blocker cleanup, and multi-project compose)"
+                      title="Runs 5 real turns through the mandatory Output Bus AI composer (polished solo update, grouped receipt, amend dedup, structured worker blocker, and multi-project attribution)"
                     >
                       {runningReceiptDemo ? "Running Demo…" : "▶ Run Queue Receipts Demo"}
                     </button>

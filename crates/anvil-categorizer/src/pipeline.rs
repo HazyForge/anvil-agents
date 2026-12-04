@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anvil_messages::{HistoryStore, InboundMessage, MessageBurst, Sender, StoredMessage};
+use anvil_messages::{HistoryStore, MessageBurst, StoredMessage};
 use anvil_projects::{GlobalProjectContext, NewWorkItem, Project, ProjectRegistry, WorkItemId};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -8,7 +8,8 @@ use tokio::task::JoinHandle;
 use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
 use crate::error::Result;
 use crate::outbound::{
-    OutboundChatBus, OutboundGuidanceStamp, OutboundItem, ReceiptActionKind, StackReceiptHint,
+    OutboundBatchConfig, OutboundChatBus, OutboundFacts, OutboundItem, ReceiptActionKind,
+    StackReceiptHint, StackReceiptVerifier,
 };
 use crate::ports::{BurstCategorizer, ResponseSpeaker, WorkspaceAdopter};
 use crate::project_organizer::{ProjectOrganizeRequest, ProjectStackOrganizer};
@@ -29,7 +30,11 @@ pub struct BurstPipeline {
     project_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
     workspace_adopter: Option<Arc<dyn WorkspaceAdopter>>,
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
-    outbound_bus: Option<OutboundChatBus>,
+    /// Mandatory single outbound delivery path — `BurstPipeline` never writes `Sender::Assistant` directly.
+    outbound_bus: OutboundChatBus,
+    /// When using the pipeline's internal default bus (unit tests), flush per burst to populate `ProcessedBurst.replies`.
+    flush_bus_per_burst: bool,
+    /// Read-only reference used strictly for `history.recent(...)` context reads.
     history: Arc<dyn HistoryStore>,
     registry: ProjectRegistry,
     events: broadcast::Sender<CategorizerEvent>,
@@ -43,13 +48,27 @@ impl BurstPipeline {
         registry: ProjectRegistry,
     ) -> Self {
         let (events, _) = broadcast::channel(256);
+        let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(registry.clone());
+        let outbound_bus = OutboundChatBus::spawn_with_verifier(
+            Arc::clone(&history),
+            None,
+            Some(verifier),
+            OutboundBatchConfig {
+                quiet_window_ms: 5000,
+                max_window_ms: 5000,
+                max_items: 16,
+                compose_timeout_ms: 6000,
+            },
+        )
+        .expect("spawn internal outbound chat bus");
         Self {
             categorizer,
             responder: None,
             project_organizer: None,
             workspace_adopter: None,
             project_discoverer: None,
-            outbound_bus: None,
+            outbound_bus,
+            flush_bus_per_burst: true,
             history,
             registry,
             events,
@@ -87,10 +106,10 @@ impl BurstPipeline {
     }
 
     /// Route all pipeline outbound messages through the shared [`OutboundChatBus`] so they share
-    /// the bounded batching window, single-item passthrough, and multi-item composer with
-    /// background components.
+    /// the bounded batching window and mandatory Output Bus AI composer with background components.
     pub fn with_outbound_bus(mut self, bus: OutboundChatBus) -> Self {
-        self.outbound_bus = Some(bus);
+        self.outbound_bus = bus;
+        self.flush_bus_per_burst = false;
         self
     }
 
@@ -227,11 +246,31 @@ impl BurstPipeline {
                     } else {
                         format!("Created project \"{name}\" ({project_id}){brief}.")
                     };
+                    let facts = if let Some(path) = adopted_repo_path {
+                        let git_note = if *verified_git {
+                            match branch.as_deref() {
+                                Some(b) if !b.is_empty() => format!("git repo on branch `{b}`"),
+                                _ => "verified git repo".to_string(),
+                            }
+                        } else {
+                            "local folder without .git yet".to_string()
+                        };
+                        OutboundFacts::default()
+                            .with_subject(format!("Adopted existing local repo as {name}"))
+                            .with_fact(format!("Adopted existing local repo at `{path}` ({git_note}) as project \"{name}\"{brief}."))
+                            .with_scope_completed(true)
+                    } else {
+                        OutboundFacts::default()
+                            .with_subject(format!("Created project {name}"))
+                            .with_fact(format!("Created project \"{name}\"{brief}."))
+                            .with_scope_completed(true)
+                    };
                     outbound_items.push(
                         OutboundItem::result(format!("project:{project_id}"), content)
                             .with_lane("new_project")
                             .with_project(project_id.to_string())
                             .with_burst(burst_id.to_string())
+                            .with_facts(facts)
                             .with_title(if adopted_repo_path.is_some() {
                                 format!("Adopted local repo {project_id}")
                             } else {
@@ -248,11 +287,41 @@ impl BurstPipeline {
                     let content = format_discovery_confirmation_message(
                         query, source, candidates, summary,
                     );
+                    let mut facts = OutboundFacts::default()
+                        .with_subject(format!("Project discovery for `{query}` in `{source}`"));
+                    if candidates.is_empty() {
+                        facts = facts
+                            .with_fact(format!("No matching folders found for `{query}` in `{source}`."))
+                            .with_question("Nothing was adopted automatically — share an exact local folder path if you'd like to adopt one.");
+                    } else {
+                        for (idx, c) in candidates.iter().enumerate() {
+                            let git_tag = if c.is_git_repo {
+                                match c.branch.as_deref() {
+                                    Some(b) if !b.is_empty() => format!("git:{b}"),
+                                    _ => "git".to_string(),
+                                }
+                            } else {
+                                "folder".to_string()
+                            };
+                            facts = facts.with_fact(format!(
+                                "{}. `{}` — `{}` ({git_tag})",
+                                idx + 1,
+                                c.name,
+                                c.path
+                            ));
+                        }
+                        facts = facts.with_question(if candidates.len() == 1 {
+                            "Nothing was adopted automatically — confirm if you want me to adopt this folder."
+                        } else {
+                            "Nothing was adopted automatically — reply with which candidate (if any) you want me to adopt."
+                        });
+                    }
                     outbound_items.push(
                         OutboundItem::question("discovery_ai", content)
                             .with_lane("discovery")
                             .with_burst(burst_id.to_string())
                             .with_requires_reply(true)
+                            .with_facts(facts)
                             .with_title(format!("Project discovery: {query}")),
                     );
                 }
@@ -345,6 +414,9 @@ impl BurstPipeline {
                     };
 
                     if !already_published {
+                        let facts = OutboundFacts::default()
+                            .with_subject(title.clone())
+                            .with_fact(directive.clone());
                         let mut item = OutboundItem::progress_report(
                             format!("project:{project_id}"),
                             summary_text,
@@ -352,6 +424,7 @@ impl BurstPipeline {
                         .with_lane("project")
                         .with_project(project_id.to_string())
                         .with_burst(burst_id.to_string())
+                        .with_facts(facts)
                         .with_title(format!("Project Agent ({project_id})"));
                         if let Some(hint) = accepted_receipt_hint {
                             item = item.with_receipt_hint(hint);
@@ -368,6 +441,9 @@ impl BurstPipeline {
                     } else {
                         String::new()
                     };
+                    let facts = OutboundFacts::default()
+                        .with_subject(work_item.title.clone())
+                        .with_fact(format!("Queued goal: {}", work_item.title));
                     outbound_items.push(
                         OutboundItem::progress_report(
                             format!("project:{project_id}"),
@@ -380,6 +456,7 @@ impl BurstPipeline {
                         .with_project(project_id.to_string())
                         .with_work(work_item.id.to_string())
                         .with_burst(burst_id.to_string())
+                        .with_facts(facts)
                         .with_title(format!("Queued {}", work_item.id))
                         .with_receipt_hint(StackReceiptHint {
                             project_id: project_id.to_string(),
@@ -393,6 +470,9 @@ impl BurstPipeline {
                     work_item,
                     directive,
                 } => {
+                    let facts = OutboundFacts::default()
+                        .with_subject(work_item.title.clone())
+                        .with_fact(format!("Updated direction: {directive}"));
                     outbound_items.push(
                         OutboundItem::progress_report(
                             format!("project:{project_id}"),
@@ -405,6 +485,7 @@ impl BurstPipeline {
                         .with_project(project_id.to_string())
                         .with_work(work_item.id.to_string())
                         .with_burst(burst_id.to_string())
+                        .with_facts(facts)
                         .with_title(format!("Steered {}", work_item.id))
                         .with_receipt_hint(StackReceiptHint {
                             project_id: project_id.to_string(),
@@ -417,6 +498,9 @@ impl BurstPipeline {
                     project_id,
                     work_item,
                 } => {
+                    let facts = OutboundFacts::default()
+                        .with_subject(work_item.title.clone())
+                        .with_fact(format!("Updated queued goal: {}", work_item.title));
                     outbound_items.push(
                         OutboundItem::progress_report(
                             format!("project:{project_id}"),
@@ -429,6 +513,7 @@ impl BurstPipeline {
                         .with_project(project_id.to_string())
                         .with_work(work_item.id.to_string())
                         .with_burst(burst_id.to_string())
+                        .with_facts(facts)
                         .with_title(format!("Updated {}", work_item.id))
                         .with_receipt_hint(StackReceiptHint {
                             project_id: project_id.to_string(),
@@ -442,6 +527,10 @@ impl BurstPipeline {
                     work_item,
                     reason,
                 } => {
+                    let facts = OutboundFacts::default()
+                        .with_subject(work_item.title.clone())
+                        .with_fact(format!("Cancelled task ({reason})."))
+                        .with_scope_completed(true);
                     outbound_items.push(
                         OutboundItem::result(
                             format!("project:{project_id}"),
@@ -454,6 +543,7 @@ impl BurstPipeline {
                         .with_project(project_id.to_string())
                         .with_work(work_item.id.to_string())
                         .with_burst(burst_id.to_string())
+                        .with_facts(facts)
                         .with_title(format!("Cancelled {}", work_item.id)),
                     );
                 }
@@ -461,6 +551,9 @@ impl BurstPipeline {
                     project_id,
                     summary,
                 } => {
+                    let facts = OutboundFacts::default()
+                        .with_subject("Live project status")
+                        .with_fact(summary.trim().to_string());
                     outbound_items.push(
                         OutboundItem::result(
                             format!("project:{project_id}"),
@@ -469,6 +562,7 @@ impl BurstPipeline {
                         .with_lane("project")
                         .with_project(project_id.to_string())
                         .with_burst(burst_id.to_string())
+                        .with_facts(facts)
                         .with_title(format!("Status for {project_id}")),
                     );
                 }
@@ -538,13 +632,16 @@ impl BurstPipeline {
                             "Received project question for `{project_id}`: {question}"
                         )
                     };
+                    let facts = OutboundFacts::default()
+                        .with_subject(question.clone())
+                        .with_fact(answer.clone());
                     outbound_items.push(
                         OutboundItem::result(format!("project:{project_id}"), answer)
                             .with_lane("project")
                             .with_project(project_id.to_string())
                             .with_burst(burst_id.to_string())
-                            .with_title(format!("Project Q&A ({project_id})"))
-                            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
+                            .with_facts(facts)
+                            .with_title(format!("Project Q&A ({project_id})")),
                     );
                 }
                 RouteAction::RoutedGeneral { question } => {
@@ -599,12 +696,15 @@ impl BurstPipeline {
                     } else {
                         format!("General question routed to Q lane: {question}")
                     };
+                    let facts = OutboundFacts::default()
+                        .with_subject(question.clone())
+                        .with_fact(answer.clone());
                     outbound_items.push(
                         OutboundItem::result("general_q", answer)
                             .with_lane("general")
                             .with_burst(burst_id.to_string())
-                            .with_title("General Q Answer")
-                            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
+                            .with_facts(facts)
+                            .with_title("General Q Answer"),
                     );
                 }
                 RouteAction::RoutedUnsure {
@@ -679,13 +779,17 @@ impl BurstPipeline {
                                 format!("Could you clarify before I proceed? ({reason})")
                             })
                     };
+                    let facts = OutboundFacts::default()
+                        .with_subject(directive.clone())
+                        .with_fact("Nothing has been queued yet.")
+                        .with_question(prompt_msg.clone());
                     outbound_items.push(
                         OutboundItem::question("lookback_ai", prompt_msg)
                             .with_lane("unsure")
                             .with_burst(burst_id.to_string())
                             .with_requires_reply(true)
-                            .with_title("Clarification Question")
-                            .with_guidance_stamp(OutboundGuidanceStamp::CURRENT),
+                            .with_facts(facts)
+                            .with_title("Clarification Question"),
                     );
                 }
                 RouteAction::DroppedFluff { .. } => {
@@ -698,55 +802,40 @@ impl BurstPipeline {
             return Ok(Vec::new());
         }
 
-        // Preferred path: publish each typed item onto the shared OutboundChatBus!
-        // Single items pass straight through without an extra LLM call; multiple compatible
-        // items (including concurrent background updates) group into one composed update.
-        if let Some(bus) = &self.outbound_bus {
-            for item in outbound_items {
-                bus.publish(item).await?;
-            }
+        // SINGLE ENFORCED DELIVERY PATH: every outbound update goes exclusively onto `OutboundChatBus`.
+        // `BurstPipeline` has zero direct write access to assistant Chat history.
+        for item in outbound_items {
+            self.outbound_bus.publish(item).await?;
+        }
+
+        if !self.flush_bus_per_burst {
             return Ok(Vec::new());
         }
 
-        // Legacy synchronous fallback (when a direct unit test constructs BurstPipeline without a bus).
-        let primary_lane = outbound_items
-            .iter()
-            .find(|i| i.lane == "unsure" || i.lane == "discovery")
-            .or_else(|| outbound_items.first())
-            .map(|i| i.lane.clone())
-            .unwrap_or_else(|| "general".to_string());
-        let primary_project = outbound_items
-            .iter()
-            .find_map(|i| i.project_id.clone());
-        let combined = outbound_items
-            .into_iter()
-            .map(|i| i.content)
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        // Standalone unit-test mode (internal bus with 0ms quiet window): flush through the bus and
+        // surface bus deliveries as `AssistantReply` records.
+        let deliveries = self.outbound_bus.flush_now().await;
+        let mut replies = Vec::with_capacity(deliveries.len());
+        for d in deliveries {
+            let reply = AssistantReply {
+                message_id: d.message_id.clone(),
+                seq: d.seq,
+                lane: d.lane.clone(),
+                project_id: d.project_id.clone(),
+                content: d.content.clone(),
+            };
+            let _ = self.events.send(CategorizerEvent::AssistantReplied {
+                burst_id: burst_id.clone(),
+                message_id: reply.message_id.clone(),
+                seq: reply.seq,
+                lane: reply.lane.clone(),
+                project_id: reply.project_id.clone(),
+                content: reply.content.clone(),
+            });
+            replies.push(reply);
+        }
 
-        let stored = self
-            .history
-            .append(InboundMessage::new(Sender::Assistant, combined))
-            .await?;
-
-        let reply = AssistantReply {
-            message_id: stored.id.to_string(),
-            seq: stored.seq,
-            lane: primary_lane.clone(),
-            project_id: primary_project.clone(),
-            content: stored.content.clone(),
-        };
-
-        let _ = self.events.send(CategorizerEvent::AssistantReplied {
-            burst_id: burst_id.clone(),
-            message_id: reply.message_id.clone(),
-            seq: reply.seq,
-            lane: primary_lane,
-            project_id: primary_project,
-            content: reply.content.clone(),
-        });
-
-        Ok(vec![reply])
+        Ok(replies)
     }
 
     async fn route_clause(

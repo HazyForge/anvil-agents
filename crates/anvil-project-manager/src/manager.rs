@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
-    CategorizerEvent, OutboundItem, OutboundPublisher, ProjectFloorTrigger, ProjectOrganizeRequest,
-    ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind, Result, StackReceiptHint,
+    CategorizerEvent, OutboundFacts, OutboundItem, OutboundPublisher, ProjectFloorTrigger,
+    ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind,
+    Result, StackReceiptHint,
 };
 use anvil_messages::BurstId;
 use anvil_projects::{
@@ -1529,6 +1530,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         }
                         let requires_reply = args["requires_reply"].as_bool().unwrap_or(kind == "question");
                         let source = format!("project:{pid}");
+                        let facts = match kind {
+                            "blocker" => OutboundFacts::default()
+                                .with_blocker(content.clone())
+                                .with_question("How would you like to proceed?"),
+                            "question" => OutboundFacts::default().with_question(content.clone()),
+                            "result" => OutboundFacts::default()
+                                .with_fact(content.clone())
+                                .with_scope_completed(true),
+                            _ => OutboundFacts::default().with_fact(content.clone()),
+                        };
                         let mut item = match kind {
                             "blocker" => OutboundItem::blocker(source, content),
                             "question" => OutboundItem::question(source, content),
@@ -1538,6 +1549,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         .with_lane("project")
                         .with_project(pid.to_string())
                         .with_burst(bid)
+                        .with_facts(facts)
                         .with_requires_reply(requires_reply)
                         .with_title(format!("Project Floor ({pid})"));
                         if is_user_directive

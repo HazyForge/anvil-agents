@@ -1,4 +1,4 @@
-use anvil_categorizer::{OutboundItem, OutboundKind};
+use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
 use axum::extract::{Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
@@ -677,7 +677,12 @@ async fn project_lease(
 struct OutboundPublishReq {
     source_component: String,
     kind: OutboundKind,
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    facts: Option<OutboundFacts>,
+    #[serde(default)]
+    destination: Option<OutboundDestination>,
     #[serde(default)]
     lane: Option<String>,
     #[serde(default)]
@@ -696,7 +701,19 @@ async fn publish_outbound(
     State(bridge): State<LiveBridge>,
     Json(req): Json<OutboundPublishReq>,
 ) -> impl IntoResponse {
-    let mut item = OutboundItem::new(req.source_component, req.kind, req.content);
+    let mut item = match req.facts {
+        Some(facts) if !facts.is_empty() => {
+            let mut it = OutboundItem::from_facts(req.source_component, req.kind, facts);
+            if !req.content.trim().is_empty() {
+                it.content = req.content;
+            }
+            it
+        }
+        _ => OutboundItem::new(req.source_component, req.kind, req.content),
+    };
+    if let Some(dest) = req.destination {
+        item = item.with_destination(dest);
+    }
     if let Some(lane) = req.lane.filter(|s| !s.trim().is_empty()) {
         item = item.with_lane(lane);
     }
