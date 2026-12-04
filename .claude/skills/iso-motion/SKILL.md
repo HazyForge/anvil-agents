@@ -1,6 +1,6 @@
 ---
 name: iso-motion
-description: Builds, edits, checks and renders animated explainer, showcase and demo cuts over the anvil-iso canvas with the iso-motion library (apps/excalidraw-bridge/src/iso-motion), covering beats, camera, spotlight, flow arrows, stage rail, code callouts with leaders, subtitles and title cards. Use when asked to make, re-edit, re-time or re-render an Iso Studio video or animation, to add a storyboard cut, or to add or change a reusable animation component. Covers the technique only; the subject of each video comes from the user and the recording.
+description: Builds, edits, checks and renders animated explainer, showcase and demo cuts over the anvil-iso canvas with the iso-motion library (apps/excalidraw-bridge/src/iso-motion), covering beats, camera, spotlight, flow arrows, stage rail, code callouts with leaders, subtitles, chapter cards between parts and title cards. Use when asked to make, re-edit, re-time or re-render an Iso Studio video or animation, to add a storyboard cut, or to add or change a reusable animation component. Covers the technique only; the subject of each video comes from the user and the recording.
 ---
 
 # iso-motion animation edits
@@ -69,7 +69,15 @@ One idea per beat, laid out with `sequence([["intro", 3.6], ["partA", 5], …])`
 Durations:
 - Intro: 3–4s.
 - A part with a card: 4.6–5.6s.
+- Chapter card: 2.4–2.6s.
 - End card: at least 4s, so the full line holds for a second.
+
+**Chapter beats** ("Step 3 of 7" interstitials) go in front of each new part of a pipeline, not in front of revisits:
+- Give the beat a `chapter` (`steps`, `focus`, one short `sub` line of about 7 words); keep `steps` in one const shared with the title card.
+- In the part beat that follows, land the camera at `-0.45` and switch the first spotlight and rail keys at `-0.9`, so the part is framed and lit when the card lifts.
+- Only move the camera under the card if its target node exists at that cursor (`--nodes` at the chapter's time). A node the part beat creates keeps its camera inside the beat.
+- Event keys must hold through the chapter: the part beat's first key repeats the previous cursor.
+- If chapters carry the step numbers, drop numbers from the code cards' kickers so they never disagree.
 
 Subtitles:
 - Keep them under about 3.5 words per second (duration ≥ words / 3.5 + 0.5s).
@@ -103,6 +111,7 @@ Then make the edit, dump to `after.json`, and compare numerically with a 1e-9 to
 
 Take stills at the moments that matter, using `--scale 1` and the session scratchpad as `<dir>`:
 - each beat start + ~1.6s (card and flows visible);
+- each chapter mid-hold (start + ~1.1s), mid-wipe-out (end − 0.22s) and the reveal (end + 0.1s);
 - the second subtitle;
 - every chat-side flow;
 - the title card.
@@ -125,6 +134,7 @@ Fix, then re-capture only the times you touched. Finally, take one still of ever
 | Leader crosses the card or doubles back | aim at the part's near side, or set `labelSide` toward open space |
 | Leader to a chat bubble hits the wrong row | target `bubble(id)` / a `data-*` attribute, not position |
 | Card looks empty in a still | its lines reveal one by one; take the still ≥ 1s after the card starts |
+| Chapter reveal shows the old framing, then the camera moves | land the part's camera at `-0.45` (only if its node exists by then) |
 
 ### 7. Render, only when the user asks
 
@@ -143,6 +153,7 @@ scripts/render-frozen.sh --cut <name> --poster ../../assets/showcase/<name>-post
 Rendered cuts get chopped and finished in an editor (e.g. After Effects), so make them easy to cut:
 - Keep each beat self-contained: its spotlight, flows, card and captions start and end inside the beat.
 - Give each beat a clean start and end with nothing mid-motion across the boundary, so any beat can be lifted out on its own.
+- Chapter beats are separate beats, so each can be kept or dropped in the edit. Cutting one leaves a jump cut to a part that is already framed.
 - Leave music, voice-over, branding and outside context to the edit.
 
 ## Accuracy

@@ -17,6 +17,7 @@ import {
 } from "./timeline";
 import type {
   CalloutSection,
+  ChapterCardSpec,
   IsoMotionHost,
   MotionSpec,
   Pt,
@@ -114,6 +115,8 @@ export interface MotionFrame {
   flows: FrameFlow[];
   /** Stage rail, centred on `x` with its top at `y`. */
   rail: { x: number; y: number; opacity: number; steps: FrameRailStep[] } | null;
+  /** The chapter card on screen: seconds since it started and until it ends. */
+  chapter: { spec: ChapterCardSpec; age: number; left: number } | null;
   titleCard: { spec: TitleCardSpec; age: number } | null;
 }
 
@@ -131,6 +134,7 @@ const EMPTY_FRAME: MotionFrame = {
   spotlight: null,
   flows: [],
   rail: null,
+  chapter: null,
   titleCard: null,
 };
 
@@ -568,6 +572,9 @@ export function useIsoMotion({ spec, host, enabled, ready, autoplay, speed = 1 }
         }
       }
 
+      const ch = spec.chapters?.find((c) => t >= c.start && t <= c.end);
+      const chapter: MotionFrame["chapter"] = ch ? { spec: ch, age: t - ch.start, left: ch.end - t } : null;
+
       store.set({
         t,
         canvas,
@@ -582,6 +589,7 @@ export function useIsoMotion({ spec, host, enabled, ready, autoplay, speed = 1 }
         spotlight,
         flows,
         rail,
+        chapter,
         titleCard:
           spec.titleCard && t >= spec.titleCard.start
             ? { spec: spec.titleCard, age: t - spec.titleCard.start }

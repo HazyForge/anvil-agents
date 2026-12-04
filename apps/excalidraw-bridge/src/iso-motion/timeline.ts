@@ -7,6 +7,12 @@ export const lerp = (a: number, b: number, p: number) => a + (b - a) * p;
 export const easeInOutCubic = (v: number) =>
   v < 0.5 ? 4 * v * v * v : 1 - Math.pow(-2 * v + 2, 3) / 2;
 export const easeOutCubic = (v: number) => 1 - Math.pow(1 - v, 3);
+/** Overshoots slightly past 1, then settles: a "pop". */
+export const easeOutBack = (v: number) => {
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(v - 1, 3) + c1 * Math.pow(v - 1, 2);
+};
 export const easeInOutSine = (v: number) => -(Math.cos(Math.PI * v) - 1) / 2;
 
 /** Fade 0→1 over `fadeIn` after `start`, hold, then 1→0 over `fadeOut` ending at `end`. */

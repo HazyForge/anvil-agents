@@ -12,6 +12,7 @@ import type {
   CalloutSection,
   CameraShot,
   CaptionCue,
+  ChapterCardSpec,
   FlowCue,
   FocusRingCue,
   MotionSpec,
@@ -90,12 +91,17 @@ export interface BeatPlan {
   clicks?: number[];
   holds?: { start: number; end: number }[];
   focusRings?: FocusRingCue[];
+  /** Chapter card from `at` (default 0) to `until` (default the beat's end). */
+  chapter?: Omit<ChapterCardSpec, "start" | "end"> & { at?: number; until?: number };
 }
 
 export interface ComposedBeats {
   /** Spread into a `MotionSpec`: only non-empty tracks are present. */
   tracks: Partial<
-    Pick<MotionSpec, "events" | "text" | "camera" | "captions" | "flows" | "callouts" | "pointer" | "focusRings">
+    Pick<
+      MotionSpec,
+      "events" | "text" | "camera" | "captions" | "flows" | "callouts" | "pointer" | "focusRings" | "chapters"
+    >
   >;
   /** Keys for `spec.spotlight` (set its own start / end / dim). */
   spotlightKeys: SpotlightTrack["keys"];
@@ -121,6 +127,7 @@ export function composeBeats(
   const clicks: number[] = [];
   const holds: { start: number; end: number }[] = [];
   const focusRings: FocusRingCue[] = [];
+  const chapters: ChapterCardSpec[] = [];
   const spotlightKeys: SpotlightTrack["keys"] = [];
   const railKeys: StageRailSpec["keys"] = [];
 
@@ -172,6 +179,10 @@ export function composeBeats(
     for (const c of p.clicks ?? []) clicks.push(at(c));
     for (const h of p.holds ?? []) holds.push({ start: at(h.start), end: at(h.end) });
     for (const r of p.focusRings ?? []) focusRings.push({ ...r, start: at(r.start), end: at(r.end) });
+    if (p.chapter) {
+      const { at: start = 0, until, ...card } = p.chapter;
+      chapters.push({ ...card, start: at(start), end: until !== undefined ? at(until) : b.end });
+    }
   }
 
   const byTime = <T>(key: (v: T) => number) => (a: T, b: T) => key(a) - key(b);
@@ -194,6 +205,7 @@ export function composeBeats(
     if (holds.length) tracks.pointer.holds = holds;
   }
   if (focusRings.length) tracks.focusRings = focusRings;
+  if (chapters.length) tracks.chapters = chapters;
   return { tracks, spotlightKeys, railKeys };
 }
 

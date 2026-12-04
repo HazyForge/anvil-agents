@@ -248,6 +248,30 @@ export interface TitleCardSpec {
   footer?: string;
 }
 
+/**
+ * An interstitial between beats: the whole pipeline as a chain, finished steps ticked and the
+ * step(s) coming up popped forward, under a big headline. Wipes in from below and out through the
+ * top over the last moments of its window.
+ */
+export interface ChapterCardSpec {
+  start: number;
+  end: number;
+  steps: { name: string; verb?: string }[];
+  /** Index, or indices, of the step(s) this chapter introduces. */
+  focus: number | number[];
+  /** Steps shown as finished (default: every step before the first focused one). */
+  done?: number[];
+  /** Small line over the headline (default "Step 3 of 7" / "Steps 1–2 of 7"). */
+  kicker?: string;
+  /** Default: the focused step names joined with " + ". */
+  headline?: string;
+  sub?: string;
+  /** `full` (default) covers the whole viewport; `band` is a strip across the middle. */
+  layout?: "full" | "band";
+  /** `dark` (default) or `light` (matches the title card). */
+  tone?: "dark" | "light";
+}
+
 export interface MotionSpec {
   id: string;
   title: string;
@@ -268,5 +292,6 @@ export interface MotionSpec {
   spotlight?: SpotlightTrack;
   flows?: FlowCue[];
   stageRail?: StageRailSpec;
+  chapters?: ChapterCardSpec[];
   titleCard?: TitleCardSpec;
 }

@@ -6,6 +6,8 @@ import {
   sequence,
   spotDom,
   spotNode as lit,
+  type Beat,
+  type BeatPlan,
   type CalloutLine,
   type MotionSpec,
 } from "../../iso-motion";
@@ -13,10 +15,12 @@ import { COMPOSER, DOCK, SEND_BUTTON, SLIDER, bubble, bubbleSelector } from "../
 import type { StudioStoryboard } from "./types";
 
 /**
- * "How the harness works" explainer (~54s), the default `?showcase` cut.
+ * "How the harness works" explainer (~69s), the default `?showcase` cut.
  *
- * Follows one chat message through the genuine `real-full-lifecycle` recording. Every beat runs
- * the same way so it is easy to follow:
+ * Follows one chat message through the genuine `real-full-lifecycle` recording. A chapter card
+ * ("Step 3 of 7") opens each new part of the pipeline; the camera, spotlight and stage rail move
+ * under it, so the part is framed and lit when the card lifts. Every part beat then runs the same
+ * way so it is easy to follow:
  *   1. a spotlight introduces the part, and the stage rail shows where the system is;
  *   2. pink flow arrows show what moves between parts, and between the chat box and the parts;
  *   3. a card names the part and pairs the harness Rust that does the work with the anvil-iso
@@ -35,18 +39,45 @@ import type { StudioStoryboard } from "./types";
 
 const { beats: B, end: DURATION } = sequence([
   ["intro", 3.6],
+  ["chHistory", 2.6],
   ["history", 5.0],
+  ["chCategorizer", 2.4],
   ["categorizer", 4.8],
+  ["chLanes", 2.4],
   ["lanes", 5.6],
   ["burst", 5.4],
+  ["chProject", 2.4],
   ["project", 5.4],
+  ["chBuilder", 2.4],
   ["builder", 5.4],
+  ["chOutbound", 2.4],
   ["outbound", 5.2],
   ["files", 5.0],
   ["replay", 4.6],
   ["title", 4.4],
 ]);
 const { intro, history, categorizer, lanes, burst, project, builder, outbound, files, replay, title } = B;
+const { chHistory, chCategorizer, chLanes, chProject, chBuilder, chOutbound } = B;
+
+// The parts one message passes through, in order: the chapter cards and the end card show them.
+const PIPELINE = [
+  { name: "History stack", verb: "saves" },
+  { name: "Burst crate", verb: "waits" },
+  { name: "Categorizer", verb: "labels" },
+  { name: "Lanes", verb: "route" },
+  { name: "Project stack", verb: "queues" },
+  { name: "Builder", verb: "codes" },
+  { name: "Outbound bus", verb: "replies" },
+];
+
+const chapter = (beat: Beat, focus: number | number[], sub: string): BeatPlan => ({
+  beat,
+  chapter: { steps: PIPELINE, focus, sub },
+});
+
+// Beat-relative times for a part that follows a chapter card (its wipe-out takes the last 0.45s).
+const UNDER_CARD = -0.9; // spotlight and stage rail switch while the card still covers the stage
+const AS_CARD_LIFTS = -0.45; // the camera lands as the card starts to lift
 
 // Code cards pair the harness code that does the work with the anvil-iso code that draws it.
 const harness = (file: string, lines: (string | CalloutLine)[]) =>
@@ -90,21 +121,23 @@ const beats = composeBeats(
       clicks: [2.7],
     },
 
+    chapter(chHistory, [0, 1], "Every message is saved, then waits for more."),
+
     {
       beat: history,
-      camera: { move: 1.3, target: { kind: "node", node: "ingress", zoom: 1.22, fx: 0.63, fy: 0.56 }, drift: 0.01 },
+      camera: { at: AS_CARD_LIFTS, move: 1.3, target: { kind: "node", node: "ingress", zoom: 1.22, fx: 0.63, fy: 0.56 }, drift: 0.01 },
       captions: [
         { at: 0.15, text: "Your message is saved in the history stack first, then waits in the burst crate in case you send more." },
       ],
-      spotlight: [{ at: 0.1, focus: [lit("history"), lit("ingress"), litBubble("m1")] }],
-      rail: [{ at: 0.15, active: ["history", "crate"] }],
+      spotlight: [{ at: UNDER_CARD, focus: [lit("history"), lit("ingress"), litBubble("m1")] }],
+      rail: [{ at: UNDER_CARD, active: ["history", "crate"] }],
       flows: [
         { at: 0.15, from: bubble("m1"), to: node("history", 0.5, 0.32), label: "m1 saved" },
         { at: 0.45, from: bubble("m1"), to: node("ingress"), label: "m1 waits", bend: -0.12 },
       ],
       card: {
         id: "history",
-        kicker: "1 · History stack + burst crate",
+        kicker: "History stack + burst crate",
         title: "Save every message, then wait for more",
         sections: [
           harness("anvil-messages/src/ingress.rs", [
@@ -122,23 +155,25 @@ const beats = composeBeats(
       },
     },
 
+    chapter(chCategorizer, 2, "An AI labels what you asked for."),
+
     {
       beat: categorizer,
       events: [
         [0.3, 1],
         [2.0, 10], // flush → belt → categorizer → clauses
       ],
-      camera: { move: 1.1, target: { kind: "node", node: "belt", zoom: 1.22, fx: 0.72, fy: 0.5 }, drift: 0.01 },
+      camera: { at: AS_CARD_LIFTS, move: 1.1, target: { kind: "node", node: "belt", zoom: 1.22, fx: 0.72, fy: 0.5 }, drift: 0.01 },
       captions: [{ at: 0.15, text: "The crate rides the belt to an AI model that cuts it into clauses and labels each one." }],
-      spotlight: [{ at: 0.1, focus: [lit("ingress"), lit("belt")] }],
+      spotlight: [{ at: UNDER_CARD, focus: [lit("ingress"), lit("belt")] }],
       rail: [
-        { at: 0.3, active: ["crate", "cat"] },
+        { at: UNDER_CARD, active: ["crate", "cat"] },
         { at: 1.6, active: ["cat"] },
       ],
       flows: [{ at: 0.3, from: node("ingress"), to: LLM, label: "burst B1" }],
       card: {
         id: "categorizer",
-        kicker: "2 · Categorizer",
+        kicker: "Categorizer",
         title: "An AI labels what each clause asks for",
         sections: [
           harness("anvil-categorizer/src/types/clause.rs", [
@@ -157,6 +192,8 @@ const beats = composeBeats(
       },
     },
 
+    chapter(chLanes, 3, "Plain code decides where each clause goes."),
+
     {
       beat: lanes,
       events: [
@@ -165,23 +202,23 @@ const beats = composeBeats(
         [1.8, 11],
         [2.8, 19], // clarifying question a2 delivered straight to chat
       ],
-      camera: { move: 1.2, target: { kind: "node", node: "lane_unsure", zoom: 1.05, fx: 0.64, fy: 0.62 }, drift: 0.008 },
+      camera: { at: AS_CARD_LIFTS, move: 1.2, target: { kind: "node", node: "lane_unsure", zoom: 1.05, fx: 0.64, fy: 0.62 }, drift: 0.008 },
       captions: [
         { at: 0.15, text: "Then plain code, not AI, sends each clause down a lane." },
         { at: 2.75, text: "No project was named, so it lands in the ? lane, and the harness asks you." },
       ],
       spotlight: [
-        { at: 0.1, focus: [lit("lane_unsure"), lit("lane_q"), lit("fluff_bin")] },
+        { at: UNDER_CARD, focus: [lit("lane_unsure"), lit("lane_q"), lit("fluff_bin")] },
         { at: 2.8, focus: [lit("lane_unsure"), litBubble("a2")] },
       ],
       rail: [
-        { at: 0.2, active: ["lanes"] },
+        { at: UNDER_CARD, active: ["lanes"] },
         { at: 2.8, active: ["bus", "chat"] },
       ],
       flows: [{ at: 2.9, from: node("lane_unsure"), to: bubble("a2"), label: "a2 asks you", bend: 0.2 }],
       card: {
         id: "lanes",
-        kicker: "3 · Lanes",
+        kicker: "Lanes",
         title: "Plain code picks the lane. No guessing.",
         sections: [
           harness("anvil-categorizer/src/pipeline.rs", [
@@ -239,7 +276,7 @@ const beats = composeBeats(
       ],
       card: {
         id: "burst",
-        kicker: "4 · Burst crate",
+        kicker: "Burst crate",
         title: "Waits until you stop typing",
         sections: [
           harness("anvil-messages/src/burst.rs", [
@@ -259,8 +296,11 @@ const beats = composeBeats(
       },
     },
 
+    chapter(chProject, 4, "Each project keeps its own to-do stack."),
+
     {
       beat: project,
+      // pulsecheck's floor is placed by this beat's events, so the camera can only find it in-beat.
       events: [
         [0.2, 30],
         [3.2, 57], // six clauses → pulsecheck floor → wi-1 / wi-2 stacked
@@ -270,12 +310,12 @@ const beats = composeBeats(
         { at: 0.15, text: "The AI cuts that burst into six clauses. One registers a new project: pulsecheck." },
         { at: 2.75, text: "Each project gets its own floor and to-do stack. Tasks wait their turn." },
       ],
-      spotlight: [{ at: 0.1, focus: [lit("project:0"), lit("belt")] }],
-      rail: [{ at: 0.2, active: ["lanes", "project"] }],
+      spotlight: [{ at: UNDER_CARD, focus: [lit("project:0"), lit("belt")] }],
+      rail: [{ at: UNDER_CARD, active: ["lanes", "project"] }],
       flows: [{ at: 0.3, from: LLM, to: FLOOR, label: "6 clauses" }],
       card: {
         id: "project",
-        kicker: "5 · Project floor",
+        kicker: "Project floor",
         title: "One to-do stack per project",
         sections: [
           harness("anvil-projects/src/types/stack.rs", [
@@ -297,6 +337,8 @@ const beats = composeBeats(
       },
     },
 
+    chapter(chBuilder, 5, "A coding agent does the work."),
+
     {
       beat: builder,
       events: [
@@ -307,17 +349,17 @@ const beats = composeBeats(
         [5.0, 100],
       ],
       text: [{ slot: COMPOSER, text: { event: 80 }, start: 2.25, end: 2.25, sendAt: 2.6, mode: "paste", submit: SEND_BUTTON }],
-      camera: { move: 1.0, target: { kind: "node", node: "project:0", zoom: 1.42, fx: 0.68, fy: 0.5 }, drift: 0.008 },
+      camera: { at: AS_CARD_LIFTS, move: 1.0, target: { kind: "node", node: "project:0", zoom: 1.42, fx: 0.68, fy: 0.5 }, drift: 0.008 },
       captions: [
         { at: 0.15, text: "The top task goes to a coding agent, working in the project's own git repo." },
         { at: 2.6, text: "You can keep chatting while it builds." },
       ],
       spotlight: [
-        { at: 0.1, focus: [lit("project:0")] },
+        { at: UNDER_CARD, focus: [lit("project:0")] },
         { at: 2.6, focus: [lit("project:0"), litBubble("m5")] },
       ],
       rail: [
-        { at: 0.3, active: ["builder"] },
+        { at: UNDER_CARD, active: ["builder"] },
         { at: 2.6, active: ["chat", "builder"] },
       ],
       flows: [
@@ -326,7 +368,7 @@ const beats = composeBeats(
       ],
       card: {
         id: "builder",
-        kicker: "6 · Builder",
+        kicker: "Builder",
         title: "Any coding agent, same controls",
         sections: [
           harness("anvil-workers/src/ports.rs", [
@@ -346,23 +388,25 @@ const beats = composeBeats(
       },
     },
 
+    chapter(chOutbound, 6, "Updates are batched into one clear reply."),
+
     {
       beat: outbound,
       events: [
         [0.2, 100],
         [2.6, 145], // six updates → one composed reply a6
       ],
-      camera: { at: 1.2, move: 1.2, target: { kind: "node", node: "outbound_bus", zoom: 1.18, fx: 0.68, fy: 0.36 }, drift: 0.01 },
+      camera: { at: AS_CARD_LIFTS, move: 1.2, target: { kind: "node", node: "outbound_bus", zoom: 1.18, fx: 0.68, fy: 0.36 }, drift: 0.01 },
       captions: [
         { at: 0.15, text: "Status updates queue up on the outbound chat bus." },
         { at: 2.6, text: "Six updates, one AI call, one clear reply." },
       ],
       spotlight: [
-        { at: 0.1, focus: [lit("outbound_bus"), lit("project:0")] },
+        { at: UNDER_CARD, focus: [lit("outbound_bus"), lit("project:0")] },
         { at: 2.6, focus: [lit("outbound_bus"), litBubble("a6")] },
       ],
       rail: [
-        { at: 0.2, active: ["bus"] },
+        { at: UNDER_CARD, active: ["bus"] },
         { at: 2.6, active: ["bus", "chat"] },
       ],
       flows: [
@@ -371,7 +415,7 @@ const beats = composeBeats(
       ],
       card: {
         id: "outbound",
-        kicker: "7 · Outbound chat bus",
+        kicker: "Outbound chat bus",
         title: "Batches updates so the chat stays readable",
         sections: [
           harness("anvil-categorizer/src/outbound.rs", [
@@ -411,7 +455,7 @@ const beats = composeBeats(
       flows: [{ at: 0.3, from: CODEX, to: node("fs:pulsecheck", 0.5, 0.4), label: "file edits" }],
       card: {
         id: "files",
-        kicker: "8 · Files",
+        kicker: "Files",
         title: "The real git diff, as blocks",
         sections: [
           harness("anvil-workers/src/ports.rs", [
@@ -454,7 +498,7 @@ const beats = composeBeats(
       focusRings: [{ selector: DOCK, start: 0.2, end: 4.55 }],
       card: {
         id: "replay",
-        kicker: "9 · Event log",
+        kicker: "Event log",
         title: "Every step is an event you can replay",
         sections: [
           harness("anvil-messages/src/ingress.rs", [
@@ -487,7 +531,7 @@ const spec: MotionSpec = {
   camera: [],
   ...beats.tracks,
 
-  spotlight: { start: history.start, end: replay.end - 0.1, dim: 0.42, keys: beats.spotlightKeys },
+  spotlight: { start: history.start + UNDER_CARD, end: replay.end - 0.1, dim: 0.42, keys: beats.spotlightKeys },
 
   stageRail: {
     start: 0.2,
@@ -511,15 +555,7 @@ const spec: MotionSpec = {
     headline: "One message, start to finish.",
     sub: "Every shape is a real part of the Rust harness, redrawn from its event log.",
     style: "flow",
-    steps: [
-      { name: "History stack", verb: "saves" },
-      { name: "Burst crate", verb: "waits" },
-      { name: "Categorizer", verb: "labels" },
-      { name: "Lanes", verb: "route" },
-      { name: "Project stack", verb: "queues" },
-      { name: "Builder", verb: "codes" },
-      { name: "Outbound bus", verb: "replies" },
-    ],
+    steps: PIPELINE,
     footer: "Anvil Agents · local-first agent harness in Rust",
   },
 };

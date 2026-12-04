@@ -407,3 +407,180 @@
   font-size: 13px;
   color: #94a3b8;
 }
+
+/* ---- Chapter card --------------------------------------------------------------------------- */
+
+.im-chapter {
+  position: absolute;
+  inset: 0;
+  --im-ch-bg: radial-gradient(ellipse at 50% 42%, rgba(30, 41, 59, 0.95) 0%, rgba(15, 23, 42, 0.97) 55%, rgba(2, 6, 23, 0.98) 100%);
+  --im-ch-ink: #f8fafc;
+  --im-ch-sub: #cbd5e1;
+  --im-ch-muted: #94a3b8;
+  --im-ch-chip: rgba(255, 255, 255, 0.06);
+  --im-ch-line: rgba(148, 163, 184, 0.34);
+  --im-ch-accent: #3b82f6;
+  --im-ch-kicker: #60a5fa;
+  --im-ch-done: #4ade80;
+  --im-ch-done-ink: #052e16;
+}
+
+.im-chapter.light {
+  --im-ch-bg: radial-gradient(ellipse at center, rgba(250, 250, 249, 0.97) 0%, rgba(250, 250, 249, 0.93) 60%, rgba(241, 245, 249, 0.96) 100%);
+  --im-ch-ink: var(--im-ink);
+  --im-ch-sub: #334155;
+  --im-ch-muted: #64748b;
+  --im-ch-chip: #ffffff;
+  --im-ch-line: #cbd5e1;
+  --im-ch-accent: #2563eb;
+  --im-ch-kicker: #2563eb;
+  --im-ch-done: #16a34a;
+  --im-ch-done-ink: #ffffff;
+}
+
+.im-chapter-panel {
+  position: absolute;
+  inset: 0;
+}
+
+.im-chapter.band .im-chapter-panel {
+  inset: auto 0;
+  top: 50%;
+  height: 420px;
+  transform: translateY(-50%);
+}
+
+.im-chapter-fill {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--im-ch-bg);
+  backdrop-filter: blur(6px);
+}
+
+.im-chapter.band .im-chapter-fill {
+  box-shadow: 0 30px 80px rgba(2, 6, 23, 0.35);
+}
+
+.im-chapter-edge {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  margin-top: -1px;
+  background: var(--im-ch-accent);
+  box-shadow: 0 0 18px 3px var(--im-ch-accent);
+}
+
+.im-chapter-inner {
+  text-align: center;
+  max-width: 1320px;
+  padding: 0 40px;
+}
+
+.im-chapter-kicker {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--im-ch-kicker);
+  margin-bottom: 16px;
+}
+
+.im-chapter h1 {
+  margin: 0;
+  font-size: 76px;
+  line-height: 1.04;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--im-ch-ink);
+  text-wrap: balance;
+}
+
+.im-chapter h1 span {
+  display: inline-block;
+  white-space: pre;
+}
+
+.im-chapter-sub {
+  margin: 18px auto 0;
+  max-width: 900px;
+  font-size: 27px;
+  line-height: 1.35;
+  color: var(--im-ch-sub);
+  text-wrap: balance;
+}
+
+.im-chapter-chain {
+  margin-top: 46px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.im-chapter-step {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 112px;
+  padding: 10px 14px 9px;
+  border-radius: 14px;
+  background: var(--im-ch-chip);
+  border: 1px solid var(--im-ch-line);
+  color: var(--im-ch-ink);
+}
+
+.im-chapter-step-name {
+  font-size: 16.5px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.im-chapter-step-verb {
+  font-family: var(--im-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--im-ch-muted);
+}
+
+.im-chapter-step.focus {
+  background: var(--im-ch-accent);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.im-chapter-step.focus .im-chapter-step-verb {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.im-chapter-check {
+  position: absolute;
+  top: -9px;
+  right: -9px;
+  width: 21px;
+  height: 21px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--im-ch-done);
+  color: var(--im-ch-done-ink);
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.im-chapter-arrow {
+  font-size: 20px;
+  color: var(--im-ch-muted);
+}
+
+.im-chapter-arrow.lead {
+  color: var(--im-ch-accent);
+  font-weight: 800;
+}

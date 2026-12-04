@@ -60,6 +60,25 @@ function findChromium() {
 }
 
 const args = parseArgs(process.argv.slice(2));
+
+// Without --stills this script renders (and overwrites) a video, so refuse anything it doesn't know
+// rather than rendering with defaults.
+const KNOWN_FLAGS = new Set([
+  "url", "cut", "out", "speed", "fps", "width", "height", "scale", "from", "to",
+  "poster", "poster-at", "chrome", "stills", "at", "probe", "nodes", "help",
+]);
+const unknown = Object.keys(args).filter((k) => !KNOWN_FLAGS.has(k));
+if (args.help || unknown.length) {
+  if (unknown.length) console.error(`unknown option(s): ${unknown.map((k) => `--${k}`).join(", ")}\n`);
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const lines = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1);
+  const end = lines.findIndex((line) => !line.startsWith("//"));
+  const header = lines.slice(0, end < 0 ? lines.length : end).map((line) => line.replace(/^\/\/ ?/, ""));
+  console.error(header.join("\n"));
+  process.exit(unknown.length ? 2 : 0);
+}
+
 const baseUrl = String(args.url ?? "http://127.0.0.1:5177").replace(/\/$/, "");
 const cut = String(args.cut ?? "explainer");
 const DEFAULT_OUT = {

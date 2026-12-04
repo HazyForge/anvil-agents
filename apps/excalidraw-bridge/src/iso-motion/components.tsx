@@ -13,8 +13,8 @@ import type {
   MotionStore,
 } from "./director";
 import { highlightRust } from "./highlight";
-import { clamp01, easeOutCubic } from "./timeline";
-import type { Rect, TitleCardSpec } from "./types";
+import { clamp01, easeInOutCubic, easeOutBack, easeOutCubic } from "./timeline";
+import type { ChapterCardSpec, Rect, TitleCardSpec } from "./types";
 
 import "./iso-motion.css";
 
@@ -495,6 +495,108 @@ export function TitleCard({ spec, age }: { spec: TitleCardSpec; age: number }) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Chapter card
+// ---------------------------------------------------------------------------------------------
+
+/** "Step 3 of 7", "Steps 1–2 of 7", or "Steps 1, 4 of 7". */
+export function chapterKicker(focus: number[], total: number) {
+  const n = focus.map((i) => i + 1);
+  if (n.length === 1) return `Step ${n[0]} of ${total}`;
+  const contiguous = n.every((v, i) => i === 0 || v === n[i - 1] + 1);
+  return `Steps ${contiguous ? `${n[0]}–${n[n.length - 1]}` : n.join(", ")} of ${total}`;
+}
+
+const CHAPTER_WIPE = 0.45;
+
+/**
+ * Interstitial between beats. Wipes in from below; the kicker and headline rise in, the chain of
+ * steps follows (finished ones ticked), then the focused step pops forward. Over the last
+ * `CHAPTER_WIPE` seconds it wipes out through the top, uncovering the stage.
+ */
+export function ChapterCard({ spec, age, left }: { spec: ChapterCardSpec; age: number; left: number }) {
+  const focus = (Array.isArray(spec.focus) ? spec.focus : [spec.focus]).slice().sort((a, b) => a - b);
+  const first = focus.length ? focus[0] : 0;
+  const done = new Set(spec.done ?? spec.steps.map((_, i) => i).filter((i) => i < first));
+  const headline = spec.headline ?? focus.map((i) => spec.steps[i]?.name ?? "").filter(Boolean).join(" + ");
+  const kicker = spec.kicker ?? chapterKicker(focus, spec.steps.length);
+
+  const enter = easeInOutCubic(clamp01(age / CHAPTER_WIPE));
+  const exit = easeInOutCubic(1 - clamp01(left / CHAPTER_WIPE));
+  const clip = `inset(${(1 - enter) * 100}% 0 ${exit * 100}% 0)`;
+  const wiping = enter < 1 ? enter : exit > 0 ? 1 - exit : 1;
+  const edgeTop = enter < 1 ? (1 - enter) * 100 : (1 - exit) * 100;
+  const edgeOpacity = wiping < 1 ? clamp01(wiping * 8) * clamp01((1 - wiping) * 8) : 0;
+  const drift = (1 - enter) * 56 - exit * 56;
+
+  const kick = easeOutCubic(clamp01((age - 0.12) / 0.4));
+  const sub = easeOutCubic(clamp01((age - 0.6) / 0.5));
+  const chainAt = 0.4;
+  const gap = 0.05;
+  const pop = clamp01((age - (chainAt + spec.steps.length * gap + 0.05)) / 0.5);
+  const popScale = 1 + 0.1 * easeOutBack(pop);
+  const glow = easeOutCubic(pop);
+
+  return (
+    <div className={`im-chapter ${spec.layout ?? "full"} ${spec.tone ?? "dark"}`}>
+      <div className="im-chapter-panel">
+        <div className="im-chapter-fill" style={{ clipPath: clip, WebkitClipPath: clip }}>
+          <div className="im-chapter-inner" style={{ transform: `translateY(${drift}px)` }}>
+            <div className="im-chapter-kicker" style={{ opacity: kick, transform: `translateY(${(1 - kick) * 10}px)` }}>
+              {kicker}
+            </div>
+            <h1>
+              <RevealWords text={headline} age={age - 0.22} />
+            </h1>
+            {spec.sub && (
+              <p className="im-chapter-sub" style={{ opacity: sub, transform: `translateY(${(1 - sub) * 10}px)` }}>
+                {spec.sub}
+              </p>
+            )}
+            <div className="im-chapter-chain">
+              {spec.steps.map((step, i) => {
+                const p = easeOutCubic(clamp01((age - chainAt - i * gap) / 0.35));
+                const isFocus = focus.includes(i);
+                const state = isFocus ? "focus" : done.has(i) ? "done" : "todo";
+                const dim = state === "todo" ? 0.42 : state === "done" ? 0.78 : 1;
+                const tick = easeOutBack(clamp01((age - chainAt - i * gap - 0.2) / 0.3));
+                return (
+                  <React.Fragment key={`${step.name}-${i}`}>
+                    {i > 0 && (
+                      <span className={`im-chapter-arrow${isFocus ? " lead" : ""}`} style={{ opacity: p * (isFocus ? 1 : dim) }}>
+                        →
+                      </span>
+                    )}
+                    <span
+                      className={`im-chapter-step ${state}`}
+                      style={{
+                        opacity: p * dim,
+                        transform: `translateY(${(1 - p) * 12}px) scale(${isFocus ? popScale : 1})`,
+                        boxShadow: isFocus
+                          ? `0 0 0 ${3 * glow}px rgba(96, 165, 250, ${0.4 * glow}), 0 0 ${40 * glow}px rgba(59, 130, 246, ${0.6 * glow})`
+                          : undefined,
+                      }}
+                    >
+                      {state === "done" && (
+                        <span className="im-chapter-check" style={{ transform: `scale(${Math.max(0, tick)})` }}>
+                          ✓
+                        </span>
+                      )}
+                      <span className="im-chapter-step-name">{step.name}</span>
+                      {step.verb && <span className="im-chapter-step-verb">{step.verb}</span>}
+                    </span>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+        {edgeOpacity > 0.01 && <div className="im-chapter-edge" style={{ top: `${edgeTop}%`, opacity: edgeOpacity }} />}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
 // Everything together
 // ---------------------------------------------------------------------------------------------
 
@@ -556,6 +658,7 @@ export function IsoMotionOverlay({ store }: { store: MotionStore }) {
         <Subtitle anchor={s.subtitleAnchor} caption={s.caption} />
       )}
       {s.pointer && <Pointer pointer={s.pointer} />}
+      {s.chapter && <ChapterCard spec={s.chapter.spec} age={s.chapter.age} left={s.chapter.left} />}
       {s.titleCard && <TitleCard spec={s.titleCard.spec} age={s.titleCard.age} />}
     </div>
   );

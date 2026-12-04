@@ -13,6 +13,8 @@ import {
   sequence,
   spotDom,
   spotNode as lit,
+  type Beat,
+  type BeatPlan,
   type CalloutLine,
   type MotionSpec,
 } from "../../iso-motion";
@@ -27,14 +29,29 @@ import type { StudioStoryboard } from "./types";
  */
 
 // One idea per beat. Re-timing a beat here shifts everything after it.
+// `ch*` beats are optional chapter cards ("Step 2 of 2"): delete a beat and its plan to drop one.
 const { beats: B, end: DURATION } = sequence([
   ["intro", 3.6],
   ["partA", 5.0],
+  ["chB", 2.4],
   ["partB", 5.0],
   ["replay", 4.6],
   ["title", 4.4],
 ]);
-const { intro, partA, partB, replay, title } = B;
+const { intro, partA, chB, partB, replay, title } = B;
+
+// The parts in order, shared by the chapter cards and the end card.
+const PARTS = [
+  { name: "TODO part A", verb: "does" },
+  { name: "TODO part B", verb: "does" },
+];
+const chapter = (beat: Beat, focus: number | number[], sub: string): BeatPlan => ({
+  beat,
+  chapter: { steps: PARTS, focus, sub },
+});
+// For a part after a chapter: switch spotlight / rail under the card, land the camera as it lifts.
+const UNDER_CARD = -0.9;
+const AS_CARD_LIFTS = -0.45;
 
 // TODO node ids from `--nodes`.
 const A = "TODO_node_a";
@@ -84,11 +101,13 @@ const beats = composeBeats(
       flows: [{ at: 0.15, from: bubble("m1"), to: node(A), label: "TODO what moves" }],
       card: {
         id: "partA",
-        kicker: "1 · TODO part name",
+        kicker: "TODO part name",
         title: "TODO: its job in a few words",
         sections: [code("TODO/path/file.rs", ["// TODO comment", linked("TODO real line", node(A), "TODO part label")])],
       },
     },
+
+    chapter(chB, 1, "TODO: part B's job in about 7 words."),
 
     {
       beat: partB,
@@ -96,14 +115,16 @@ const beats = composeBeats(
         [0.2, 10],
         [3.0, 30], // TODO
       ],
-      camera: { move: 1.2, target: { kind: "node", node: B_NODE, zoom: 1.2, fx: 0.68, fy: 0.5 }, drift: 0.01 },
+      // Landing under the chapter card needs B_NODE to exist by then (check `--nodes`); if this
+      // beat's events create it, drop `at` so the camera arrives at +1.0 instead.
+      camera: { at: AS_CARD_LIFTS, move: 1.2, target: { kind: "node", node: B_NODE, zoom: 1.2, fx: 0.68, fy: 0.5 }, drift: 0.01 },
       captions: [{ at: 0.15, text: "TODO" }],
-      spotlight: [{ at: 0.1, focus: [lit(A), lit(B_NODE)] }],
-      rail: [{ at: 0.2, active: ["b"] }],
+      spotlight: [{ at: UNDER_CARD, focus: [lit(A), lit(B_NODE)] }],
+      rail: [{ at: UNDER_CARD, active: ["b"] }],
       flows: [{ at: 0.3, from: node(A), to: node(B_NODE), label: "TODO" }],
       card: {
         id: "partB",
-        kicker: "2 · TODO part name",
+        kicker: "TODO part name",
         title: "TODO",
         sections: [code("TODO/path/file.rs", [linked("TODO real line", node(B_NODE), "TODO part label")])],
       },
@@ -165,10 +186,7 @@ const spec: MotionSpec = {
     headline: "TODO headline.",
     sub: "TODO one-line takeaway.",
     style: "flow",
-    steps: [
-      { name: "TODO part A", verb: "does" },
-      { name: "TODO part B", verb: "does" },
-    ],
+    steps: PARTS,
   },
 };
 

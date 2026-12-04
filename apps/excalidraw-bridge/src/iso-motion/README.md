@@ -1,7 +1,7 @@
 # iso-motion
 
 Descriptive animation components for the anvil-iso engine: spotlights, flow arrows, code callouts
-with leaders, subtitles, a stage rail, title cards, and a camera, all layered over a
+with leaders, subtitles, a stage rail, chapter and title cards, and a camera, all layered over a
 live iso canvas.
 
 It depends only on React and knows nothing about the app it runs in. The app connects to it through
@@ -70,6 +70,7 @@ B.history.at(1.0); // absolute time 1s into the history beat
 | `callouts` | code cards; a line's `link` draws a leader + plain-English label to its part |
 | `pointer` | cursor keys, clicks and press-and-hold drags |
 | `links`, `focusRings`, `toggles`, `domFades` | UI-side emphasis (e.g. a docked diff panel) |
+| `chapters` | interstitial cards between parts: the pipeline as a chain, finished steps ticked, the next one popped forward |
 | `titleCard` | closing card with a name → verb flow line or numbered steps |
 
 ## Writing a cut beat by beat
@@ -99,6 +100,27 @@ const spec: MotionSpec = { id, title, duration, captionStyle: "subtitle", camera
 Defaults: camera arrives at +1.0; a caption ends 0.15s before the next one (or the beat end);
 flows and cards end 0.1s before the beat ends; cards start at +1.0.
 
+### Chapter cards between parts
+
+A beat whose plan has a `chapter` becomes an interstitial: "Step 3 of 7", the step's name, one plain
+line, and the whole pipeline as a chain of chips (finished steps get a tick, the focused one pops
+forward and glows). It wipes in from below and, over its last 0.45s, wipes out through the top.
+
+```ts
+const PIPELINE = [{ name: "History stack", verb: "saves" }, { name: "Categorizer", verb: "labels" }, …];
+{ beat: B.chCategorizer, chapter: { steps: PIPELINE, focus: 1, sub: "An AI labels what you asked for." } }
+```
+
+- `focus` takes one index or several (`[0, 1]` → "Steps 1–2 of 7"); `done` defaults to every step
+  before the first focused one; `kicker` and `headline` override the defaults.
+- `layout: "band"` draws a strip across the middle instead of covering the viewport; `tone: "light"`
+  matches the title card (default `dark`).
+- 2.4–2.6s per chapter leaves about 1.5s of hold to read the line.
+- To reveal the next part already framed, time that beat's camera to land as the card starts to lift
+  (`at: -0.45`) and its first spotlight / rail keys under the card (`at: -0.9`). Only do this when
+  the camera's target node already exists at that cursor (check with `--nodes`); otherwise keep the
+  camera inside the beat. With `layout: "band"` the stage stays visible, so moves under it show.
+
 ## Targets
 
 Anything that points somewhere takes a `Target`:
@@ -113,7 +135,7 @@ Spotlights take `SpotTarget`s (`node` or `dom`, with optional `pad`).
 
 `IsoMotionOverlay` renders everything. Each piece is also exported for reuse on its own: `Spotlight`,
 `Flow`, `FlowLabel`, `StageRail`, `Callout`, `Leader`, `PartLabel`, `FocusRing`, `Ripple`, `Pointer`,
-`Headline`, `Subtitle`, `RevealWords`, `TitleCard`, plus `highlightRust` for code
+`Headline`, `Subtitle`, `RevealWords`, `ChapterCard` (+ `chapterKicker`), `TitleCard`, plus `highlightRust` for code
 lines. Styles are in `iso-motion.css`, all prefixed `im-`.
 
 ## Adding a cut

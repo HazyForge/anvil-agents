@@ -26,6 +26,8 @@ export {
 export {
   IsoMotionOverlay,
   Callout,
+  ChapterCard,
+  chapterKicker,
   Flow,
   FlowLabel,
   FocusRing,
