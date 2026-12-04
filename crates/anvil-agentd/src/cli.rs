@@ -1,0 +1,798 @@
+//! Clean-slate `anvil-agentd` CLI (daemon lifecycle + local/remote chat & cluster tooling).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anvil_protocol::{
+    ClientSurface, DaemonEvent, DaemonWireFrame, EventCursor, FailoverPolicy, MeshProviderKind,
+    SubscriptionTopic,
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use crate::client::DaemonClient;
+use crate::config::{DEFAULT_HTTP_PORT, DaemonConfig, default_data_dir, default_socket_path};
+use crate::server::DaemonServer;
+
+pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
+    let mut iter = args.into_iter().skip(1);
+    let Some(cmd) = iter.next() else {
+        print_help();
+        return Ok(());
+    };
+    let rest: Vec<String> = iter.collect();
+
+    match cmd.as_str() {
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "run" => cmd_run(rest).await,
+        "start" => cmd_start(rest).await,
+        "stop" => cmd_stop(rest).await,
+        "status" => cmd_status(rest).await,
+        "send" => cmd_send(rest).await,
+        "chat" => cmd_chat(rest).await,
+        "watch" => cmd_watch(rest).await,
+        "projects" => cmd_projects(rest).await,
+        "cluster" => cmd_cluster(rest).await,
+        "pair" => cmd_pair(rest).await,
+        "devices" => cmd_devices(rest).await,
+        "systemd-unit" => cmd_systemd_unit(rest),
+        other => Err(format!(
+            "unknown subcommand '{other}'. Run `anvil-agentd --help` for usage."
+        )),
+    }
+}
+
+fn print_help() {
+    println!(
+        r#"anvil-agentd — Clean-slate background agent runtime daemon for Anvil Agents
+
+USAGE:
+  anvil-agentd <COMMAND> [OPTIONS]
+
+DAEMON COMMANDS:
+  run [options]             Run the daemon in the foreground (ideal for systemd/launchd)
+  start [options]           Spawn anvil-agentd in the background and wait until ready
+  stop [--data-dir PATH]    Gracefully stop the background daemon via its PID file
+  status [conn-opts]        Show daemon health, active leader, mesh status, and head cursor
+  systemd-unit [options]    Print a ready-to-install systemd --user unit file
+
+MESSAGE & CLIENT COMMANDS:
+  send "<msg>" [--wait]     Send a message to the daemon (optionally wait for composed reply)
+  chat [conn-opts]          Interactive terminal chat attached to the `chat` topic stream
+  watch [--topics LIST]     Stream live events with optional `--since-seq N` cursor replay
+  projects [conn-opts]      List tracked projects, stack counts, and workspace host status
+  cluster [conn-opts]       Inspect elected leader, peers, and NetBird/Tailscale mesh status
+
+AUTH & PAIRING COMMANDS:
+  pair --label NAME [--surface mobile] [--ttl 300]
+                            Mint a one-time pairing code for a mobile/TUI/desktop client
+  devices [list | revoke <device-id>]
+                            List or revoke paired remote devices
+
+COMMON CONNECTION OPTIONS:
+  --socket PATH             Connect via Unix Domain Socket (default: $XDG_RUNTIME_DIR/anvil-agentd/daemon.sock)
+  --remote URL              Connect to a remote daemon over HTTP/WS (e.g. http://100.78.10.2:4180)
+  --token TOKEN             Bearer token for remote HTTP/WS auth (or ANVIL_AGENTD_TOKEN env)
+
+COMMON DAEMON RUN/START OPTIONS:
+  --data-dir PATH           Persistent state directory (messages.db, projects.db, daemon.db, kb/)
+  --http-bind ADDR          HTTP/WS bind address (default: 127.0.0.1:4180; `none` disables HTTP)
+  --mesh-bind               Bind HTTP/WS directly to the discovered NetBird/Tailscale overlay IP
+  --mesh PROVIDER           Mesh network adapter: auto | netbird | tailscale | static (default: auto)
+  --mesh-group NAME         Optional NetBird group or Tailscale tag filter for auto-discovery
+  --advertise URL           Explicit URL advertised to peer daemons and pairing hints
+  --node-id ID              Explicit persistent NodeId override
+  --node-label NAME         Human-readable host label (default: hostname)
+  --peer URL                Repeatable peer daemon URL (can combine with NetBird/Tailscale discovery)
+  --failover POLICY         Leader failover policy: auto | availability | quorum (default: auto)
+  --cluster-token SECRET    Shared cluster secret for /v1/peer/* RPCs (or ANVIL_CLUSTER_TOKEN)
+  --admin-token SECRET      Operator bearer token for remote admin RPCs (or ANVIL_ADMIN_TOKEN)
+  --checkpoint-secs N       Periodic builder checkpoint interval in seconds (default: 90, 0=off)
+  --no-llm                  Disable live LLM provider probing (offline/test mode)"#
+    );
+}
+
+fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
+    let mut cfg = DaemonConfig::default();
+    let mut explicit_socket = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                let v = args.get(i).ok_or("--data-dir requires a value")?;
+                cfg.data_dir = Some(PathBuf::from(v));
+                if !explicit_socket {
+                    cfg.socket_path = Some(default_socket_path(cfg.data_dir.as_ref()));
+                }
+            }
+            "--socket" => {
+                i += 1;
+                let v = args.get(i).ok_or("--socket requires a value")?;
+                explicit_socket = true;
+                if v == "none" {
+                    cfg.socket_path = None;
+                } else {
+                    cfg.socket_path = Some(PathBuf::from(v));
+                }
+            }
+            "--http-bind" => {
+                i += 1;
+                let v = args.get(i).ok_or("--http-bind requires a value")?;
+                if v == "none" {
+                    cfg.http_bind = None;
+                } else {
+                    cfg.http_bind = Some(
+                        v.parse::<SocketAddr>()
+                            .map_err(|e| format!("invalid --http-bind '{v}': {e}"))?,
+                    );
+                }
+            }
+            "--mesh-bind" => {
+                cfg.bind_mesh_ip = true;
+            }
+            "--mesh" => {
+                i += 1;
+                let v = args.get(i).ok_or("--mesh requires a value")?;
+                cfg.mesh_provider = MeshProviderKind::parse_loose(v)
+                    .ok_or_else(|| format!("unknown --mesh provider '{v}' (use auto|netbird|tailscale|static)"))?;
+            }
+            "--mesh-group" | "--mesh-tag" => {
+                i += 1;
+                let v = args.get(i).ok_or("--mesh-group requires a value")?;
+                cfg.mesh_tag_or_group = Some(v.clone());
+            }
+            "--advertise" => {
+                i += 1;
+                let v = args.get(i).ok_or("--advertise requires a value")?;
+                cfg.advertise_addr = Some(v.clone());
+            }
+            "--node-id" => {
+                i += 1;
+                let v = args.get(i).ok_or("--node-id requires a value")?;
+                cfg.node_id = Some(v.clone());
+            }
+            "--node-label" => {
+                i += 1;
+                let v = args.get(i).ok_or("--node-label requires a value")?;
+                cfg.node_label = Some(v.clone());
+            }
+            "--peer" => {
+                i += 1;
+                let v = args.get(i).ok_or("--peer requires a value")?;
+                cfg.peers.push(v.clone());
+            }
+            "--failover" => {
+                i += 1;
+                let v = args.get(i).ok_or("--failover requires a value")?;
+                cfg.failover_policy = FailoverPolicy::parse_loose(v)
+                    .ok_or_else(|| format!("unknown --failover '{v}' (use auto|availability|quorum)"))?;
+            }
+            "--cluster-token" => {
+                i += 1;
+                let v = args.get(i).ok_or("--cluster-token requires a value")?;
+                cfg.cluster_token = Some(v.clone());
+            }
+            "--admin-token" => {
+                i += 1;
+                let v = args.get(i).ok_or("--admin-token requires a value")?;
+                cfg.admin_token = Some(v.clone());
+            }
+            "--checkpoint-secs" => {
+                i += 1;
+                let v = args.get(i).ok_or("--checkpoint-secs requires a value")?;
+                cfg.checkpoint_interval_secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --checkpoint-secs '{v}': {e}"))?;
+            }
+            "--no-llm" => {
+                cfg.enable_live_llm = false;
+            }
+            other => {
+                return Err(format!("unrecognized daemon option '{other}'"));
+            }
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+fn build_client_from_args(args: &[String]) -> Result<(DaemonClient, Vec<String>), String> {
+    let mut socket: Option<PathBuf> = None;
+    let mut remote: Option<String> = None;
+    let mut token: Option<String> = std::env::var("ANVIL_AGENTD_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut data_dir: Option<PathBuf> = None;
+    let mut remaining = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                socket = Some(PathBuf::from(
+                    args.get(i).ok_or("--socket requires a value")?,
+                ));
+            }
+            "--remote" => {
+                i += 1;
+                remote = Some(args.get(i).ok_or("--remote requires a value")?.clone());
+            }
+            "--token" => {
+                i += 1;
+                token = Some(args.get(i).ok_or("--token requires a value")?.clone());
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--data-dir requires a value")?,
+                ));
+            }
+            _ => remaining.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    let client = if let Some(url) = remote {
+        DaemonClient::remote(url, token)
+    } else {
+        let sock = socket.unwrap_or_else(|| {
+            let dd = data_dir.unwrap_or_else(default_data_dir);
+            default_socket_path(Some(&dd))
+        });
+        DaemonClient::unix(sock)
+    };
+    Ok((client, remaining))
+}
+
+async fn cmd_run(args: Vec<String>) -> Result<(), String> {
+    let cfg = parse_daemon_config(&args)?;
+    let daemon = DaemonServer::start(cfg).await?;
+    let health = daemon.runtime.health().await;
+
+    println!(
+        "anvil-agentd running [node={} label={} role={} term={}]",
+        health.node.node_id,
+        health.node.label,
+        health.role.as_str(),
+        health.role.term()
+    );
+    if let Some(ref sock) = daemon.socket_path {
+        println!("  uds:  {}", sock.display());
+    }
+    if let Some(addr) = daemon.http_addr {
+        println!("  http: http://{addr}  (ws://{addr}/v1/ws)");
+    }
+    println!(
+        "  mesh: {} (online={} ip={})",
+        health.mesh_provider,
+        health.mesh_online,
+        health.mesh_ip.as_deref().unwrap_or("-")
+    );
+    println!(
+        "  llm:  {} / {} (configured={})",
+        health.llm_provider, health.llm_model, health.llm_configured
+    );
+
+    wait_for_shutdown_signal().await;
+    println!("anvil-agentd shutting down gracefully...");
+    daemon.shutdown().await;
+    Ok(())
+}
+
+async fn cmd_start(args: Vec<String>) -> Result<(), String> {
+    let cfg = parse_daemon_config(&args)?;
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current exe: {e}"))?;
+    let data_dir = cfg.data_dir.clone().unwrap_or_else(default_data_dir);
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
+    let log_path = data_dir.join("anvil-agentd.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("open log {}: {e}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("clone log file: {e}"))?;
+
+    let mut child_args = vec!["run".to_string()];
+    child_args.extend(args);
+
+    let child = std::process::Command::new(exe)
+        .args(&child_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .map_err(|e| format!("spawn background daemon: {e}"))?;
+
+    let probe_client = if let Some(ref sock) = cfg.socket_path {
+        DaemonClient::unix(sock)
+    } else if let Some(addr) = cfg.http_bind {
+        DaemonClient::remote(format!("http://{addr}"), cfg.admin_token.clone())
+    } else {
+        return Err("neither UDS nor HTTP is enabled".to_string());
+    };
+
+    for _ in 0..40 {
+        if let Ok(h) = probe_client.health().await {
+            println!(
+                "anvil-agentd started in background (pid={} node={} role={} log={})",
+                child.id(),
+                h.node.node_id,
+                h.role.as_str(),
+                log_path.display()
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(125)).await;
+    }
+
+    Err(format!(
+        "daemon spawned (pid={}) but did not respond within 5s — check {}",
+        child.id(),
+        log_path.display()
+    ))
+}
+
+async fn cmd_stop(args: Vec<String>) -> Result<(), String> {
+    let mut data_dir = default_data_dir();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--data-dir" {
+            i += 1;
+            data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a value")?);
+        }
+        i += 1;
+    }
+    let pid_path = data_dir.join("anvil-agentd.pid");
+    let raw = std::fs::read_to_string(&pid_path)
+        .map_err(|_| format!("no PID file found at {} — is anvil-agentd running?", pid_path.display()))?;
+    let pid: i32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid PID in {}", pid_path.display()))?;
+
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .map_err(|e| format!("send SIGTERM to {pid}: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&pid_path);
+        return Err(format!("process {pid} is not running (removed stale PID file)"));
+    }
+
+    for _ in 0..30 {
+        if !pid_path.exists() {
+            println!("anvil-agentd (pid={pid}) stopped.");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    println!("sent SIGTERM to anvil-agentd (pid={pid}).");
+    Ok(())
+}
+
+async fn cmd_status(args: Vec<String>) -> Result<(), String> {
+    let (client, _) = build_client_from_args(&args)?;
+    let h = client.health().await?;
+    println!("service:  {} (protocol v{})", h.service, h.protocol_version);
+    println!("node:     {} ({})", h.node.node_id, h.node.label);
+    println!("role:     {} (term={})", h.role.as_str(), h.role.term());
+    println!("cursor:   {}", h.head_cursor);
+    println!(
+        "mesh:     {} (online={} ip={})",
+        h.mesh_provider,
+        h.mesh_online,
+        h.mesh_ip.as_deref().unwrap_or("-")
+    );
+    println!(
+        "llm:      {} / {} (configured={})",
+        h.llm_provider, h.llm_model, h.llm_configured
+    );
+    Ok(())
+}
+
+async fn cmd_send(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let mut wait = false;
+    let mut destination: Option<String> = None;
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--wait" => wait = true,
+            "--destination" => {
+                i += 1;
+                destination = Some(rest.get(i).ok_or("--destination requires a value")?.clone());
+            }
+            _ => parts.push(rest[i].clone()),
+        }
+        i += 1;
+    }
+    let content = parts.join(" ");
+    if content.trim().is_empty() {
+        return Err("usage: anvil-agentd send \"<message>\" [--wait]".to_string());
+    }
+
+    let mut sub = if wait {
+        let head = client.health().await?.head_cursor;
+        Some(
+            client
+                .subscribe(
+                    SubscriptionTopic::chat_only(),
+                    Some(head),
+                    destination.clone(),
+                    ClientSurface::Cli,
+                )
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    let (msg_id, hist_seq, cursor, dedup) = client
+        .send_message(content, destination, ClientSurface::Cli, None)
+        .await?;
+    println!(
+        "sent [id={msg_id} history_seq={hist_seq} cursor={cursor} dedup={dedup}]"
+    );
+
+    if let Some(ref mut stream) = sub {
+        println!("waiting for outbound reply (up to 60s)...");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, stream.recv()).await {
+                Ok(Some(DaemonWireFrame::Event { envelope })) => {
+                    if let DaemonEvent::OutboundDelivered {
+                        content,
+                        widgets,
+                        requires_reply,
+                        ..
+                    } = envelope.event
+                    {
+                        println!("\n[assistant] {content}");
+                        for w in widgets {
+                            let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
+                            println!("  [receipt: {} | {}] {} — {}", r.project_id, r.status, r.goal, r.understood);
+                        }
+                        if requires_reply {
+                            println!("  [awaiting your reply]");
+                        }
+                        break;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                _ => {
+                    println!("timed out waiting for reply.");
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let mut destination: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--destination" {
+            i += 1;
+            destination = Some(rest.get(i).ok_or("--destination requires a value")?.clone());
+        }
+        i += 1;
+    }
+
+    // Print recent durable chat timeline first so you catch up immediately.
+    let page = client
+        .chat_timeline(destination.clone(), None, None, 20)
+        .await?;
+    println!("--- Anvil Agents Chat (destination={}) ---", page.destination);
+    for entry in &page.entries {
+        println!("[{}] {}", entry.sender, entry.content);
+        for w in &entry.widgets {
+            let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
+            println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
+        }
+    }
+    println!("Type a message and press Enter (Ctrl-D or /quit to exit).\n");
+
+    let mut stream = client
+        .subscribe(
+            SubscriptionTopic::chat_only(),
+            Some(page.head_cursor),
+            destination.clone(),
+            ClientSurface::Tui,
+        )
+        .await?;
+
+    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        tokio::select! {
+            maybe_line = stdin_lines.next_line() => {
+                match maybe_line {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if trimmed == "/quit" || trimmed == "/exit" {
+                            break;
+                        }
+                        if let Err(err) = client
+                            .send_message(trimmed, destination.clone(), ClientSurface::Tui, None)
+                            .await
+                        {
+                            eprintln!("send error: {err}");
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            maybe_frame = stream.recv() => {
+                match maybe_frame {
+                    Some(DaemonWireFrame::Event { envelope }) => {
+                        if let DaemonEvent::OutboundDelivered { content, widgets, requires_reply, .. } = envelope.event {
+                            println!("\n[assistant] {content}");
+                            for w in widgets {
+                                let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
+                                println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
+                            }
+                            if requires_reply {
+                                println!("   └─ [reply requested]");
+                            }
+                        }
+                    }
+                    None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_watch(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let mut topics = SubscriptionTopic::tui_default();
+    let mut since: Option<EventCursor> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--topics" => {
+                i += 1;
+                let raw = rest.get(i).ok_or("--topics requires a value")?;
+                topics = raw
+                    .split(',')
+                    .filter_map(SubscriptionTopic::parse_loose)
+                    .collect();
+            }
+            "--since-seq" => {
+                i += 1;
+                let raw = rest.get(i).ok_or("--since-seq requires a value")?;
+                let seq = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --since-seq: {e}"))?;
+                since = Some(EventCursor::new(0, seq));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut stream = client
+        .subscribe(topics, since, None, ClientSurface::Cli)
+        .await?;
+    while let Some(frame) = stream.recv().await {
+        println!(
+            "{}",
+            serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_string())
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_projects(args: Vec<String>) -> Result<(), String> {
+    let (client, _) = build_client_from_args(&args)?;
+    let projects = client.list_projects().await?;
+    if projects.is_empty() {
+        println!("No tracked projects.");
+        return Ok(());
+    }
+    for p in projects {
+        let host = match p.host_status {
+            anvil_protocol::WorkspaceHostStatus::Unbound => "unbound".to_string(),
+            anvil_protocol::WorkspaceHostStatus::Online { host_id } => format!("online@{host_id}"),
+            anvil_protocol::WorkspaceHostStatus::HostOffline { host_id, .. } => {
+                format!("HOST_OFFLINE@{host_id}")
+            }
+        };
+        println!(
+            "{:<20} {:<18} queued={:<3} harness={:<8} paused={}  {}",
+            p.project_id,
+            host,
+            p.queued_count,
+            p.preferred_harness,
+            p.builder_paused,
+            p.workspace_path.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_cluster(args: Vec<String>) -> Result<(), String> {
+    let (client, _) = build_client_from_args(&args)?;
+    let st = client.cluster_status().await?;
+    println!(
+        "self:     {} ({})  role={}  term={}  policy={:?}",
+        st.self_node.node_id,
+        st.self_node.label,
+        st.role.as_str(),
+        st.term,
+        st.failover_policy
+    );
+    println!(
+        "leader:   {} ({})",
+        st.leader_id
+            .as_ref()
+            .map(|id| id.as_str())
+            .unwrap_or("none"),
+        st.leader_addr.as_deref().unwrap_or("-")
+    );
+    println!("cursor:   {}", st.head_cursor);
+    println!(
+        "mesh:     {} (online={} ip={} dns={})",
+        st.mesh.provider,
+        st.mesh.online,
+        st.mesh.ip.as_deref().unwrap_or("-"),
+        st.mesh.dns_name.as_deref().unwrap_or("-")
+    );
+    if st.peers.is_empty() {
+        println!("peers:    (standalone single-node cluster)");
+    } else {
+        println!("peers:");
+        for p in st.peers {
+            println!(
+                "  - {} ({})  addr={}  role={}  online={}  seq={}",
+                p.node_id, p.label, p.advertise_addr, p.role, p.online, p.last_applied_seq
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_pair(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let mut label = "remote-client".to_string();
+    let mut surface = ClientSurface::Mobile;
+    let mut ttl_secs = 300u64;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--label" => {
+                i += 1;
+                label = rest.get(i).ok_or("--label requires a value")?.clone();
+            }
+            "--surface" => {
+                i += 1;
+                surface = ClientSurface::parse_loose(
+                    rest.get(i).ok_or("--surface requires a value")?,
+                );
+            }
+            "--ttl" => {
+                i += 1;
+                ttl_secs = rest
+                    .get(i)
+                    .ok_or("--ttl requires a value")?
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --ttl: {e}"))?;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let code = client.create_pairing_code(label, surface, ttl_secs).await?;
+    println!("Pairing code: {}", code.code);
+    println!("Label:        {}", code.label);
+    println!("Expires at:   {}", code.expires_at);
+    if let Some(ep) = code.endpoint_hint {
+        println!("Endpoint:     {ep}/v1/pair/claim");
+    }
+    Ok(())
+}
+
+async fn cmd_devices(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    match rest.first().map(String::as_str) {
+        Some("revoke") => {
+            let id = rest
+                .get(1)
+                .ok_or("usage: anvil-agentd devices revoke <device-id>")?;
+            let msg = client.revoke_device(id).await?;
+            println!("{msg}");
+        }
+        _ => {
+            let devices = client.list_devices().await?;
+            if devices.is_empty() {
+                println!("No paired devices.");
+                return Ok(());
+            }
+            for d in devices {
+                let state = if d.revoked_at.is_some() {
+                    "revoked"
+                } else {
+                    "active"
+                };
+                println!(
+                    "{:<18} {:<16} surface={:?}  state={}  created={}",
+                    d.device_id, d.label, d.surface, state, d.created_at
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_systemd_unit(args: Vec<String>) -> Result<(), String> {
+    let cfg = parse_daemon_config(&args)?;
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "anvil-agentd".to_string());
+    let data_dir = cfg
+        .data_dir
+        .unwrap_or_else(default_data_dir)
+        .display()
+        .to_string();
+    let port = cfg
+        .http_bind
+        .map(|a| a.port())
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    println!(
+        r#"[Unit]
+Description=Anvil Agents Background Daemon (anvil-agentd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={exe} run --data-dir {data_dir} --mesh {mesh} --http-bind 127.0.0.1:{port}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target"#,
+        mesh = cfg.mesh_provider
+    );
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

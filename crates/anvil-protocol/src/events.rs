@@ -1,0 +1,258 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::chat::{ChatActivityState, ChatDeliveryItemDto, ChatWidgetDto};
+use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
+use crate::node::{NodeId, NodeRole, PeerInfo};
+
+/// Availability status of the host that owns a project's bound git workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorkspaceHostStatus {
+    Unbound,
+    Online {
+        host_id: NodeId,
+    },
+    HostOffline {
+        host_id: NodeId,
+        reason: String,
+    },
+}
+
+impl WorkspaceHostStatus {
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Self::HostOffline { .. })
+    }
+}
+
+/// Ordered, durable daemon event stamped with `(term, seq)` and originating `NodeId`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonEventEnvelope {
+    pub cursor: EventCursor,
+    pub origin_node: NodeId,
+    pub timestamp: DateTime<Utc>,
+    pub topic: SubscriptionTopic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub event: DaemonEvent,
+}
+
+impl DaemonEventEnvelope {
+    pub fn matches_filter(
+        &self,
+        topics: &[SubscriptionTopic],
+        destination_filter: Option<&str>,
+    ) -> bool {
+        if !topics.is_empty() && !topics.contains(&self.topic) {
+            return false;
+        }
+        if let Some(dest) = destination_filter
+            && let Some(ev_dest) = self.destination.as_deref()
+            && ev_dest != dest
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Canonical typed event variants streamed by `anvil-agentd` across local UDS, WebSocket, and peer replication.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    // --- Chat Topic ---
+    UserMessageAccepted {
+        message_id: String,
+        history_seq: u64,
+        sender: String,
+        destination: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_surface: Option<ClientSurface>,
+    },
+    BurstFlushed {
+        burst_id: String,
+        first_seq: u64,
+        last_seq: u64,
+        message_seqs: Vec<u64>,
+        flush_reason: String,
+        coalesced_preview: String,
+    },
+    OutboundDelivered {
+        delivery_id: String,
+        message_id: String,
+        history_seq: u64,
+        destination: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        lane: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        widgets: Vec<ChatWidgetDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        items: Vec<ChatDeliveryItemDto>,
+        #[serde(default)]
+        requires_reply: bool,
+        #[serde(default)]
+        composed: bool,
+        #[serde(default)]
+        fallback_used: bool,
+    },
+    ChatActivityChanged {
+        destination: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        activity: ChatActivityState,
+    },
+    PendingReplyResolved {
+        message_id: String,
+        destination: String,
+        resolved_by_seq: u64,
+    },
+
+    // --- Projects Topic ---
+    ProjectUpserted {
+        project_id: String,
+        name: String,
+        summary: String,
+        #[serde(default)]
+        aliases: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_host: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<String>,
+        host_status: WorkspaceHostStatus,
+        preferred_harness: String,
+        preferred_model: String,
+        builder_paused: bool,
+        stack_revision: u64,
+    },
+    WorkItemChanged {
+        project_id: String,
+        work_item_id: String,
+        title: String,
+        status: String,
+        priority: i32,
+        summary: String,
+        stack_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    LeaseChanged {
+        project_id: String,
+        lease_id: String,
+        state: String,
+        summary: String,
+    },
+    WorkspaceHostStatusChanged {
+        project_id: String,
+        host_id: NodeId,
+        status: WorkspaceHostStatus,
+    },
+    KbDocWritten {
+        project_id: String,
+        slug: String,
+        title: String,
+        content: String,
+    },
+
+    // --- Builder Topic ---
+    BuilderThreadChanged {
+        project_id: String,
+        thread_id: String,
+        worker_id: String,
+        harness: String,
+        model: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_tool: Option<String>,
+        rolling_summary: String,
+    },
+    BuilderToolActivity {
+        project_id: String,
+        thread_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        phase: String,
+        is_error: bool,
+        summary: String,
+    },
+    BuilderPlanUpdated {
+        project_id: String,
+        thread_id: String,
+        items: Vec<String>,
+    },
+
+    // --- Cluster Topic ---
+    LeadershipChanged {
+        term: u64,
+        role: NodeRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_id: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_addr: Option<String>,
+    },
+    PeerStatusChanged {
+        peer: PeerInfo,
+    },
+
+    // --- Viz Topic (Studio / Debugger only) ---
+    VizTelemetry {
+        kind: String,
+        payload: Value,
+    },
+}
+
+impl DaemonEvent {
+    pub fn topic(&self) -> SubscriptionTopic {
+        match self {
+            Self::UserMessageAccepted { .. }
+            | Self::BurstFlushed { .. }
+            | Self::OutboundDelivered { .. }
+            | Self::ChatActivityChanged { .. }
+            | Self::PendingReplyResolved { .. } => SubscriptionTopic::Chat,
+
+            Self::ProjectUpserted { .. }
+            | Self::WorkItemChanged { .. }
+            | Self::LeaseChanged { .. }
+            | Self::WorkspaceHostStatusChanged { .. }
+            | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
+
+            Self::BuilderThreadChanged { .. }
+            | Self::BuilderToolActivity { .. }
+            | Self::BuilderPlanUpdated { .. } => SubscriptionTopic::Builder,
+
+            Self::LeadershipChanged { .. } | Self::PeerStatusChanged { .. } => {
+                SubscriptionTopic::Cluster
+            }
+
+            Self::VizTelemetry { .. } => SubscriptionTopic::Viz,
+        }
+    }
+
+    pub fn destination(&self) -> Option<&str> {
+        match self {
+            Self::UserMessageAccepted { destination, .. }
+            | Self::OutboundDelivered { destination, .. }
+            | Self::ChatActivityChanged { destination, .. }
+            | Self::PendingReplyResolved { destination, .. } => Some(destination.as_str()),
+            _ => None,
+        }
+    }
+
+    /// True if this event belongs in the Leader-assigned durable replicated log (vs. ephemeral or
+    /// node-local cluster topology notifications that must never collide with Leader `seq` slots).
+    pub fn is_durable(&self) -> bool {
+        !matches!(
+            self,
+            Self::ChatActivityChanged { .. }
+                | Self::VizTelemetry { .. }
+                | Self::LeadershipChanged { .. }
+                | Self::PeerStatusChanged { .. }
+                | Self::WorkspaceHostStatusChanged { .. }
+        )
+    }
+}

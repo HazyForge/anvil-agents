@@ -1,0 +1,371 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::auth::{
+    ClaimedDeviceTokenDto, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
+    PairingCodeDto,
+};
+use crate::chat::{ChatTimelinePage, PendingReplyItem};
+use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
+use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
+use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodeRole};
+
+/// Structured wire error returned on failed `ClientRequestFrame` execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireErrorCode {
+    Unauthorized,
+    InvalidRequest,
+    NotFound,
+    NotLeader,
+    HostOffline,
+    Conflict,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireError {
+    pub code: WireErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_addr: Option<String>,
+}
+
+impl WireError {
+    pub fn new(code: WireErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            leader_addr: None,
+        }
+    }
+
+    pub fn not_leader(leader_addr: Option<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: WireErrorCode::NotLeader,
+            message: message.into(),
+            leader_addr,
+        }
+    }
+}
+
+/// Daemon health & LLM/mesh summary returned by `GetHealth` and `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonHealthDto {
+    pub ok: bool,
+    pub service: String,
+    pub protocol_version: u32,
+    pub node: NodeIdentity,
+    pub role: NodeRole,
+    pub head_cursor: EventCursor,
+    pub llm_configured: bool,
+    pub llm_provider: String,
+    pub llm_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_error: Option<String>,
+    pub mesh_provider: String,
+    pub mesh_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_ip: Option<String>,
+}
+
+/// Compact project overview with live host availability status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectOverviewDto {
+    pub project_id: String,
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_host: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    pub host_status: WorkspaceHostStatus,
+    pub preferred_harness: String,
+    pub preferred_model: String,
+    pub builder_paused: bool,
+    pub stack_revision: u64,
+    pub active_work_title: Option<String>,
+    pub queued_count: usize,
+}
+
+/// Request wrapper sent by clients over UDS (JSONL), WebSocket, or `POST /v1/rpc`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientRequestFrame {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(flatten)]
+    pub request: ClientRequest,
+}
+
+/// Client-to-daemon typed commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ClientRequest {
+    Hello {
+        protocol_version: u32,
+        client: ClientIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    Ping,
+    GetHealth,
+    GetClusterStatus,
+    DiscoverMeshPeers,
+
+    // --- Conversational Message Passing ---
+    SendMessage {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_surface: Option<ClientSurface>,
+    },
+    FlushBurst,
+    PublishOutbound {
+        source: String,
+        kind: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default)]
+        requires_reply: bool,
+        #[serde(default)]
+        question: Option<String>,
+        #[serde(default)]
+        choices: Vec<String>,
+    },
+    FlushOutbound,
+    GetChatTimeline {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+        #[serde(default = "default_timeline_limit")]
+        limit: usize,
+    },
+    GetPendingReplies {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+    },
+    ResolvePendingReply {
+        message_id: String,
+    },
+
+    // --- Event Subscriptions ---
+    Subscribe {
+        #[serde(default)]
+        topics: Vec<SubscriptionTopic>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<EventCursor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+    },
+    Unsubscribe,
+
+    // --- Projects, Stacks, KB & Builders ---
+    ListProjects,
+    GetGlobalContext,
+    RegisterProject {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default)]
+        aliases: Vec<String>,
+    },
+    BindWorkspace {
+        project_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
+    },
+    EnqueueWork {
+        project_id: String,
+        title: String,
+        prompt: String,
+        #[serde(default)]
+        priority: i32,
+    },
+    SteerWork {
+        project_id: String,
+        work_item_id: String,
+        note: String,
+    },
+    CancelWork {
+        project_id: String,
+        work_item_id: String,
+        reason: String,
+    },
+    WriteKbDoc {
+        project_id: String,
+        slug: String,
+        title: String,
+        content: String,
+    },
+    SetBuilderPaused {
+        project_id: String,
+        paused: bool,
+    },
+    SetBuilderHarness {
+        project_id: String,
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    AbortBuilder {
+        project_id: String,
+    },
+    TriggerFeeder {
+        project_id: String,
+    },
+
+    // --- Device Pairing & Notification Hooks ---
+    CreatePairingCode {
+        label: String,
+        #[serde(default)]
+        surface: ClientSurface,
+        #[serde(default = "default_pair_ttl_secs")]
+        ttl_secs: u64,
+    },
+    ClaimPairingCode {
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface: Option<ClientSurface>,
+    },
+    ListDevices,
+    RevokeDevice {
+        device_id: String,
+    },
+    RegisterNotificationHook {
+        label: String,
+        target: NotificationHookTarget,
+        #[serde(default)]
+        kinds: Vec<String>,
+        #[serde(default)]
+        requires_reply_only: bool,
+    },
+    ListNotificationHooks,
+    RemoveNotificationHook {
+        hook_id: String,
+    },
+}
+
+fn default_timeline_limit() -> usize {
+    50
+}
+
+fn default_pair_ttl_secs() -> u64 {
+    300
+}
+
+/// Typed response payload inside [`DaemonWireFrame::Response`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClientResponsePayload {
+    Ack {
+        message: String,
+    },
+    Health(DaemonHealthDto),
+    ClusterStatus(ClusterStatus),
+    MeshPeers {
+        peers: Vec<DiscoveredMeshPeer>,
+    },
+    MessageAccepted {
+        message_id: String,
+        history_seq: u64,
+        cursor: EventCursor,
+        deduplicated: bool,
+    },
+    ChatTimeline(ChatTimelinePage),
+    PendingReplies {
+        items: Vec<PendingReplyItem>,
+    },
+    Projects {
+        projects: Vec<ProjectOverviewDto>,
+    },
+    GlobalContext {
+        global_context: Value,
+        global_context_prompt: String,
+    },
+    Project(ProjectOverviewDto),
+    Json(Value),
+    PairingCode(PairingCodeDto),
+    ClaimedDevice(ClaimedDeviceTokenDto),
+    Devices {
+        devices: Vec<PairedDeviceDto>,
+    },
+    NotificationHook(NotificationHookDto),
+    NotificationHooks {
+        hooks: Vec<NotificationHookDto>,
+    },
+}
+
+/// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum DaemonWireFrame {
+    HelloAck {
+        protocol_version: u32,
+        node: NodeIdentity,
+        role: NodeRole,
+        head_cursor: EventCursor,
+        llm_configured: bool,
+        llm_model: String,
+    },
+    Response {
+        request_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<ClientResponsePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<WireError>,
+    },
+    Event {
+        envelope: DaemonEventEnvelope,
+    },
+    ReplayComplete {
+        subscribed_topics: Vec<SubscriptionTopic>,
+        head_cursor: EventCursor,
+    },
+    Pong {
+        server_time: DateTime<Utc>,
+        head_cursor: EventCursor,
+    },
+}
+
+impl DaemonWireFrame {
+    pub fn ok(request_id: impl Into<String>, payload: ClientResponsePayload) -> Self {
+        Self::Response {
+            request_id: request_id.into(),
+            ok: true,
+            payload: Some(payload),
+            error: None,
+        }
+    }
+
+    pub fn err(request_id: impl Into<String>, error: WireError) -> Self {
+        Self::Response {
+            request_id: request_id.into(),
+            ok: false,
+            payload: None,
+            error: Some(error),
+        }
+    }
+}

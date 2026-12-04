@@ -356,6 +356,35 @@ impl ProjectStore for InMemoryProjectStore {
         Ok(())
     }
 
+    async fn upsert_work_item(&self, item: &WorkItem) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(&item.project_id) {
+            return Err(ProjectError::ProjectNotFound(item.project_id.to_string()));
+        }
+        if let Some(num) = item
+            .id
+            .as_str()
+            .strip_prefix("wi-")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            let entry = guard.counters.entry(item.project_id.clone()).or_insert(0);
+            if num > *entry {
+                *entry = num;
+            }
+        }
+        let list = guard.items.entry(item.project_id.clone()).or_default();
+        if let Some(slot) = list.iter_mut().find(|w| w.id == item.id) {
+            *slot = item.clone();
+        } else {
+            list.push(item.clone());
+        }
+        if let Some(proj) = guard.projects.get_mut(&item.project_id) {
+            proj.stack_revision += 1;
+            proj.updated_at = Utc::now();
+        }
+        Ok(())
+    }
+
     async fn list_work_items(&self, project_id: &ProjectId) -> Result<Vec<WorkItem>> {
         let guard = self.inner.read().await;
         Ok(sorted_work_items(guard.items.get(project_id)))

@@ -1,12 +1,9 @@
-mod bridge;
-mod fs_tree;
-mod routes;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use bridge::{BurstConfigDto, LiveBridge};
-use routes::build_router;
+use anvil_viz_server::bridge::{BurstConfigDto, LiveBridge};
+use anvil_viz_server::daemon_attach::DaemonAttachConfig;
+use anvil_viz_server::routes::build_router;
 
 #[tokio::main]
 async fn main() {
@@ -19,17 +16,34 @@ async fn main() {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
 
-    let bridge = LiveBridge::start(data_dir.clone(), BurstConfigDto::default())
-        .await
-        .expect("start anvil-viz-server live bridge");
+    let (bridge, attached_desc) = if let Some(attach) = DaemonAttachConfig::from_env() {
+        let desc = attach.describe();
+        let b = LiveBridge::start_attached(attach.into_client(), BurstConfigDto::default())
+            .await
+            .expect("attach anvil-viz-server to anvil-agentd");
+        (b, Some(desc))
+    } else {
+        let b = LiveBridge::start(data_dir.clone(), BurstConfigDto::default())
+            .await
+            .expect("start anvil-viz-server live bridge");
+        (b, None)
+    };
+
     let llm = bridge.llm_status().clone();
     let app = build_router(bridge);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    println!(
-        "anvil-viz-server listening on http://{addr} (ws://{addr}/ws) [llm={} model={} configured={}]",
-        llm.provider, llm.model, llm.configured
-    );
+    if let Some(target) = attached_desc {
+        println!(
+            "anvil-viz-server listening on http://{addr} (ws://{addr}/ws) [attached to anvil-agentd at {target} | llm={} model={} configured={}]",
+            llm.provider, llm.model, llm.configured
+        );
+    } else {
+        println!(
+            "anvil-viz-server listening on http://{addr} (ws://{addr}/ws) [standalone | llm={} model={} configured={}]",
+            llm.provider, llm.model, llm.configured
+        );
+    }
     if let Some(err) = &llm.error {
         eprintln!("WARNING: {err}");
     }

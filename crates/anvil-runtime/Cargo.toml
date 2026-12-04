@@ -1,0 +1,25 @@
+[package]
+name = "anvil-runtime"
+description = "Clean-slate headless Anvil Agents runtime engine with durable (term, seq) event log, device pairing, notification hooks, pluggable NetBird/Tailscale mesh adapters, and peer leader failover."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-categorizer = { path = "../anvil-categorizer" }
+anvil-messages = { path = "../anvil-messages" }
+anvil-project-manager = { path = "../anvil-project-manager" }
+anvil-projects = { path = "../anvil-projects" }
+anvil-protocol = { path = "../anvil-protocol" }
+anvil-workers = { path = "../anvil-workers" }
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true
+uuid.workspace = true

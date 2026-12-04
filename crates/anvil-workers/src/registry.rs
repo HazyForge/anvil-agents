@@ -71,6 +71,34 @@ impl WorkerRegistry {
         reg
     }
 
+    /// Build a default local registry registered under BOTH `WorkerId::local()` and this daemon's
+    /// persistent `node_id`, so legacy `"local"` bindings and host-addressed peer bindings resolve
+    /// cleanly to the exact same local adapters without duplicating event forwarders.
+    pub async fn with_local_defaults_for_node(
+        base_runtime_dir: PathBuf,
+        node_id: WorkerId,
+    ) -> Self {
+        let reg = Self::with_local_defaults(base_runtime_dir).await;
+        reg.alias_local_node(node_id).await;
+        reg
+    }
+
+    /// Alias all adapters currently registered under `"local"` to also answer for `node_id`.
+    pub async fn alias_local_node(&self, node_id: WorkerId) {
+        if node_id.is_local() {
+            return;
+        }
+        let mut map = self.adapters.write().await;
+        let local_entries: Vec<(HarnessKind, Arc<dyn WorkerHarnessAdapter>)> = map
+            .iter()
+            .filter(|((wid, _), _)| wid.is_local())
+            .map(|((_, harness), adapter)| (*harness, Arc::clone(adapter)))
+            .collect();
+        for (harness, adapter) in local_entries {
+            map.insert((node_id.clone(), harness), adapter);
+        }
+    }
+
     /// List declared capabilities for all registered harness adapters on `worker_id`.
     pub async fn list_capabilities(&self, worker_id: &WorkerId) -> Vec<HarnessCapabilities> {
         let mut caps: Vec<HarnessCapabilities> = self

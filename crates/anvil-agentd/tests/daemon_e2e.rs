@@ -1,0 +1,631 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anvil_agentd::{DaemonClient, DaemonConfig, DaemonServer};
+use anvil_protocol::{
+    ClientRequest, ClientSurface, DaemonEvent, DaemonWireFrame, EventCursor, FailoverPolicy,
+    MeshProviderKind, SubscriptionTopic,
+};
+use uuid::Uuid;
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("anvil-agentd-e2e-{prefix}-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn free_local_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+fn fast_node_config(
+    data_dir: PathBuf,
+    node_id: &str,
+    port: u16,
+    peers: Vec<String>,
+    cluster_token: Option<String>,
+) -> DaemonConfig {
+    let sock = data_dir.join("daemon.sock");
+    DaemonConfig {
+        data_dir: Some(data_dir),
+        socket_path: Some(sock),
+        http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
+        advertise_addr: Some(format!("http://127.0.0.1:{port}")),
+        bind_mesh_ip: false,
+        node_id: Some(node_id.to_string()),
+        node_label: Some(format!("host-{node_id}")),
+        mesh_provider: MeshProviderKind::Static,
+        mesh_tag_or_group: None,
+        peers,
+        failover_policy: FailoverPolicy::Auto,
+        cluster_token,
+        admin_token: None,
+        allow_unauthenticated_loopback: true,
+        heartbeat_interval: Duration::from_millis(120),
+        election_timeout: Duration::from_millis(450),
+        replication_interval: Duration::from_millis(100),
+        mesh_discovery_interval: Duration::from_secs(60),
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn uds_message_passing_topic_filtering_and_gapless_cursor_replay() {
+    let dir = temp_dir("uds");
+    let port = free_local_port();
+    let cfg = fast_node_config(dir.clone(), "solo-uds", port, vec![], None);
+    let sock = cfg.socket_path.clone().unwrap();
+
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+    let client = DaemonClient::unix(&sock);
+
+    let health = client.health().await.expect("health over UDS");
+    assert!(health.ok);
+    assert_eq!(health.node.node_id.as_str(), "solo-uds");
+    assert!(health.role.is_leader());
+
+    // Send message #1 and register a project (creates Chat + Projects events).
+    let (_, _, c1, dedup1) = client
+        .send_message("first message while detached", None, ClientSurface::Cli, Some("k-1".into()))
+        .await
+        .expect("send msg 1");
+    assert!(!dedup1);
+
+    let _ = client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "hazy-trade".into(),
+                name: Some("Hazy Trade".into()),
+                summary: Some("Trading bot".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("register project");
+
+    // Send message #2 AFTER cursor c1 so we test cursor-based catch-up.
+    let (_, _, c2, _) = client
+        .send_message("second message after cursor", None, ClientSurface::Cli, Some("k-2".into()))
+        .await
+        .expect("send msg 2");
+    assert!(c2.seq > c1.seq);
+
+    // Subscribe over UDS with `topics: [Chat]` and `since: c1` -> MUST replay msg #2, MUST NOT include ProjectUpserted!
+    let mut sub = client
+        .subscribe(
+            SubscriptionTopic::chat_only(),
+            Some(c1),
+            Some("local_chat".into()),
+            ClientSurface::Tui,
+        )
+        .await
+        .expect("subscribe over UDS");
+
+    let mut replayed = Vec::new();
+    let mut got_replay_complete = false;
+    for _ in 0..10 {
+        match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
+            Ok(Some(DaemonWireFrame::Event { envelope })) => replayed.push(envelope),
+            Ok(Some(DaemonWireFrame::ReplayComplete { .. })) => {
+                got_replay_complete = true;
+                break;
+            }
+            other => panic!("unexpected frame during replay: {other:?}"),
+        }
+    }
+    assert!(got_replay_complete);
+    assert!(
+        replayed.iter().all(|e| e.topic == SubscriptionTopic::Chat),
+        "Chat-only subscriber must never receive Projects/Viz events"
+    );
+    assert!(
+        replayed.iter().any(|e| matches!(
+            &e.event,
+            DaemonEvent::UserMessageAccepted { content, .. } if content.contains("second message")
+        )),
+        "expected msg #2 replayed after cursor c1"
+    );
+    assert!(
+        !replayed.iter().any(|e| matches!(
+            &e.event,
+            DaemonEvent::UserMessageAccepted { content, .. } if content.contains("first message")
+        )),
+        "must not replay events <= cursor c1"
+    );
+
+    // Now send a live message #3 and verify it arrives in real time over the same UDS stream!
+    let _ = client
+        .send_message("third live message", None, ClientSurface::Cli, None)
+        .await
+        .expect("send msg 3");
+
+    let mut saw_live = false;
+    for _ in 0..5 {
+        if let Some(ev) = DaemonClient::collect_next_event(&mut sub, Duration::from_secs(2)).await
+            && matches!(
+                ev.event,
+                DaemonEvent::UserMessageAccepted { ref content, .. } if content == "third live message"
+            )
+        {
+            saw_live = true;
+            break;
+        }
+    }
+    assert!(saw_live, "expected live message #3 over UDS stream");
+
+    sub.close();
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mobile_pairing_bearer_auth_ws_chat_slice_and_revocation() {
+    let dir = temp_dir("mobile");
+    let port = free_local_port();
+    let mut cfg = fast_node_config(dir.clone(), "node-mobile", port, vec![], None);
+    // Require strict bearer auth even on loopback HTTP/WS (simulating NetBird/Tailscale remote access)!
+    cfg.allow_unauthenticated_loopback = false;
+    let sock = cfg.socket_path.clone().unwrap();
+
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+    let base_url = daemon.http_url().unwrap();
+    let local_uds = DaemonClient::unix(&sock);
+
+    // 1. Unauthenticated HTTP client is rejected with 401.
+    let unauth = DaemonClient::remote(&base_url, None);
+    assert!(unauth.list_projects().await.is_err());
+
+    // 2. Local operator over UDS mints a one-time pairing code for mobile.
+    let pairing = local_uds
+        .create_pairing_code("iPhone 17 Pro", ClientSurface::Mobile, 300)
+        .await
+        .expect("mint pairing code");
+
+    // 3. Mobile claims pairing code over HTTP -> receives scoped bearer token.
+    let claimed = DaemonClient::claim_pairing_code_http(
+        &base_url,
+        &pairing.code,
+        Some("iPhone 17 Pro".into()),
+        Some(ClientSurface::Mobile),
+    )
+    .await
+    .expect("claim pairing code");
+    let mobile = DaemonClient::remote(&base_url, Some(claimed.token.clone()));
+
+    // 4. Mobile connects to WebSocket `/v1/ws` subscribed ONLY to `[Chat]`.
+    let mut ws_stream = mobile
+        .subscribe(
+            SubscriptionTopic::chat_only(),
+            Some(EventCursor::ZERO),
+            Some("local_chat".into()),
+            ClientSurface::Mobile,
+        )
+        .await
+        .expect("mobile WS subscribe");
+
+    // Drain initial ReplayComplete.
+    let first = tokio::time::timeout(Duration::from_secs(2), ws_stream.recv())
+        .await
+        .expect("replay timeout")
+        .expect("replay frame");
+    assert!(matches!(first, DaemonWireFrame::ReplayComplete { .. }));
+
+    // Register a project (Projects topic — mobile MUST NOT receive it!) AND send a chat message + outbound blocker.
+    let _ = local_uds
+        .call(
+            ClientRequest::RegisterProject {
+                id: "scout".into(),
+                name: Some("Scout".into()),
+                summary: None,
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = mobile
+        .send_message("hey from mobile", None, ClientSurface::Mobile, Some("mob-1".into()))
+        .await
+        .expect("mobile send");
+    let _ = local_uds
+        .call(
+            ClientRequest::PublishOutbound {
+                source: "project:scout".into(),
+                kind: "question".into(),
+                content: "Should we deploy to staging?".into(),
+                title: Some("Confirm Staging Deploy".into()),
+                project_id: Some("scout".into()),
+                lane: Some("project".into()),
+                destination: Some("local_chat".into()),
+                requires_reply: true,
+                question: Some("Deploy now?".into()),
+                choices: vec!["yes".into(), "hold".into()],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = local_uds.call(ClientRequest::FlushOutbound, None).await.unwrap();
+
+    // Collect Chat events over WS until we see OutboundDelivered; assert ZERO non-Chat events leaked!
+    let mut saw_user = false;
+    let mut saw_outbound = false;
+    for _ in 0..15 {
+        if let Some(env) = DaemonClient::collect_next_event(&mut ws_stream, Duration::from_secs(2)).await {
+            assert_eq!(env.topic, SubscriptionTopic::Chat, "mobile WS received non-chat topic!");
+            match env.event {
+                DaemonEvent::UserMessageAccepted { ref content, .. } if content == "hey from mobile" => {
+                    saw_user = true;
+                }
+                DaemonEvent::OutboundDelivered { requires_reply, .. } => {
+                    assert!(requires_reply);
+                    saw_outbound = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_user, "mobile WS should receive UserMessageAccepted");
+    assert!(saw_outbound, "mobile WS should receive OutboundDelivered");
+
+    // 5. Mobile queries paginated durable timeline & pending-reply inbox over HTTP.
+    let timeline = mobile
+        .chat_timeline(Some("local_chat".into()), None, None, 20)
+        .await
+        .expect("timeline");
+    assert_eq!(timeline.entries.len(), 2);
+    let pending = mobile.pending_replies(None).await.expect("pending replies");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].choices, vec!["yes", "hold"]);
+
+    // 6. Operator revokes mobile device -> subsequent HTTP/WS calls are immediately rejected!
+    local_uds
+        .revoke_device(&claimed.device.device_id)
+        .await
+        .expect("revoke device");
+    assert!(mobile.list_projects().await.is_err());
+
+    ws_stream.close();
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn two_node_peer_cluster_election_forwarding_replication_failover_and_rejoin() {
+    let dir_a = temp_dir("cluster2-a");
+    let dir_b = temp_dir("cluster2-b");
+    let port_a = free_local_port();
+    let port_b = free_local_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+    let addr_b = format!("http://127.0.0.1:{port_b}");
+    let token = Some("super-secret-cluster-key".to_string());
+
+    let cfg_a = fast_node_config(dir_a.clone(), "node-a", port_a, vec![addr_b.clone()], token.clone());
+    let cfg_b = fast_node_config(dir_b.clone(), "node-b", port_b, vec![addr_a.clone()], token.clone());
+
+    let daemon_a = DaemonServer::start(cfg_a).await.expect("start node-a");
+    let daemon_b = DaemonServer::start(cfg_b).await.expect("start node-b");
+
+    // 1. Wait for real symmetric leader election over HTTP `/v1/peer/vote` & `/v1/peer/heartbeat`.
+    let mut leader_is_a = None;
+    for _ in 0..60 {
+        let a_lead = daemon_a.runtime.leadership().is_leader();
+        let b_lead = daemon_b.runtime.leadership().is_leader();
+        let a_role = daemon_a.runtime.leadership().role();
+        let b_role = daemon_b.runtime.leadership().role();
+        if a_lead && matches!(b_role, anvil_protocol::NodeRole::Follower { .. }) {
+            leader_is_a = Some(true);
+            break;
+        }
+        if b_lead && matches!(a_role, anvil_protocol::NodeRole::Follower { .. }) {
+            leader_is_a = Some(false);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let leader_is_a = leader_is_a.expect("2-node cluster should elect 1 leader + 1 follower");
+
+    let (leader_daemon, survivor_daemon, leader_id, survivor_id, leader_dir, leader_port, survivor_addr) =
+        if leader_is_a {
+            (daemon_a, daemon_b, "node-a", "node-b", dir_a.clone(), port_a, addr_b.clone())
+        } else {
+            (daemon_b, daemon_a, "node-b", "node-a", dir_b.clone(), port_b, addr_a.clone())
+        };
+
+    let initial_term = leader_daemon.runtime.leadership().current_term();
+    let follower_client = DaemonClient::remote(&survivor_addr, None);
+
+    // 2. Send mutations to the FOLLOWER -> verifies transparent Follower -> Leader `/v1/peer/forward`!
+    let (_, _, _, _) = follower_client
+        .send_message("message sent via follower", None, ClientSurface::Mobile, Some("peer-msg-1".into()))
+        .await
+        .expect("follower must transparently forward SendMessage to leader");
+
+    let _ = follower_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "proj-leader".into(),
+                name: Some("Leader Repo".into()),
+                summary: Some("Lives on leader host".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("forward register proj-leader");
+    let _ = follower_client
+        .call(
+            ClientRequest::BindWorkspace {
+                project_id: "proj-leader".into(),
+                path: "/repos/proj-leader".into(),
+                worker_id: Some(leader_id.into()),
+            },
+            None,
+        )
+        .await
+        .expect("forward bind proj-leader");
+
+    let _ = follower_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "proj-survivor".into(),
+                name: Some("Survivor Repo".into()),
+                summary: Some("Lives on survivor host".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("forward register proj-survivor");
+    let _ = follower_client
+        .call(
+            ClientRequest::BindWorkspace {
+                project_id: "proj-survivor".into(),
+                path: "/repos/proj-survivor".into(),
+                worker_id: Some(survivor_id.into()),
+            },
+            None,
+        )
+        .await
+        .expect("forward bind proj-survivor");
+
+    let _ = follower_client
+        .call(
+            ClientRequest::WriteKbDoc {
+                project_id: "proj-survivor".into(),
+                slug: "ops".into(),
+                title: "Ops Guide".into(),
+                content: "Survive single-host outage gracefully.".into(),
+            },
+            None,
+        )
+        .await
+        .expect("forward KB write");
+
+    // Allow follower replication loop to pull latest events.
+    for _ in 0..30 {
+        let projs = survivor_daemon.runtime.list_project_overviews().await.unwrap();
+        let tl = survivor_daemon
+            .runtime
+            .store()
+            .chat_timeline("local_chat", None, None, 20)
+            .unwrap();
+        if projs.len() >= 2 && !tl.entries.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 3. KILL THE LEADER!
+    leader_daemon.shutdown().await;
+
+    // 4. Surviving peer MUST detect heartbeat timeout & promote itself to Leader (term > initial_term)!
+    let mut promoted = false;
+    for _ in 0..50 {
+        if survivor_daemon.runtime.leadership().is_leader()
+            && survivor_daemon.runtime.leadership().current_term() > initial_term
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        promoted,
+        "surviving peer in 2-node Auto/Availability cluster must promote itself to leader when leader dies"
+    );
+
+    // 5. Verify surviving peer retained chat history, projects, KB, and marked leader-only repo `host_offline`!
+    let survivor_projects = follower_client.list_projects().await.expect("list projects on new leader");
+    let p_leader = survivor_projects
+        .iter()
+        .find(|p| p.project_id == "proj-leader")
+        .expect("replicated proj-leader present");
+    let p_survivor = survivor_projects
+        .iter()
+        .find(|p| p.project_id == "proj-survivor")
+        .expect("replicated proj-survivor present");
+    assert!(
+        p_leader.host_status.is_offline(),
+        "proj-leader bound to dead host must be host_offline"
+    );
+    assert!(
+        !p_survivor.host_status.is_offline(),
+        "proj-survivor bound to surviving host must remain online"
+    );
+
+    let kb = survivor_daemon
+        .runtime
+        .registry()
+        .kb()
+        .read_doc(&anvil_projects::ProjectId::new("proj-survivor"), "ops")
+        .await
+        .unwrap()
+        .expect("replicated KB doc present on survivor");
+    assert!(kb.content.contains("Survive single-host outage"));
+
+    // 6. Surviving leader keeps accepting new chat messages seamlessly!
+    let (_, _, post_failover_cursor, _) = follower_client
+        .send_message(
+            "message after failover on surviving leader",
+            None,
+            ClientSurface::Mobile,
+            Some("peer-msg-2".into()),
+        )
+        .await
+        .expect("surviving leader must accept new messages");
+    assert!(post_failover_cursor.term > initial_term);
+
+    let tl = follower_client
+        .chat_timeline(Some("local_chat".into()), None, None, 20)
+        .await
+        .expect("timeline on surviving leader");
+    assert_eq!(tl.entries.len(), 2);
+
+    // 7. Restart old leader -> sees higher term, rejoins as Follower, and catches up post-failover message!
+    let rejoin_cfg = fast_node_config(
+        leader_dir.clone(),
+        leader_id,
+        leader_port,
+        vec![survivor_addr.clone()],
+        token,
+    );
+    let rejoined_old_leader = DaemonServer::start(rejoin_cfg)
+        .await
+        .expect("restart old leader");
+
+    let mut caught_up = false;
+    for _ in 0..50 {
+        let is_follower = matches!(
+            rejoined_old_leader.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        );
+        let rejoined_tl = rejoined_old_leader
+            .runtime
+            .store()
+            .chat_timeline("local_chat", None, None, 20)
+            .unwrap();
+        if is_follower
+            && rejoined_tl
+                .entries
+                .iter()
+                .any(|e| e.content.contains("message after failover"))
+        {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        caught_up,
+        "restarted old leader must rejoin as follower and replicate messages written while it was down: rejoined_role={:?}, rejoined_term={}, survivor_role={:?}, survivor_term={}, rejoined_cursor={}, survivor_cursor={}, rejoined_tl={:?}",
+        rejoined_old_leader.runtime.leadership().role(),
+        rejoined_old_leader.runtime.leadership().current_term(),
+        survivor_daemon.runtime.leadership().role(),
+        survivor_daemon.runtime.leadership().current_term(),
+        rejoined_old_leader.runtime.head_cursor(),
+        survivor_daemon.runtime.head_cursor(),
+        rejoined_old_leader
+            .runtime
+            .store()
+            .chat_timeline("local_chat", None, None, 20)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| (&e.seq, &e.term, &e.content))
+            .collect::<Vec<_>>()
+    );
+
+    rejoined_old_leader.shutdown().await;
+    survivor_daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn three_node_quorum_cluster_elects_leader_and_fails_over() {
+    let dir_1 = temp_dir("q3-1");
+    let dir_2 = temp_dir("q3-2");
+    let dir_3 = temp_dir("q3-3");
+    let p1 = free_local_port();
+    let p2 = free_local_port();
+    let p3 = free_local_port();
+    let a1 = format!("http://127.0.0.1:{p1}");
+    let a2 = format!("http://127.0.0.1:{p2}");
+    let a3 = format!("http://127.0.0.1:{p3}");
+    let tok = Some("quorum-secret".to_string());
+
+    let d1 = DaemonServer::start(fast_node_config(dir_1.clone(), "q-1", p1, vec![a2.clone(), a3.clone()], tok.clone()))
+        .await
+        .expect("start q-1");
+    let d2 = DaemonServer::start(fast_node_config(dir_2.clone(), "q-2", p2, vec![a1.clone(), a3.clone()], tok.clone()))
+        .await
+        .expect("start q-2");
+    let d3 = DaemonServer::start(fast_node_config(dir_3.clone(), "q-3", p3, vec![a1.clone(), a2.clone()], tok))
+        .await
+        .expect("start q-3");
+
+    let mut nodes = vec![d1, d2, d3];
+    // Wait for quorum election (1 leader + 2 followers).
+    let mut leader_idx = None;
+    for _ in 0..80 {
+        let leaders: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.runtime.leadership().is_leader())
+            .map(|(idx, _)| idx)
+            .collect();
+        let followers = nodes
+            .iter()
+            .filter(|d| matches!(d.runtime.leadership().role(), anvil_protocol::NodeRole::Follower { .. }))
+            .count();
+        if leaders.len() == 1 && followers == 2 {
+            leader_idx = Some(leaders[0]);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let leader_idx = leader_idx.expect("3-node quorum cluster must elect 1 leader + 2 followers");
+    let old_term = nodes[leader_idx].runtime.leadership().current_term();
+
+    // Kill the leader -> the 2 surviving nodes still form quorum (2/3) and elect a new leader!
+    let dead_leader = nodes.remove(leader_idx);
+    dead_leader.shutdown().await;
+
+    let mut re_elected = false;
+    for _ in 0..80 {
+        let leaders: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.runtime.leadership().is_leader()
+                    && d.runtime.leadership().current_term() > old_term
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let followers = nodes
+            .iter()
+            .filter(|d| matches!(d.runtime.leadership().role(), anvil_protocol::NodeRole::Follower { .. }))
+            .count();
+        if leaders.len() == 1 && followers == 1 {
+            re_elected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(re_elected, "2 surviving nodes of 3 must re-elect a leader at term + 1");
+
+    for d in nodes {
+        d.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir_1);
+    let _ = std::fs::remove_dir_all(&dir_2);
+    let _ = std::fs::remove_dir_all(&dir_3);
+}

@@ -1,0 +1,173 @@
+//! Managed `anvil-agentd` server lifecycle (HTTP/WS + UDS + Peer Mesh + PID file).
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+
+use anvil_runtime::{AnvilRuntime, AnvilRuntimeOverrides, build_mesh_adapter};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::config::{DEFAULT_HTTP_PORT, DaemonConfig};
+use crate::http::{HttpState, build_http_router};
+use crate::peer_mesh::PeerMeshManager;
+use crate::uds::spawn_uds_server;
+
+pub struct DaemonServer;
+
+/// Handle to a running `anvil-agentd` instance (used by `main.rs` and multi-node integration tests).
+pub struct RunningDaemon {
+    pub runtime: AnvilRuntime,
+    pub mesh: PeerMeshManager,
+    pub http_addr: Option<SocketAddr>,
+    pub advertise_addr: Option<String>,
+    pub socket_path: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    http_shutdown_tx: Option<oneshot::Sender<()>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl DaemonServer {
+    pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, String> {
+        Self::start_with_overrides(config, AnvilRuntimeOverrides::default()).await
+    }
+
+    pub async fn start_with_overrides(
+        config: DaemonConfig,
+        overrides: AnvilRuntimeOverrides,
+    ) -> Result<RunningDaemon, String> {
+        // Bind HTTP listener FIRST so ephemeral port `:0` resolves before advertising to peers!
+        let mut desired_bind = config.http_bind;
+        if config.bind_mesh_ip {
+            let probe = build_mesh_adapter(
+                config.mesh_provider,
+                None,
+                config.peers.clone(),
+                config.mesh_tag_or_group.clone(),
+            );
+            let self_ep = probe.inspect_self().await;
+            if let Some(ip_str) = self_ep.ip
+                && let Ok(ip) = ip_str.parse::<IpAddr>()
+            {
+                let port = desired_bind
+                    .map(|a| a.port())
+                    .unwrap_or(DEFAULT_HTTP_PORT);
+                desired_bind = Some(SocketAddr::new(ip, port));
+            }
+        }
+
+        let (listener, bound_http_addr) = match desired_bind {
+            Some(addr) => {
+                let l = TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| format!("bind HTTP listener on {addr}: {e}"))?;
+                let local = l
+                    .local_addr()
+                    .map_err(|e| format!("read bound local_addr: {e}"))?;
+                (Some(l), Some(local))
+            }
+            None => (None, None),
+        };
+
+        let resolved_advertise = config.advertise_addr.clone().or_else(|| {
+            bound_http_addr.map(|a| {
+                let ip = if a.ip().is_unspecified() {
+                    IpAddr::from([127, 0, 0, 1])
+                } else {
+                    a.ip()
+                };
+                format!("http://{ip}:{}", a.port())
+            })
+        });
+
+        let runtime_cfg = config.to_runtime_config(resolved_advertise.clone());
+        let runtime = AnvilRuntime::start_with_overrides(runtime_cfg, overrides)
+            .await
+            .map_err(|e| format!("start anvil-runtime: {e}"))?;
+
+        let mesh = PeerMeshManager::new(
+            runtime.clone(),
+            config.cluster_token.clone(),
+            config.heartbeat_interval,
+            config.election_timeout,
+            config.replication_interval,
+            config.mesh_discovery_interval,
+        );
+
+        let mut tasks = mesh.spawn_background_loops();
+
+        // Start Unix Domain Socket listener if configured.
+        let socket_path = config.socket_path.clone();
+        if let Some(ref sock) = socket_path {
+            let handle = spawn_uds_server(sock.clone(), mesh.clone())
+                .map_err(|e| format!("bind UDS {}: {e}", sock.display()))?;
+            tasks.push(handle);
+        }
+
+        // Start Axum HTTP/WS listener if configured.
+        let mut http_shutdown_tx = None;
+        if let Some(tcp_listener) = listener {
+            let state = HttpState {
+                mesh: mesh.clone(),
+                admin_token: config.admin_token.clone(),
+                allow_unauthenticated_loopback: config.allow_unauthenticated_loopback,
+            };
+            let app = build_http_router(state);
+            let (tx, rx) = oneshot::channel::<()>();
+            http_shutdown_tx = Some(tx);
+            tasks.push(tokio::spawn(async move {
+                let _ = axum::serve(
+                    tcp_listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+            }));
+        }
+
+        // Write PID file when durable data_dir is configured.
+        let pid_file = config.pid_file_path();
+        if let Some(ref pid_path) = pid_file {
+            if let Some(parent) = pid_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(pid_path, format!("{}\n", std::process::id()));
+        }
+
+        Ok(RunningDaemon {
+            runtime,
+            mesh,
+            http_addr: bound_http_addr,
+            advertise_addr: resolved_advertise,
+            socket_path,
+            pid_file,
+            http_shutdown_tx,
+            tasks,
+        })
+    }
+}
+
+impl RunningDaemon {
+    pub fn http_url(&self) -> Option<String> {
+        self.http_addr.map(|a| format!("http://{a}"))
+    }
+
+    /// Gracefully stop HTTP/WS, UDS, peer mesh loops, and the underlying `AnvilRuntime`.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.http_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        for h in self.tasks.drain(..) {
+            h.abort();
+        }
+        self.runtime.shutdown().await;
+        if let Some(ref sock) = self.socket_path {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(ref pid) = self.pid_file {
+            let _ = std::fs::remove_file(pid);
+        }
+    }
+}

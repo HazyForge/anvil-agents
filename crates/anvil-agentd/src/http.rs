@@ -1,0 +1,607 @@
+//! Authenticated HTTP + WebSocket transport for mobile apps (chat slice), remote TUIs,
+//! desktop apps, Iso Studio, and peer-to-peer daemon replication & election RPCs.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anvil_protocol::{
+    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface, DaemonWireFrame,
+    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatRequest,
+    PeerVoteRequest, SubscriptionTopic, WireError, WireErrorCode,
+};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc};
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
+
+#[derive(Clone)]
+pub struct HttpState {
+    pub mesh: PeerMeshManager,
+    pub admin_token: Option<String>,
+    pub allow_unauthenticated_loopback: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientAuthLevel {
+    Admin,
+    PairedDevice,
+}
+
+pub fn build_http_router(state: HttpState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        // Public health & one-time pairing claim
+        .route("/v1/health", get(health))
+        .route("/v1/pair/claim", post(claim_pairing_code))
+        // Authenticated client endpoints (Mobile, TUI, Desktop, Studio)
+        .route("/v1/cluster", get(cluster_status))
+        .route("/v1/mesh/peers", get(discover_mesh_peers))
+        .route("/v1/rpc", post(rpc_handler))
+        .route("/v1/chat/timeline", get(chat_timeline))
+        .route("/v1/chat/pending", get(chat_pending))
+        .route("/v1/projects", get(list_projects))
+        .route("/v1/ws", get(ws_upgrade))
+        // Symmetric Peer Mesh RPC endpoints
+        .route("/v1/peer/vote", post(peer_vote))
+        .route("/v1/peer/heartbeat", post(peer_heartbeat))
+        .route("/v1/peer/events", get(peer_events))
+        .route("/v1/peer/snapshot", get(peer_snapshot))
+        .route("/v1/peer/forward", post(peer_forward))
+        .layer(cors)
+        .with_state(Arc::new(state))
+}
+
+fn extract_bearer(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
+        && let Some(rest) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
+        && !rest.trim().is_empty()
+    {
+        return Some(rest.trim().to_string());
+    }
+    query_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn authorize_client(
+    state: &HttpState,
+    remote: SocketAddr,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<ClientAuthLevel, StatusCode> {
+    if let Some(tok) = extract_bearer(headers, query_token) {
+        if state
+            .admin_token
+            .as_deref()
+            .is_some_and(|expected| expected == tok)
+        {
+            return Ok(ClientAuthLevel::Admin);
+        }
+        if state
+            .mesh
+            .runtime()
+            .store()
+            .verify_device_token(&tok)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(ClientAuthLevel::PairedDevice);
+        }
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    if state.allow_unauthenticated_loopback && remote.ip().is_loopback() {
+        return Ok(ClientAuthLevel::Admin);
+    }
+
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+fn authorize_peer(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let Some(expected) = state.mesh.cluster_token() else {
+        return Ok(());
+    };
+    let supplied = headers
+        .get(CLUSTER_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+                .map(str::trim)
+        });
+    if supplied == Some(expected) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn health(State(state): State<Arc<HttpState>>) -> Json<Value> {
+    let h = state.mesh.runtime().health().await;
+    Json(serde_json::to_value(h).unwrap_or_else(|_| json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct ClaimPairingReq {
+    code: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    surface: Option<ClientSurface>,
+}
+
+async fn claim_pairing_code(
+    State(state): State<Arc<HttpState>>,
+    Json(body): Json<ClaimPairingReq>,
+) -> impl IntoResponse {
+    match state
+        .mesh
+        .runtime()
+        .store()
+        .claim_pairing_code(&body.code, body.label, body.surface)
+    {
+        Ok(claimed) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(claimed).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn cluster_status(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let st = state.mesh.runtime().cluster_status().await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(st).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn discover_mesh_peers(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let peers = state.mesh.runtime().discover_mesh_peers().await;
+    (StatusCode::OK, Json(json!({ "peers": peers })))
+}
+
+async fn rpc_handler(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(frame): Json<ClientRequestFrame>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let trusted_admin = auth == ClientAuthLevel::Admin;
+    let resp = state.mesh.execute_or_forward(frame, trusted_admin).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    before_seq: Option<u64>,
+    #[serde(default)]
+    after_seq: Option<u64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    50
+}
+
+async fn chat_timeline(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TimelineQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let dest = q.destination.as_deref().unwrap_or("local_chat");
+    match state
+        .mesh
+        .runtime()
+        .store()
+        .chat_timeline(dest, q.before_seq, q.after_seq, q.limit)
+    {
+        Ok(page) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(page).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PendingQuery {
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+async fn chat_pending(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<PendingQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    match state
+        .mesh
+        .runtime()
+        .store()
+        .list_pending_replies(q.destination.as_deref())
+    {
+        Ok(items) => (StatusCode::OK, Json(json!({ "items": items }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn list_projects(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    match state.mesh.runtime().list_project_overviews().await {
+        Ok(projects) => (StatusCode::OK, Json(json!({ "projects": projects }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct WsAuthQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<WsAuthQuery>,
+) -> impl IntoResponse {
+    let initial_auth = authorize_client(&state, remote, &headers, q.token.as_deref()).ok();
+    // Allow upgrade even if token will be presented in the first `Hello` frame,
+    // or enforce immediately when no loopback/header auth is present on non-Hello frames.
+    ws.on_upgrade(move |socket| handle_ws(socket, state, remote, initial_auth))
+}
+
+#[derive(Debug, Clone)]
+struct WsSubscription {
+    topics: Vec<SubscriptionTopic>,
+    destination: Option<String>,
+    min_seq: u64,
+}
+
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: Arc<HttpState>,
+    remote: SocketAddr,
+    mut auth_level: Option<ClientAuthLevel>,
+) {
+    let mut sub_rx = state.mesh.runtime().subscribe();
+    let mut active_sub: Option<WsSubscription> = None;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<DaemonWireFrame>();
+
+    loop {
+        tokio::select! {
+            Some(frame) = out_rx.recv() => {
+                if let Ok(text) = serde_json::to_string(&frame)
+                    && socket.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
+                }
+            }
+            ev_res = sub_rx.recv(), if active_sub.is_some() => {
+                match ev_res {
+                    Ok(env) => {
+                        if let Some(sub) = &mut active_sub {
+                            if env.cursor.seq > 0 && env.cursor.seq <= sub.min_seq && env.event.is_durable() {
+                                continue;
+                            }
+                            if env.matches_filter(&sub.topics, sub.destination.as_deref()) {
+                                if env.event.is_durable() {
+                                    sub.min_seq = sub.min_seq.max(env.cursor.seq);
+                                }
+                                let _ = out_tx.send(DaemonWireFrame::Event { envelope: env });
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let frame: ClientRequestFrame = match serde_json::from_str(&text) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                let _ = out_tx.send(DaemonWireFrame::err(
+                                    "parse-error",
+                                    WireError::new(WireErrorCode::InvalidRequest, format!("invalid frame: {err}")),
+                                ));
+                                continue;
+                            }
+                        };
+
+                        // Authenticate via `Hello.token` if not already authenticated via HTTP header/query.
+                        if let ClientRequest::Hello { ref token, .. } = frame.request {
+                            if auth_level.is_none() {
+                                if let Some(tok) = token.as_deref() {
+                                    if state.admin_token.as_deref() == Some(tok) {
+                                        auth_level = Some(ClientAuthLevel::Admin);
+                                    } else if state.mesh.runtime().store().verify_device_token(tok).ok().flatten().is_some() {
+                                        auth_level = Some(ClientAuthLevel::PairedDevice);
+                                    }
+                                } else if state.allow_unauthenticated_loopback && remote.ip().is_loopback() {
+                                    auth_level = Some(ClientAuthLevel::Admin);
+                                }
+                            }
+                            if auth_level.is_none() {
+                                let _ = out_tx.send(DaemonWireFrame::err(
+                                    frame.request_id,
+                                    WireError::new(WireErrorCode::Unauthorized, "missing or invalid device bearer token"),
+                                ));
+                                continue;
+                            }
+                            let ack = state.mesh.runtime().execute_request(frame, false).await;
+                            let _ = out_tx.send(ack);
+                            continue;
+                        }
+
+                        let Some(level) = auth_level else {
+                            let _ = out_tx.send(DaemonWireFrame::err(
+                                frame.request_id,
+                                WireError::new(WireErrorCode::Unauthorized, "unauthorized: send Hello with valid token or Authorization header"),
+                            ));
+                            continue;
+                        };
+
+                        match frame.request {
+                            ClientRequest::Subscribe {
+                                topics,
+                                since,
+                                destination,
+                            } => {
+                                let resolved = if topics.is_empty() {
+                                    SubscriptionTopic::all()
+                                } else {
+                                    topics
+                                };
+                                let after_seq = since.map(|c| c.seq).unwrap_or(0);
+                                let mut last_seq = after_seq;
+                                if let Ok(missed) = state.mesh.runtime().store().events_after(
+                                    after_seq,
+                                    &resolved,
+                                    destination.as_deref(),
+                                    2000,
+                                ) {
+                                    for env in missed {
+                                        last_seq = last_seq.max(env.cursor.seq);
+                                        let _ = out_tx.send(DaemonWireFrame::Event { envelope: env });
+                                    }
+                                }
+                                let _ = out_tx.send(DaemonWireFrame::ReplayComplete {
+                                    subscribed_topics: resolved.clone(),
+                                    head_cursor: state.mesh.runtime().head_cursor(),
+                                });
+                                active_sub = Some(WsSubscription {
+                                    topics: resolved,
+                                    destination,
+                                    min_seq: last_seq,
+                                });
+                            }
+                            ClientRequest::Unsubscribe => {
+                                active_sub = None;
+                                let _ = out_tx.send(DaemonWireFrame::ok(
+                                    frame.request_id,
+                                    ClientResponsePayload::Ack {
+                                        message: "unsubscribed".to_string(),
+                                    },
+                                ));
+                            }
+                            _ => {
+                                let resp = state
+                                    .mesh
+                                    .execute_or_forward(frame, level == ClientAuthLevel::Admin)
+                                    .await;
+                                let _ = out_tx.send(resp);
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// --- Symmetric Peer Mesh Routes (`/v1/peer/*`) ---
+
+async fn peer_vote(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerVoteRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let my_cursor = state.mesh.runtime().head_cursor();
+    let resp = state
+        .mesh
+        .runtime()
+        .leadership()
+        .handle_vote_request(req, my_cursor);
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn peer_heartbeat(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerHeartbeatRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let my_cursor = state.mesh.runtime().head_cursor();
+    let my_mesh = Some(state.mesh.runtime().mesh().provider_kind());
+    let (resp, role_changed) = state
+        .mesh
+        .runtime()
+        .leadership()
+        .handle_heartbeat(req, my_cursor, my_mesh);
+    if role_changed {
+        state.mesh.runtime().notify_leadership_changed().await;
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+#[derive(Deserialize)]
+struct PeerEventsQuery {
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default = "default_peer_events_limit")]
+    limit: usize,
+}
+
+fn default_peer_events_limit() -> usize {
+    500
+}
+
+async fn peer_events(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Query(q): Query<PeerEventsQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let rt = state.mesh.runtime();
+    match rt.store().all_events_after(q.after_seq, q.limit) {
+        Ok(events) => {
+            let body = PeerEventsResponse {
+                term: rt.leadership().current_term(),
+                leader_id: rt.identity().node_id.clone(),
+                events,
+                head_cursor: rt.head_cursor(),
+                snapshot_required: false,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn peer_snapshot(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    match state.mesh.runtime().export_snapshot().await {
+        Ok(snap) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn peer_forward(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerForwardRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let rt = state.mesh.runtime();
+    let response = rt.execute_request(req.frame, false).await;
+    let body = PeerForwardResponse {
+        handled_by: rt.identity().node_id.clone(),
+        term: rt.leadership().current_term(),
+        response,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+    )
+}

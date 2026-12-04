@@ -1,0 +1,499 @@
+//! Reusable Rust client speaking the `anvil-protocol` wire over EITHER:
+//! - Local Unix Domain Socket (JSONL, trusted local operator), OR
+//! - Remote HTTP + WebSocket (bearer token / paired device auth, works over NetBird/Tailscale/LAN).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anvil_protocol::{
+    ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest, ClientRequestFrame,
+    ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope, DaemonHealthDto,
+    DaemonWireFrame, EventCursor, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto,
+    PendingReplyItem, ProjectOverviewDto, SubscriptionTopic,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum DaemonClientTarget {
+    UnixSocket(PathBuf),
+    RemoteHttp {
+        base_url: String,
+        bearer_token: Option<String>,
+    },
+}
+
+/// Handle to a live topic-filtered event subscription stream.
+pub struct EventStreamHandle {
+    pub rx: mpsc::UnboundedReceiver<DaemonWireFrame>,
+    _task: JoinHandle<()>,
+}
+
+impl EventStreamHandle {
+    pub async fn recv(&mut self) -> Option<DaemonWireFrame> {
+        self.rx.recv().await
+    }
+
+    pub fn close(self) {
+        self._task.abort();
+    }
+}
+
+#[derive(Clone)]
+pub struct DaemonClient {
+    target: DaemonClientTarget,
+    http: reqwest::Client,
+}
+
+impl DaemonClient {
+    pub fn unix(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            target: DaemonClientTarget::UnixSocket(socket_path.into()),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub fn remote(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
+        Self {
+            target: DaemonClientTarget::RemoteHttp {
+                base_url: base_url.into().trim_end_matches('/').to_string(),
+                bearer_token,
+            },
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+
+    pub fn target(&self) -> &DaemonClientTarget {
+        &self.target
+    }
+
+    /// Execute one request/response round-trip over UDS or HTTP `POST /v1/rpc`.
+    pub async fn call(
+        &self,
+        request: ClientRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<DaemonWireFrame, String> {
+        let frame = ClientRequestFrame {
+            request_id: format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            idempotency_key,
+            request,
+        };
+        match &self.target {
+            DaemonClientTarget::UnixSocket(path) => {
+                let mut stream = UnixStream::connect(path)
+                    .await
+                    .map_err(|e| format!("connect UDS {}: {e}", path.display()))?;
+                let mut encoded = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+                encoded.push('\n');
+                stream
+                    .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|e| format!("write UDS: {e}"))?;
+                stream.flush().await.map_err(|e| format!("flush UDS: {e}"))?;
+
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let n = reader
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| format!("read UDS: {e}"))?;
+                if n == 0 {
+                    return Err("daemon closed UDS connection unexpectedly".to_string());
+                }
+                serde_json::from_str(line.trim()).map_err(|e| format!("parse UDS response: {e}"))
+            }
+            DaemonClientTarget::RemoteHttp {
+                base_url,
+                bearer_token,
+            } => {
+                let url = format!("{base_url}/v1/rpc");
+                let mut req = self.http.post(&url).json(&frame);
+                if let Some(tok) = bearer_token {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("POST {url} failed: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("POST {url} returned HTTP {}", resp.status()));
+                }
+                resp.json::<DaemonWireFrame>()
+                    .await
+                    .map_err(|e| format!("parse RPC response: {e}"))
+            }
+        }
+    }
+
+    /// Open a persistent topic-filtered subscription stream with `(term, seq)` replay cursor.
+    pub async fn subscribe(
+        &self,
+        topics: Vec<SubscriptionTopic>,
+        since: Option<EventCursor>,
+        destination: Option<String>,
+        surface: ClientSurface,
+    ) -> Result<EventStreamHandle, String> {
+        let sub_frame = ClientRequestFrame {
+            request_id: format!("sub-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            idempotency_key: None,
+            request: ClientRequest::Subscribe {
+                topics,
+                since,
+                destination,
+            },
+        };
+
+        let (tx, rx) = mpsc::unbounded_channel::<DaemonWireFrame>();
+        match &self.target {
+            DaemonClientTarget::UnixSocket(path) => {
+                let stream = UnixStream::connect(path)
+                    .await
+                    .map_err(|e| format!("connect UDS {}: {e}", path.display()))?;
+                let (read_half, mut write_half) = stream.into_split();
+                let mut encoded = serde_json::to_string(&sub_frame).map_err(|e| e.to_string())?;
+                encoded.push('\n');
+                write_half
+                    .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|e| format!("write UDS subscribe: {e}"))?;
+                write_half
+                    .flush()
+                    .await
+                    .map_err(|e| format!("flush UDS subscribe: {e}"))?;
+
+                let task = tokio::spawn(async move {
+                    let _keep_write = write_half;
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(frame) = serde_json::from_str::<DaemonWireFrame>(trimmed)
+                                    && tx.send(frame).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(EventStreamHandle { rx, _task: task })
+            }
+            DaemonClientTarget::RemoteHttp {
+                base_url,
+                bearer_token,
+            } => {
+                let ws_base = if let Some(rest) = base_url.strip_prefix("https://") {
+                    format!("wss://{rest}")
+                } else if let Some(rest) = base_url.strip_prefix("http://") {
+                    format!("ws://{rest}")
+                } else {
+                    base_url.clone()
+                };
+                let ws_url = match bearer_token {
+                    Some(tok) => format!("{ws_base}/v1/ws?token={tok}"),
+                    None => format!("{ws_base}/v1/ws"),
+                };
+                let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+                    .await
+                    .map_err(|e| format!("connect WS {ws_url}: {e}"))?;
+
+                let hello = ClientRequestFrame {
+                    request_id: "hello-1".to_string(),
+                    idempotency_key: None,
+                    request: ClientRequest::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client: ClientIdentity {
+                            client_id: format!("cli-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                            surface,
+                            label: None,
+                        },
+                        token: bearer_token.clone(),
+                    },
+                };
+                let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
+                ws_stream
+                    .send(WsMsg::Text(hello_json.into()))
+                    .await
+                    .map_err(|e| format!("send WS hello: {e}"))?;
+
+                // Wait for HelloAck (or auth error).
+                if let Some(Ok(WsMsg::Text(raw))) = ws_stream.next().await {
+                    let parsed: DaemonWireFrame =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if let DaemonWireFrame::Response {
+                        ok: false,
+                        error: Some(err),
+                        ..
+                    } = parsed
+                    {
+                        return Err(format!("WS auth failed ({:?}): {}", err.code, err.message));
+                    }
+                }
+
+                let sub_json = serde_json::to_string(&sub_frame).map_err(|e| e.to_string())?;
+                ws_stream
+                    .send(WsMsg::Text(sub_json.into()))
+                    .await
+                    .map_err(|e| format!("send WS subscribe: {e}"))?;
+
+                let task = tokio::spawn(async move {
+                    while let Some(msg) = ws_stream.next().await {
+                        match msg {
+                            Ok(WsMsg::Text(raw)) => {
+                                if let Ok(frame) = serde_json::from_str::<DaemonWireFrame>(&raw)
+                                    && tx.send(frame).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(WsMsg::Close(_)) | Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(EventStreamHandle { rx, _task: task })
+            }
+        }
+    }
+
+    // --- Typed Ergonomic Helpers ---
+
+    pub async fn health(&self) -> Result<DaemonHealthDto, String> {
+        match self.call(ClientRequest::GetHealth, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Health(h)),
+                ..
+            } => Ok(h),
+            other => Err(format!("unexpected health response: {other:?}")),
+        }
+    }
+
+    pub async fn cluster_status(&self) -> Result<ClusterStatus, String> {
+        match self.call(ClientRequest::GetClusterStatus, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ClusterStatus(c)),
+                ..
+            } => Ok(c),
+            other => Err(format!("unexpected cluster response: {other:?}")),
+        }
+    }
+
+    pub async fn send_message(
+        &self,
+        content: impl Into<String>,
+        destination: Option<String>,
+        surface: ClientSurface,
+        idempotency_key: Option<String>,
+    ) -> Result<(String, u64, EventCursor, bool), String> {
+        match self
+            .call(
+                ClientRequest::SendMessage {
+                    content: content.into(),
+                    sender: None,
+                    destination,
+                    source_surface: Some(surface),
+                },
+                idempotency_key,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload:
+                    Some(ClientResponsePayload::MessageAccepted {
+                        message_id,
+                        history_seq,
+                        cursor,
+                        deduplicated,
+                    }),
+                ..
+            } => Ok((message_id, history_seq, cursor, deduplicated)),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected send_message response: {other:?}")),
+        }
+    }
+
+    pub async fn chat_timeline(
+        &self,
+        destination: Option<String>,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<ChatTimelinePage, String> {
+        match self
+            .call(
+                ClientRequest::GetChatTimeline {
+                    destination,
+                    before_seq,
+                    after_seq,
+                    limit,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ChatTimeline(page)),
+                ..
+            } => Ok(page),
+            other => Err(format!("unexpected chat_timeline response: {other:?}")),
+        }
+    }
+
+    pub async fn pending_replies(
+        &self,
+        destination: Option<String>,
+    ) -> Result<Vec<PendingReplyItem>, String> {
+        match self
+            .call(ClientRequest::GetPendingReplies { destination }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::PendingReplies { items }),
+                ..
+            } => Ok(items),
+            other => Err(format!("unexpected pending_replies response: {other:?}")),
+        }
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectOverviewDto>, String> {
+        match self.call(ClientRequest::ListProjects, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Projects { projects }),
+                ..
+            } => Ok(projects),
+            other => Err(format!("unexpected projects response: {other:?}")),
+        }
+    }
+
+    pub async fn create_pairing_code(
+        &self,
+        label: impl Into<String>,
+        surface: ClientSurface,
+        ttl_secs: u64,
+    ) -> Result<PairingCodeDto, String> {
+        match self
+            .call(
+                ClientRequest::CreatePairingCode {
+                    label: label.into(),
+                    surface,
+                    ttl_secs,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::PairingCode(code)),
+                ..
+            } => Ok(code),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected pairing response: {other:?}")),
+        }
+    }
+
+    pub async fn claim_pairing_code_http(
+        base_url: &str,
+        code: &str,
+        label: Option<String>,
+        surface: Option<ClientSurface>,
+    ) -> Result<ClaimedDeviceTokenDto, String> {
+        let url = format!("{}/v1/pair/claim", base_url.trim_end_matches('/'));
+        let resp = reqwest::Client::new()
+            .post(&url)
+            .json(&serde_json::json!({
+                "code": code,
+                "label": label,
+                "surface": surface,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("POST {url}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("claim failed with HTTP {}", resp.status()));
+        }
+        resp.json::<ClaimedDeviceTokenDto>()
+            .await
+            .map_err(|e| format!("parse claimed token: {e}"))
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<PairedDeviceDto>, String> {
+        match self.call(ClientRequest::ListDevices, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Devices { devices }),
+                ..
+            } => Ok(devices),
+            other => Err(format!("unexpected devices response: {other:?}")),
+        }
+    }
+
+    pub async fn revoke_device(&self, device_id: &str) -> Result<String, String> {
+        match self
+            .call(
+                ClientRequest::RevokeDevice {
+                    device_id: device_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Ack { message }),
+                ..
+            } => Ok(message),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected revoke response: {other:?}")),
+        }
+    }
+
+    pub async fn collect_next_event(
+        stream: &mut EventStreamHandle,
+        timeout: Duration,
+    ) -> Option<DaemonEventEnvelope> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, stream.recv()).await {
+                Ok(Some(DaemonWireFrame::Event { envelope })) => return Some(envelope),
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+        None
+    }
+}

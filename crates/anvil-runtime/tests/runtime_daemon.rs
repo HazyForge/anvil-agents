@@ -1,0 +1,731 @@
+use std::time::Duration;
+
+use anvil_protocol::{
+    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface, DaemonEvent,
+    DaemonWireFrame, EventCursor, FailoverPolicy, MeshProviderKind, NodeId, NotificationHookTarget,
+    PeerHeartbeatRequest, PeerVoteRequest, SubscriptionTopic, WireErrorCode,
+};
+use anvil_runtime::{
+    AnvilRuntime, AnvilRuntimeConfig, parse_netbird_status_json, parse_tailscale_status_json,
+};
+use uuid::Uuid;
+
+fn temp_dir(prefix: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("anvil-runtime-test-{prefix}-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn test_config(data_dir: Option<std::path::PathBuf>, node_id: &str) -> AnvilRuntimeConfig {
+    AnvilRuntimeConfig {
+        data_dir,
+        node_id: Some(node_id.to_string()),
+        node_label: Some(format!("label-{node_id}")),
+        advertise_addr: Some("http://127.0.0.1:4180".to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..AnvilRuntimeConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn persistent_node_identity_idempotency_chat_timeline_and_restart() {
+    let dir = temp_dir("persist");
+
+    // 1. Start runtime #1 and send messages with idempotency keys + publish outbound blocker.
+    let rt1 = AnvilRuntime::start(test_config(Some(dir.clone()), "node-alpha"))
+        .await
+        .expect("start runtime 1");
+    assert_eq!(rt1.identity().node_id.as_str(), "node-alpha");
+
+    let send1 = rt1
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "r1".into(),
+                idempotency_key: Some("mobile-msg-001".into()),
+                request: ClientRequest::SendMessage {
+                    content: "check hazy-trade status".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(ClientSurface::Mobile),
+                },
+            },
+            true,
+        )
+        .await;
+    let first_msg_id = match send1 {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload:
+                Some(ClientResponsePayload::MessageAccepted {
+                    message_id,
+                    deduplicated,
+                    ..
+                }),
+            ..
+        } => {
+            assert!(!deduplicated);
+            message_id
+        }
+        other => panic!("unexpected send1: {other:?}"),
+    };
+
+    // Duplicate retry with identical idempotency key must NOT duplicate the message!
+    let send1_dup = rt1
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "r2".into(),
+                idempotency_key: Some("mobile-msg-001".into()),
+                request: ClientRequest::SendMessage {
+                    content: "check hazy-trade status".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(ClientSurface::Mobile),
+                },
+            },
+            true,
+        )
+        .await;
+    match send1_dup {
+        DaemonWireFrame::Response {
+            request_id,
+            ok: true,
+            payload:
+                Some(ClientResponsePayload::MessageAccepted {
+                    message_id,
+                    deduplicated,
+                    ..
+                }),
+            ..
+        } => {
+            assert_eq!(request_id, "r2");
+            assert_eq!(message_id, first_msg_id);
+            assert!(deduplicated);
+        }
+        other => panic!("unexpected dup response: {other:?}"),
+    }
+
+    // Publish an outbound blocker requiring reply & flush outbound bus.
+    let _ = rt1
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "r3".into(),
+                idempotency_key: None,
+                request: ClientRequest::PublishOutbound {
+                    source: "project:hazy-trade".into(),
+                    kind: "blocker".into(),
+                    content: "Need Binance testnet key confirmation".into(),
+                    title: Some("API Key Required".into()),
+                    project_id: Some("hazy-trade".into()),
+                    lane: Some("project".into()),
+                    destination: Some("local_chat".into()),
+                    requires_reply: true,
+                    question: Some("Use staging or prod credentials?".into()),
+                    choices: vec!["staging".into(), "prod".into()],
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt1
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "r4".into(),
+                idempotency_key: None,
+                request: ClientRequest::FlushOutbound,
+            },
+            true,
+        )
+        .await;
+
+    // Give background OutboundChatBus forwarder a moment to commit the durable event.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    rt1.shutdown().await;
+
+    // 2. Restart fresh runtime #2 against the SAME data_dir (no explicit node_id override -> reloads persisted node.json!).
+    let cfg2 = AnvilRuntimeConfig {
+        data_dir: Some(dir.clone()),
+        mesh_provider: MeshProviderKind::Static,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..AnvilRuntimeConfig::default()
+    };
+    let rt2 = AnvilRuntime::start(cfg2).await.expect("start runtime 2");
+    assert_eq!(rt2.identity().node_id.as_str(), "node-alpha");
+
+    // Durable paginated chat timeline has both the user message and the outbound blocker!
+    let timeline_resp = rt2
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "r5".into(),
+                idempotency_key: None,
+                request: ClientRequest::GetChatTimeline {
+                    destination: Some("local_chat".into()),
+                    before_seq: None,
+                    after_seq: None,
+                    limit: 50,
+                },
+            },
+            true,
+        )
+        .await;
+    match timeline_resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ChatTimeline(page)),
+            ..
+        } => {
+            assert_eq!(page.entries.len(), 2, "expected 1 user msg + 1 outbound reply");
+            assert_eq!(page.entries[0].sender, "user");
+            assert_eq!(page.entries[1].sender, "assistant");
+            assert!(page.entries[1].requires_reply);
+        }
+        other => panic!("unexpected timeline: {other:?}"),
+    }
+
+    // Pending replies inbox has the unresolved blocker and can be resolved cleanly.
+    let pending_resp = rt2
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "r6".into(),
+                idempotency_key: None,
+                request: ClientRequest::GetPendingReplies { destination: None },
+            },
+            true,
+        )
+        .await;
+    let pending_id = match pending_resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::PendingReplies { items }),
+            ..
+        } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].choices, vec!["staging", "prod"]);
+            items[0].message_id.clone()
+        }
+        other => panic!("unexpected pending replies: {other:?}"),
+    };
+
+    let _ = rt2
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "r7".into(),
+                idempotency_key: None,
+                request: ClientRequest::ResolvePendingReply {
+                    message_id: pending_id,
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(rt2.store().list_pending_replies(None).unwrap().is_empty());
+
+    // Topic filtering: Chat subscribers only receive Chat events, not Viz telemetry.
+    let chat_events = rt2
+        .store()
+        .events_after(0, &SubscriptionTopic::chat_only(), Some("local_chat"), 100)
+        .unwrap();
+    assert!(chat_events.iter().all(|e| e.topic == SubscriptionTopic::Chat));
+    assert!(chat_events.len() >= 2);
+
+    rt2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pairing_codes_device_tokens_revocation_and_notification_hooks() {
+    let dir = temp_dir("auth");
+    let rt = AnvilRuntime::start(test_config(Some(dir.clone()), "node-auth"))
+        .await
+        .expect("start runtime");
+
+    // Untrusted remote caller cannot create pairing codes.
+    let denied = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p0".into(),
+                idempotency_key: None,
+                request: ClientRequest::CreatePairingCode {
+                    label: "iPhone".into(),
+                    surface: ClientSurface::Mobile,
+                    ttl_secs: 300,
+                },
+            },
+            false,
+        )
+        .await;
+    assert!(matches!(
+        denied,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::Unauthorized
+    ));
+
+    // Trusted local operator mints a pairing code.
+    let code = match rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p1".into(),
+                idempotency_key: None,
+                request: ClientRequest::CreatePairingCode {
+                    label: "iPhone".into(),
+                    surface: ClientSurface::Mobile,
+                    ttl_secs: 300,
+                },
+            },
+            true,
+        )
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::PairingCode(c)),
+            ..
+        } => c.code,
+        other => panic!("unexpected pairing code: {other:?}"),
+    };
+
+    // Mobile client claims code once -> receives bearer token.
+    let claimed = match rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p2".into(),
+                idempotency_key: None,
+                request: ClientRequest::ClaimPairingCode {
+                    code: code.clone(),
+                    label: Some("My iPhone 17".into()),
+                    surface: Some(ClientSurface::Mobile),
+                },
+            },
+            false,
+        )
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClaimedDevice(c)),
+            ..
+        } => c,
+        other => panic!("unexpected claim: {other:?}"),
+    };
+    assert!(claimed.token.starts_with("anv_"));
+
+    // Second claim of same single-use code MUST fail!
+    let replay_claim = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p3".into(),
+                idempotency_key: None,
+                request: ClientRequest::ClaimPairingCode {
+                    code,
+                    label: None,
+                    surface: None,
+                },
+            },
+            false,
+        )
+        .await;
+    assert!(matches!(
+        replay_claim,
+        DaemonWireFrame::Response { ok: false, .. }
+    ));
+
+    // Token verifies cleanly until revoked.
+    assert!(rt.store().verify_device_token(&claimed.token).unwrap().is_some());
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p4".into(),
+                idempotency_key: None,
+                request: ClientRequest::RevokeDevice {
+                    device_id: claimed.device.device_id.clone(),
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(rt.store().verify_device_token(&claimed.token).unwrap().is_none());
+
+    // Notification command hook fires asynchronously on a blocker and writes JSON to a file!
+    let notify_out = dir.join("hook-payload.json");
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "h1".into(),
+                idempotency_key: None,
+                request: ClientRequest::RegisterNotificationHook {
+                    label: "test-capture".into(),
+                    target: NotificationHookTarget::Command {
+                        program: "sh".into(),
+                        args: vec![
+                            "-c".into(),
+                            format!("cat > {}", notify_out.display()),
+                        ],
+                    },
+                    kinds: vec!["blocker".into()],
+                    requires_reply_only: true,
+                },
+            },
+            true,
+        )
+        .await;
+
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "h2".into(),
+                idempotency_key: None,
+                request: ClientRequest::PublishOutbound {
+                    source: "project:scout".into(),
+                    kind: "blocker".into(),
+                    content: "Waiting for approval".into(),
+                    title: None,
+                    project_id: Some("scout".into()),
+                    lane: Some("project".into()),
+                    destination: None,
+                    requires_reply: true,
+                    question: Some("Proceed with migration?".into()),
+                    choices: vec![],
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "h3".into(),
+                idempotency_key: None,
+                request: ClientRequest::FlushOutbound,
+            },
+            true,
+        )
+        .await;
+
+    for _ in 0..30 {
+        if notify_out.is_file() && std::fs::metadata(&notify_out).map(|m| m.len()).unwrap_or(0) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let captured = std::fs::read_to_string(&notify_out).expect("hook output written");
+    assert!(captured.contains("Waiting for approval") || captured.contains("scout"));
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn snapshot_replication_leader_failover_and_host_offline_handling() {
+    let dir_a = temp_dir("node-a");
+    let dir_b = temp_dir("node-b");
+
+    // Node A starts as single-node leader with proj-a (bound to node-a) and proj-b (bound to node-b) + KB doc.
+    let rt_a = AnvilRuntime::start(test_config(Some(dir_a.clone()), "node-a"))
+        .await
+        .expect("start node a");
+
+    let _ = rt_a
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "a1".into(),
+                idempotency_key: None,
+                request: ClientRequest::RegisterProject {
+                    id: "proj-a".into(),
+                    name: Some("Project A".into()),
+                    summary: Some("Lives on node-a".into()),
+                    aliases: vec![],
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt_a
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "a2".into(),
+                idempotency_key: None,
+                request: ClientRequest::BindWorkspace {
+                    project_id: "proj-a".into(),
+                    path: "/repos/proj-a".into(),
+                    worker_id: None, // resolves to persistent node-a!
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt_a
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "a3".into(),
+                idempotency_key: None,
+                request: ClientRequest::RegisterProject {
+                    id: "proj-b".into(),
+                    name: Some("Project B".into()),
+                    summary: Some("Lives on node-b".into()),
+                    aliases: vec![],
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt_a
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "a4".into(),
+                idempotency_key: None,
+                request: ClientRequest::BindWorkspace {
+                    project_id: "proj-b".into(),
+                    path: "/repos/proj-b".into(),
+                    worker_id: Some("node-b".into()),
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt_a
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "a5".into(),
+                idempotency_key: None,
+                request: ClientRequest::WriteKbDoc {
+                    project_id: "proj-a".into(),
+                    slug: "conventions".into(),
+                    title: "Conventions".into(),
+                    content: "Always use master branch.".into(),
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt_a
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "a6".into(),
+                idempotency_key: None,
+                request: ClientRequest::EnqueueWork {
+                    project_id: "proj-a".into(),
+                    title: "Initial task".into(),
+                    prompt: "Audit config".into(),
+                    priority: 5,
+                },
+            },
+            true,
+        )
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snapshot = rt_a.export_snapshot().await.expect("export snapshot");
+
+    // Node B starts as clustered peer (2-node Auto -> Availability policy), receives heartbeat + snapshot from Node A.
+    let mut cfg_b = test_config(Some(dir_b.clone()), "node-b");
+    cfg_b.static_peers = vec!["http://127.0.0.1:4181".to_string()];
+    cfg_b.failover_policy = FailoverPolicy::Auto;
+    let rt_b = AnvilRuntime::start(cfg_b).await.expect("start node b");
+
+    let (hb_resp, _) = rt_b.leadership().handle_heartbeat(
+        PeerHeartbeatRequest {
+            term: 1,
+            leader_id: NodeId::new("node-a"),
+            leader_label: "label-node-a".into(),
+            leader_addr: "http://127.0.0.1:4181".into(),
+            head_cursor: EventCursor::new(1, snapshot.seq),
+            known_peers: vec![],
+            leader_harnesses: vec!["pi".into()],
+            mesh_provider: Some(MeshProviderKind::NetBird),
+        },
+        EventCursor::ZERO,
+        Some(MeshProviderKind::NetBird),
+    );
+    assert!(hb_resp.accepted);
+    assert!(!rt_b.leadership().is_leader());
+
+    // Follower rejects direct mutations with NotLeader { leader_addr } so HTTP/UDS layer can forward them!
+    let not_leader = rt_b
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "b0".into(),
+                idempotency_key: None,
+                request: ClientRequest::SendMessage {
+                    content: "hello".into(),
+                    sender: None,
+                    destination: None,
+                    source_surface: None,
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(matches!(
+        not_leader,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotLeader && e.leader_addr.as_deref() == Some("http://127.0.0.1:4181")
+    ));
+
+    // Hydrate Node B from snapshot.
+    rt_b.apply_snapshot(snapshot).await.expect("apply snapshot");
+
+    // Simulate Node A going offline -> Node B runs availability failover election with 0 reachable peers!
+    rt_b.leadership().mark_node_offline(&NodeId::new("node-a"));
+    let vote_req = rt_b.leadership().begin_election(rt_b.head_cursor());
+    assert_eq!(vote_req.term, 2);
+    let won = rt_b.leadership().complete_election(2, 1, 0, 2);
+    assert_eq!(won, Some(2));
+    assert!(rt_b.leadership().is_leader());
+    rt_b.notify_leadership_changed().await;
+
+    // Verify all replicated projects, work items, and KB docs survived on Node B!
+    let overviews = rt_b.list_project_overviews().await.unwrap();
+    let proj_a = overviews.iter().find(|p| p.project_id == "proj-a").unwrap();
+    let proj_b = overviews.iter().find(|p| p.project_id == "proj-b").unwrap();
+    assert!(proj_a.host_status.is_offline(), "proj-a on dead node-a must be host_offline");
+    assert!(!proj_b.host_status.is_offline(), "proj-b on surviving node-b must stay online");
+    assert_eq!(proj_a.queued_count, 1);
+
+    let kb_doc = rt_b
+        .registry()
+        .kb()
+        .read_doc(&anvil_projects::ProjectId::new("proj-a"), "conventions")
+        .await
+        .unwrap()
+        .expect("replicated KB doc present");
+    assert!(kb_doc.content.contains("master branch"));
+
+    // Queuing NEW work on proj-a still succeeds on surviving Node B even though node-a is offline,
+    // while triggering builder dispatch cleanly reports HostOffline!
+    let enq = rt_b
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "b1".into(),
+                idempotency_key: None,
+                request: ClientRequest::EnqueueWork {
+                    project_id: "proj-a".into(),
+                    title: "Queue while host offline".into(),
+                    prompt: "Run once node-a returns".into(),
+                    priority: 1,
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(matches!(enq, DaemonWireFrame::Response { ok: true, .. }));
+
+    let trigger_offline = rt_b
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "b2".into(),
+                idempotency_key: None,
+                request: ClientRequest::TriggerFeeder {
+                    project_id: "proj-a".into(),
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(matches!(
+        trigger_offline,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::HostOffline
+    ));
+
+    // Verify stale candidate vote with older cursor is rejected by Node B.
+    let stale_vote = rt_b.leadership().handle_vote_request(
+        PeerVoteRequest {
+            term: 1,
+            candidate_id: NodeId::new("node-a"),
+            candidate_label: "label-node-a".into(),
+            candidate_addr: "http://127.0.0.1:4181".into(),
+            last_cursor: EventCursor::new(1, 1),
+            priority: 1,
+        },
+        rt_b.head_cursor(),
+    );
+    assert!(!stale_vote.vote_granted);
+    assert_eq!(stale_vote.term, 2);
+
+    rt_a.shutdown().await;
+    rt_b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn netbird_and_tailscale_status_json_adapters_parse_cleanly() {
+    let netbird_sample = r#"{
+        "netbirdIp": "100.78.10.2/16",
+        "fqdn": "workstation.netbird.cloud.",
+        "management": { "connected": true, "url": "https://api.netbird.io:443" },
+        "peers": {
+            "details": [
+                {
+                    "fqdn": "mac-mini.netbird.cloud.",
+                    "netbirdIp": "100.78.10.9/16",
+                    "hostname": "mac-mini",
+                    "status": "Connected",
+                    "groups": ["anvil-peers", "dev"]
+                },
+                {
+                    "fqdn": "other-box.netbird.cloud.",
+                    "netbirdIp": "100.78.10.12/16",
+                    "hostname": "other-box",
+                    "status": "Disconnected",
+                    "groups": ["media"]
+                }
+            ]
+        }
+    }"#;
+    let (nb_self, nb_peers) = parse_netbird_status_json(netbird_sample, 4180, Some("anvil-peers"));
+    assert_eq!(nb_self.provider, MeshProviderKind::NetBird);
+    assert!(nb_self.online);
+    assert_eq!(nb_self.ip.as_deref(), Some("100.78.10.2"));
+    assert_eq!(nb_self.dns_name.as_deref(), Some("workstation.netbird.cloud"));
+    assert_eq!(nb_peers.len(), 1);
+    assert_eq!(nb_peers[0].label, "mac-mini");
+    assert_eq!(nb_peers[0].endpoint_url, "http://100.78.10.9:4180");
+    assert!(nb_peers[0].online);
+
+    let tailscale_sample = r#"{
+        "BackendState": "Running",
+        "Self": {
+            "TailscaleIPs": ["100.101.20.3", "fd7a:115c:a1e0::1"],
+            "DNSName": "workstation.tail1234.ts.net."
+        },
+        "Peer": {
+            "nodekey:abc": {
+                "HostName": "gpu-box",
+                "DNSName": "gpu-box.tail1234.ts.net.",
+                "TailscaleIPs": ["100.101.20.8"],
+                "Online": true,
+                "Tags": ["tag:anvil"]
+            }
+        }
+    }"#;
+    let (ts_self, ts_peers) = parse_tailscale_status_json(tailscale_sample, 4180, Some("anvil"));
+    assert_eq!(ts_self.provider, MeshProviderKind::Tailscale);
+    assert!(ts_self.online);
+    assert_eq!(ts_self.ip.as_deref(), Some("100.101.20.3"));
+    assert_eq!(ts_peers.len(), 1);
+    assert_eq!(ts_peers[0].label, "gpu-box");
+    assert_eq!(ts_peers[0].endpoint_url, "http://100.101.20.8:4180");
+
+    // Ensure DaemonEvent durability check separates ephemeral activity from durable chat.
+    assert!(DaemonEvent::BurstFlushed {
+        burst_id: "b1".into(),
+        first_seq: 1,
+        last_seq: 1,
+        message_seqs: vec![1],
+        flush_reason: "manual".into(),
+        coalesced_preview: "hi".into(),
+    }
+    .is_durable());
+}

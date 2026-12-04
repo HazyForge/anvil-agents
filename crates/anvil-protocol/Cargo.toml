@@ -1,0 +1,12 @@
+[package]
+name = "anvil-protocol"
+description = "Pure zero-runtime wire protocol, cursors, topic-filtered event envelopes, pairing/auth DTOs, mesh adapter types, and peer election/replication frames for anvil-agentd."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

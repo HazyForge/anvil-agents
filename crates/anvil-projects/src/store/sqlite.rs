@@ -820,6 +820,80 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    async fn upsert_work_item(&self, item: &WorkItem) -> Result<()> {
+        let item = item.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let seq = item
+                .id
+                .as_str()
+                .strip_prefix("wi-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1);
+            let current_next: Option<i64> = tx
+                .query_row(
+                    "SELECT next_seq FROM work_item_counters WHERE project_id = ?1",
+                    params![item.project_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let next_seq = (current_next.unwrap_or(1) as u64).max(seq + 1);
+            tx.execute(
+                "INSERT INTO work_item_counters (project_id, next_seq) VALUES (?1, ?2)
+                 ON CONFLICT(project_id) DO UPDATE SET next_seq = MAX(work_item_counters.next_seq, excluded.next_seq)",
+                params![item.project_id.as_str(), next_seq as i64],
+            )
+            .map_err(sqlite_err)?;
+
+            let src_json = serde_json::to_string(&item.source_message_ids)?;
+            let steer_json = serde_json::to_string(&item.steering_notes)?;
+            tx.execute(
+                "INSERT INTO work_items (
+                    project_id, id, seq, title, prompt, status, priority, agent_name,
+                    source_message_ids_json, steering_notes_json, progress_note, result_summary,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(project_id, id) DO UPDATE SET
+                    title = excluded.title,
+                    prompt = excluded.prompt,
+                    status = excluded.status,
+                    priority = excluded.priority,
+                    agent_name = excluded.agent_name,
+                    source_message_ids_json = excluded.source_message_ids_json,
+                    steering_notes_json = excluded.steering_notes_json,
+                    progress_note = excluded.progress_note,
+                    result_summary = excluded.result_summary,
+                    updated_at = excluded.updated_at",
+                params![
+                    item.project_id.as_str(),
+                    item.id.as_str(),
+                    seq as i64,
+                    &item.title,
+                    &item.prompt,
+                    item.status.as_str(),
+                    item.priority,
+                    &item.agent_name,
+                    src_json,
+                    steer_json,
+                    &item.progress_note,
+                    &item.result_summary,
+                    format_ts(&item.created_at),
+                    format_ts(&item.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+
+            let _ = tx.execute(
+                "UPDATE projects SET stack_revision = stack_revision + 1, updated_at = ?2 WHERE id = ?1",
+                params![item.project_id.as_str(), format_ts(&Utc::now())],
+            );
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn list_work_items(&self, project_id: &ProjectId) -> Result<Vec<WorkItem>> {
         let pid = project_id.as_str().to_string();
         self.with_conn(move |conn| list_work_items_sync(conn, &pid))

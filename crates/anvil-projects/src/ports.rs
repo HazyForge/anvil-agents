@@ -83,6 +83,10 @@ pub trait ProjectStore: Send + Sync {
     /// Persist changes to an existing work item (status, steering notes, progress, prompt, result).
     async fn update_work_item(&self, item: &WorkItem) -> Result<()>;
 
+    /// Insert or replace a work item preserving its exact `WorkItemId` (used for peer replication
+    /// and snapshot restore) while advancing the project's work-item sequence counter past it.
+    async fn upsert_work_item(&self, item: &WorkItem) -> Result<()>;
+
     /// List all work items for a project ordered: Active -> Queued (priority DESC, created_at ASC) -> Terminal (updated_at DESC).
     async fn list_work_items(&self, project_id: &ProjectId) -> Result<Vec<WorkItem>>;
 

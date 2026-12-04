@@ -1,0 +1,20 @@
+//! Dedicated clean-slate Anvil Agents daemon (`anvil-agentd`) + client library.
+//!
+//! Provides:
+//! - Headless background daemon hosting [`anvil_runtime::AnvilRuntime`]
+//! - Local Unix Domain Socket JSONL IPC (`0600` permissions, zero-friction local CLI/TUI/desktop)
+//! - Authenticated HTTP + WebSocket API for mobile apps (chat slice), remote TUIs, and Iso Studio
+//! - Pluggable NetBird / Tailscale / Static mesh peer discovery & symmetric elected-leader failover
+
+pub mod cli;
+pub mod client;
+pub mod config;
+pub mod http;
+pub mod peer_mesh;
+pub mod server;
+pub mod uds;
+
+pub use client::{DaemonClient, DaemonClientTarget, EventStreamHandle};
+pub use config::{DEFAULT_HTTP_PORT, DaemonConfig, default_data_dir, default_socket_path};
+pub use peer_mesh::PeerMeshManager;
+pub use server::{DaemonServer, RunningDaemon};

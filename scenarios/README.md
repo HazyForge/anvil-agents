@@ -30,6 +30,7 @@ Every scenario below is grounded in real, sanitized verbatim software-workflow u
 | **5** | Scoped Lane Coordinators & Fluff Bin | `A only` / `B only` / `general` Machines + Fluff Bin | [05-scoped-lane-coordinators-and-fluff-bin.md](05-scoped-lane-coordinators-and-fluff-bin.md) |
 | **6** | Project Execution, Live Steer/Cancel & `+` Agents | Project Floor (`agent` + `+` empty socket) + Serialized Stack | [06-project-execution-steer-cancel-and-agents.md](06-project-execution-steer-cancel-and-agents.md) |
 | **7** | Project Storage Plinth & Durability | DB Adapter (SQLite), Local `.md` KB, Git Log, Per-Harness Sessions | [07-project-plinth-kb-git-and-durability.md](07-project-plinth-kb-git-and-durability.md) |
+| **8** | Decoupled Agent Daemon, Protocol, Mesh & Peer Leader | `anvil-protocol` + `anvil-runtime` + `anvil-agentd` (UDS/WS, NetBird/Tailscale, Elected Leader) | [08-daemon-protocol-and-peer-leader.md](08-daemon-protocol-and-peer-leader.md) |
 
 ## Design Invariants Across All Scenarios
 

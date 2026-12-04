@@ -1,0 +1,30 @@
+[package]
+name = "anvil-agentd"
+description = "Dedicated clean-slate background daemon, CLI, UDS/WS message server, NetBird/Tailscale mesh discovery, and symmetric peer-leader cluster for Anvil Agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anvil-agentd"
+path = "src/main.rs"
+
+[dependencies]
+anvil-categorizer = { path = "../anvil-categorizer" }
+anvil-messages = { path = "../anvil-messages" }
+anvil-protocol = { path = "../anvil-protocol" }
+anvil-runtime = { path = "../anvil-runtime" }
+axum = { version = "0.8", features = ["ws"] }
+chrono.workspace = true
+futures-util = "0.3"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "io-std", "signal"] }
+tokio-tungstenite = "0.29"
+tower-http = { version = "0.6", features = ["cors"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+anvil-projects = { path = "../anvil-projects" }

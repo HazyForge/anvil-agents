@@ -1,0 +1,35 @@
+//! Pure, zero-runtime wire protocol for `anvil-agentd`.
+//!
+//! Shared across the headless daemon, CLI/TUI clients, Studio adapter, mobile/desktop clients
+//! (via JSON/WebSocket), and peer-to-peer daemon replication & leader election.
+
+pub mod auth;
+pub mod chat;
+pub mod cursor;
+pub mod events;
+pub mod node;
+pub mod peer;
+pub mod wire;
+
+pub use auth::{
+    ClaimedDeviceTokenDto, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
+    PairingCodeDto,
+};
+pub use chat::{
+    ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatTimelineEntry, ChatTimelinePage,
+    ChatWidgetDto, PendingReplyItem,
+};
+pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
+pub use events::{DaemonEvent, DaemonEventEnvelope, WorkspaceHostStatus};
+pub use node::{
+    ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS, MeshLocalEndpoint,
+    MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodeRole, PROTOCOL_VERSION, PeerInfo,
+};
+pub use peer::{
+    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatRequest,
+    PeerHeartbeatResponse, PeerRuntimeSnapshot, PeerVoteRequest, PeerVoteResponse, ReplicatedKbDoc,
+};
+pub use wire::{
+    ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,
+    ProjectOverviewDto, WireError, WireErrorCode,
+};

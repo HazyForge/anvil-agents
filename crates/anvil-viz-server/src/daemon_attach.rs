@@ -1,0 +1,410 @@
+//! Clean client attachment from `anvil-viz-server` (Iso Studio) to a persistent background
+//! `anvil-agentd` daemon via Unix Domain Socket (`ANVIL_DAEMON_SOCKET`) or HTTP/WS (`ANVIL_DAEMON_URL`).
+//!
+//! When attached, Iso Studio visualizes and controls the live background daemon while destructive
+//! demo resets and simulation sandboxes remain strictly blocked from mutating persistent daemon state.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anvil_agentd::DaemonClient;
+use anvil_categorizer::{CategorizerEvent, OutboundBusEvent};
+use anvil_iso::{
+    BurstFlushReason, ChatWidgetViz, OutboundItemViz, ProjectQueueReceiptViz, VizEvent,
+};
+use anvil_projects::GlobalProjectContext;
+use anvil_protocol::{
+    ChatWidgetDto, ClientRequest, ClientResponsePayload, ClientSurface, DaemonEvent,
+    DaemonEventEnvelope, DaemonWireFrame, EventCursor, SubscriptionTopic, WorkspaceHostStatus,
+};
+
+use crate::bridge::{map_categorizer_event, map_outbound_event};
+
+/// Environment-driven attachment config for `anvil-viz-server`.
+#[derive(Debug, Clone)]
+pub enum DaemonAttachConfig {
+    UnixSocket(PathBuf),
+    Remote {
+        url: String,
+        token: Option<String>,
+    },
+}
+
+impl DaemonAttachConfig {
+    pub fn from_env() -> Option<Self> {
+        if let Ok(sock) = std::env::var("ANVIL_DAEMON_SOCKET")
+            && !sock.trim().is_empty()
+        {
+            return Some(Self::UnixSocket(PathBuf::from(sock.trim())));
+        }
+        if let Ok(url) = std::env::var("ANVIL_DAEMON_URL")
+            && !url.trim().is_empty()
+        {
+            let token = std::env::var("ANVIL_DAEMON_TOKEN")
+                .or_else(|_| std::env::var("ANVIL_AGENTD_TOKEN"))
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            return Some(Self::Remote {
+                url: url.trim().to_string(),
+                token,
+            });
+        }
+        None
+    }
+
+    pub fn into_client(self) -> DaemonClient {
+        match self {
+            Self::UnixSocket(p) => DaemonClient::unix(p),
+            Self::Remote { url, token } => DaemonClient::remote(url, token),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::UnixSocket(p) => format!("unix://{}", p.display()),
+            Self::Remote { url, .. } => url.clone(),
+        }
+    }
+}
+
+/// Fetch the authoritative `GlobalProjectContext` from the attached `anvil-agentd` daemon.
+pub async fn fetch_daemon_global_context(
+    client: &DaemonClient,
+) -> (GlobalProjectContext, String) {
+    if let Ok(DaemonWireFrame::Response {
+        ok: true,
+        payload:
+            Some(ClientResponsePayload::GlobalContext {
+                global_context,
+                global_context_prompt,
+            }),
+        ..
+    }) = client.call(ClientRequest::GetGlobalContext, None).await
+        && let Ok(parsed) = serde_json::from_value::<GlobalProjectContext>(global_context)
+    {
+        return (parsed, global_context_prompt);
+    }
+    let empty = GlobalProjectContext {
+        projects: Vec::new(),
+    };
+    let prompt = empty.render_for_prompt();
+    (empty, prompt)
+}
+
+/// Translate one canonical [`DaemonEventEnvelope`] into zero or more [`VizEvent`]s for Iso Studio.
+pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
+    match &env.event {
+        DaemonEvent::UserMessageAccepted {
+            message_id,
+            history_seq,
+            sender,
+            content,
+            ..
+        } => vec![VizEvent::MessageStored {
+            seq: *history_seq,
+            id: message_id.clone(),
+            sender: sender.clone(),
+            content: content.clone(),
+        }],
+        DaemonEvent::BurstFlushed {
+            burst_id,
+            first_seq,
+            last_seq,
+            message_seqs,
+            flush_reason,
+            coalesced_preview,
+        } => {
+            let reason = match flush_reason.as_str() {
+                "maxwindow" | "max_window" => BurstFlushReason::MaxWindow,
+                "maxmessages" | "max_messages" => BurstFlushReason::MaxMessages,
+                "manualflush" | "manual_flush" => BurstFlushReason::ManualFlush,
+                "shutdown" => BurstFlushReason::Shutdown,
+                _ => BurstFlushReason::QuietWindow,
+            };
+            vec![VizEvent::BurstFlushed {
+                burst_id: burst_id.clone(),
+                burst_seq: env.cursor.seq,
+                first_seq: *first_seq,
+                last_seq: *last_seq,
+                message_seqs: message_seqs.clone(),
+                flush_reason: reason,
+                coalesced_preview: coalesced_preview.clone(),
+            }]
+        }
+        DaemonEvent::OutboundDelivered {
+            delivery_id,
+            message_id,
+            history_seq,
+            project_id,
+            lane,
+            content,
+            widgets,
+            items,
+            composed,
+            fallback_used,
+            ..
+        } => {
+            let viz_items = items
+                .iter()
+                .enumerate()
+                .map(|(idx, i)| OutboundItemViz {
+                    id: format!("{delivery_id}-{idx}"),
+                    source_component: i.source.clone(),
+                    lane: i.lane.clone(),
+                    project_id: i.project_id.clone(),
+                    burst_id: None,
+                    work_id: None,
+                    kind: i.kind.clone(),
+                    title: i.title.clone(),
+                    content: i.question.clone().unwrap_or_else(|| content.clone()),
+                    requires_reply: i.requires_reply,
+                })
+                .collect();
+            let viz_widgets = widgets
+                .iter()
+                .map(|w| match w {
+                    ChatWidgetDto::QueueReceipt(r) => {
+                        ChatWidgetViz::ProjectQueueReceipt(ProjectQueueReceiptViz {
+                            version: 1,
+                            receipt_key: r.receipt_key.clone(),
+                            supersedes_key: None,
+                            project_id: r.project_id.clone(),
+                            project_name: r.project_name.clone(),
+                            status: r.status.clone(),
+                            goal: r.goal.clone(),
+                            understood: r.understood.clone(),
+                            next_step: r.next_step.clone().unwrap_or_default(),
+                            stack_revision: 0,
+                        })
+                    }
+                })
+                .collect();
+            vec![VizEvent::OutboundDelivered {
+                batch_id: delivery_id.clone(),
+                mode: if *composed {
+                    "composed".to_string()
+                } else {
+                    "fallback_originals".to_string()
+                },
+                items: viz_items,
+                composed: *composed,
+                fallback_used: *fallback_used,
+                fallback_error: None,
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                message_id: message_id.clone(),
+                seq: *history_seq,
+                lane: lane.clone(),
+                project_id: project_id.clone(),
+                burst_id: None,
+                content: content.clone(),
+                widgets: viz_widgets,
+                telemetry: None,
+            }]
+        }
+        DaemonEvent::ProjectUpserted {
+            project_id,
+            name,
+            summary,
+            workspace_host,
+            workspace_path,
+            host_status,
+            preferred_harness,
+            preferred_model,
+            builder_paused,
+            ..
+        } => {
+            let mut out = vec![VizEvent::ProjectUpserted {
+                project_id: project_id.clone(),
+                name: name.clone(),
+                summary: summary.clone(),
+                default_agent: preferred_harness.clone(),
+            }];
+            let git_repo_state = match host_status {
+                WorkspaceHostStatus::Unbound => "missing".to_string(),
+                WorkspaceHostStatus::Online { .. } => "acquired".to_string(),
+                WorkspaceHostStatus::HostOffline { .. } => "host_offline".to_string(),
+            };
+            out.push(VizEvent::ProjectPropertiesUpdated {
+                project_id: project_id.clone(),
+                git_repo_state,
+                worker_id: workspace_host
+                    .as_ref()
+                    .map(|h| h.to_string())
+                    .unwrap_or_else(|| "local".to_string()),
+                workspace_path: workspace_path.clone(),
+                verified_git: workspace_path.is_some(),
+                preferred_harness: preferred_harness.clone(),
+                preferred_model: preferred_model.clone(),
+                builder_paused: *builder_paused || host_status.is_offline(),
+            });
+            out
+        }
+        DaemonEvent::WorkItemChanged {
+            project_id,
+            work_item_id,
+            title,
+            status,
+            priority,
+            summary,
+            ..
+        } => match status.as_str() {
+            "active" => vec![VizEvent::WorkActivated {
+                project_id: project_id.clone(),
+                work_id: work_item_id.clone(),
+                title: title.clone(),
+                agent_name: "default".to_string(),
+            }],
+            "completed" => vec![VizEvent::WorkCompleted {
+                project_id: project_id.clone(),
+                work_id: work_item_id.clone(),
+                title: title.clone(),
+                result_summary: summary.clone(),
+            }],
+            "cancelled" => vec![VizEvent::WorkCancelled {
+                project_id: project_id.clone(),
+                work_id: work_item_id.clone(),
+                title: title.clone(),
+                reason: summary.clone(),
+            }],
+            "failed" => vec![VizEvent::WorkFailed {
+                project_id: project_id.clone(),
+                work_id: work_item_id.clone(),
+                title: title.clone(),
+                error: summary.clone(),
+            }],
+            _ => vec![VizEvent::WorkQueued {
+                project_id: project_id.clone(),
+                work_id: work_item_id.clone(),
+                title: title.clone(),
+                priority: *priority,
+                agent_name: "default".to_string(),
+            }],
+        },
+        DaemonEvent::LeaseChanged {
+            project_id,
+            lease_id,
+            state,
+            summary,
+        } => vec![VizEvent::LeaseUpdated {
+            project_id: project_id.clone(),
+            lease_id: lease_id.clone(),
+            stack_revision: 0,
+            claimed_work_ids: Vec::new(),
+            state: state.clone(),
+            negotiation_round: 0,
+            note: if summary.is_empty() {
+                None
+            } else {
+                Some(summary.clone())
+            },
+        }],
+        DaemonEvent::KbDocWritten {
+            project_id,
+            slug,
+            title,
+            ..
+        } => vec![VizEvent::KbUpdated {
+            project_id: project_id.clone(),
+            slug: slug.clone(),
+            title: title.clone(),
+        }],
+        DaemonEvent::BuilderThreadChanged {
+            project_id,
+            thread_id,
+            worker_id,
+            harness,
+            model,
+            status,
+            active_tool,
+            rolling_summary,
+        } => vec![VizEvent::BuilderThreadUpdated {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: worker_id.clone(),
+            harness: harness.clone(),
+            model: model.clone(),
+            ownership: "managed".to_string(),
+            status: status.clone(),
+            active_tool: active_tool.clone(),
+            rolling_summary: rolling_summary.clone(),
+        }],
+        DaemonEvent::BuilderToolActivity {
+            project_id,
+            thread_id,
+            tool_call_id,
+            tool_name,
+            phase,
+            is_error,
+            summary,
+        } => vec![VizEvent::BuilderToolActivity {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            phase: phase.clone(),
+            is_error: *is_error,
+            summary: summary.clone(),
+        }],
+        DaemonEvent::BuilderPlanUpdated {
+            project_id,
+            thread_id,
+            items,
+        } => vec![VizEvent::BuilderToolActivity {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            tool_call_id: format!("plan-{}", items.len()),
+            tool_name: "plan".to_string(),
+            phase: "finished".to_string(),
+            is_error: false,
+            summary: items.join(" | "),
+        }],
+        DaemonEvent::VizTelemetry { kind, payload } => match kind.as_str() {
+            "categorizer_event" => serde_json::from_value::<CategorizerEvent>(payload.clone())
+                .ok()
+                .map(|ev| vec![map_categorizer_event(ev)])
+                .unwrap_or_default(),
+            "outbound_bus_event" => serde_json::from_value::<OutboundBusEvent>(payload.clone())
+                .ok()
+                .map(|ev| vec![map_outbound_event(ev)])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Continuously tail all events from the attached `anvil-agentd` daemon with automatic cursor
+/// resume across reconnects/failovers, forwarding translated `VizEvent`s to connected Studio clients.
+pub fn spawn_daemon_event_pump<F>(client: DaemonClient, mut on_viz_event: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut(VizEvent) + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut cursor = EventCursor::ZERO;
+        loop {
+            if let Ok(mut stream) = client
+                .subscribe(
+                    SubscriptionTopic::all(),
+                    Some(cursor),
+                    None,
+                    ClientSurface::Studio,
+                )
+                .await
+            {
+                while let Some(frame) = stream.recv().await {
+                    if let DaemonWireFrame::Event { envelope } = frame {
+                        if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                            cursor = envelope.cursor;
+                        }
+                        for viz in map_daemon_event_to_viz(&envelope) {
+                            on_viz_event(viz);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+}

@@ -1,0 +1,150 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anvil_categorizer::OutboundBatchConfig;
+use anvil_messages::BurstConfig;
+use anvil_protocol::{FailoverPolicy, MeshProviderKind};
+use anvil_runtime::AnvilRuntimeConfig;
+
+/// Default HTTP/WS port for `anvil-agentd` (distinct from `anvil-viz-server`'s 4177).
+pub const DEFAULT_HTTP_PORT: u16 = 4180;
+
+/// Full configuration for launching an `anvil-agentd` server instance.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub data_dir: Option<PathBuf>,
+    pub socket_path: Option<PathBuf>,
+    pub http_bind: Option<SocketAddr>,
+    pub advertise_addr: Option<String>,
+    pub bind_mesh_ip: bool,
+    pub node_id: Option<String>,
+    pub node_label: Option<String>,
+    pub mesh_provider: MeshProviderKind,
+    pub mesh_tag_or_group: Option<String>,
+    pub peers: Vec<String>,
+    pub failover_policy: FailoverPolicy,
+    pub cluster_token: Option<String>,
+    pub admin_token: Option<String>,
+    pub allow_unauthenticated_loopback: bool,
+    pub heartbeat_interval: Duration,
+    pub election_timeout: Duration,
+    pub replication_interval: Duration,
+    pub mesh_discovery_interval: Duration,
+    pub burst_config: BurstConfig,
+    pub outbound_batch_config: OutboundBatchConfig,
+    pub checkpoint_interval_secs: u64,
+    pub enable_live_llm: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        let data_dir = default_data_dir();
+        let socket_path = default_socket_path(Some(&data_dir));
+        Self {
+            data_dir: Some(data_dir),
+            socket_path: Some(socket_path),
+            http_bind: Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_HTTP_PORT))),
+            advertise_addr: None,
+            bind_mesh_ip: false,
+            node_id: None,
+            node_label: None,
+            mesh_provider: MeshProviderKind::Auto,
+            mesh_tag_or_group: None,
+            peers: Vec::new(),
+            failover_policy: FailoverPolicy::Auto,
+            cluster_token: std::env::var("ANVIL_CLUSTER_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            admin_token: std::env::var("ANVIL_ADMIN_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            allow_unauthenticated_loopback: true,
+            heartbeat_interval: Duration::from_millis(1500),
+            election_timeout: Duration::from_millis(5000),
+            replication_interval: Duration::from_millis(1000),
+            mesh_discovery_interval: Duration::from_secs(30),
+            burst_config: BurstConfig {
+                quiet_window: Duration::from_millis(1800),
+                max_window: Duration::from_millis(6000),
+                max_messages: 4,
+            },
+            outbound_batch_config: OutboundBatchConfig {
+                quiet_window_ms: 1500,
+                max_window_ms: 4000,
+                max_items: 16,
+                compose_timeout_ms: 6000,
+            },
+            checkpoint_interval_secs: 90,
+            enable_live_llm: true,
+        }
+    }
+}
+
+impl DaemonConfig {
+    pub fn to_runtime_config(&self, resolved_advertise: Option<String>) -> AnvilRuntimeConfig {
+        AnvilRuntimeConfig {
+            data_dir: self.data_dir.clone(),
+            node_id: self.node_id.clone(),
+            node_label: self.node_label.clone(),
+            advertise_addr: resolved_advertise,
+            default_peer_port: self
+                .http_bind
+                .map(|a| a.port())
+                .unwrap_or(DEFAULT_HTTP_PORT),
+            burst_config: self.burst_config.clone(),
+            outbound_batch_config: self.outbound_batch_config,
+            checkpoint_interval_secs: self.checkpoint_interval_secs,
+            failover_policy: self.failover_policy,
+            mesh_provider: self.mesh_provider,
+            mesh_tag_or_group: self.mesh_tag_or_group.clone(),
+            static_peers: self.peers.clone(),
+            enable_live_llm: self.enable_live_llm,
+        }
+    }
+
+    pub fn pid_file_path(&self) -> Option<PathBuf> {
+        self.data_dir.as_ref().map(|d| d.join("anvil-agentd.pid"))
+    }
+}
+
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("ANVIL_AGENTD_DATA_DIR")
+        && !raw.trim().is_empty()
+    {
+        return PathBuf::from(raw.trim());
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("anvil-agentd");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home.trim())
+            .join(".local")
+            .join("share")
+            .join("anvil-agentd");
+    }
+    std::env::temp_dir().join("anvil-agentd")
+}
+
+pub fn default_socket_path(data_dir: Option<&PathBuf>) -> PathBuf {
+    if let Ok(raw) = std::env::var("ANVIL_AGENTD_SOCKET")
+        && !raw.trim().is_empty()
+    {
+        return PathBuf::from(raw.trim());
+    }
+    if let Ok(xdg_rt) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg_rt.trim().is_empty()
+    {
+        return PathBuf::from(xdg_rt.trim())
+            .join("anvil-agentd")
+            .join("daemon.sock");
+    }
+    if let Some(dir) = data_dir {
+        return dir.join("daemon.sock");
+    }
+    std::env::temp_dir().join("anvil-agentd.sock")
+}

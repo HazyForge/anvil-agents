@@ -1,0 +1,272 @@
+use std::fmt;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::cursor::EventCursor;
+
+/// Wire protocol version negotiated on `Hello`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Convenience alias representing whichever daemon node is handling the request locally.
+/// Persisted bindings & events always record the real [`NodeId`] so multi-host peers never collide.
+pub const LOCAL_NODE_ALIAS: &str = "local";
+
+/// Stable, persistent identifier for an `anvil-agentd` peer node.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NodeId(String);
+
+impl NodeId {
+    pub fn new(raw: impl Into<String>) -> Self {
+        let s = raw.into();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            Self::generate()
+        } else {
+            Self(trimmed.to_string())
+        }
+    }
+
+    pub fn generate() -> Self {
+        Self(format!("node-{}", Uuid::new_v4().simple()))
+    }
+
+    pub fn local_alias() -> Self {
+        Self(LOCAL_NODE_ALIAS.to_string())
+    }
+
+    pub fn is_local_alias(&self) -> bool {
+        self.0.eq_ignore_ascii_case(LOCAL_NODE_ALIAS)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for NodeId {
+    fn default() -> Self {
+        Self::local_alias()
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for NodeId {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<String> for NodeId {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+/// Persistent identity metadata stored on disk in `<data_dir>/node.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeIdentity {
+    pub node_id: NodeId,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Leadership role of a peer node in the `anvil-agentd` cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum NodeRole {
+    Leader {
+        term: u64,
+        elected_at: DateTime<Utc>,
+    },
+    Follower {
+        term: u64,
+        leader_id: NodeId,
+        leader_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_addr: Option<String>,
+    },
+    Electing {
+        term: u64,
+    },
+}
+
+impl NodeRole {
+    pub fn is_leader(&self) -> bool {
+        matches!(self, Self::Leader { .. })
+    }
+
+    pub fn term(&self) -> u64 {
+        match self {
+            Self::Leader { term, .. } | Self::Follower { term, .. } | Self::Electing { term } => {
+                *term
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Leader { .. } => "leader",
+            Self::Follower { .. } => "follower",
+            Self::Electing { .. } => "electing",
+        }
+    }
+}
+
+/// Failover behavior when the current leader becomes unreachable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailoverPolicy {
+    /// Uses `Availability` for 1–2 node personal setups and `Quorum` for 3+ node clusters.
+    #[default]
+    Auto,
+    /// Surviving peer promotes itself when the leader times out so work keeps moving even in a 2-node pair.
+    Availability,
+    /// Strict majority quorum (`votes > total_nodes / 2`) required to elect a leader.
+    Quorum,
+}
+
+impl FailoverPolicy {
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "availability" | "survivor" | "ap" => Some(Self::Availability),
+            "quorum" | "raft" | "cp" => Some(Self::Quorum),
+            _ => None,
+        }
+    }
+}
+
+/// Overlay / mesh network adapter provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshProviderKind {
+    #[default]
+    Auto,
+    NetBird,
+    Tailscale,
+    Static,
+}
+
+impl MeshProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::NetBird => "netbird",
+            Self::Tailscale => "tailscale",
+            Self::Static => "static",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "netbird" | "nb" | "wt0" => Some(Self::NetBird),
+            "tailscale" | "ts" | "tailscale0" => Some(Self::Tailscale),
+            "static" | "lan" | "direct" | "none" => Some(Self::Static),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for MeshProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Local host overlay network status returned by a `MeshNetworkAdapter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshLocalEndpoint {
+    pub provider: MeshProviderKind,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Default for MeshLocalEndpoint {
+    fn default() -> Self {
+        Self {
+            provider: MeshProviderKind::Static,
+            online: true,
+            ip: Some("127.0.0.1".to_string()),
+            dns_name: None,
+            interface: None,
+            detail: Some("loopback/static".to_string()),
+        }
+    }
+}
+
+/// Candidate peer discovered from a mesh overlay (NetBird / Tailscale / static config).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredMeshPeer {
+    pub provider: MeshProviderKind,
+    pub label: String,
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_name: Option<String>,
+    pub online: bool,
+    pub endpoint_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Network origin classification for incoming connections (informational; tokens are always enforced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshPeerTrust {
+    Loopback,
+    NetBird,
+    Tailscale,
+    LanOrStatic,
+    Unknown,
+}
+
+/// Known state of one peer daemon in the cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub node_id: NodeId,
+    pub label: String,
+    pub advertise_addr: String,
+    pub role: String,
+    pub term: u64,
+    pub online: bool,
+    pub last_seen_at: DateTime<Utc>,
+    pub last_applied_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_provider: Option<MeshProviderKind>,
+}
+
+/// Full cluster view returned by `GetClusterStatus` and `GET /v1/cluster`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterStatus {
+    pub self_node: NodeIdentity,
+    pub role: NodeRole,
+    pub term: u64,
+    pub failover_policy: FailoverPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_advertise_addr: Option<String>,
+    pub head_cursor: EventCursor,
+    pub mesh: MeshLocalEndpoint,
+    #[serde(default)]
+    pub peers: Vec<PeerInfo>,
+}

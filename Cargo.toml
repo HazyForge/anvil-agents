@@ -13,6 +13,9 @@ members = [
     "crates/anvil-categorizer",
     "crates/anvil-project-manager",
     "crates/anvil-iso",
+    "crates/anvil-protocol",
+    "crates/anvil-runtime",
+    "crates/anvil-agentd",
     "crates/anvil-viz-server",
 ]
 

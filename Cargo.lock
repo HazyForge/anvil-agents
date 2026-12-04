@@ -12,6 +12,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-agentd"
+version = "0.1.0"
+dependencies = [
+ "anvil-categorizer",
+ "anvil-messages",
+ "anvil-projects",
+ "anvil-protocol",
+ "anvil-runtime",
+ "axum",
+ "chrono",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tower-http",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "anvil-categorizer"
 version = "0.1.0"
 dependencies = [
@@ -86,6 +108,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "anvil-runtime"
+version = "0.1.0"
+dependencies = [
+ "anvil-categorizer",
+ "anvil-messages",
+ "anvil-project-manager",
+ "anvil-projects",
+ "anvil-protocol",
+ "anvil-workers",
+ "async-trait",
+ "chrono",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "anvil-tool-macros"
 version = "0.1.0"
 dependencies = [
@@ -106,11 +161,13 @@ dependencies = [
 name = "anvil-viz-server"
 version = "0.1.0"
 dependencies = [
+ "anvil-agentd",
  "anvil-categorizer",
  "anvil-iso",
  "anvil-messages",
  "anvil-project-manager",
  "anvil-projects",
+ "anvil-protocol",
  "anvil-workers",
  "async-trait",
  "axum",
@@ -118,6 +175,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower-http",
+ "uuid",
 ]
 
 [[package]]

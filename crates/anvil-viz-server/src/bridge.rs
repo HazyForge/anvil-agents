@@ -263,6 +263,8 @@ pub struct LiveBridge {
     sim_status: Arc<RwLock<SimulationStatusDto>>,
     sim_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+    daemon_client: Option<anvil_agentd::DaemonClient>,
+    _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl LiveBridge {
@@ -354,7 +356,106 @@ impl LiveBridge {
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
             sim_task: Arc::new(Mutex::new(None)),
             fs_fingerprints,
+            daemon_client: None,
+            _daemon_pump: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Attach `LiveBridge` as a thin Studio client to a running background `anvil-agentd` daemon
+    /// (over UDS or remote HTTP/WS) without running a duplicate in-process runtime or touching local DB files.
+    pub async fn start_attached(
+        client: anvil_agentd::DaemonClient,
+        burst_config: BurstConfigDto,
+    ) -> Result<Self, String> {
+        let health = client.health().await?;
+        let llm_status = LlmProviderStatus {
+            configured: health.llm_configured,
+            provider: health.llm_provider,
+            model: health.llm_model,
+            auth_source: format!("anvil-agentd:{}", health.node.node_id),
+            error: health.llm_error,
+        };
+
+        let (wire_tx, _) = broadcast::channel(512);
+        let event_log = Arc::new(RwLock::new(EventRecorder::new()));
+        let tracker = Arc::new(Mutex::new(OpenBurstTracker::default()));
+        let burst_seq = Arc::new(AtomicU64::new(0));
+        let fs_fingerprints = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+        // Lightweight empty in-memory shell strictly to satisfy non-attached helper types;
+        // live commands and events flow directly through `client` (`anvil-agentd`).
+        let inner_val = Self::build_inner(
+            None,
+            burst_config,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Arc::clone(&event_log),
+            Arc::clone(&tracker),
+            Arc::clone(&burst_seq),
+            Arc::clone(&fs_fingerprints),
+            wire_tx.clone(),
+        )
+        .await?;
+
+        let log_bg = Arc::clone(&event_log);
+        let tx_bg = wire_tx.clone();
+        let client_bg = client.clone();
+        let pump = crate::daemon_attach::spawn_daemon_event_pump(client.clone(), move |viz| {
+            let log = Arc::clone(&log_bg);
+            let tx = tx_bg.clone();
+            let cli = client_bg.clone();
+            tokio::spawn(async move {
+                log.write().await.push(viz.clone());
+                let (global_context, global_context_prompt) =
+                    crate::daemon_attach::fetch_daemon_global_context(&cli).await;
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            });
+        });
+
+        Ok(Self {
+            inner: Arc::new(RwLock::new(inner_val)),
+            event_log,
+            tracker,
+            burst_seq,
+            wire_tx,
+            data_dir: None,
+            categorizer: None,
+            responder: None,
+            organizer_factory: None,
+            composer: None,
+            project_discoverer: None,
+            llm_status,
+            sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
+            sim_task: Arc::new(Mutex::new(None)),
+            fs_fingerprints,
+            daemon_client: Some(client),
+            _daemon_pump: Arc::new(Mutex::new(Some(pump))),
+        })
+    }
+
+    pub fn is_daemon_attached(&self) -> bool {
+        self.daemon_client.is_some()
+    }
+
+    pub async fn daemon_health(&self) -> Option<anvil_protocol::DaemonHealthDto> {
+        match &self.daemon_client {
+            Some(cli) => cli.health().await.ok(),
+            None => None,
+        }
+    }
+
+    pub async fn daemon_cluster(&self) -> Option<anvil_protocol::ClusterStatus> {
+        match &self.daemon_client {
+            Some(cli) => cli.cluster_status().await.ok(),
+            None => None,
+        }
     }
 
     pub fn llm_status(&self) -> &LlmProviderStatus {
@@ -480,7 +581,11 @@ impl LiveBridge {
             let guard = self.inner.read().await;
             (guard.burst_config, guard.registry.clone())
         };
-        let (global_context, global_context_prompt) = read_global(&registry).await;
+        let (global_context, global_context_prompt) = if let Some(ref cli) = self.daemon_client {
+            crate::daemon_attach::fetch_daemon_global_context(cli).await
+        } else {
+            read_global(&registry).await
+        };
         ServerWireMsg::Snapshot {
             events,
             burst_config,
@@ -2508,6 +2613,17 @@ impl LiveBridge {
     }
 
     pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            if sender.as_deref() == Some("assistant") {
+                return Err(
+                    "Direct assistant chat delivery is forbidden; publish structured facts onto OutboundChatBus instead."
+                        .to_string(),
+                );
+            }
+            cli.send_message(content, None, anvil_protocol::ClientSurface::Studio, None)
+                .await?;
+            return Ok(());
+        }
         let ingress = self.ingress().await;
         let msg = match sender.as_deref() {
             // ENFORCED IN CODE: producers cannot bypass OutboundChatBus by posting `sender="assistant"`.
@@ -2528,6 +2644,10 @@ impl LiveBridge {
     }
 
     pub async fn flush_burst(&self) {
+        if let Some(ref cli) = self.daemon_client {
+            let _ = cli.call(anvil_protocol::ClientRequest::FlushBurst, None).await;
+            return;
+        }
         let ingress = self.ingress().await;
         let _ = ingress.flush_now().await;
     }
@@ -2606,6 +2726,12 @@ impl LiveBridge {
 
     /// Reset all runtime state to a fresh empty slate and notify connected browsers.
     pub async fn reset(&self) -> Result<(), String> {
+        if self.daemon_client.is_some() {
+            return Err(
+                "Cannot reset persistent state while anvil-viz-server is attached to a live anvil-agentd daemon. Start anvil-viz-server in standalone sandbox mode for resets and simulations."
+                    .to_string(),
+            );
+        }
         if let Some(sim_handle) = self.sim_task.lock().await.take() {
             sim_handle.abort();
         }
@@ -2659,6 +2785,28 @@ impl LiveBridge {
         summary: String,
         default_agent: Option<String>,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::RegisterProject {
+                        id,
+                        name: Some(name),
+                        summary: if summary.is_empty() { None } else { Some(summary) },
+                        aliases: Vec::new(),
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } = resp
+            {
+                return Err(err.message);
+            }
+            return Ok(());
+        }
         let reg = self.registry().await;
         let mut proj = Project::new(id, name).with_summary(summary);
         if let Some(a) = default_agent
@@ -2679,6 +2827,36 @@ impl LiveBridge {
         prompt: String,
         priority: i32,
     ) -> Result<String, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::EnqueueWork {
+                        project_id,
+                        title,
+                        prompt,
+                        priority,
+                    },
+                    None,
+                )
+                .await?;
+            return match resp {
+                anvil_protocol::DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(anvil_protocol::ClientResponsePayload::Json(v)),
+                    ..
+                } => Ok(v
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("wi-1")
+                    .to_string()),
+                anvil_protocol::DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(err),
+                    ..
+                } => Err(err.message),
+                _ => Ok("wi-1".to_string()),
+            };
+        }
         let reg = self.registry().await;
         let item = reg
             .enqueue(
@@ -2888,6 +3066,28 @@ impl LiveBridge {
         title: String,
         content: String,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::WriteKbDoc {
+                        project_id,
+                        slug,
+                        title,
+                        content,
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } = resp
+            {
+                return Err(err.message);
+            }
+            return Ok(());
+        }
         let reg = self.registry().await;
         reg.agent_handle(project_id)
             .write_kb(&slug, &title, &content)
@@ -3027,6 +3227,15 @@ impl LiveBridge {
         project_id: String,
         paused: bool,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let _ = cli
+                .call(
+                    anvil_protocol::ClientRequest::SetBuilderPaused { project_id, paused },
+                    None,
+                )
+                .await?;
+            return Ok(());
+        }
         let (reg, floor_tx) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.floor_tx.clone())
@@ -3047,6 +3256,20 @@ impl LiveBridge {
     /// Abort the currently running turn on a project's managed builder thread (`pi --mode rpc`)
     /// and pause autonomous feeding so background checkpoints cannot restart it.
     pub async fn abort_builder(&self, project_id: String) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(anvil_protocol::ClientRequest::AbortBuilder { project_id }, None)
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } = resp
+            {
+                return Err(err.message);
+            }
+            return Ok(());
+        }
         let (reg, workers) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.workers.clone())
@@ -3081,6 +3304,20 @@ impl LiveBridge {
         project_id: String,
         reason: Option<String>,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(anvil_protocol::ClientRequest::TriggerFeeder { project_id }, None)
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } = resp
+            {
+                return Err(err.message);
+            }
+            return Ok(());
+        }
         let (reg, floor_tx) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.floor_tx.clone())
@@ -4116,7 +4353,7 @@ fn map_flush_reason(reason: FlushReason) -> BurstFlushReason {
     }
 }
 
-fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
+pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
     match ev {
         CategorizerEvent::CategorizationStarted {
             burst_id,
@@ -4649,7 +4886,7 @@ fn map_outbound_item(item: OutboundItem) -> OutboundItemViz {
     }
 }
 
-fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
+pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
     match ev {
         OutboundBusEvent::ItemQueued {
             item,

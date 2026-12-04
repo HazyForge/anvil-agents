@@ -19,6 +19,8 @@ pub fn build_router(bridge: LiveBridge) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/daemon/status", get(daemon_status))
+        .route("/api/daemon/cluster", get(daemon_cluster))
         .route("/api/harnesses", get(list_harnesses))
         .route("/api/editors", get(list_editors))
         .route("/api/fs/browse", get(browse_local_fs))
@@ -69,11 +71,34 @@ pub fn build_router(bridge: LiveBridge) -> Router {
 }
 
 async fn health(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let daemon_health = bridge.daemon_health().await;
     Json(json!({
         "ok": true,
         "service": "anvil-viz-server",
+        "daemon_attached": bridge.is_daemon_attached(),
+        "daemon": daemon_health,
         "llm_status": bridge.llm_status(),
     }))
+}
+
+async fn daemon_status(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.daemon_health().await {
+        Some(h) => (StatusCode::OK, Json(json!({ "attached": true, "daemon": h }))),
+        None => (
+            StatusCode::OK,
+            Json(json!({ "attached": false, "daemon": null })),
+        ),
+    }
+}
+
+async fn daemon_cluster(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.daemon_cluster().await {
+        Some(c) => (StatusCode::OK, Json(json!({ "attached": true, "cluster": c }))),
+        None => (
+            StatusCode::OK,
+            Json(json!({ "attached": false, "cluster": null })),
+        ),
+    }
 }
 
 async fn list_harnesses(State(bridge): State<LiveBridge>) -> Json<Value> {
