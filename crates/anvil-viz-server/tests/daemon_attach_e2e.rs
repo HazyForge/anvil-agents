@@ -39,11 +39,20 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_and_protects_reset()
 
     let mut wire_rx = bridge.subscribe();
 
-    // Send a message and register a project via Studio's LiveBridge -> lands in anvil-agentd and streams back as VizEvents!
+    // Send Studio + Mobile messages and register a project via Studio's LiveBridge -> lands in anvil-agentd and streams back as VizEvents with client thumbprints!
     bridge
         .ingest_message("hello from studio attached mode".to_string(), None)
         .await
         .expect("ingest via attached bridge");
+    bridge
+        .ingest_message_with_origin(
+            "hello from mobile surface".to_string(),
+            None,
+            Some("mobile".to_string()),
+            None,
+        )
+        .await
+        .expect("ingest mobile surface via attached bridge");
     bridge
         .register_project(
             "hazy-trade".to_string(),
@@ -55,16 +64,32 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_and_protects_reset()
         .expect("register project via attached bridge");
 
     let mut saw_msg = false;
+    let mut saw_mobile_msg = false;
     let mut saw_proj = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !(saw_msg && saw_proj) {
+    while tokio::time::Instant::now() < deadline && !(saw_msg && saw_mobile_msg && saw_proj) {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(rem, wire_rx.recv()).await {
             Ok(Ok(ServerWireMsg::Event { event, .. })) => match event {
-                VizEvent::MessageStored { content, .. }
-                    if content.contains("hello from studio attached mode") =>
-                {
+                VizEvent::MessageStored {
+                    content,
+                    source_surface,
+                    origin_node,
+                    ..
+                } if content.contains("hello from studio attached mode") => {
+                    assert_eq!(source_surface.as_deref(), Some("studio"));
+                    assert_eq!(origin_node.as_deref(), Some("viz-attached-node"));
                     saw_msg = true;
+                }
+                VizEvent::MessageStored {
+                    content,
+                    source_surface,
+                    origin_node,
+                    ..
+                } if content.contains("hello from mobile surface") => {
+                    assert_eq!(source_surface.as_deref(), Some("mobile"));
+                    assert_eq!(origin_node.as_deref(), Some("viz-attached-node"));
+                    saw_mobile_msg = true;
                 }
                 VizEvent::ProjectUpserted { project_id, .. } if project_id == "hazy-trade" => {
                     saw_proj = true;
@@ -74,7 +99,8 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_and_protects_reset()
             _ => break,
         }
     }
-    assert!(saw_msg, "Studio WS must receive MessageStored streamed from anvil-agentd");
+    assert!(saw_msg, "Studio WS must receive studio MessageStored streamed from anvil-agentd");
+    assert!(saw_mobile_msg, "Studio WS must receive mobile MessageStored thumbprint from anvil-agentd");
     assert!(saw_proj, "Studio WS must receive ProjectUpserted streamed from anvil-agentd");
 
     // Verify durable state landed on the background daemon itself.
@@ -82,8 +108,9 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_and_protects_reset()
         .chat_timeline(Some("local_chat".into()), None, None, 20)
         .await
         .expect("daemon timeline");
-    assert_eq!(tl.entries.len(), 1);
+    assert_eq!(tl.entries.len(), 2);
     assert_eq!(tl.entries[0].content, "hello from studio attached mode");
+    assert_eq!(tl.entries[1].content, "hello from mobile surface");
 
     // Verify destructive reset is blocked while attached to live daemon!
     let reset_err = bridge.reset().await.expect_err("reset must be refused while attached");

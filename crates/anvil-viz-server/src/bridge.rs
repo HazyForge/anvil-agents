@@ -2623,6 +2623,21 @@ impl LiveBridge {
     }
 
     pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
+        self.ingest_message_with_origin(content, sender, None, None)
+            .await
+    }
+
+    pub async fn ingest_message_with_origin(
+        &self,
+        content: String,
+        sender: Option<String>,
+        source_surface: Option<String>,
+        origin_node: Option<String>,
+    ) -> Result<(), String> {
+        let surface = match source_surface.as_deref().map(str::trim) {
+            None | Some("") => anvil_protocol::ClientSurface::Studio,
+            Some(raw) => anvil_protocol::ClientSurface::parse_loose(raw),
+        };
         if let Some(ref cli) = self.daemon_client {
             if sender.as_deref() == Some("assistant") {
                 return Err(
@@ -2630,12 +2645,11 @@ impl LiveBridge {
                         .to_string(),
                 );
             }
-            cli.send_message(content, None, anvil_protocol::ClientSurface::Studio, None)
-                .await?;
+            cli.send_message(content, None, surface, None).await?;
             return Ok(());
         }
         let ingress = self.ingress().await;
-        let msg = match sender.as_deref() {
+        let mut msg = match sender.as_deref() {
             // ENFORCED IN CODE: producers cannot bypass OutboundChatBus by posting `sender="assistant"`.
             Some("assistant") => {
                 return Err(
@@ -2649,6 +2663,14 @@ impl LiveBridge {
             }
             _ => InboundMessage::user(content),
         };
+        msg.metadata.insert(
+            "source_surface".to_string(),
+            serde_json::json!(surface.as_label()),
+        );
+        if let Some(node) = origin_node.filter(|n| !n.trim().is_empty()) {
+            msg.metadata
+                .insert("origin_node".to_string(), serde_json::json!(node));
+        }
         ingress.ingest(msg).await.map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -5100,13 +5122,25 @@ async fn map_ingress_event(
                 t.last_at = Some(now);
                 t.buffered_count += 1;
             }
+            let source_surface = message
+                .metadata
+                .get("source_surface")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| Some("studio".to_string()));
+            let origin_node = message
+                .metadata
+                .get("origin_node")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| Some("local".to_string()));
             VizEvent::MessageStored {
                 seq: message.seq,
                 id: message.id.to_string(),
                 sender: message.sender.to_string(),
                 content: message.content,
-                source_surface: Some("studio".to_string()),
-                origin_node: Some("local".to_string()),
+                source_surface,
+                origin_node,
             }
         }
         IngressEvent::BurstFlushed { burst } => {

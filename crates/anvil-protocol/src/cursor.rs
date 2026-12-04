@@ -117,6 +117,17 @@ impl ClientSurface {
             _ => Self::Cli,
         }
     }
+
+    pub fn as_label(&self) -> &str {
+        match self {
+            Self::Cli => "cli",
+            Self::Tui => "tui",
+            Self::Mobile => "mobile",
+            Self::Desktop => "desktop",
+            Self::Studio => "studio",
+            Self::Bridge(name) => name.as_str(),
+        }
+    }
 }
 
 /// Client metadata declared during `Hello`.

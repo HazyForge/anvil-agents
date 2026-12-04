@@ -48,8 +48,18 @@ async function postJson<T = unknown>(path: string, body: unknown = {}): Promise<
 }
 
 export const bridgeApi = {
-  sendMessage: (content: string, sender = "user") =>
-    postJson("/api/messages", { content, sender }),
+  sendMessage: (
+    content: string,
+    sender = "user",
+    source_surface?: string,
+    origin_node?: string
+  ) =>
+    postJson("/api/messages", {
+      content,
+      sender,
+      ...(source_surface ? { source_surface } : {}),
+      ...(origin_node ? { origin_node } : {}),
+    }),
   flushBurst: () => postJson("/api/messages/flush"),
   updateBurstConfig: (cfg: BurstConfigDto) => postJson("/api/messages/config", cfg),
   seedWorkspace: () => postJson("/api/projects/seed-workspace"),

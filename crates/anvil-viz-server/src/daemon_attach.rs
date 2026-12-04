@@ -102,14 +102,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             source_surface,
             ..
         } => {
-            let surface_str = source_surface.as_ref().map(|s| match s {
-                ClientSurface::Cli => "cli".to_string(),
-                ClientSurface::Tui => "tui".to_string(),
-                ClientSurface::Mobile => "mobile".to_string(),
-                ClientSurface::Desktop => "desktop".to_string(),
-                ClientSurface::Studio => "studio".to_string(),
-                ClientSurface::Bridge(b) => b.clone(),
-            });
+            let surface_str = source_surface.as_ref().map(|s| s.as_label().to_string());
             vec![VizEvent::MessageStored {
                 seq: *history_seq,
                 id: message_id.clone(),

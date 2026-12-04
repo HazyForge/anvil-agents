@@ -222,13 +222,20 @@ struct MessageReq {
     content: String,
     #[serde(default)]
     sender: Option<String>,
+    #[serde(default)]
+    source_surface: Option<String>,
+    #[serde(default)]
+    origin_node: Option<String>,
 }
 
 async fn ingest_message(
     State(bridge): State<LiveBridge>,
     Json(req): Json<MessageReq>,
 ) -> impl IntoResponse {
-    match bridge.ingest_message(req.content, req.sender).await {
+    match bridge
+        .ingest_message_with_origin(req.content, req.sender, req.source_surface, req.origin_node)
+        .await
+    {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }

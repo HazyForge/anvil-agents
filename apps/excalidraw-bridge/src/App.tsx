@@ -81,6 +81,42 @@ interface VerificationScenario {
  */
 const VERIFICATION_SCENARIOS: VerificationScenario[] = [
   {
+    id: "daemon_multi_client_thumbprints",
+    label: "Daemon · Multi-Client Input Thumbprints (STUDIO + CLI + MOBILE + TUI)",
+    tag: "daemon · 4 client surfaces",
+    fixture: "any",
+    expectation:
+      "Streams a rapid 4-client burst through the active anvil-agentd leader (STUDIO → CLI → MOBILE → TUI): each input stamps a color-coded 3D thumbprint cube (STU/CLI/MOB/TUI) onto the History Stack, updates the floating ◎ IN ingress tag with the client & origin daemon node, shows matching thumbprint badges in Chat, coalesces into one Burst Crate, and delivers a composed reply back to all attached clients.",
+    preview:
+      "[◎ STUDIO] First client check → [◎ CLI] Terminal follow-up → [◎ MOBILE] On-the-go check-in → [◎ TUI] Summarize all 4 surfaces in one reply",
+    run: async () => {
+      await bridgeApi.sendMessage(
+        "Quick status check from Anvil Iso Studio — confirming our first live client surface.",
+        "user",
+        "studio"
+      );
+      await new Promise((r) => window.setTimeout(r, 320));
+      await bridgeApi.sendMessage(
+        "Following up from the terminal CLI client attached to the same daemon.",
+        "user",
+        "cli"
+      );
+      await new Promise((r) => window.setTimeout(r, 320));
+      await bridgeApi.sendMessage(
+        "Checking in from the mobile chat client on the go.",
+        "user",
+        "mobile"
+      );
+      await new Promise((r) => window.setTimeout(r, 320));
+      await bridgeApi.sendMessage(
+        "And from the TUI client: please confirm you received all 4 surfaces (Studio, CLI, Mobile, TUI) in one concise reply.",
+        "user",
+        "tui"
+      );
+      await bridgeApi.flushBurst();
+    },
+  },
+  {
     id: "real_recorded_full_lifecycle",
     label: "Full Lifecycle · Real Recorded Simulation (Zero Skips)",
     tag: "real recording · 4 acts · FS tree",
