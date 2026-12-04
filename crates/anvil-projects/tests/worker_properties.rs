@@ -1,0 +1,185 @@
+use std::sync::Arc;
+
+use anvil_projects::{
+    HarnessKind, InMemoryKnowledgeBase, LocalGitLogReader, NewWorkItem, Project, ProjectEvent,
+    ProjectId, ProjectRegistry, PropertyState, SqliteProjectStore, ThreadOwnership, ThreadStatus,
+    TrackedThread, WorkItemStatus, WorkerId, WorkspaceBinding,
+};
+
+#[tokio::test]
+async fn sqlite_persists_worker_workspace_properties_and_threads() {
+    let store = Arc::new(SqliteProjectStore::in_memory().expect("in-memory sqlite"));
+    let kb = Arc::new(InMemoryKnowledgeBase::new());
+    let git = Arc::new(LocalGitLogReader::new());
+    let reg = ProjectRegistry::new(store, kb, git);
+    let mut rx = reg.subscribe();
+
+    let pid = ProjectId::new("hazy-trade");
+    reg.register_project(Project::new("hazy-trade", "Hazy Trade"))
+        .await
+        .unwrap();
+
+    // Initially git_repo property is Missing (Property Steward active).
+    let p0 = reg.get_project(&pid).await.unwrap().unwrap();
+    assert!(p0.properties.git_repo.is_missing());
+    assert!(!p0.properties.git_repo.is_resolved());
+
+    // Bind a worker-addressed remote workspace -> Acquired (Property Steward permanently off).
+    let binding = WorkspaceBinding::on_worker("mac-studio-1", "/Users/austin/code/hazy-trade")
+        .with_git_verified(true)
+        .with_branch("main");
+    let p1 = reg.bind_workspace(&pid, binding.clone()).await.unwrap();
+    assert!(p1.properties.git_repo.is_acquired());
+    assert!(p1.properties.git_repo.is_resolved());
+    assert_eq!(p1.properties.git_repo.as_acquired(), Some(&binding));
+    // Remote binding does not pretend to be a local PathBuf.
+    assert!(p1.local_repo_path().is_none());
+
+    // Upsert both a managed thread and an external read-only thread on the project.
+    let mut managed = TrackedThread::new_managed(
+        "pi-managed-1",
+        pid.clone(),
+        WorkerId::new("mac-studio-1"),
+        HarnessKind::Pi,
+        "/Users/austin/.anvil/sessions/hazy-trade.jsonl",
+        "openai-codex/gpt-6.2-sol",
+    );
+    managed.status = ThreadStatus::Busy;
+    managed.active_tool = Some("edit".into());
+    managed.rolling_summary = "Implementing candlestick parser".into();
+    reg.upsert_thread(managed.clone()).await.unwrap();
+
+    let mut ext = TrackedThread::new_external(
+        "pi-ext-1",
+        pid.clone(),
+        WorkerId::local(),
+        HarnessKind::Pi,
+        "/home/palehazy/.pi/agent/sessions/ext.jsonl",
+        "openai-codex/gpt-6.2-sol",
+    );
+    ext.rolling_summary = "Earlier manual debugging session".into();
+    reg.upsert_thread(ext.clone()).await.unwrap();
+
+    let threads = reg.list_threads(&pid).await.unwrap();
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[0].ownership, ThreadOwnership::Managed);
+    assert_eq!(threads[0].active_tool.as_deref(), Some("edit"));
+    assert_eq!(threads[1].ownership, ThreadOwnership::External);
+
+    // Dismissing git_repo on another project permanently resolves it too.
+    let pid2 = ProjectId::new("notes");
+    reg.register_project(Project::new("notes", "Notes"))
+        .await
+        .unwrap();
+    let p2 = reg.dismiss_git_repo_property(&pid2).await.unwrap();
+    assert_eq!(p2.properties.git_repo, PropertyState::Dismissed);
+    assert!(p2.properties.git_repo.is_resolved());
+
+    // sync_work_status cleanly transitions Queued -> Active -> Completed.
+    let wi = reg
+        .enqueue(&pid, NewWorkItem::new("Candles", "Add OHLCV candles"))
+        .await
+        .unwrap();
+    let active = reg
+        .sync_work_status(&pid, &wi.id, WorkItemStatus::Active, Some("editing chart.rs".into()))
+        .await
+        .unwrap();
+    assert_eq!(active.status, WorkItemStatus::Active);
+    assert_eq!(active.progress_note.as_deref(), Some("editing chart.rs"));
+    let done = reg
+        .sync_work_status(&pid, &wi.id, WorkItemStatus::Completed, Some("tests pass".into()))
+        .await
+        .unwrap();
+    assert_eq!(done.status, WorkItemStatus::Completed);
+
+    let mut saw_prop = false;
+    let mut saw_thread = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            ProjectEvent::ProjectPropertiesUpdated { .. } => saw_prop = true,
+            ProjectEvent::ThreadUpdated { .. } => saw_thread = true,
+            _ => {}
+        }
+    }
+    assert!(saw_prop);
+    assert!(saw_thread);
+
+    // Verify monotonic stack_revision, single open StackLease invariant, and verbatim HarnessEventRecord store!
+    let p_rev = reg.get_project(&pid).await.unwrap().unwrap();
+    assert!(p_rev.stack_revision >= 3, "expected stack_revision to bump on stack mutations");
+
+    use anvil_projects::{LeaseState, NewHarnessEvent, StackLease};
+    let lease1 = StackLease::new(
+        "lease-1",
+        pid.clone(),
+        "pi-managed-1",
+        WorkerId::local(),
+        HarnessKind::Pi,
+        p_rev.stack_revision,
+        vec![wi.id.clone()],
+    );
+    reg.upsert_lease(lease1).await.unwrap();
+    let active1 = reg.get_active_lease(&pid).await.unwrap().unwrap();
+    assert_eq!(active1.lease_id, "lease-1");
+    assert_eq!(active1.state, LeaseState::Active);
+
+    // Opening lease-2 automatically releases lease-1 (strictly 1 open lease per project!).
+    let mut lease2 = StackLease::new(
+        "lease-2",
+        pid.clone(),
+        "pi-managed-1",
+        WorkerId::local(),
+        HarnessKind::Pi,
+        p_rev.stack_revision,
+        vec![wi.id.clone()],
+    );
+    lease2.state = LeaseState::Negotiating;
+    lease2.negotiation_round = 1;
+    reg.upsert_lease(lease2).await.unwrap();
+    let active2 = reg.get_active_lease(&pid).await.unwrap().unwrap();
+    assert_eq!(active2.lease_id, "lease-2");
+    assert_eq!(active2.state, LeaseState::Negotiating);
+    let all_leases = reg.list_leases(&pid, 10).await.unwrap();
+    assert_eq!(all_leases.len(), 2);
+    assert!(all_leases.iter().any(|l| l.lease_id == "lease-1" && l.state == LeaseState::Released));
+
+    // Append verbatim harness records and read back in order.
+    let e1 = reg
+        .append_harness_event(NewHarnessEvent {
+            project_id: pid.clone(),
+            thread_id: "pi-managed-1".into(),
+            worker_id: WorkerId::local(),
+            harness_kind: HarnessKind::Pi,
+            lease_id: Some("lease-2".into()),
+            stack_revision: p_rev.stack_revision,
+            event_type: "tool_execution_start".into(),
+            summary: "tool bash(cargo test)".into(),
+            raw_json: r#"{"type":"tool_execution_start","toolName":"bash"}"#.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(e1.seq, 1);
+    let e2 = reg
+        .append_harness_event(NewHarnessEvent {
+            project_id: pid.clone(),
+            thread_id: "pi-managed-1".into(),
+            worker_id: WorkerId::local(),
+            harness_kind: HarnessKind::Pi,
+            lease_id: Some("lease-2".into()),
+            stack_revision: p_rev.stack_revision,
+            event_type: "message_end".into(),
+            summary: "All tests pass".into(),
+            raw_json: r#"{"type":"message_end","message":{"role":"assistant","content":"All tests pass"}}"#.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(e2.seq, 2);
+
+    let listed = reg.list_harness_events(&pid, 0, 10).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].seq, 1);
+    assert_eq!(listed[1].seq, 2);
+    let after1 = reg.list_harness_events(&pid, 1, 10).await.unwrap();
+    assert_eq!(after1.len(), 1);
+    assert_eq!(after1[0].seq, 2);
+}

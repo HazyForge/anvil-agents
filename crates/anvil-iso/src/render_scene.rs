@@ -1,0 +1,5729 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anvil_tools::{CapabilityKind, HarnessFactoryId, ProjectManagerTool, ToolGroup, ToolTarget};
+
+use crate::events::VizEventKind;
+use crate::grid::IsoCoord;
+use crate::parts::IsoPart;
+use crate::render_ir::{
+    AnimHint, BeltChevronStyle, BeltRailStyle, DraggableNodeInfo, InspectInfo, IsoDir, ParcelShape,
+    RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
+};
+use crate::rules::BehaviorOp;
+use crate::scene::{
+    BurstBeltStatus, FactoryCapabilityCallViz, IsoSceneEngine, LlmCallSiteState, ProjectVizState,
+    ancestor_dirs, palette_for_part, project_palette, render_template,
+};
+use crate::sop::IsoPalette;
+
+fn palette_for_tool_group(group: ToolGroup) -> IsoPalette {
+    match group {
+        ToolGroup::Stack | ToolGroup::Schema | ToolGroup::Routing => IsoPalette::Purple,
+        ToolGroup::Inspect | ToolGroup::Steward | ToolGroup::Context => IsoPalette::Cyan,
+        ToolGroup::Lease | ToolGroup::Builder | ToolGroup::Hook => IsoPalette::Blue,
+        ToolGroup::Control => IsoPalette::Green,
+    }
+}
+
+fn project_fallback(pidx: usize) -> IsoCoord {
+    let col = (pidx / 2) as f64;
+    let row = (pidx % 2) as f64;
+    IsoCoord::new(48.0 + col * 36.0, 2.0 + row * 35.0, 0.0)
+}
+
+fn intent_sub_glyph(intent: &str) -> Option<&'static str> {
+    match intent {
+        "new_work" => Some("+"),
+        "steer" => Some("↻"),
+        "amend" => Some("✎"),
+        "cancel" => Some("×"),
+        "question" => Some("?"),
+        "status_check" => Some("◎"),
+        _ => None,
+    }
+}
+
+fn dedup_waypoints(raw: Vec<IsoCoord>) -> Vec<IsoCoord> {
+    let mut out: Vec<IsoCoord> = Vec::with_capacity(raw.len());
+    for pt in raw {
+        if let Some(last) = out.last()
+            && (last.x - pt.x).abs() < 1e-4
+            && (last.y - pt.y).abs() < 1e-4
+            && (last.z - pt.z).abs() < 1e-4
+        {
+            continue;
+        }
+        out.push(pt);
+    }
+    out
+}
+
+fn project_tool_slot_origin(pcell: IsoCoord, row: usize, col: usize) -> (f64, f64) {
+    (
+        pcell.x + 0.85 + (col as f64) * 2.38,
+        pcell.y + 11.0 + (row as f64) * 1.92,
+    )
+}
+
+fn project_tool_center(pcell: IsoCoord, tool_name: &str) -> IsoCoord {
+    if let Some(tool) = ProjectManagerTool::from_name(tool_name) {
+        let (x, y) = project_tool_slot_origin(pcell, tool.row(), tool.col());
+        IsoCoord::new(x + 1.01, y + 0.78, 1.55)
+    } else {
+        pcell.add(2.95, 6.1, 4.0)
+    }
+}
+
+impl IsoSceneEngine {
+    /// Emit the clean, minimalist Houdini-style [`RenderScene`] IR for our custom 60fps
+    /// isometric viewport. Keeps the canvas crisp and sculptural while attaching rich
+    /// [`InspectInfo`] metadata to every interactive slab, cutoff plane, agent, and plinth.
+    pub fn render_scene(&self) -> RenderScene {
+        let mut nodes: Vec<DraggableNodeInfo> = Vec::new();
+        let mut primitives: Vec<RenderPrimitive> = Vec::new();
+
+        let ingress_cell = self.anchor("ingress", IsoCoord::new(0.0, 0.0, 0.0));
+        let belt_cell = self.anchor("belt", IsoCoord::new(14.0, 2.0, 0.0));
+        let splitter_cell = self.anchor("router_splitter", IsoCoord::new(35.0, 6.0, 0.0));
+        let history_cell = self.anchor("history", IsoCoord::new(-2.0, -26.0, 0.0));
+        let outbound_bus_cell = self.anchor("outbound_bus", IsoCoord::new(18.0, -21.0, 0.0));
+        let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
+        let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
+        let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 21.0, 0.0));
+        let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-2.0, 31.0, 0.0));
+
+        // -------------------------------------------------------------------
+        // Dynamic world connectors that follow dragged/snapped nodes
+        // -------------------------------------------------------------------
+        primitives.push(RenderPrimitive::Connector {
+            id: "conn_ingress_history".into(),
+            from: ingress_cell.add(6.0, 0.0, 0.9),
+            to: history_cell.add(5.0, 8.0, 0.8),
+            color: "#228be6".into(),
+            dashed: true,
+            animated: !self.open_crate_seqs.is_empty(),
+        });
+        let on_belt_bursts: Vec<_> = self
+            .flushed_bursts
+            .iter()
+            .filter(|b| b.is_on_belt())
+            .collect();
+        let processed_bursts = self.flushed_bursts.len().saturating_sub(on_belt_bursts.len());
+
+        primitives.push(RenderPrimitive::Connector {
+            id: "conn_ingress_belt".into(),
+            from: ingress_cell.add(12.0, 4.0, 0.8),
+            to: belt_cell.add(0.0, 1.75, 0.8),
+            color: "#e8590c".into(),
+            dashed: false,
+            animated: !on_belt_bursts.is_empty() || self.categorizer_inflight.is_some(),
+        });
+        primitives.push(RenderPrimitive::Connector {
+            id: "conn_global_cutter".into(),
+            from: global_cell.add(4.0, 8.0, 0.8),
+            to: belt_cell.add(12.5, 0.0, 2.2),
+            color: "#3b5bdb".into(),
+            dashed: true,
+            animated: false,
+        });
+
+        // -------------------------------------------------------------------
+        // NODE 1: INGRESS BURST CRATE (hollow 4-wall crate + radial timer dial)
+        // -------------------------------------------------------------------
+        nodes.push(DraggableNodeInfo {
+            node_id: "ingress".into(),
+            label: "INGRESS CRATE".into(),
+            anchor: ingress_cell,
+            width: 12.0,
+            depth: 8.0,
+            accent: "#e8590c".into(),
+        });
+
+        primitives.push(RenderPrimitive::Box {
+            id: "ingress_floor".into(),
+            node_id: "ingress".into(),
+            x: ingress_cell.x,
+            y: ingress_cell.y,
+            z: 0.0,
+            w: 12.0,
+            d: 8.0,
+            h: 0.6,
+            palette: IsoPalette::Orange,
+            opacity: 0.96,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Message Ingress Burst Crate".into(),
+                badge: format!("{} buffered", self.open_crate_seqs.len()),
+                accent: "#e8590c".into(),
+                subtitle: Some("anvil_messages::MessageIngress + BurstHandle".into()),
+                body: Some(
+                    "Rapid messages drop into this crate after being durably persisted to HistoryStore. Cutoff triggers on quiet_window, max_window, max_messages, or manual flush.".into(),
+                ),
+                fields: vec![
+                    ("Node Cell".into(), format!("({:.0}, {:.0})", ingress_cell.x, ingress_cell.y)),
+                    ("Buffered Now".into(), self.open_crate_seqs.len().to_string()),
+                    ("Bursts Sealed".into(), self.flushed_bursts.len().to_string()),
+                ],
+            }),
+        });
+
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_ingress".into(),
+            node_id: "ingress".into(),
+            at: ingress_cell.add(0.4, 8.6, 0.0),
+            title: "BURST CRATE".into(),
+            metric: Some(format!("{} open", self.open_crate_seqs.len())),
+            color: "#d9480f".into(),
+        });
+
+        // Hollow crate BACK walls (drawn before messages inside)
+        push_hollow_crate_back(
+            &mut primitives,
+            "ingress",
+            "crate",
+            ingress_cell.add(1.6, 1.0, 0.6),
+            8.8,
+            6.0,
+            3.1,
+            IsoPalette::Orange,
+        );
+
+        // Open messages sitting INSIDE the hollow crate
+        if let Some(crate_rule) = self
+            .rules
+            .find(VizEventKind::MessageStored, BehaviorOp::FillCrate)
+        {
+            let pal = palette_for_part(crate_rule.part, IsoPalette::Blue);
+            for (i, seq) in self.open_crate_seqs.iter().enumerate() {
+                let col = (i % 2) as f64;
+                let layer = (i / 2) as f64;
+                let pos = ingress_cell.add(2.35 + col * 3.7, 1.9, 1.05 + layer * 1.05);
+                let msg_opt = self.history_messages.iter().find(|m| m.seq == *seq);
+                let label = render_template(&crate_rule.label_template, &[("seq", &seq.to_string())]);
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("crate_msg_{seq}"),
+                    node_id: "ingress".into(),
+                    x: pos.x,
+                    y: pos.y,
+                    z: pos.z,
+                    w: 3.1,
+                    d: 4.0,
+                    h: 0.85,
+                    palette: pal,
+                    opacity: 1.0,
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(label),
+                    anim: AnimHint::DropIn,
+                    inspect: msg_opt.map(|m| InspectInfo {
+                        title: format!("Message m{} (In Active Crate)", m.seq),
+                        badge: "OPEN CRATE".into(),
+                        accent: "#e8590c".into(),
+                        subtitle: Some(format!("id={} · sender={}", m.id, m.sender)),
+                        body: Some(m.content.clone()),
+                        fields: vec![
+                            ("Status".into(), "Persisted & waiting for burst cutoff".into()),
+                            ("Slot".into(), format!("#{} in current crate", i + 1)),
+                        ],
+                    }),
+                });
+            }
+        }
+
+        // Hollow crate FRONT lip walls (drawn over messages!)
+        push_hollow_crate_front(
+            &mut primitives,
+            "ingress",
+            "crate",
+            ingress_cell.add(1.6, 1.0, 0.6),
+            8.8,
+            6.0,
+            3.1,
+            IsoPalette::Orange,
+        );
+
+        // Radial countdown clock beside the crate
+        if self
+            .rules
+            .find(VizEventKind::BurstWindowTick, BehaviorOp::PulseCountdown)
+            .is_some()
+        {
+            let (is_open, buffered, max_m, q_rem, q_win, m_rem, m_win) =
+                if let Some(t) = &self.active_timer {
+                    (
+                        true,
+                        t.buffered_count,
+                        t.max_messages,
+                        t.quiet_remaining_ms,
+                        t.quiet_window_ms.max(1),
+                        t.max_remaining_ms,
+                        t.max_window_ms.max(1),
+                    )
+                } else {
+                    (
+                        !self.open_crate_seqs.is_empty(),
+                        self.open_crate_seqs.len(),
+                        4,
+                        0,
+                        1,
+                        0,
+                        1,
+                    )
+                };
+            let last_reason = self
+                .flushed_bursts
+                .last()
+                .map(|b| b.flush_reason.as_str().to_string());
+            primitives.push(RenderPrimitive::TimerDial {
+                id: "ingress_timer_dial".into(),
+                node_id: "ingress".into(),
+                at: ingress_cell.add(1.5, -1.8, 3.6),
+                is_open,
+                buffered_count: buffered,
+                max_messages: max_m,
+                quiet_ratio: if is_open { q_rem as f64 / q_win as f64 } else { 0.0 },
+                max_ratio: if is_open { m_rem as f64 / m_win as f64 } else { 0.0 },
+                quiet_remaining_ms: q_rem,
+                max_remaining_ms: m_rem,
+                last_reason: last_reason.clone(),
+                inspect: Some(InspectInfo {
+                    title: "Burst Cutoff Timer".into(),
+                    badge: if is_open {
+                        format!("{buffered}/{max_m} OPEN")
+                    } else {
+                        "IDLE".into()
+                    },
+                    accent: if is_open { "#e8590c".into() } else { "#2b8a3e".into() },
+                    subtitle: Some("Dual-deadline coalescer (quiet_window & max_window)".into()),
+                    body: None,
+                    fields: vec![
+                        ("Quiet Remaining".into(), format!("{q_rem} ms")),
+                        ("Max Window Remaining".into(), format!("{m_rem} ms")),
+                        ("Last Cutoff Reason".into(), last_reason.unwrap_or_else(|| "none".into())),
+                    ],
+                }),
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 2: OUTGOING BELT + CUTTER/CATEGORIZER + SEALED BURST BUNDLES
+        // -------------------------------------------------------------------
+        nodes.push(DraggableNodeInfo {
+            node_id: "belt".into(),
+            label: "BURST BELT".into(),
+            anchor: belt_cell,
+            width: 15.6,
+            depth: 8.2,
+            accent: "#343a40".into(),
+        });
+
+        primitives.push(RenderPrimitive::Belt {
+            id: "main_belt".into(),
+            node_id: "belt".into(),
+            x: belt_cell.x,
+            y: belt_cell.y,
+            z: 0.0,
+            length: 11.5,
+            width: 3.5,
+            palette: IsoPalette::Dark,
+            active_flow: !on_belt_bursts.is_empty() || self.categorizer_inflight.is_some(),
+            inspect: Some(InspectInfo {
+                title: "MessageBurst Conveyor".into(),
+                badge: format!(
+                    "{} on belt · {} consumed",
+                    on_belt_bursts.len(),
+                    processed_bursts
+                ),
+                accent: "#343a40".into(),
+                subtitle: Some("mpsc::UnboundedReceiver<MessageBurst>".into()),
+                body: Some(
+                    "Delivers unconsumed sealed burst crates into the Cutter & Categorizer. Once processed, bursts clear off the belt and emerge downstream as routed clauses.".into(),
+                ),
+                fields: vec![
+                    ("On Conveyor".into(), on_belt_bursts.len().to_string()),
+                    ("Consumed".into(), processed_bursts.to_string()),
+                    ("Node Cell".into(), format!("({:.0}, {:.0})", belt_cell.x, belt_cell.y)),
+                ],
+            }),
+        });
+
+        // Cutter + Categorizer machine + live LLM gem cube + routed clause trays
+        primitives.push(RenderPrimitive::Box {
+            id: "machine_cutter".into(),
+            node_id: "belt".into(),
+            x: belt_cell.x + 10.0,
+            y: belt_cell.y - 0.5,
+            z: 0.65,
+            w: 2.1,
+            d: 4.5,
+            h: 2.5,
+            palette: IsoPalette::Orange,
+            opacity: 0.96,
+            dashed: false,
+            struck: false,
+            face_label: Some("cut".into()),
+            anim: if self.categorizer_inflight.is_some() {
+                AnimHint::PulseActive
+            } else {
+                AnimHint::Static
+            },
+            inspect: Some(InspectInfo {
+                title: "Cutter (anvil-categorizer)".into(),
+                badge: if self.categorizer_inflight.is_some() {
+                    "CUTTING…".into()
+                } else {
+                    format!("{} clauses", self.routed_clauses.len())
+                },
+                accent: "#e8590c".into(),
+                subtitle: Some("Splits multi-intent MessageBursts via schemars strict JSON".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+        // Dedicated Categorizer AI Building (architectural housing + dark pedestal + distinct green Model Box + ModelTag)
+        let cat_detail = match self.categorizer_call.status.as_str() {
+            "calling" => Some("calling…".to_string()),
+            "failed" => Some("failed".to_string()),
+            "completed" => self
+                .last_categorizer
+                .as_ref()
+                .map(|c| format!("{}c · {} out", c.clause_count, c.output_tokens)),
+            _ => Some("idle".to_string()),
+        };
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "machine_categorizer",
+                node_id: "belt",
+                origin: belt_cell.add(11.9, -1.0, 0.65),
+                w: 3.7,
+                d: 5.5,
+                housing_h: 2.35,
+                building_title: "Categorizer AI Building (Cutter & Router)",
+                building_subtitle: "Reads GlobalProjectContext + History tail -> strict JSON clauses",
+                accent: "#15803d",
+                state: &self.categorizer_call,
+                detail_override: cat_detail,
+                context_fallback: "Reads GlobalProjectContext + recent History Stack",
+            },
+        );
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::Categorizer,
+                node_id: "belt",
+                deck_origin: belt_cell.add(5.0, 5.7, 0.0),
+                llm_anchor: belt_cell.add(13.75, 1.75, 4.65),
+                accent: "#15803d",
+                llm_state: &self.categorizer_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+
+        // Categorizer Output Dock (`out`): physical egress port feeding the mixed-stream trunk belt.
+        let cat_out_center = belt_cell.add(16.4, 1.75, 0.56);
+        primitives.push(RenderPrimitive::PortDock {
+            id: "cat_out_dock".into(),
+            node_id: "belt".into(),
+            role: "output".into(),
+            x: belt_cell.x + 15.6,
+            y: belt_cell.y + 0.55,
+            z: 0.0,
+            w: 1.6,
+            d: 2.4,
+            facing: IsoDir::PosX,
+            stencil: "OUT".into(),
+            palette: IsoPalette::Dark,
+            active: !self.routed_clauses.is_empty() || self.categorizer_inflight.is_some(),
+            queued_count: self.routed_clauses.len(),
+            inspect: Some(InspectInfo {
+                title: "Categorizer Output Dock (out)".into(),
+                badge: format!("{} emitted", self.routed_clauses.len()),
+                accent: "#334155".into(),
+                subtitle: Some("Emits mixed stream of small resolved batch blocks onto the trunk conveyor".into()),
+                body: Some(
+                    "Each cut clause leaves here as a typed block and rides the trunk conveyor to the deterministic Router Splitter.".into(),
+                ),
+                fields: vec![],
+            }),
+        });
+
+        let belt_metric = if !on_belt_bursts.is_empty() {
+            format!("{} in flight · {} done", on_belt_bursts.len(), processed_bursts)
+        } else if processed_bursts > 0 {
+            format!("clear · {processed_bursts} consumed")
+        } else {
+            "idle".to_string()
+        };
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_belt".into(),
+            node_id: "belt".into(),
+            at: belt_cell.add(0.4, 4.3, 0.0),
+            title: "BURST BELT".into(),
+            metric: Some(belt_metric),
+            color: "#495057".into(),
+        });
+
+        // On-Iso action button mounted directly on the Burst Belt to adopt an existing local folder/git repo!
+        primitives.push(RenderPrimitive::IsoActionChip {
+            id: "belt_btn_adopt_repo".into(),
+            node_id: "belt".into(),
+            at: belt_cell.add(4.2, -1.05, 0.85),
+            label: "+ Adopt Repo".into(),
+            action: "belt_adopt_repo".into(),
+            project_id: String::new(),
+            target_path: None,
+            accent: "#0f766e".into(),
+            disabled: false,
+        });
+
+        // Only UNCONSUMED bursts stay on the input conveyor belt!
+        // Frontmost burst sits right at the Cutter mouth; consumed bursts clear off the belt.
+        if let Some(belt_rule) = self
+            .rules
+            .find(VizEventKind::BurstFlushed, BehaviorOp::SlideOnBelt)
+        {
+            let default_pal = palette_for_part(belt_rule.part, IsoPalette::Orange);
+            for (slot, burst) in on_belt_bursts.iter().take(3).enumerate() {
+                let is_processing = burst.status == BurstBeltStatus::Processing;
+                let is_failed = burst.status == BurstBeltStatus::Failed;
+                let bx = if slot == 0 && (is_processing || is_failed) {
+                    belt_cell.x + 7.55
+                } else {
+                    (belt_cell.x + 7.1 - (slot as f64) * 3.0).max(belt_cell.x + 0.6)
+                };
+                let pal = if is_failed {
+                    IsoPalette::Red
+                } else if is_processing {
+                    IsoPalette::Yellow
+                } else {
+                    default_pal
+                };
+                let face = if is_processing {
+                    format!("B{}…", burst.burst_seq)
+                } else if is_failed {
+                    format!("B{}!", burst.burst_seq)
+                } else {
+                    format!("B{}", burst.burst_seq)
+                };
+                let status_label = match burst.status {
+                    BurstBeltStatus::Queued => "QUEUED ON BELT",
+                    BurstBeltStatus::Processing => "CUTTING (LLM…)",
+                    BurstBeltStatus::Failed => "FAILED",
+                    BurstBeltStatus::Consumed => "CONSUMED",
+                };
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("belt_burst_{}", burst.burst_seq),
+                    node_id: "belt".into(),
+                    x: bx,
+                    y: belt_cell.y + 0.55,
+                    z: 0.68,
+                    w: 2.2,
+                    d: 2.4,
+                    h: 1.45,
+                    palette: pal,
+                    opacity: if slot == 0 { 1.0 } else { 0.88 },
+                    dashed: false,
+                    struck: is_failed,
+                    face_label: Some(face),
+                    anim: if is_processing {
+                        AnimHint::PulseActive
+                    } else {
+                        AnimHint::BeltFlow
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("Burst B{} ({status_label})", burst.burst_seq),
+                        badge: burst.flush_reason.as_str().to_string(),
+                        accent: if is_failed { "#dc2626".into() } else { "#e8590c".into() },
+                        subtitle: Some(format!(
+                            "m{}..m{} ({} message{})",
+                            burst.first_seq,
+                            burst.last_seq,
+                            burst.count,
+                            if burst.count == 1 { "" } else { "s" }
+                        )),
+                        body: Some(burst.preview.clone()),
+                        fields: vec![
+                            ("Burst ID".into(), burst.burst_id.clone()),
+                            ("Conveyor State".into(), status_label.into()),
+                            ("Cutoff Trigger".into(), burst.flush_reason.as_str().into()),
+                        ],
+                    }),
+                });
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 3: DURABLE HISTORY STACK WITH GROWTH + CRIMSON CUTOFF PLANES
+        // -------------------------------------------------------------------
+        nodes.push(DraggableNodeInfo {
+            node_id: "history".into(),
+            label: "HISTORY STACK".into(),
+            anchor: history_cell,
+            width: 10.0,
+            depth: 8.0,
+            accent: "#1971c2".into(),
+        });
+
+        primitives.push(RenderPrimitive::Box {
+            id: "history_floor".into(),
+            node_id: "history".into(),
+            x: history_cell.x,
+            y: history_cell.y,
+            z: 0.0,
+            w: 10.0,
+            d: 8.0,
+            h: 0.6,
+            palette: IsoPalette::Blue,
+            opacity: 0.94,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Durable History Stack".into(),
+                badge: format!("{} msgs", self.history_messages.len()),
+                accent: "#1971c2".into(),
+                subtitle: Some("anvil_messages::HistoryStore (store-before-burst)".into()),
+                body: Some(
+                    "Every message is written verbatim here BEFORE entering the burst window. Hover any slab or crimson slice plane to inspect burst boundaries.".into(),
+                ),
+                fields: vec![
+                    ("Node Cell".into(), format!("({:.0}, {:.0})", history_cell.x, history_cell.y)),
+                    ("Total Stored".into(), self.history_messages.len().to_string()),
+                ],
+            }),
+        });
+
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_history".into(),
+            node_id: "history".into(),
+            at: history_cell.add(0.4, 8.6, 0.0),
+            title: "HISTORY STACK".into(),
+            metric: Some(format!("{} msgs", self.history_messages.len())),
+            color: "#1971c2".into(),
+        });
+
+        let stack_rule = self
+            .rules
+            .find(VizEventKind::MessageStored, BehaviorOp::StackZ);
+        let cutoff_rule = self
+            .rules
+            .find(VizEventKind::BurstFlushed, BehaviorOp::MarkCutoff);
+
+        let visible_start = self.history_messages.len().saturating_sub(12);
+        let mut z = 0.72;
+        for msg in &self.history_messages[visible_start..] {
+            let is_assistant = msg.sender == "assistant";
+            let is_open = !is_assistant && msg.burst_seq.is_none();
+            if let Some(rule) = stack_rule {
+                let pal = if is_assistant {
+                    IsoPalette::Green
+                } else if is_open {
+                    IsoPalette::Orange
+                } else {
+                    palette_for_part(rule.part, IsoPalette::Blue)
+                };
+                let label = if is_assistant {
+                    format!("a{}", msg.seq)
+                } else {
+                    render_template(&rule.label_template, &[("seq", &msg.seq.to_string())])
+                };
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("hist_msg_{}", msg.seq),
+                    node_id: "history".into(),
+                    x: history_cell.x + 1.8,
+                    y: history_cell.y + 1.4,
+                    z,
+                    w: 6.4,
+                    d: 5.2,
+                    h: 0.95,
+                    palette: pal,
+                    opacity: if is_open || is_assistant { 0.96 } else { 0.88 },
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(label),
+                    anim: AnimHint::DropIn,
+                    inspect: Some(InspectInfo {
+                        title: if is_assistant {
+                            format!("Assistant Reply a{}", msg.seq)
+                        } else {
+                            format!("Message m{}", msg.seq)
+                        },
+                        badge: if is_assistant {
+                            "ASSISTANT OUT".into()
+                        } else {
+                            msg.burst_seq
+                                .map(|b| format!("Burst B{b}"))
+                                .unwrap_or_else(|| "OPEN IN CRATE".into())
+                        },
+                        accent: if is_assistant {
+                            "#15803d".into()
+                        } else if is_open {
+                            "#e8590c".into()
+                        } else {
+                            "#1971c2".into()
+                        },
+                        subtitle: Some(format!("id={} · sender={}", msg.id, msg.sender)),
+                        body: Some(msg.content.clone()),
+                        fields: vec![
+                            ("Sequence".into(), format!("seq = {}", msg.seq)),
+                            (
+                                "Cutoff After".into(),
+                                msg.cutoff_after
+                                    .map(|r| r.as_str().to_string())
+                                    .unwrap_or_else(|| {
+                                        if is_assistant {
+                                            "outbound reply (context for follow-ups)".into()
+                                        } else {
+                                            "none (grouped with next)".into()
+                                        }
+                                    }),
+                            ),
+                        ],
+                    }),
+                });
+            }
+            z += 1.18;
+
+            if let Some(reason) = msg.cutoff_after
+                && cutoff_rule.is_some()
+            {
+                let bnum = msg.burst_seq.unwrap_or(0);
+                primitives.push(RenderPrimitive::CutoffPlane {
+                    id: format!("hist_cutoff_{}", msg.seq),
+                    node_id: "history".into(),
+                    x: history_cell.x + 1.2,
+                    y: history_cell.y + 0.8,
+                    z: z + 0.08,
+                    w: 7.6,
+                    d: 6.4,
+                    badge: format!("✂ B{bnum}"),
+                    inspect: Some(InspectInfo {
+                        title: format!("Burst B{bnum} Cutoff Seam"),
+                        badge: reason.as_str().to_string(),
+                        accent: "#e03131".into(),
+                        subtitle: Some(format!("Sliced immediately after m{}", msg.seq)),
+                        body: Some(
+                            "Messages below this crimson plane were sealed into this burst; messages arriving after it open the next burst crate.".into(),
+                        ),
+                        fields: vec![
+                            ("Last Message".into(), format!("m{}", msg.seq)),
+                            ("Flush Reason".into(), reason.as_str().into()),
+                        ],
+                    }),
+                });
+                z += 0.72;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 4: BLUE GLOBAL PROJECT CONTEXT PLATFORM (most-recently-active first)
+        // -------------------------------------------------------------------
+        // -------------------------------------------------------------------
+        // NODE 3b: SHARED OUTBOUND CHAT BUS + OUTBOUND COMPOSER AI BUILDING
+        // -------------------------------------------------------------------
+        let outbound_composing = self.outbound_composer_call.is_calling();
+        let latest_delivery = self.outbound_deliveries.last();
+        primitives.push(RenderPrimitive::Connector {
+            id: "conn_outbound_history".into(),
+            from: outbound_bus_cell.add(12.2, 4.0, 1.3),
+            to: history_cell.add(8.5, 4.0, 1.4),
+            color: "#15803d".into(),
+            dashed: true,
+            animated: !self.outbound_pending.is_empty() || outbound_composing,
+        });
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "outbound_bus".into(),
+            label: "OUTBOUND CHAT BUS".into(),
+            anchor: outbound_bus_cell,
+            width: 14.5,
+            depth: 11.2,
+            accent: "#15803d".into(),
+        });
+
+        let bus_metric = if outbound_composing {
+            format!("COMPOSING · {}", self.outbound_composer_call.model_label())
+        } else if !self.outbound_pending.is_empty() {
+            format!("{} queued in window", self.outbound_pending.len())
+        } else if self.outbound_total_composed > 0 || self.outbound_total_passthrough > 0 {
+            format!(
+                "{} direct · {} composed",
+                self.outbound_total_passthrough, self.outbound_total_composed
+            )
+        } else {
+            "idle · local chat".to_string()
+        };
+
+        primitives.push(RenderPrimitive::Box {
+            id: "outbound_bus_floor".into(),
+            node_id: "outbound_bus".into(),
+            x: outbound_bus_cell.x,
+            y: outbound_bus_cell.y,
+            z: 0.0,
+            w: 14.5,
+            d: 8.0,
+            h: 0.55,
+            palette: IsoPalette::Green,
+            opacity: 0.90,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Shared Outbound Chat Bus".into(),
+                badge: if outbound_composing {
+                    format!("COMPOSING · {}", self.outbound_composer_call.model_label())
+                } else if !self.outbound_pending.is_empty() {
+                    format!("{} QUEUED", self.outbound_pending.len())
+                } else {
+                    "LOCAL CHAT".into()
+                },
+                accent: "#15803d".into(),
+                subtitle: Some(
+                    "Any component publishes progress, blockers, questions, or results -> 1 item passthrough / 2+ composed".into(),
+                ),
+                body: Some(
+                    "Bounded batching window: single items bypass the Composer with zero extra LLM calls; 2+ compatible items group into one LLM composition call and fall back to originals on error. Never feeds back into input ingress.".into(),
+                ),
+                fields: vec![
+                    ("Pending in Window".into(), self.outbound_pending.len().to_string()),
+                    ("Direct Passthroughs".into(), self.outbound_total_passthrough.to_string()),
+                    ("Composed Batches".into(), self.outbound_total_composed.to_string()),
+                    ("Fallback Originals".into(), self.outbound_total_fallback.to_string()),
+                    (
+                        "Composer Model".into(),
+                        self.outbound_composer_call.model_label().to_string(),
+                    ),
+                ],
+            }),
+        });
+
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_outbound_bus".into(),
+            node_id: "outbound_bus".into(),
+            at: outbound_bus_cell.add(0.4, 11.5, 0.0),
+            title: "OUTBOUND CHAT BUS".into(),
+            metric: Some(bus_metric),
+            color: "#15803d".into(),
+        });
+
+        // Shared Bus Inbox Dock (`in`) — receives typed items from all components!
+        let active_bus_items: Vec<_> = if !self.outbound_pending.is_empty() {
+            self.outbound_pending.iter().collect()
+        } else if !self.outbound_composing_items.is_empty() {
+            self.outbound_composing_items.iter().collect()
+        } else {
+            latest_delivery
+                .map(|d| d.items.iter().collect())
+                .unwrap_or_default()
+        };
+        let bus_items_live = !self.outbound_pending.is_empty() || !self.outbound_composing_items.is_empty();
+
+        primitives.push(RenderPrimitive::Box {
+            id: "outbound_bus_in_dock".into(),
+            node_id: "outbound_bus".into(),
+            x: outbound_bus_cell.x + 0.9,
+            y: outbound_bus_cell.y + 1.5,
+            z: 0.58,
+            w: 3.6,
+            d: 5.0,
+            h: 0.42,
+            palette: IsoPalette::Grey,
+            opacity: 0.80,
+            dashed: active_bus_items.is_empty(),
+            struck: false,
+            face_label: if active_bus_items.is_empty() {
+                Some("bus in".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Shared Bus Inbox (Bounded Window)".into(),
+                badge: if !self.outbound_pending.is_empty() {
+                    format!("{} WAITING", self.outbound_pending.len())
+                } else if !self.outbound_composing_items.is_empty() {
+                    format!("{} COMPOSING", self.outbound_composing_items.len())
+                } else {
+                    "READY".into()
+                },
+                accent: "#0f766e".into(),
+                subtitle: Some("Typed items arriving from Q, ?, project floors, and background workers".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        for (iidx, item) in active_bus_items.iter().take(4).enumerate() {
+            let (ipal, tag) = outbound_kind_visual(&item.kind);
+            let iz = 1.04 + (iidx as f64) * 0.86;
+            primitives.push(RenderPrimitive::Box {
+                id: format!("outbound_item_{}", item.id),
+                node_id: "outbound_bus".into(),
+                x: outbound_bus_cell.x + 1.15,
+                y: outbound_bus_cell.y + 2.0,
+                z: iz,
+                w: 3.1,
+                d: 3.9,
+                h: 0.72,
+                palette: ipal,
+                opacity: if bus_items_live { 1.0 } else { 0.82 },
+                dashed: false,
+                struck: false,
+                face_label: Some(tag.to_string()),
+                anim: if bus_items_live {
+                    AnimHint::DropIn
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: format!("{} ({})", item.title.as_deref().unwrap_or(tag), item.source_component),
+                    badge: item.kind.to_uppercase(),
+                    accent: ipal.colors().stroke.into(),
+                    subtitle: Some(
+                        item.project_id
+                            .as_ref()
+                            .map(|p| format!("Project `{p}` · source={}", item.source_component))
+                            .unwrap_or_else(|| format!("Source: {}", item.source_component)),
+                    ),
+                    body: Some(item.content.clone()),
+                    fields: vec![
+                        ("Item ID".into(), item.id.clone()),
+                        (
+                            "Requires Reply".into(),
+                            if item.requires_reply { "yes" } else { "no" }.into(),
+                        ),
+                    ],
+                }),
+            });
+        }
+
+        // Active pulse slab feeding `in -> composer` while composing 2+ items
+        if outbound_composing {
+            primitives.push(RenderPrimitive::Box {
+                id: "outbound_bus_in_pulse".into(),
+                node_id: "outbound_bus".into(),
+                x: outbound_bus_cell.x + 4.55,
+                y: outbound_bus_cell.y + 3.4,
+                z: 1.05,
+                w: 0.8,
+                d: 1.2,
+                h: 0.55,
+                palette: IsoPalette::Green,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::PulseActive,
+                inspect: None,
+            });
+        }
+
+        // Dedicated Outbound Composer AI Building (reuses emit_llm_building — stone housing + dark plinth + distinct green LLM Model Box + readable ModelTag!)
+        let composer_detail = match self.outbound_composer_call.status.as_str() {
+            "calling" => Some(format!("{}→1…", self.outbound_last_batch_count.max(2))),
+            "failed" => Some("fallback".to_string()),
+            "completed" => Some(format!(
+                "{}→1 · {} out",
+                self.outbound_last_batch_count.max(2),
+                self.outbound_composer_call.output_tokens
+            )),
+            _ => Some("idle (2+ only)".to_string()),
+        };
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "outbound_composer",
+                node_id: "outbound_bus",
+                origin: outbound_bus_cell.add(5.3, 1.3, 0.58),
+                w: 4.9,
+                d: 4.9,
+                housing_h: 1.65,
+                building_title: "Outbound Bus Composer AI Building",
+                building_subtitle: "Single LLM call ONLY when 2+ compatible outbound items arrive together",
+                accent: "#15803d",
+                state: &self.outbound_composer_call,
+                detail_override: composer_detail,
+                context_fallback: "Idle for single-item passthrough (zero extra LLM calls). Activates on 2+ compatible items and falls back to originals on failure.",
+            },
+        );
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::OutboundComposer,
+                node_id: "outbound_bus",
+                deck_origin: outbound_bus_cell.add(3.8, 8.6, 0.0),
+                llm_anchor: outbound_bus_cell.add(7.75, 3.75, 4.1),
+                accent: "#15803d",
+                llm_state: &self.outbound_composer_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+
+        // Front Direct Bypass Strip (`direct`) — highlights when single-item passthrough skips Composer!
+        let latest_was_direct = latest_delivery.is_some_and(|d| d.mode == "passthrough");
+        let latest_was_fallback = latest_delivery.is_some_and(|d| d.fallback_used);
+        primitives.push(RenderPrimitive::Box {
+            id: "outbound_bus_bypass_lane".into(),
+            node_id: "outbound_bus".into(),
+            x: outbound_bus_cell.x + 5.6,
+            y: outbound_bus_cell.y + 6.55,
+            z: 0.58,
+            w: 4.3,
+            d: 1.05,
+            h: 0.32,
+            palette: if latest_was_fallback {
+                IsoPalette::Yellow
+            } else if latest_was_direct {
+                IsoPalette::Cyan
+            } else {
+                IsoPalette::Grey
+            },
+            opacity: if latest_was_direct || latest_was_fallback { 0.96 } else { 0.65 },
+            dashed: !latest_was_direct && !latest_was_fallback,
+            struck: false,
+            face_label: Some(if latest_was_fallback {
+                "fallback".into()
+            } else {
+                "direct".into()
+            }),
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Single-Item Passthrough / Fallback Bypass".into(),
+                badge: if latest_was_fallback {
+                    "FALLBACK".into()
+                } else if latest_was_direct {
+                    "PASSTHROUGH".into()
+                } else {
+                    "BYPASS".into()
+                },
+                accent: if latest_was_fallback { "#b45309".into() } else { "#0e7490".into() },
+                subtitle: Some("Delivers single items unchanged without calling the Composer LLM".into()),
+                body: None,
+                fields: vec![
+                    ("Direct Passthroughs".into(), self.outbound_total_passthrough.to_string()),
+                    ("Fallback Originals".into(), self.outbound_total_fallback.to_string()),
+                ],
+            }),
+        });
+
+        // Right Output Port (`out`) -> Local Chat & History Stack
+        primitives.push(RenderPrimitive::Box {
+            id: "outbound_bus_out_port".into(),
+            node_id: "outbound_bus".into(),
+            x: outbound_bus_cell.x + 11.1,
+            y: outbound_bus_cell.y + 2.7,
+            z: 0.58,
+            w: 2.5,
+            d: 2.7,
+            h: 0.45,
+            palette: if latest_delivery.is_some() {
+                IsoPalette::Green
+            } else {
+                IsoPalette::Grey
+            },
+            opacity: if latest_delivery.is_some() { 0.92 } else { 0.72 },
+            dashed: latest_delivery.is_none(),
+            struck: false,
+            face_label: if latest_delivery.is_none() {
+                Some("out".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Outbound Bus Chat Output Port".into(),
+                badge: latest_delivery
+                    .map(|d| format!("a{}", d.seq))
+                    .unwrap_or_else(|| "IDLE".into()),
+                accent: "#15803d".into(),
+                subtitle: Some("Delivers directly to local Chat & HistoryStore (never back into input)".into()),
+                body: latest_delivery.map(|d| d.content.clone()),
+                fields: vec![],
+            }),
+        });
+
+        if let Some(deliv) = latest_delivery {
+            let out_face = if deliv.composed {
+                format!("{}→1", deliv.items.len())
+            } else if deliv.fallback_used {
+                "orig".to_string()
+            } else {
+                "direct".to_string()
+            };
+            let out_pal = if deliv.fallback_used {
+                IsoPalette::Yellow
+            } else if deliv.composed {
+                IsoPalette::Green
+            } else {
+                IsoPalette::Cyan
+            };
+            primitives.push(RenderPrimitive::Box {
+                id: format!("outbound_bus_out_packet_{}", deliv.batch_id),
+                node_id: "outbound_bus".into(),
+                x: outbound_bus_cell.x + 11.35,
+                y: outbound_bus_cell.y + 2.95,
+                z: 1.08,
+                w: 2.0,
+                d: 2.2,
+                h: 0.78,
+                palette: out_pal,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some(out_face),
+                anim: AnimHint::DropIn,
+                inspect: Some(InspectInfo {
+                    title: format!("Delivered to Chat (a{})", deliv.seq),
+                    badge: deliv.mode.to_uppercase(),
+                    accent: out_pal.colors().stroke.into(),
+                    subtitle: Some(if deliv.composed {
+                        format!(
+                            "Composed {} items on `{}` ({} in / {} out tokens)",
+                            deliv.items.len(),
+                            deliv.model.as_deref().unwrap_or("unknown"),
+                            deliv.input_tokens,
+                            deliv.output_tokens
+                        )
+                    } else if deliv.fallback_used {
+                        format!(
+                            "Fallback original delivered unchanged ({})",
+                            deliv.fallback_error.as_deref().unwrap_or("compose failed")
+                        )
+                    } else {
+                        "Single-item passthrough — unchanged, zero composer LLM call".into()
+                    }),
+                    body: Some(deliv.content.clone()),
+                    fields: vec![
+                        ("Delivery Mode".into(), deliv.mode.clone()),
+                        ("Items Grouped".into(), deliv.items.len().to_string()),
+                    ],
+                }),
+            });
+        }
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "global".into(),
+            label: "GLOBAL CONTEXT".into(),
+            anchor: global_cell,
+            width: 16.0,
+            depth: 8.0,
+            accent: "#1971c2".into(),
+        });
+
+        primitives.push(RenderPrimitive::Box {
+            id: "global_floor".into(),
+            node_id: "global".into(),
+            x: global_cell.x,
+            y: global_cell.y,
+            z: 0.0,
+            w: 16.0,
+            d: 8.0,
+            h: 0.6,
+            palette: IsoPalette::Blue,
+            opacity: 0.94,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "GlobalProjectContext Platform".into(),
+                badge: format!("{} projects", self.projects.len()),
+                accent: "#1971c2".into(),
+                subtitle: Some("Ordered most-recently-active first (fed into Categorizer)".into()),
+                body: Some(
+                    self.projects
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| format!("#{} {} — {}", i + 1, p.id, p.summary))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                fields: vec![
+                    ("Node Cell".into(), format!("({:.0}, {:.0})", global_cell.x, global_cell.y)),
+                ],
+            }),
+        });
+
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_global".into(),
+            node_id: "global".into(),
+            at: global_cell.add(0.4, 8.6, 0.0),
+            title: "GLOBAL CONTEXT".into(),
+            metric: Some(format!("{} projects", self.projects.len())),
+            color: "#1971c2".into(),
+        });
+
+        for (idx, proj) in self.projects.iter().take(4).enumerate() {
+            let px = global_cell.x + 1.0 + (idx as f64) * 3.7;
+            let badge_pal = project_palette(idx);
+            let stack_layers = (proj.queued.len() + usize::from(proj.active.is_some())).clamp(1, 5);
+            let inspect = Some(InspectInfo {
+                title: format!("#{} {} ({})", idx + 1, proj.name, proj.id),
+                badge: proj
+                    .active
+                    .as_ref()
+                    .map(|a| format!("ACTIVE {}", a.id))
+                    .unwrap_or_else(|| "IDLE".into()),
+                accent: badge_pal.colors().stroke.into(),
+                subtitle: Some(format!("Default agent: {}", proj.default_agent)),
+                body: if proj.summary.is_empty() {
+                    None
+                } else {
+                    Some(proj.summary.clone())
+                },
+                fields: vec![
+                    ("Queued Items".into(), proj.queued.len().to_string()),
+                    ("KB Docs".into(), proj.kb_docs.join(", ")),
+                ],
+            });
+            for l in 0..stack_layers {
+                let lpal = if l == stack_layers - 1 && proj.active.is_some() {
+                    IsoPalette::Orange
+                } else {
+                    IsoPalette::Grey
+                };
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("global_stack_{}_{l}", proj.id),
+                    node_id: "global".into(),
+                    x: px,
+                    y: global_cell.y + 2.0,
+                    z: 0.65 + (l as f64) * 0.68,
+                    w: 2.8,
+                    d: 3.6,
+                    h: 0.55,
+                    palette: lpal,
+                    opacity: 0.96,
+                    dashed: false,
+                    struck: false,
+                    face_label: None,
+                    anim: AnimHint::DropIn,
+                    inspect: inspect.clone(),
+                });
+            }
+            let top_z = 0.65 + (stack_layers as f64) * 0.68;
+            let letter = ((b'A' + (idx as u8).min(25)) as char).to_string();
+            primitives.push(RenderPrimitive::Box {
+                id: format!("global_badge_{}", proj.id),
+                node_id: "global".into(),
+                x: px + 0.65,
+                y: global_cell.y + 2.9,
+                z: top_z,
+                w: 1.5,
+                d: 1.6,
+                h: 1.3,
+                palette: badge_pal,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some(letter),
+                anim: AnimHint::Static,
+                inspect,
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 5+: PER-PROJECT PURPLE EXECUTION FLOORS (draggable per project!)
+        // -------------------------------------------------------------------
+        let floor_rule_part = self
+            .rules
+            .find(VizEventKind::ProjectUpserted, BehaviorOp::PlaceFloor)
+            .map(|r| r.part)
+            .unwrap_or(IsoPart::FloorPurple);
+        let floor_pal = palette_for_part(floor_rule_part, IsoPalette::Purple);
+        let work_stack_rule = self
+            .rules
+            .find(VizEventKind::WorkQueued, BehaviorOp::StackZ);
+        let active_agent_rule = self
+            .rules
+            .find(VizEventKind::WorkActivated, BehaviorOp::ActivateAgent);
+        let steer_rule = self
+            .rules
+            .find(VizEventKind::WorkSteered, BehaviorOp::AttachBadge);
+        let kb_rule = self.rules.find(VizEventKind::KbUpdated, BehaviorOp::StackZ);
+
+        for (pidx, proj) in self.projects.iter().take(4).enumerate() {
+            let node_key = format!("project:{pidx}");
+            let pcell = self.anchor(&node_key, project_fallback(pidx));
+            let badge_pal = project_palette(pidx);
+            let letter = ((b'A' + (pidx as u8).min(25)) as char).to_string();
+
+            nodes.push(DraggableNodeInfo {
+                node_id: node_key.clone(),
+                label: proj.id.to_uppercase(),
+                anchor: pcell,
+                width: 16.0,
+                depth: 30.6,
+                accent: "#862e9c".into(),
+            });
+
+            let proj_answering = self
+                .responder_state
+                .as_ref()
+                .is_some_and(|r| r.active && r.lane == "project" && r.project_id.as_deref() == Some(proj.id.as_str()));
+            let proj_active_tool = self
+                .project_tool_calls
+                .iter()
+                .rev()
+                .find(|t| t.project_id == proj.id && t.status == "calling");
+            let proj_latest_tool = self
+                .project_tool_calls
+                .iter()
+                .rev()
+                .find(|t| t.project_id == proj.id);
+
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_global_proj_{pidx}"),
+                from: global_cell.add(8.0, 8.0, 0.8),
+                to: pcell.add(6.0, 0.0, 0.8),
+                color: badge_pal.colors().stroke.into(),
+                dashed: true,
+                animated: proj.active.is_some() || proj_answering || proj_active_tool.is_some(),
+            });
+
+            // Dedicated Project Input Dock (`in`) mounted on the -X apron feeding straight into Project AI Housing
+            let proj_routed_count = self
+                .routed_clauses
+                .iter()
+                .filter(|c| c.project_id.as_deref() == Some(proj.id.as_str()))
+                .count();
+            primitives.push(RenderPrimitive::PortDock {
+                id: format!("p_in_dock_{}", proj.id),
+                node_id: node_key.clone(),
+                role: "input".into(),
+                x: pcell.x - 2.1,
+                y: pcell.y + 4.9,
+                z: 0.0,
+                w: 2.1,
+                d: 2.6,
+                facing: IsoDir::NegX,
+                stencil: format!("IN·{letter}"),
+                palette: badge_pal,
+                active: proj_routed_count > 0 || proj_answering,
+                queued_count: proj_routed_count,
+                inspect: Some(InspectInfo {
+                    title: format!("{} Input Dock (in)", proj.name),
+                    badge: format!("{proj_routed_count} arrived"),
+                    accent: badge_pal.colors().stroke.into(),
+                    subtitle: Some(format!("Project branch belt delivers `{}` clauses here before entering the factory", proj.id)),
+                    body: None,
+                    fields: vec![("Project".into(), proj.id.clone())],
+                }),
+            });
+
+            // Floor slab
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pfloor_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x,
+                y: pcell.y,
+                z: 0.0,
+                w: 16.0,
+                d: 10.0,
+                h: 0.6,
+                palette: floor_pal,
+                opacity: 0.95,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Project Floor: {}", proj.name),
+                    badge: proj.id.clone(),
+                    accent: "#862e9c".into(),
+                    subtitle: Some(format!("AgentProductHandle bound to `{}`", proj.id)),
+                    body: Some(proj.summary.clone()),
+                    fields: vec![
+                        ("Node Cell".into(), format!("({:.0}, {:.0})", pcell.x, pcell.y)),
+                        ("Queued".into(), proj.queued.len().to_string()),
+                        ("KB Docs".into(), proj.kb_docs.join(", ")),
+                    ],
+                }),
+            });
+
+            primitives.push(RenderPrimitive::FloorCaption {
+                id: format!("cap_proj_{pidx}"),
+                node_id: node_key.clone(),
+                at: pcell.add(0.4, 30.8, 0.0),
+                title: proj.id.to_uppercase(),
+                metric: Some(
+                    proj.active
+                        .as_ref()
+                        .map(|a| format!("● {}", a.id))
+                        .unwrap_or_else(|| format!("{} queued", proj.queued.len())),
+                ),
+                color: "#862e9c".into(),
+            });
+
+            // Project Badge cube
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbadge_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 0.7,
+                y: pcell.y + 0.7,
+                z: 0.65,
+                w: 2.0,
+                d: 2.0,
+                h: 1.8,
+                palette: badge_pal,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some(letter),
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            // Property Steward `git_repo` Badge (`missing` -> yellow, `acquired` -> green, `dismissed` -> muted grey)
+            let (prop_pal, prop_face, prop_badge, prop_accent) = match proj.git_repo_state.as_str() {
+                "acquired" => (
+                    IsoPalette::Green,
+                    if proj.verified_git { "git✓" } else { "dir✓" },
+                    format!("ACQUIRED @ {}", proj.worker_id),
+                    "#15803d",
+                ),
+                "dismissed" => (IsoPalette::Grey, "git—", "DISMISSED (SILENT)".to_string(), "#64748b"),
+                _ => (IsoPalette::Yellow, "git?", "MISSING (STEWARD ACTIVE)".to_string(), "#b45309"),
+            };
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pprop_git_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 3.15,
+                y: pcell.y + 0.85,
+                z: 0.65,
+                w: 3.4,
+                d: 1.9,
+                h: 1.05,
+                palette: prop_pal,
+                opacity: if proj.git_repo_state == "dismissed" { 0.68 } else { 0.96 },
+                dashed: proj.git_repo_state == "missing",
+                struck: proj.git_repo_state == "dismissed",
+                face_label: Some(prop_face.into()),
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Property Steward: git_repo ({})", proj.id),
+                    badge: prop_badge,
+                    accent: prop_accent.into(),
+                    subtitle: Some(
+                        proj.workspace_path
+                            .as_deref()
+                            .map(|p| format!("{}:{}", proj.worker_id, p))
+                            .unwrap_or_else(|| "Unbound — bind a path, init scratch git repo, or dismiss permanently".into()),
+                    ),
+                    body: Some(match proj.git_repo_state.as_str() {
+                        "acquired" => "Property acquired; Property Steward is permanently turned off for git_repo (0 LLM calls).".into(),
+                        "dismissed" => "Dismissed by user; Property Steward stays permanently silent for git_repo.".into(),
+                        _ => "git_repo is missing. Anvil never auto-guesses real repos; bind a workspace or initialize a scratch git repo to unlock the builder.".into(),
+                    }),
+                    fields: vec![
+                        ("Worker".into(), proj.worker_id.clone()),
+                        ("Verified Git".into(), if proj.verified_git { "yes" } else { "no" }.into()),
+                        ("Builder Harness".into(), format!("{} ({})", proj.builder_harness, proj.builder_model)),
+                    ],
+                }),
+            });
+
+            // Dedicated Project Agent / Q&A AI Building (reuses distinct green Model Box + ModelTag when answering!)
+            let proj_call = self.project_calls.get(&proj.id).cloned().unwrap_or_default();
+            let proj_call_active = proj_call.is_calling();
+            let proj_has_call = proj_call.total_calls > 0 || proj_call_active || proj_call.status == "failed";
+
+            // Architectural housing + dark compute pedestal + distinct green Model Box
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pagent_housing_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 0.9,
+                y: pcell.y + 4.1,
+                z: 0.65,
+                w: 4.1,
+                d: 4.0,
+                h: 1.05,
+                palette: IsoPalette::Grey,
+                opacity: 0.96,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Project AI Building — {}", proj.name),
+                    badge: if proj_call_active {
+                        "CALLING…".into()
+                    } else if proj.active.is_some() {
+                        "RUNNING".into()
+                    } else {
+                        "IDLE".into()
+                    },
+                    accent: "#15803d".into(),
+                    subtitle: Some(format!("Scoped to `{}` (stack + KB + coding agent)", proj.id)),
+                    body: proj_call
+                        .output_preview
+                        .clone()
+                        .or_else(|| proj.active.as_ref().and_then(|a| a.progress_note.clone()))
+                        .or_else(|| Some("Ready to claim queued tasks or answer project questions.".into())),
+                    fields: vec![
+                        ("Model".into(), proj_call.model_label().to_string()),
+                        ("Call State".into(), proj_call.status.clone()),
+                    ],
+                }),
+            });
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pagent_base_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 1.4,
+                y: pcell.y + 4.6,
+                z: 1.7,
+                w: 3.1,
+                d: 3.0,
+                h: 0.65,
+                palette: IsoPalette::Dark,
+                opacity: 0.98,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+            let proj_model_inspect = build_llm_call_inspect(
+                &format!("Project AI Model ({})", proj.id),
+                &format!("Scoped LLM call site for `{}`", proj.id),
+                "#15803d",
+                &proj_call,
+                &proj.summary,
+            );
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pagent_cube_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 1.85,
+                y: pcell.y + 5.05,
+                z: 2.35,
+                w: 2.2,
+                d: 2.1,
+                h: 1.65,
+                palette: IsoPalette::Green,
+                opacity: if proj_call_active || proj.active.is_some() || proj_has_call {
+                    1.0
+                } else {
+                    0.82
+                },
+                dashed: false,
+                struck: proj_call.status == "failed",
+                face_label: Some(if proj_call_active || proj_has_call {
+                    "LLM".into()
+                } else {
+                    "agent".into()
+                }),
+                anim: if proj.active.is_some() || proj_call_active {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(proj_model_inspect.clone()),
+            });
+            if proj_has_call {
+                let p_detail = match proj_call.status.as_str() {
+                    "calling" => Some(
+                        proj_active_tool
+                            .map(|t| format!("{}…", t.tool_name))
+                            .unwrap_or_else(|| "calling…".into()),
+                    ),
+                    "failed" => Some("failed".into()),
+                    "completed" => Some(
+                        proj_latest_tool
+                            .map(|t| format!("{} · {} out", t.tool_name, proj_call.output_tokens))
+                            .unwrap_or_else(|| format!("{} out", proj_call.output_tokens)),
+                    ),
+                    _ => Some("idle".into()),
+                };
+                primitives.push(RenderPrimitive::ModelTag {
+                    id: format!("pagent_model_tag_{}", proj.id),
+                    node_id: node_key.clone(),
+                    at: pcell.add(2.95, 6.1, 4.15),
+                    model_label: proj_call.model_label().to_string(),
+                    status: proj_call.status.clone(),
+                    detail: p_detail,
+                    inspect: Some(proj_model_inspect),
+                });
+            }
+            // Active LLM -> Tool Deck conduit (illuminates bright orange when the LLM chooses a tool!)
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_proj_tooldeck_{}", proj.id),
+                from: pcell.add(2.95, 8.1, 1.4),
+                to: pcell.add(2.95, 10.6, 0.72),
+                color: if proj_active_tool.is_some() {
+                    "#ea580c".into()
+                } else {
+                    "#64748b".into()
+                },
+                dashed: proj_active_tool.is_none(),
+                animated: proj_active_tool.is_some(),
+            });
+            if let Some(p_ans) = self
+                .answer_flows
+                .iter()
+                .rev()
+                .find(|a| a.lane == "project" && a.project_id.as_deref() == Some(proj.id.as_str()))
+            {
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pagent_out_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x + 5.1,
+                    y: pcell.y + 7.4,
+                    z: 0.65,
+                    w: 1.6,
+                    d: 1.5,
+                    h: 0.68,
+                    palette: IsoPalette::Green,
+                    opacity: 0.96,
+                    dashed: false,
+                    struck: false,
+                    face_label: Some("out".into()),
+                    anim: AnimHint::DropIn,
+                    inspect: Some(InspectInfo {
+                        title: format!("Answer Out ({})", proj.id),
+                        badge: p_ans.model.clone(),
+                        accent: "#15803d".into(),
+                        subtitle: Some(format!("{} in / {} out tokens", p_ans.input_tokens, p_ans.output_tokens)),
+                        body: Some(p_ans.output_preview.clone()),
+                        fields: vec![],
+                    }),
+                });
+            }
+            primitives.push(RenderPrimitive::Box {
+                id: format!("psocket_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 5.0,
+                y: pcell.y + 5.3,
+                z: 0.65,
+                w: 1.7,
+                d: 1.7,
+                h: 1.15,
+                palette: IsoPalette::Grey,
+                opacity: 0.72,
+                dashed: true,
+                struck: false,
+                face_label: Some("+".into()),
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: "Pluggable Agent Socket".into(),
+                    badge: "OPEN".into(),
+                    accent: "#495057".into(),
+                    subtitle: Some("Attach additional specialized harnesses or subagents".into()),
+                    body: None,
+                    fields: vec![],
+                }),
+            });
+
+            // Active work item cube floating on agent + steering block
+            if let Some(active) = &proj.active {
+                if let Some(arule) = active_agent_rule {
+                    let apal = palette_for_part(arule.part, IsoPalette::Orange);
+                    let mut fields = vec![
+                        ("Priority".into(), format!("p={}", active.priority)),
+                        ("Agent".into(), active.agent_name.clone()),
+                    ];
+                    if let Some(prog) = &active.progress_note {
+                        fields.push(("Live Progress".into(), prog.clone()));
+                    }
+                    if !active.steering_notes.is_empty() {
+                        fields.push((
+                            "Steering Notes".into(),
+                            active.steering_notes.join(" | "),
+                        ));
+                    }
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("pactive_{}_{}", proj.id, active.id),
+                        node_id: node_key.clone(),
+                        x: pcell.x + 2.0,
+                        y: pcell.y + 5.2,
+                        z: 4.15,
+                        w: 2.0,
+                        d: 2.0,
+                        h: 1.65,
+                        palette: apal,
+                        opacity: 1.0,
+                        dashed: false,
+                        struck: false,
+                        face_label: Some(active.id.clone()),
+                        anim: AnimHint::PulseActive,
+                        inspect: Some(InspectInfo {
+                            title: format!("Active {}: {}", active.id, active.title),
+                            badge: "IN PROGRESS".into(),
+                            accent: "#e8590c".into(),
+                            subtitle: Some(format!("Project: {}", proj.id)),
+                            body: active.progress_note.clone(),
+                            fields,
+                        }),
+                    });
+                }
+
+                if !active.steering_notes.is_empty()
+                    && let Some(srule) = steer_rule
+                {
+                    let spal = palette_for_part(srule.part, IsoPalette::Red);
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("psteer_{}_{}", proj.id, active.id),
+                        node_id: node_key.clone(),
+                        x: pcell.x + 0.6,
+                        y: pcell.y + 8.1,
+                        z: 0.65,
+                        w: 2.5,
+                        d: 1.5,
+                        h: 0.9,
+                        palette: spal,
+                        opacity: 1.0,
+                        dashed: false,
+                        struck: false,
+                        face_label: Some("steer".into()),
+                        anim: AnimHint::DropIn,
+                        inspect: Some(InspectInfo {
+                            title: format!("Live Steering on {}", active.id),
+                            badge: format!("{} note(s)", active.steering_notes.len()),
+                            accent: "#e03131".into(),
+                            subtitle: Some("Injected mid-run without cancelling work".into()),
+                            body: Some(active.steering_notes.join("\n• ")),
+                            fields: vec![],
+                        }),
+                    });
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_steer_{}", proj.id),
+                        from: pcell.add(1.85, 8.1, 1.6),
+                        to: pcell.add(2.9, 6.2, 4.8),
+                        color: "#e03131".into(),
+                        dashed: false,
+                        animated: true,
+                    });
+                }
+            }
+
+            // Grey Storage Plinth holding Work Stack, Summary, KB
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pplinth_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 7.2,
+                y: pcell.y + 1.5,
+                z: 0.65,
+                w: 7.8,
+                d: 7.2,
+                h: 1.05,
+                palette: IsoPalette::Grey,
+                opacity: 0.95,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            // Growing Queued WorkItem Stack rising along `+z`
+            if let Some(wrule) = work_stack_rule {
+                let wpal = palette_for_part(wrule.part, IsoPalette::Grey);
+                for (widx, item) in proj.queued.iter().take(6).enumerate() {
+                    let wz = 1.8 + (widx as f64) * 1.1;
+                    let pal = if item.priority > 0 {
+                        IsoPalette::Yellow
+                    } else {
+                        wpal
+                    };
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("pwork_{}_{}", proj.id, item.id),
+                        node_id: node_key.clone(),
+                        x: pcell.x + 7.8,
+                        y: pcell.y + 2.0,
+                        z: wz,
+                        w: 3.4,
+                        d: 3.2,
+                        h: 0.85,
+                        palette: pal,
+                        opacity: 1.0,
+                        dashed: false,
+                        struck: false,
+                        face_label: Some(item.id.clone()),
+                        anim: AnimHint::DropIn,
+                        inspect: Some(InspectInfo {
+                            title: format!("Queued {}: {}", item.id, item.title),
+                            badge: format!("p={}", item.priority),
+                            accent: pal.colors().stroke.into(),
+                            subtitle: Some(format!("Stack rank #{} on {}", widx + 1, proj.id)),
+                            body: None,
+                            fields: vec![
+                                ("Status".into(), item.status.clone()),
+                                ("Agent".into(), item.agent_name.clone()),
+                            ],
+                        }),
+                    });
+                }
+            }
+
+            // Green Rolling Summary slab
+            primitives.push(RenderPrimitive::Box {
+                id: format!("psummary_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 11.9,
+                y: pcell.y + 2.0,
+                z: 1.75,
+                w: 2.5,
+                d: 2.4,
+                h: 0.72,
+                palette: IsoPalette::Green,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some("sum".into()),
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Rolling Summary — {}", proj.name),
+                    badge: "GLOBAL".into(),
+                    accent: "#2b8a3e".into(),
+                    subtitle: Some("Updated by coding agents & surfaced globally".into()),
+                    body: Some(if proj.summary.is_empty() {
+                        "(empty summary)".into()
+                    } else {
+                        proj.summary.clone()
+                    }),
+                    fields: vec![],
+                }),
+            });
+
+            // Growing Purple/Pink KB book stack
+            if let Some(krule) = kb_rule {
+                let kpal = palette_for_part(krule.part, IsoPalette::Pink);
+                let kb_inspect = Some(InspectInfo {
+                    title: format!("Local Markdown KB — {}", proj.id),
+                    badge: format!("{} docs", proj.kb_docs.len()),
+                    accent: "#ae3ec9".into(),
+                    subtitle: Some(format!("projects/{}/kb/*.md", proj.id)),
+                    body: Some(proj.kb_docs.iter().map(|d| format!("• {d}.md")).collect::<Vec<_>>().join("\n")),
+                    fields: vec![],
+                });
+                for (kidx, slug) in proj.kb_docs.iter().take(6).enumerate() {
+                    let kz = 1.75 + (kidx as f64) * 0.62;
+                    let is_top = kidx + 1 == proj.kb_docs.len().min(6);
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("pkb_{}_{}", proj.id, slug),
+                        node_id: node_key.clone(),
+                        x: pcell.x + 11.7,
+                        y: pcell.y + 5.4,
+                        z: kz,
+                        w: 2.7,
+                        d: 2.6,
+                        h: 0.5,
+                        palette: kpal,
+                        opacity: 1.0,
+                        dashed: false,
+                        struck: false,
+                        face_label: if is_top { Some("KB".into()) } else { None },
+                        anim: AnimHint::DropIn,
+                        inspect: kb_inspect.clone(),
+                    });
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // EXPANDED AI FACTORY TOOL DECK: All Registered Project Manager Tools!
+            // Driven directly from `anvil_tools::ProjectManagerTool::CATALOG` (zero drift!).
+            // Dormant tools sit as low muted grey slabs; called tools light up in their
+            // group color; the active calling tool pops tall orange with a live wire from LLM!
+            // -----------------------------------------------------------------
+            let proj_tool_history: Vec<&crate::scene::ProjectToolCallViz> = self
+                .project_tool_calls
+                .iter()
+                .filter(|t| t.project_id == proj.id)
+                .collect();
+            let called_distinct_count = ProjectManagerTool::CATALOG
+                .iter()
+                .filter(|def| proj_tool_history.iter().any(|t| t.tool_name == def.name))
+                .count();
+            primitives.push(RenderPrimitive::Box {
+                id: format!("ptool_deck_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 0.4,
+                y: pcell.y + 10.6,
+                z: 0.0,
+                w: 15.2,
+                d: 8.4,
+                h: 0.48,
+                palette: if proj_active_tool.is_some() {
+                    IsoPalette::Orange
+                } else {
+                    IsoPalette::Dark
+                },
+                opacity: 0.9,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("AI Factory Tool Deck — {}", proj.name),
+                    badge: format!(
+                        "{called_distinct_count}/{} USED",
+                        ProjectManagerTool::CATALOG.len()
+                    ),
+                    accent: "#ea580c".into(),
+                    subtitle: Some(
+                        "Single-source-of-truth #[derive(AnvilToolCatalog)] registered on this Project Manager LLM"
+                            .into(),
+                    ),
+                    body: Some(
+                        "Row 1 (Purple): Outside Stack · Row 2 (Cyan): 2-Stage Inspect & Steward · Row 3 (Blue): StackLease & Dispatch · Row 4 (Green): Harness & Bus."
+                            .into(),
+                    ),
+                    fields: vec![
+                        (
+                            "Registered Tools".into(),
+                            ProjectManagerTool::CATALOG.len().to_string(),
+                        ),
+                        ("Total Tool Calls".into(), proj_tool_history.len().to_string()),
+                        (
+                            "Active Tool".into(),
+                            proj_active_tool
+                                .map(|t| t.tool_name.clone())
+                                .unwrap_or_else(|| "idle".into()),
+                        ),
+                    ],
+                }),
+            });
+
+            let latest_completed_tool_name = proj_latest_tool
+                .filter(|t| t.status != "calling")
+                .map(|t| t.tool_name.as_str());
+
+            for def in ProjectManagerTool::CATALOG {
+                let (tx, ty) = project_tool_slot_origin(pcell, def.row, def.col);
+                let group_pal = palette_for_tool_group(def.group);
+                let matching: Vec<&&crate::scene::ProjectToolCallViz> = proj_tool_history
+                    .iter()
+                    .filter(|t| t.tool_name == def.name)
+                    .collect();
+                let call_count = matching.len();
+                let latest_for_tool = matching.last().copied().copied();
+                let is_calling = latest_for_tool.is_some_and(|t| t.status == "calling");
+                let is_failed = latest_for_tool.is_some_and(|t| t.status == "failed");
+                let is_just_completed =
+                    !is_calling && !is_failed && latest_completed_tool_name == Some(def.name);
+
+                let (t_pal, t_h, t_opacity, t_dashed, t_anim, t_badge, t_accent) = if is_calling {
+                    (
+                        IsoPalette::Orange,
+                        1.48,
+                        1.0,
+                        false,
+                        AnimHint::PulseActive,
+                        "AI CALLING…".to_string(),
+                        "#ea580c",
+                    )
+                } else if is_failed {
+                    (
+                        IsoPalette::Red,
+                        0.92,
+                        1.0,
+                        false,
+                        AnimHint::Static,
+                        format!("FAILED (×{call_count})"),
+                        "#dc2626",
+                    )
+                } else if is_just_completed {
+                    (
+                        IsoPalette::Green,
+                        0.98,
+                        1.0,
+                        false,
+                        AnimHint::DropIn,
+                        format!("LAST CALLED ✓ (×{call_count})"),
+                        "#15803d",
+                    )
+                } else if call_count > 0 {
+                    (
+                        group_pal,
+                        0.74,
+                        0.93,
+                        false,
+                        AnimHint::Static,
+                        format!("CALLED ×{call_count} ✓"),
+                        group_pal.colors().stroke,
+                    )
+                } else {
+                    (
+                        IsoPalette::Grey,
+                        0.42,
+                        0.60,
+                        true,
+                        AnimHint::Static,
+                        "READY".to_string(),
+                        "#64748b",
+                    )
+                };
+
+                let mut fields = vec![
+                    ("Category".into(), def.group.display_name().into()),
+                    ("Mutates Stack".into(), if def.mutates_stack { "yes" } else { "read-only" }.into()),
+                    ("Times Called".into(), call_count.to_string()),
+                ];
+                if let Some(last) = latest_for_tool {
+                    fields.push(("Latest Status".into(), last.status.clone()));
+                    if !last.arguments_summary.trim().is_empty() {
+                        fields.push(("Latest Args".into(), last.arguments_summary.clone()));
+                    }
+                    if let Some(ref res) = last.result_summary
+                        && !res.trim().is_empty()
+                    {
+                        fields.push(("Latest Result".into(), res.clone()));
+                    }
+                }
+
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("ptool_{}_{}", proj.id, def.name),
+                    node_id: node_key.clone(),
+                    x: tx,
+                    y: ty,
+                    z: 0.52,
+                    w: 2.02,
+                    d: 1.55,
+                    h: t_h,
+                    palette: t_pal,
+                    opacity: t_opacity,
+                    dashed: t_dashed,
+                    struck: is_failed,
+                    face_label: Some(def.label.into()),
+                    anim: t_anim,
+                    inspect: Some(InspectInfo {
+                        title: format!("AI Tool: {}", def.name),
+                        badge: t_badge,
+                        accent: t_accent.into(),
+                        subtitle: Some(format!(
+                            "{} · chosen by `{}` LLM (observed via harness::Hook)",
+                            def.group.display_name(),
+                            proj.id
+                        )),
+                        body: Some(def.description.into()),
+                        fields,
+                    }),
+                });
+
+                if is_calling {
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_llm_to_tool_{}_{}", proj.id, def.name),
+                        from: pcell.add(2.95, 6.1, 3.85),
+                        to: IsoCoord::new(tx + 1.01, ty + 0.78, 0.52 + t_h),
+                        color: "#ea580c".into(),
+                        dashed: false,
+                        animated: true,
+                    });
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // ZONE 2: 3-PARTY PROTOCOL BRIDGE (StackLease + stack-contract.md)
+            // Physically separates the Project Manager (Zone 1) from the isolated
+            // Builder Harness (Zone 3) with explicit downward Dispatch & upward Checkpoint conduits.
+            // -----------------------------------------------------------------
+            let builder_busy = proj.builder_status == "busy";
+            let builder_err = proj.builder_status == "error";
+            let builder_bound = proj.git_repo_state == "acquired";
+            let active_is_inspect = proj_active_tool
+                .and_then(|t| ProjectManagerTool::from_name(&t.tool_name))
+                .is_some_and(|t| t.group() == ToolGroup::Inspect);
+            let active_is_dispatch = proj_active_tool
+                .and_then(|t| ProjectManagerTool::from_name(&t.tool_name))
+                .is_some_and(|t| matches!(t.group(), ToolGroup::Lease | ToolGroup::Builder));
+
+            let bridge_pad_pal = match proj.active_lease_state.as_deref() {
+                Some("negotiating") => IsoPalette::Orange,
+                Some("waiting_for_user") => IsoPalette::Yellow,
+                Some("active") => IsoPalette::Cyan,
+                Some("settled") => IsoPalette::Green,
+                _ => IsoPalette::Grey,
+            };
+
+            // Left downward conduit: Project Manager -> Protocol Bridge -> Builder Agent
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_pm_to_bridge_{}", proj.id),
+                from: pcell.add(3.2, 19.0, 0.72),
+                to: pcell.add(3.2, 20.6, 0.72),
+                color: if active_is_dispatch {
+                    "#ea580c".into()
+                } else if proj.active_lease_state.as_deref() == Some("active") {
+                    "#0e7490".into()
+                } else {
+                    "#94a3b8".into()
+                },
+                dashed: !active_is_dispatch && proj.active_lease_state.is_none(),
+                animated: active_is_dispatch,
+            });
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_bridge_to_builder_{}", proj.id),
+                from: pcell.add(3.2, 24.0, 0.72),
+                to: pcell.add(3.2, 25.6, 0.72),
+                color: if builder_busy {
+                    "#ea580c".into()
+                } else if builder_bound {
+                    "#0e7490".into()
+                } else {
+                    "#94a3b8".into()
+                },
+                dashed: !builder_busy,
+                animated: builder_busy,
+            });
+
+            // Right upward conduit: Builder Agent -> Protocol Bridge -> Project Manager (Checkpoints & Read-Only Inspect)
+            let right_conduit_color = if active_is_inspect {
+                "#0891b2"
+            } else if proj.active_lease_state.as_deref() == Some("settled") {
+                "#15803d"
+            } else {
+                "#94a3b8"
+            };
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_builder_to_bridge_{}", proj.id),
+                from: pcell.add(12.2, 25.6, 0.72),
+                to: pcell.add(12.2, 24.0, 0.72),
+                color: right_conduit_color.into(),
+                dashed: true,
+                animated: active_is_inspect,
+            });
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_bridge_to_pm_{}", proj.id),
+                from: pcell.add(12.2, 20.6, 0.72),
+                to: pcell.add(12.2, 19.0, 0.72),
+                color: right_conduit_color.into(),
+                dashed: true,
+                animated: active_is_inspect,
+            });
+
+            // Protocol Bridge Platform Slab
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbridge_pad_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 0.8,
+                y: pcell.y + 20.6,
+                z: 0.0,
+                w: 14.4,
+                d: 3.4,
+                h: 0.45,
+                palette: bridge_pad_pal,
+                opacity: if proj.active_lease_state.is_some() { 0.92 } else { 0.65 },
+                dashed: proj.active_lease_state.is_none(),
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("3-Party Protocol Bridge — {}", proj.id),
+                    badge: proj
+                        .active_lease_state
+                        .as_deref()
+                        .unwrap_or("OPEN")
+                        .to_uppercase(),
+                    accent: bridge_pad_pal.colors().stroke.into(),
+                    subtitle: Some(
+                        "Sole handoff boundary between Project Manager and Builder Harness".into(),
+                    ),
+                    body: Some(
+                        "Left lane pushes StackLease + stack-contract.md down to the Builder; right lane returns agent_settled checkpoints and read-only Stage 1/2 inspection back up to the Project Manager."
+                            .into(),
+                    ),
+                    fields: vec![
+                        ("Stack Revision".into(), format!("r{}", proj.stack_revision)),
+                        (
+                            "Contract Channel".into(),
+                            match proj.builder_harness.as_str() {
+                                "codex" => "developerInstructions + thread/inject_items".into(),
+                                "claude" => "--append-system-prompt + turn contract delta".into(),
+                                _ => "anvil-stack-section.ts (before_agent_start)".into(),
+                            },
+                        ),
+                    ],
+                }),
+            });
+
+            // Left block on Protocol Bridge: StackLease Ownership Contract (ALWAYS visible!)
+            let (lease_pal, lease_badge, lease_face, pulse_lease, lease_dashed) =
+                match proj.active_lease_state.as_deref() {
+                    Some("active") => {
+                        let claimed_short = if proj.active_lease_claimed.is_empty() {
+                            "L:active".to_string()
+                        } else if proj.active_lease_claimed.len() == 1 {
+                            format!("L:{}", proj.active_lease_claimed[0])
+                        } else {
+                            format!("L:{} items", proj.active_lease_claimed.len())
+                        };
+                        (IsoPalette::Cyan, "LEASE ACTIVE", claimed_short, false, false)
+                    }
+                    Some("negotiating") => (
+                        IsoPalette::Orange,
+                        "NEGOTIATING",
+                        format!("neg #{}/2", proj.active_lease_round.max(1)),
+                        true,
+                        false,
+                    ),
+                    Some("waiting_for_user") => (
+                        IsoPalette::Yellow,
+                        "WAITING USER",
+                        "wait user".to_string(),
+                        true,
+                        true,
+                    ),
+                    Some("settled") => (
+                        IsoPalette::Green,
+                        "LEASE SETTLED",
+                        "settled".to_string(),
+                        false,
+                        false,
+                    ),
+                    Some("released") => (
+                        IsoPalette::Grey,
+                        "LEASE RELEASED",
+                        "released".to_string(),
+                        false,
+                        true,
+                    ),
+                    _ => (
+                        IsoPalette::Grey,
+                        "NO LEASE",
+                        "no lease".to_string(),
+                        false,
+                        true,
+                    ),
+                };
+            let claimed_list = if proj.active_lease_claimed.is_empty() {
+                "(none)".to_string()
+            } else {
+                proj.active_lease_claimed.join(", ")
+            };
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_lease_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 1.6,
+                y: pcell.y + 21.1,
+                z: 0.50,
+                w: 5.2,
+                d: 2.35,
+                h: if proj.active_lease_state.is_some() { 0.98 } else { 0.55 },
+                palette: lease_pal,
+                opacity: if proj.active_lease_state.is_none() || proj.active_lease_state.as_deref() == Some("released") {
+                    0.70
+                } else {
+                    0.98
+                },
+                dashed: lease_dashed,
+                struck: false,
+                face_label: Some(lease_face),
+                anim: if pulse_lease {
+                    AnimHint::PulseActive
+                } else if proj.active_lease_state.is_some() {
+                    AnimHint::DropIn
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: format!("StackLease — {}", proj.id),
+                    badge: lease_badge.into(),
+                    accent: lease_pal.colors().stroke.into(),
+                    subtitle: Some(format!(
+                        "{} · stack_rev=r{}",
+                        proj.active_lease_id.as_deref().unwrap_or("unclaimed"),
+                        proj.stack_revision
+                    )),
+                    body: proj.active_lease_note.clone().or_else(|| {
+                        Some("Strictly 1 open StackLease per project (brokered by Project Manager LLM via `broker_lease` tool).".into())
+                    }),
+                    fields: vec![
+                        (
+                            "Lease ID".into(),
+                            proj.active_lease_id
+                                .clone()
+                                .unwrap_or_else(|| "none".into()),
+                        ),
+                        (
+                            "State".into(),
+                            proj.active_lease_state
+                                .clone()
+                                .unwrap_or_else(|| "none".into()),
+                        ),
+                        ("Stack Revision".into(), format!("r{}", proj.stack_revision)),
+                        ("Claimed Items".into(), claimed_list),
+                        (
+                            "Negotiation Round".into(),
+                            format!("{}/2", proj.active_lease_round),
+                        ),
+                    ],
+                }),
+            });
+
+            // Right block on Protocol Bridge: Synced stack-contract.md injection channel
+            let contract_synced = proj.active_lease_state.is_some() || builder_bound;
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbridge_contract_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 8.2,
+                y: pcell.y + 21.1,
+                z: 0.50,
+                w: 5.8,
+                d: 2.35,
+                h: if contract_synced { 0.85 } else { 0.52 },
+                palette: if contract_synced {
+                    IsoPalette::Blue
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: if contract_synced { 0.94 } else { 0.65 },
+                dashed: !contract_synced,
+                struck: false,
+                face_label: Some(format!("contract r{}", proj.stack_revision)),
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("stack-contract.md — {}", proj.id),
+                    badge: format!("REV r{}", proj.stack_revision),
+                    accent: "#1971c2".into(),
+                    subtitle: Some(match proj.builder_harness.as_str() {
+                        "codex" => "Injected into Codex via developerInstructions & thread/inject_items (KV-cache safe)".into(),
+                        "claude" => "Injected into Claude Code via --append-system-prompt & turn deltas (KV-cache safe)".into(),
+                        _ => "Injected into Pi via anvil-stack-section.ts before_agent_start (KV-cache safe)".into(),
+                    }),
+                    body: Some(
+                        "Gives the Builder full Outside Stack visibility (`YOUR ACTIVE BROKERED WORK` vs `OTHER QUEUED`) with zero extra coding-agent tools."
+                            .into(),
+                    ),
+                    fields: vec![
+                        ("Harness".into(), proj.builder_harness.clone()),
+                        ("Queued Context".into(), format!("{} item(s)", proj.queued.len())),
+                    ],
+                }),
+            });
+
+            // -----------------------------------------------------------------
+            // ZONE 3: ISOLATED BUILDER AGENT STATION (`pi` / `codex` / `claude` + `git ws`)
+            // -----------------------------------------------------------------
+            let builder_pad_pal = if builder_err {
+                IsoPalette::Red
+            } else if builder_busy {
+                IsoPalette::Orange
+            } else if proj.builder_paused {
+                IsoPalette::Yellow
+            } else if builder_bound {
+                IsoPalette::Cyan
+            } else {
+                IsoPalette::Grey
+            };
+
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_pad_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 0.8,
+                y: pcell.y + 25.6,
+                z: 0.0,
+                w: 14.4,
+                d: 4.4,
+                h: 0.5,
+                palette: builder_pad_pal,
+                opacity: if builder_bound { 0.94 } else { 0.68 },
+                dashed: !builder_bound,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Builder Station ({}) — {}", proj.builder_harness, proj.id),
+                    badge: if proj.builder_paused {
+                        "PAUSED".into()
+                    } else {
+                        proj.builder_status.to_uppercase()
+                    },
+                    accent: builder_pad_pal.colors().stroke.into(),
+                    subtitle: Some(format!(
+                        "{} · {} @ worker:{}",
+                        proj.builder_harness, proj.builder_model, proj.worker_id
+                    )),
+                    body: Some(if !proj.builder_summary.trim().is_empty() {
+                        proj.builder_summary.clone()
+                    } else if builder_bound {
+                        "Single managed coding agent isolated in its workspace; every emitted JSONL record is captured verbatim.".into()
+                    } else {
+                        "Waiting for git_repo property to be bound before launching coding builder.".into()
+                    }),
+                    fields: vec![
+                        ("Harness".into(), proj.builder_harness.clone()),
+                        ("Model".into(), proj.builder_model.clone()),
+                        ("Worker".into(), proj.worker_id.clone()),
+                        (
+                            "Workspace".into(),
+                            proj.workspace_path
+                                .clone()
+                                .unwrap_or_else(|| "(unbound)".into()),
+                        ),
+                        (
+                            "Active Tool".into(),
+                            proj.builder_active_tool
+                                .clone()
+                                .unwrap_or_else(|| "none".into()),
+                        ),
+                        (
+                            "External Threads".into(),
+                            proj.external_threads.len().to_string(),
+                        ),
+                    ],
+                }),
+            });
+
+            // Builder Harness Cube (`pi` / `codex` / `claude` / live tool) + dark plinth
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_base_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 1.5,
+                y: pcell.y + 26.2,
+                z: 0.55,
+                w: 3.1,
+                d: 2.7,
+                h: 0.55,
+                palette: IsoPalette::Dark,
+                opacity: 0.95,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+            let builder_face = proj
+                .builder_active_tool
+                .as_deref()
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| proj.builder_harness.clone());
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_cube_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 1.9,
+                y: pcell.y + 26.5,
+                z: 1.12,
+                w: 2.3,
+                d: 2.1,
+                h: 1.45,
+                palette: if builder_err {
+                    IsoPalette::Red
+                } else if builder_busy {
+                    IsoPalette::Orange
+                } else if builder_bound {
+                    IsoPalette::Cyan
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: if builder_bound || builder_busy { 1.0 } else { 0.72 },
+                dashed: !builder_bound,
+                struck: builder_err,
+                face_label: Some(builder_face),
+                anim: if builder_busy {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: None,
+            });
+
+            // Git Workspace Block on the Builder Station (target for Stage 2 `inspect_workspace_diff` & `consult_side_thread`!)
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_ws_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 6.2,
+                y: pcell.y + 26.4,
+                z: 0.55,
+                w: 4.2,
+                d: 2.4,
+                h: if builder_bound { 0.92 } else { 0.52 },
+                palette: if builder_bound {
+                    IsoPalette::Green
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: if builder_bound { 0.94 } else { 0.65 },
+                dashed: !builder_bound,
+                struck: false,
+                face_label: Some(if builder_bound {
+                    "git ws".into()
+                } else {
+                    "unbound".into()
+                }),
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Builder Git Workspace — {}", proj.id),
+                    badge: if builder_bound { "BOUND" } else { "UNBOUND" }.into(),
+                    accent: if builder_bound { "#15803d" } else { "#64748b" }.into(),
+                    subtitle: Some(
+                        proj.workspace_path
+                            .as_deref()
+                            .map(|p| format!("{}:{}", proj.worker_id, p))
+                            .unwrap_or_else(|| "No workspace bound yet".into()),
+                    ),
+                    body: Some(
+                        "Inspected read-only by Stage 2 tools (`inspect_workspace_diff`, `consult_side_thread`) without disturbing the active builder."
+                            .into(),
+                    ),
+                    fields: vec![("Verified Git".into(), if proj.verified_git { "yes" } else { "no" }.into())],
+                }),
+            });
+
+            // Builder ModelTag pill showing real harness + model + worker + status!
+            let short_model = proj
+                .builder_model
+                .rsplit('/')
+                .next()
+                .unwrap_or(&proj.builder_model);
+            let builder_tag_status = if builder_busy {
+                "calling"
+            } else if builder_err {
+                "failed"
+            } else if builder_bound {
+                "completed"
+            } else {
+                "idle"
+            };
+            let builder_tag_detail = if proj.builder_paused {
+                Some("paused".to_string())
+            } else if let Some(ref tool) = proj.builder_active_tool {
+                Some(format!("{tool}… @ {}", proj.worker_id))
+            } else {
+                Some(format!("{} @ {}", proj.builder_status, proj.worker_id))
+            };
+            primitives.push(RenderPrimitive::ModelTag {
+                id: format!("pbuilder_model_tag_{}", proj.id),
+                node_id: node_key.clone(),
+                at: pcell.add(10.8, 27.6, 2.55),
+                model_label: format!("{} · {}", proj.builder_harness, short_model),
+                status: builder_tag_status.to_string(),
+                detail: builder_tag_detail,
+                inspect: None,
+            });
+
+            // Read-only External Threads badge on the Builder Station when external sessions exist
+            if !proj.external_threads.is_empty() {
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pbuilder_ext_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x + 11.6,
+                    y: pcell.y + 26.4,
+                    z: 0.55,
+                    w: 2.9,
+                    d: 2.4,
+                    h: 0.9,
+                    palette: IsoPalette::Purple,
+                    opacity: 0.88,
+                    dashed: true,
+                    struck: false,
+                    face_label: Some(format!("{} ext", proj.external_threads.len())),
+                    anim: AnimHint::Static,
+                    inspect: Some(InspectInfo {
+                        title: format!("Read-Only External Sessions ({})", proj.id),
+                        badge: format!("{} DISCOVERED", proj.external_threads.len()),
+                        accent: "#7e22ce".into(),
+                        subtitle: Some("Observed read-only for context; never hijacked by Anvil".into()),
+                        body: Some(proj.external_threads.join("\n")),
+                        fields: vec![],
+                    }),
+                });
+            }
+
+            // -----------------------------------------------------------------
+            // ZONE 4: LIVE ISOMETRIC FILESYSTEM ISLAND (when folder/git bound & app toggle ON)
+            // -----------------------------------------------------------------
+            if self.show_fs_tree && builder_bound {
+                self.emit_project_fs_island(
+                    pidx,
+                    proj,
+                    pcell,
+                    &mut nodes,
+                    &mut primitives,
+                );
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 6: HOLLOW CANCEL / FAIL / FLUFF BIN
+        // -------------------------------------------------------------------
+        nodes.push(DraggableNodeInfo {
+            node_id: "fluff_bin".into(),
+            label: "FLUFF / CANCEL BIN".into(),
+            anchor: bin_cell,
+            width: 9.0,
+            depth: 7.0,
+            accent: "#2b8a3e".into(),
+        });
+
+        primitives.push(RenderPrimitive::Box {
+            id: "bin_floor".into(),
+            node_id: "fluff_bin".into(),
+            x: bin_cell.x,
+            y: bin_cell.y,
+            z: 0.0,
+            w: 9.0,
+            d: 7.0,
+            h: 0.6,
+            palette: IsoPalette::Green,
+            opacity: 0.92,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Cancel / Fail / Fluff Bin".into(),
+                badge: format!("{} items", self.bin_entries.len()),
+                accent: "#c92a2a".into(),
+                subtitle: Some("Cancelled, failed, or superseded items land here".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_bin".into(),
+            node_id: "fluff_bin".into(),
+            at: bin_cell.add(0.4, 7.6, 0.0),
+            title: "CANCEL BIN".into(),
+            metric: Some(format!("{}", self.bin_entries.len())),
+            color: "#2b8a3e".into(),
+        });
+
+        push_hollow_crate_back(
+            &mut primitives,
+            "fluff_bin",
+            "bin",
+            bin_cell.add(2.0, 1.2, 0.6),
+            5.0,
+            4.5,
+            2.3,
+            IsoPalette::Grey,
+        );
+
+        for (bidx, entry) in self.bin_entries.iter().rev().take(4).enumerate() {
+            let part = if entry.kind == "failed" {
+                self.rules
+                    .find(VizEventKind::WorkFailed, BehaviorOp::DropToBin)
+                    .map(|r| r.part)
+                    .unwrap_or(IsoPart::Struck)
+            } else {
+                self.rules
+                    .find(VizEventKind::WorkCancelled, BehaviorOp::DropToBin)
+                    .map(|r| r.part)
+                    .unwrap_or(IsoPart::Struck)
+            };
+            let pal = palette_for_part(part, IsoPalette::Red);
+            primitives.push(RenderPrimitive::Box {
+                id: format!("bin_item_{bidx}_{}", entry.work_id),
+                node_id: "fluff_bin".into(),
+                x: bin_cell.x + 2.7,
+                y: bin_cell.y + 1.9,
+                z: 1.05 + (bidx as f64) * 0.88,
+                w: 3.5,
+                d: 3.0,
+                h: 0.72,
+                palette: pal,
+                opacity: 0.94,
+                dashed: false,
+                struck: true,
+                face_label: Some(entry.work_id.clone()),
+                anim: AnimHint::ArcBin,
+                inspect: Some(InspectInfo {
+                    title: format!("{} ({})", entry.work_id, entry.kind.to_uppercase()),
+                    badge: entry.project_id.clone(),
+                    accent: "#c92a2a".into(),
+                    subtitle: Some(entry.label.clone()),
+                    body: None,
+                    fields: vec![("Part".into(), part.name().into())],
+                }),
+            });
+        }
+
+        push_hollow_crate_front(
+            &mut primitives,
+            "fluff_bin",
+            "bin",
+            bin_cell.add(2.0, 1.2, 0.6),
+            5.0,
+            4.5,
+            2.3,
+            IsoPalette::Grey,
+        );
+
+        // -------------------------------------------------------------------
+        // NODE 7: DEDICATED GENERAL `Q` AI BUILDING & `?` LOOKBACK AI BUILDING
+        // -------------------------------------------------------------------
+        let general_clauses: Vec<_> = self
+            .routed_clauses
+            .iter()
+            .filter(|c| c.lane == "general")
+            .collect();
+        let q_thinking = self.q_call.is_calling();
+        let latest_q_answer = self
+            .answer_flows
+            .iter()
+            .rev()
+            .find(|a| a.lane == "general");
+
+        // Live Global Context -> Q AI Building wire (animates brightly while Q AI is calling!)
+        if !self.projects.is_empty() || !general_clauses.is_empty() || q_thinking {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_global_lane_q".into(),
+                from: global_cell.add(3.0, 8.0, 0.8),
+                to: lane_q_cell.add(8.2, 1.4, 2.2),
+                color: if q_thinking { "#15803d".into() } else { "#0e7490".into() },
+                dashed: true,
+                animated: q_thinking,
+            });
+        }
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "lane_q".into(),
+            label: "GENERAL Q AI BUILDING".into(),
+            anchor: lane_q_cell,
+            width: 13.8,
+            depth: 11.2,
+            accent: "#0e7490".into(),
+        });
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_q_floor".into(),
+            node_id: "lane_q".into(),
+            x: lane_q_cell.x,
+            y: lane_q_cell.y,
+            z: 0.0,
+            w: 13.8,
+            d: 8.0,
+            h: 0.55,
+            palette: IsoPalette::Cyan,
+            opacity: if general_clauses.is_empty() && !q_thinking { 0.84 } else { 0.98 },
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "General Q AI Building Pad".into(),
+                badge: if q_thinking {
+                    "CALLING…".into()
+                } else {
+                    format!("{} calls", self.q_call.total_calls)
+                },
+                accent: "#0e7490".into(),
+                subtitle: Some("Dedicated building for General Q & cross-project workspace Q&A".into()),
+                body: Some(
+                    "Input arrives at the left `in` dock alongside live GlobalProjectContext; the distinct green model module runs the actual LLM call; answers leave via the right `out` port to Chat & History Stack.".into(),
+                ),
+                fields: vec![
+                    ("Model".into(), self.q_call.model_label().to_string()),
+                    ("Projects in Context".into(), self.projects.len().to_string()),
+                    (
+                        "Node Cell".into(),
+                        format!("({:.0}, {:.0})", lane_q_cell.x, lane_q_cell.y),
+                    ),
+                ],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_lane_q".into(),
+            node_id: "lane_q".into(),
+            at: lane_q_cell.add(4.2, 11.5, 0.0),
+            title: "Q AI BUILDING".into(),
+            metric: Some(if q_thinking {
+                format!("CALLING · {}", self.q_call.model_label())
+            } else if self.q_call.total_calls > 0 {
+                format!("{} · {} ctx", self.q_call.model_label(), self.projects.len())
+            } else {
+                format!("idle · {} ctx", self.projects.len())
+            }),
+            color: if q_thinking { "#15803d".into() } else { "#0e7490".into() },
+        });
+
+        // North conveyor intake apron (`PortDock`) connecting Q branch belt flush into `lane_q_in_dock`
+        primitives.push(RenderPrimitive::PortDock {
+            id: "lane_q_port_in".into(),
+            node_id: "lane_q".into(),
+            role: "input".into(),
+            x: lane_q_cell.x + 1.55,
+            y: lane_q_cell.y - 0.3,
+            z: 0.0,
+            w: 2.4,
+            d: 2.1,
+            facing: IsoDir::NegY,
+            stencil: "IN·Q".into(),
+            palette: IsoPalette::Cyan,
+            active: !general_clauses.is_empty() || q_thinking,
+            queued_count: general_clauses.len(),
+            inspect: Some(InspectInfo {
+                title: "Q AI Conveyor Intake Gate".into(),
+                badge: format!("{} arrived", general_clauses.len()),
+                accent: "#0e7490".into(),
+                subtitle: Some("General Q branch belt lands here before blocks slide into the Q AI Building".into()),
+                body: self.q_call.input_preview.clone(),
+                fields: vec![],
+            }),
+        });
+
+        // Left Intake Bay (`in`) where Q questions arrive before entering the building
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_q_in_dock".into(),
+            node_id: "lane_q".into(),
+            x: lane_q_cell.x + 0.7,
+            y: lane_q_cell.y + 1.8,
+            z: 0.6,
+            w: 4.1,
+            d: 4.1,
+            h: 0.35,
+            palette: IsoPalette::Grey,
+            opacity: 0.85,
+            dashed: true,
+            struck: false,
+            face_label: if general_clauses.is_empty() {
+                Some("in".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Q AI Input Dock (in)".into(),
+                badge: format!("{} arrived", general_clauses.len()),
+                accent: "#0e7490".into(),
+                subtitle: Some("Incoming general & cross-project questions arrive here".into()),
+                body: self.q_call.input_preview.clone(),
+                fields: vec![],
+            }),
+        });
+        for (qidx, clause) in general_clauses.iter().rev().take(4).enumerate() {
+            let qz = 1.0 + (qidx as f64) * 0.82;
+            primitives.push(RenderPrimitive::Box {
+                id: format!("lane_q_item_{}_{}", clause.burst_id, clause.clause_index),
+                node_id: "lane_q".into(),
+                x: lane_q_cell.x + 1.0,
+                y: lane_q_cell.y + 2.1,
+                z: qz,
+                w: 3.5,
+                d: 3.4,
+                h: 0.68,
+                palette: IsoPalette::Cyan,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some(format!("Q{}", general_clauses.len() - qidx)),
+                anim: AnimHint::DropIn,
+                inspect: Some(InspectInfo {
+                    title: format!("Input Q{}: {}", general_clauses.len() - qidx, clause.title),
+                    badge: "INPUT ARRIVED".into(),
+                    accent: "#0e7490".into(),
+                    subtitle: Some(clause.action_summary.clone()),
+                    body: Some(clause.directive.clone()),
+                    fields: vec![("LLM Reasoning".into(), clause.reasoning.clone())],
+                }),
+            });
+        }
+        // Internal arrival pulse from `in` dock into the Q AI Building while calling
+        if q_thinking {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_lane_q_in_to_model".into(),
+                from: lane_q_cell.add(4.6, 3.8, 1.5),
+                to: lane_q_cell.add(6.6, 3.8, 3.2),
+                color: "#0e7490".into(),
+                dashed: true,
+                animated: true,
+            });
+        }
+
+        // Dedicated Q AI Building (Architectural Housing + Dark Pedestal + Distinct Green Model Box + ModelTag)
+        let q_context_fallback = if self.projects.is_empty() {
+            "(no tracked projects yet)".to_string()
+        } else {
+            self.projects
+                .iter()
+                .map(|p| {
+                    format!(
+                        "• {} ({}): {} [{} queued]",
+                        p.name,
+                        p.id,
+                        if p.summary.is_empty() { "no summary" } else { &p.summary },
+                        p.queued.len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "lane_q_ai",
+                node_id: "lane_q",
+                origin: lane_q_cell.add(5.6, 1.5, 0.6),
+                w: 4.8,
+                d: 4.8,
+                housing_h: 1.65,
+                building_title: "General Q AI Building",
+                building_subtitle: "Answers general & cross-project questions using live GlobalProjectContext",
+                accent: "#0e7490",
+                state: &self.q_call,
+                detail_override: None,
+                context_fallback: &q_context_fallback,
+            },
+        );
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::GeneralQ,
+                node_id: "lane_q",
+                deck_origin: lane_q_cell.add(4.2, 8.4, 0.0),
+                llm_anchor: lane_q_cell.add(8.0, 3.9, 4.1),
+                accent: "#0e7490",
+                llm_state: &self.q_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+
+        // Right Output Chute (`out`) where completed Q AI answers leave toward Chat & History Stack
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_q_out_port".into(),
+            node_id: "lane_q".into(),
+            x: lane_q_cell.x + 10.9,
+            y: lane_q_cell.y + 3.0,
+            z: 0.6,
+            w: 2.2,
+            d: 2.6,
+            h: 0.45,
+            palette: if latest_q_answer.is_some() {
+                IsoPalette::Green
+            } else {
+                IsoPalette::Grey
+            },
+            opacity: if latest_q_answer.is_some() { 0.92 } else { 0.72 },
+            dashed: latest_q_answer.is_none(),
+            struck: false,
+            face_label: if latest_q_answer.is_none() {
+                Some("out".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Q AI Output Port (out)".into(),
+                badge: latest_q_answer
+                    .map(|a| a.model.clone())
+                    .unwrap_or_else(|| "IDLE".into()),
+                accent: "#15803d".into(),
+                subtitle: Some("Finished answers leave here to Chat Window & History Stack".into()),
+                body: latest_q_answer.map(|a| a.output_preview.clone()),
+                fields: vec![],
+            }),
+        });
+        if let Some(q_ans) = latest_q_answer {
+            primitives.push(RenderPrimitive::Box {
+                id: format!("lane_q_out_packet_{}", q_ans.call_id),
+                node_id: "lane_q".into(),
+                x: lane_q_cell.x + 11.15,
+                y: lane_q_cell.y + 3.25,
+                z: 1.1,
+                w: 1.7,
+                d: 2.1,
+                h: 0.75,
+                palette: IsoPalette::Green,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some("out".into()),
+                anim: AnimHint::DropIn,
+                inspect: Some(InspectInfo {
+                    title: format!(
+                        "Answer Leaving Q AI{}",
+                        q_ans.reply_seq.map(|s| format!(" → a{s}")).unwrap_or_default()
+                    ),
+                    badge: format!("{} · {} out", q_ans.model, q_ans.output_tokens),
+                    accent: "#15803d".into(),
+                    subtitle: Some(format!(
+                        "Call {} ({} in / {} out tokens)",
+                        q_ans.call_id, q_ans.input_tokens, q_ans.output_tokens
+                    )),
+                    body: Some(q_ans.output_preview.clone()),
+                    fields: vec![
+                        ("Model".into(), q_ans.model.clone()),
+                        ("Input".into(), q_ans.input_preview.clone()),
+                    ],
+                }),
+            });
+        }
+
+        // Dedicated `?` Lookback AI Building (always visible from start, matching Q AI Building)
+        let unsure_clauses: Vec<_> = self
+            .routed_clauses
+            .iter()
+            .filter(|c| c.lane == "unsure")
+            .collect();
+        let unsure_thinking = self.unsure_call.is_calling();
+        let latest_unsure_answer = self
+            .answer_flows
+            .iter()
+            .rev()
+            .find(|a| a.lane == "unsure");
+        let has_lookback_caps = self
+            .factory_capability_calls
+            .iter()
+            .any(|c| c.factory_id == HarnessFactoryId::Lookback.as_str());
+        if !self.projects.is_empty()
+            || !unsure_clauses.is_empty()
+            || unsure_thinking
+            || has_lookback_caps
+        {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_global_lane_unsure".into(),
+                from: global_cell.add(1.0, 8.0, 0.8),
+                to: lane_unsure_cell.add(8.2, 1.4, 2.2),
+                color: "#b45309".into(),
+                dashed: true,
+                animated: unsure_thinking,
+            });
+        }
+        nodes.push(DraggableNodeInfo {
+            node_id: "lane_unsure".into(),
+            label: "? LOOKBACK AI BUILDING".into(),
+            anchor: lane_unsure_cell,
+            width: 13.8,
+            depth: 11.2,
+            accent: "#b45309".into(),
+        });
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_unsure_floor".into(),
+            node_id: "lane_unsure".into(),
+            x: lane_unsure_cell.x,
+            y: lane_unsure_cell.y,
+            z: 0.0,
+            w: 13.8,
+            d: 8.0,
+            h: 0.55,
+            palette: IsoPalette::Yellow,
+            opacity: if unsure_clauses.is_empty() && !unsure_thinking {
+                0.84
+            } else {
+                0.96
+            },
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "? Deep Lookback AI Building".into(),
+                badge: if unsure_thinking {
+                    "CALLING…".into()
+                } else {
+                    format!("{} routed", unsure_clauses.len())
+                },
+                accent: "#b45309".into(),
+                subtitle: Some("Ambiguous clauses requiring deeper lookback or user clarification in Chat".into()),
+                body: None,
+                fields: vec![
+                    ("Model".into(), self.unsure_call.model_label().to_string()),
+                    (
+                        "Node Cell".into(),
+                        format!("({:.0}, {:.0})", lane_unsure_cell.x, lane_unsure_cell.y),
+                    ),
+                ],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_lane_unsure".into(),
+            node_id: "lane_unsure".into(),
+            at: lane_unsure_cell.add(0.4, 11.5, 0.0),
+            title: "? LOOKBACK AI".into(),
+            metric: Some(if unsure_thinking {
+                format!("CALLING · {}", self.unsure_call.model_label())
+            } else if self.unsure_call.total_calls > 0 || !unsure_clauses.is_empty() {
+                format!("{}", unsure_clauses.len())
+            } else {
+                "idle".into()
+            }),
+            color: "#b45309".into(),
+        });
+        // North conveyor intake apron (`PortDock`) connecting ? Lookback branch belt flush into `lane_unsure_in_dock`
+        primitives.push(RenderPrimitive::PortDock {
+            id: "lane_unsure_port_in".into(),
+            node_id: "lane_unsure".into(),
+            role: "input".into(),
+            x: lane_unsure_cell.x + 1.55,
+            y: lane_unsure_cell.y - 0.3,
+            z: 0.0,
+            w: 2.4,
+            d: 2.1,
+            facing: IsoDir::NegY,
+            stencil: "IN·?".into(),
+            palette: IsoPalette::Yellow,
+            active: !unsure_clauses.is_empty() || unsure_thinking,
+            queued_count: unsure_clauses.len(),
+            inspect: Some(InspectInfo {
+                title: "? Lookback AI Conveyor Intake Gate".into(),
+                badge: format!("{} arrived", unsure_clauses.len()),
+                accent: "#b45309".into(),
+                subtitle: Some("? Lookback branch belt lands here before blocks slide into the Clarifier AI Building".into()),
+                body: self.unsure_call.input_preview.clone(),
+                fields: vec![],
+            }),
+        });
+
+        // Left Intake Bay (`in`) on ? Lookback AI Building (matches Q AI Building layout)
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_unsure_in_dock".into(),
+            node_id: "lane_unsure".into(),
+            x: lane_unsure_cell.x + 0.7,
+            y: lane_unsure_cell.y + 1.8,
+            z: 0.6,
+            w: 4.1,
+            d: 4.1,
+            h: 0.35,
+            palette: IsoPalette::Grey,
+            opacity: 0.85,
+            dashed: true,
+            struck: false,
+            face_label: if unsure_clauses.is_empty() {
+                Some("in".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "? Lookback AI Input Dock (in)".into(),
+                badge: format!("{} arrived", unsure_clauses.len()),
+                accent: "#b45309".into(),
+                subtitle: Some("Ambiguous clauses enter here before ? Lookback AI drafts clarification".into()),
+                body: self.unsure_call.input_preview.clone(),
+                fields: vec![],
+            }),
+        });
+        if unsure_thinking {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_lane_unsure_in_to_model".into(),
+                from: lane_unsure_cell.add(4.6, 3.8, 1.5),
+                to: lane_unsure_cell.add(6.6, 3.8, 3.2),
+                color: "#b45309".into(),
+                dashed: true,
+                animated: true,
+            });
+        }
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "lane_unsure_ai",
+                node_id: "lane_unsure",
+                origin: lane_unsure_cell.add(5.6, 1.5, 0.6),
+                w: 4.8,
+                d: 4.8,
+                housing_h: 1.65,
+                building_title: "? Lookback Clarifier AI Building",
+                building_subtitle: "Drafts clarifying questions in Chat before mutating any project",
+                accent: "#b45309",
+                state: &self.unsure_call,
+                detail_override: None,
+                context_fallback: &q_context_fallback,
+            },
+        );
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::Lookback,
+                node_id: "lane_unsure",
+                deck_origin: lane_unsure_cell.add(4.2, 8.4, 0.0),
+                llm_anchor: lane_unsure_cell.add(8.0, 3.9, 4.1),
+                accent: "#b45309",
+                llm_state: &self.unsure_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+        // Right Output Port (`out`) on ? Lookback AI Building
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_unsure_out_port".into(),
+            node_id: "lane_unsure".into(),
+            x: lane_unsure_cell.x + 10.9,
+            y: lane_unsure_cell.y + 3.0,
+            z: 0.6,
+            w: 2.2,
+            d: 2.6,
+            h: 0.45,
+            palette: if latest_unsure_answer.is_some() {
+                IsoPalette::Green
+            } else {
+                IsoPalette::Grey
+            },
+            opacity: if latest_unsure_answer.is_some() { 0.92 } else { 0.72 },
+            dashed: latest_unsure_answer.is_none(),
+            struck: false,
+            face_label: if latest_unsure_answer.is_none() {
+                Some("out".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "? Lookback AI Output Port (out)".into(),
+                badge: latest_unsure_answer
+                    .map(|a| a.model.clone())
+                    .unwrap_or_else(|| "IDLE".into()),
+                accent: "#15803d".into(),
+                subtitle: Some("Clarifying questions leave here to Outbound Chat Bus".into()),
+                body: latest_unsure_answer.map(|a| a.output_preview.clone()),
+                fields: vec![],
+            }),
+        });
+        for (uidx, clause) in unsure_clauses.iter().rev().take(4).enumerate() {
+            let uz = 1.0 + (uidx as f64) * 0.82;
+            primitives.push(RenderPrimitive::Box {
+                id: format!(
+                    "lane_unsure_item_{}_{}",
+                    clause.burst_id, clause.clause_index
+                ),
+                node_id: "lane_unsure".into(),
+                x: lane_unsure_cell.x + 1.0,
+                y: lane_unsure_cell.y + 2.1,
+                z: uz,
+                w: 3.5,
+                d: 3.4,
+                h: 0.68,
+                palette: IsoPalette::Yellow,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some(format!("?{}", unsure_clauses.len() - uidx)),
+                anim: AnimHint::DropIn,
+                inspect: Some(InspectInfo {
+                    title: format!("Unsure: {}", clause.title),
+                    badge: format!("unsure · {}", clause.intent),
+                    accent: "#b45309".into(),
+                    subtitle: Some(clause.action_summary.clone()),
+                    body: Some(clause.directive.clone()),
+                    fields: vec![("LLM Reasoning".into(), clause.reasoning.clone())],
+                }),
+            });
+        }
+        if let Some(u_ans) = latest_unsure_answer {
+            primitives.push(RenderPrimitive::Box {
+                id: format!("lane_unsure_out_packet_{}", u_ans.call_id),
+                node_id: "lane_unsure".into(),
+                x: lane_unsure_cell.x + 11.15,
+                y: lane_unsure_cell.y + 3.25,
+                z: 1.1,
+                w: 1.7,
+                d: 2.1,
+                h: 0.75,
+                palette: IsoPalette::Green,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some("out".into()),
+                anim: AnimHint::DropIn,
+                inspect: Some(InspectInfo {
+                    title: "Clarification Leaving ? AI".into(),
+                    badge: u_ans.model.clone(),
+                    accent: "#15803d".into(),
+                    subtitle: Some(format!("{} in / {} out tokens", u_ans.input_tokens, u_ans.output_tokens)),
+                    body: Some(u_ans.output_preview.clone()),
+                    fields: vec![],
+                }),
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 8: CATEGORIZER OUTPUT CONVEYOR, DETERMINISTIC SPLITTER & BRANCH BELTS
+        // Depicts the deterministic routing decision already resolved by Categorizer + route_clause.
+        // Always visible from frame 0; never hosts an LLM box.
+        // -------------------------------------------------------------------
+        let resolve_project_slot = |pid: &str| -> Option<(usize, String, bool)> {
+            if let Some(pidx) = self.projects.iter().position(|p| p.id == pid) {
+                return Some((pidx, self.projects[pidx].name.clone(), true));
+            }
+            if let Some(pend_idx) = self.pending_project_slots.iter().position(|p| p == pid) {
+                let slot = self.projects.len() + pend_idx;
+                return Some((slot, pid.to_string(), false));
+            }
+            None
+        };
+
+        let splitter_center = splitter_cell.add(2.2, 2.2, 0.56);
+        let splitter_in = splitter_cell.add(2.2, 0.0, 0.0);
+        let exit_proj_pt = splitter_cell.add(4.4, 2.2, 0.0);
+        let exit_q_pt = splitter_cell.add(3.2, 4.4, 0.0);
+        let exit_unsure_pt = splitter_cell.add(1.2, 4.4, 0.0);
+        let exit_fluff_pt = splitter_cell.add(0.0, 3.4, 0.0);
+
+        let latest_route_exit = self.routed_clauses.last().map(|c| match c.lane.as_str() {
+            "general" => "exit_general".to_string(),
+            "unsure" => "exit_unsure".to_string(),
+            "fluff" => "exit_fluff".to_string(),
+            _ => "exit_project".to_string(),
+        });
+
+        let has_proj_clauses = self
+            .routed_clauses
+            .iter()
+            .any(|c| c.lane == "project" || c.lane == "new_project");
+        let has_fluff_clauses = self.routed_clauses.iter().any(|c| c.lane == "fluff");
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "router_splitter".into(),
+            label: "ROUTER SPLITTER".into(),
+            anchor: splitter_cell,
+            width: 4.4,
+            depth: 4.4,
+            accent: "#334155".into(),
+        });
+
+        primitives.push(RenderPrimitive::SplitterHub {
+            id: "router_splitter_hub".into(),
+            node_id: "router_splitter".into(),
+            x: splitter_cell.x,
+            y: splitter_cell.y,
+            z: 0.0,
+            w: 4.4,
+            d: 4.4,
+            in_facing: IsoDir::NegY,
+            exits: vec![
+                SplitterExit {
+                    id: "exit_project".into(),
+                    facing: IsoDir::PosX,
+                    stencil: "PROJ".into(),
+                    route_key: "project".into(),
+                    palette: IsoPalette::Purple,
+                    offset_x: 4.4,
+                    offset_y: 2.2,
+                },
+                SplitterExit {
+                    id: "exit_general".into(),
+                    facing: IsoDir::PosY,
+                    stencil: "Q".into(),
+                    route_key: "general".into(),
+                    palette: IsoPalette::Cyan,
+                    offset_x: 3.2,
+                    offset_y: 4.4,
+                },
+                SplitterExit {
+                    id: "exit_unsure".into(),
+                    facing: IsoDir::PosY,
+                    stencil: "?".into(),
+                    route_key: "unsure".into(),
+                    palette: IsoPalette::Yellow,
+                    offset_x: 1.2,
+                    offset_y: 4.4,
+                },
+                SplitterExit {
+                    id: "exit_fluff".into(),
+                    facing: IsoDir::NegX,
+                    stencil: "⊘".into(),
+                    route_key: "fluff".into(),
+                    palette: IsoPalette::Grey,
+                    offset_x: 0.0,
+                    offset_y: 3.4,
+                },
+            ],
+            active_exit_id: latest_route_exit,
+            inspect: Some(InspectInfo {
+                title: "Deterministic Router Splitter (code)".into(),
+                badge: format!("{} sorted", self.routed_clauses.len()),
+                accent: "#334155".into(),
+                subtitle: Some("Pure Rust route_clause diverter — zero LLM calls".into()),
+                body: Some(
+                    "Sorts the Categorizer's mixed stream by already-resolved lane into physical branch belts for Projects, Q AI, ? Lookback AI, or Fluff Bin.".into(),
+                ),
+                fields: vec![
+                    ("Node Cell".into(), format!("({:.0}, {:.0})", splitter_cell.x, splitter_cell.y)),
+                    ("Exits".into(), "PROJ (+x) · Q (+y) · ? (+y) · ⊘ (-x)".into()),
+                ],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_router_splitter".into(),
+            node_id: "router_splitter".into(),
+            at: splitter_cell.add(0.4, 5.2, 0.0),
+            title: "SPLITTER".into(),
+            metric: Some("code".into()),
+            color: "#334155".into(),
+        });
+
+        // 1. Mixed-stream Output Trunk: Categorizer `out` dock -> Splitter Hub north intake
+        let trunk_waypoints = dedup_waypoints(vec![
+            belt_cell.add(17.2, 1.75, 0.0),
+            IsoCoord::new(splitter_in.x, belt_cell.y + 1.75, 0.0),
+            splitter_in,
+        ]);
+        primitives.push(RenderPrimitive::BeltRun {
+            id: "belt_cat_out".into(),
+            node_id: "router_splitter".into(),
+            route_key: "mixed_trunk".into(),
+            waypoints: trunk_waypoints.clone(),
+            width: 1.9,
+            palette: IsoPalette::Dark,
+            rail_style: BeltRailStyle::Solid,
+            chevron_style: BeltChevronStyle::Single,
+            active_flow: !self.routed_clauses.is_empty() || self.categorizer_inflight.is_some(),
+            label: Some("MIXED".into()),
+            inspect: Some(InspectInfo {
+                title: "Categorizer Output Conveyor".into(),
+                badge: format!("{} blocks", self.routed_clauses.len()),
+                accent: "#334155".into(),
+                subtitle: Some("Carries a mixed stream of small resolved batch blocks into the Splitter".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 2. Q / General Question AI branch belt (dotted center rail + double chevrons)
+        let q_corridor_y = (belt_cell.y + 12.6).max(splitter_cell.y + 8.6);
+        let q_belt_waypoints = dedup_waypoints(vec![
+            exit_q_pt,
+            IsoCoord::new(exit_q_pt.x, q_corridor_y, 0.0),
+            IsoCoord::new(lane_q_cell.x + 2.75, q_corridor_y, 0.0),
+            IsoCoord::new(lane_q_cell.x + 2.75, lane_q_cell.y, 0.0),
+        ]);
+        primitives.push(RenderPrimitive::BeltRun {
+            id: "belt_branch_q".into(),
+            node_id: "router_splitter".into(),
+            route_key: "general".into(),
+            waypoints: q_belt_waypoints.clone(),
+            width: 1.55,
+            palette: IsoPalette::Cyan,
+            rail_style: BeltRailStyle::Dotted,
+            chevron_style: BeltChevronStyle::Double,
+            active_flow: !general_clauses.is_empty() || q_thinking,
+            label: Some("Q".into()),
+            inspect: Some(InspectInfo {
+                title: "Q / General AI Branch Belt".into(),
+                badge: format!("{} routed", general_clauses.len()),
+                accent: "#0e7490".into(),
+                subtitle: Some("Dotted-rail lane feeding General Q AI input dock".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 3. ? Lookback AI branch belt (dashed side rails + bracketed chevrons, parallel south of Q belt)
+        let u_corridor_y = q_corridor_y + 2.8;
+        let u_avenue_x = ((bin_cell.x + 9.0 + lane_q_cell.x) * 0.5).clamp(bin_cell.x + 10.2, lane_q_cell.x - 1.8);
+        let u_approach_y = lane_unsure_cell.y - 2.2;
+        let u_belt_waypoints = dedup_waypoints(vec![
+            exit_unsure_pt,
+            IsoCoord::new(exit_unsure_pt.x, u_corridor_y, 0.0),
+            IsoCoord::new(u_avenue_x, u_corridor_y, 0.0),
+            IsoCoord::new(u_avenue_x, u_approach_y, 0.0),
+            IsoCoord::new(lane_unsure_cell.x + 2.75, u_approach_y, 0.0),
+            IsoCoord::new(lane_unsure_cell.x + 2.75, lane_unsure_cell.y, 0.0),
+        ]);
+        primitives.push(RenderPrimitive::BeltRun {
+            id: "belt_branch_unsure".into(),
+            node_id: "router_splitter".into(),
+            route_key: "unsure".into(),
+            waypoints: u_belt_waypoints.clone(),
+            width: 1.55,
+            palette: IsoPalette::Yellow,
+            rail_style: BeltRailStyle::Dashed,
+            chevron_style: BeltChevronStyle::Bracketed,
+            active_flow: !unsure_clauses.is_empty() || unsure_thinking,
+            label: Some("?".into()),
+            inspect: Some(InspectInfo {
+                title: "? Lookback AI Branch Belt".into(),
+                badge: format!("{} routed", unsure_clauses.len()),
+                accent: "#b45309".into(),
+                subtitle: Some("Dashed-rail lane feeding ? Lookback Clarifier input dock".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 4. Fluff / Discard narrow chute (west exit -> Cancel/Fluff Bin)
+        let f_corridor_y = (belt_cell.y + 10.2).max(splitter_cell.y + 6.2);
+        let f_belt_waypoints = dedup_waypoints(vec![
+            exit_fluff_pt,
+            IsoCoord::new(exit_fluff_pt.x - 2.2, exit_fluff_pt.y, 0.0),
+            IsoCoord::new(exit_fluff_pt.x - 2.2, f_corridor_y, 0.0),
+            IsoCoord::new(bin_cell.x + 6.5, f_corridor_y, 0.0),
+            IsoCoord::new(bin_cell.x + 6.5, bin_cell.y + 1.2, 0.0),
+        ]);
+        primitives.push(RenderPrimitive::BeltRun {
+            id: "belt_branch_fluff".into(),
+            node_id: "router_splitter".into(),
+            route_key: "fluff".into(),
+            waypoints: f_belt_waypoints.clone(),
+            width: 1.05,
+            palette: IsoPalette::Grey,
+            rail_style: BeltRailStyle::Chute,
+            chevron_style: BeltChevronStyle::Single,
+            active_flow: has_fluff_clauses,
+            label: Some("⊘".into()),
+            inspect: Some(InspectInfo {
+                title: "Fluff Discard Chute".into(),
+                badge: format!("{} dropped", self.bin_entries.len()),
+                accent: "#64748b".into(),
+                subtitle: Some("Narrow chute dropping pure conversational fluff into the bin (zero LLM calls)".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 5. Project Distribution Manifold (+x from Splitter -> per-project spurs into each Project `in` dock)
+        let manifold_x = splitter_cell.x + 8.0;
+        let proj_trunk_end = IsoCoord::new(manifold_x, exit_proj_pt.y, 0.0);
+        let proj_trunk_waypoints = dedup_waypoints(vec![exit_proj_pt, proj_trunk_end]);
+        primitives.push(RenderPrimitive::BeltRun {
+            id: "belt_branch_proj_trunk".into(),
+            node_id: "router_splitter".into(),
+            route_key: "project".into(),
+            waypoints: proj_trunk_waypoints,
+            width: 1.75,
+            palette: IsoPalette::Purple,
+            rail_style: BeltRailStyle::Solid,
+            chevron_style: BeltChevronStyle::Single,
+            active_flow: has_proj_clauses,
+            label: Some("PROJ".into()),
+            inspect: Some(InspectInfo {
+                title: "Project Branch Trunk".into(),
+                badge: format!("{} project(s)", self.projects.len()),
+                accent: "#7e22ce".into(),
+                subtitle: Some("Feeds resolved project clauses into the Project Distribution Manifold".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        let total_project_slots = (self.projects.len() + self.pending_project_slots.len()).min(4);
+        let mut proj_spur_waypoints: HashMap<usize, Vec<IsoCoord>> = HashMap::new();
+        if total_project_slots == 0 {
+            // Ready-state Project Manifold stub when floor starts empty
+            primitives.push(RenderPrimitive::PortDock {
+                id: "proj_manifold_stub".into(),
+                node_id: "router_splitter".into(),
+                role: "input".into(),
+                x: manifold_x,
+                y: exit_proj_pt.y - 1.3,
+                z: 0.0,
+                w: 2.1,
+                d: 2.6,
+                facing: IsoDir::NegX,
+                stencil: "+PROJ".into(),
+                palette: IsoPalette::Purple,
+                active: false,
+                queued_count: 0,
+                inspect: Some(InspectInfo {
+                    title: "Project Branch Manifold (Ready)".into(),
+                    badge: "0 PROJECTS".into(),
+                    accent: "#7e22ce".into(),
+                    subtitle: Some("Extends automatically as tracked projects are registered on the floor".into()),
+                    body: None,
+                    fields: vec![],
+                }),
+            });
+        } else {
+            for pidx in 0..total_project_slots {
+                let node_key = format!("project:{pidx}");
+                let pcell = self.anchor(&node_key, project_fallback(pidx));
+                let dock_entry_x = pcell.x - 2.1;
+                let dock_y = pcell.y + 6.2;
+                let pal = project_palette(pidx);
+                let letter = ((b'A' + (pidx as u8).min(25)) as char).to_string();
+                let pid_opt = if pidx < self.projects.len() {
+                    Some(self.projects[pidx].id.clone())
+                } else {
+                    self.pending_project_slots
+                        .get(pidx - self.projects.len())
+                        .cloned()
+                };
+                let spur_active = pid_opt.as_deref().is_some_and(|pid| {
+                    self.routed_clauses
+                        .iter()
+                        .any(|c| c.project_id.as_deref() == Some(pid))
+                });
+                let spur_pts = if pidx < 2 {
+                    dedup_waypoints(vec![
+                        proj_trunk_end,
+                        IsoCoord::new(manifold_x, dock_y, 0.0),
+                        IsoCoord::new(dock_entry_x, dock_y, 0.0),
+                    ])
+                } else if pidx == 2 {
+                    let north_y = pcell.y - 4.0;
+                    let col2_x = pcell.x - 4.2;
+                    dedup_waypoints(vec![
+                        proj_trunk_end,
+                        IsoCoord::new(manifold_x, north_y, 0.0),
+                        IsoCoord::new(col2_x, north_y, 0.0),
+                        IsoCoord::new(col2_x, dock_y, 0.0),
+                        IsoCoord::new(dock_entry_x, dock_y, 0.0),
+                    ])
+                } else {
+                    let mid_y = pcell.y - 2.5;
+                    let col2_x = pcell.x - 4.2;
+                    dedup_waypoints(vec![
+                        proj_trunk_end,
+                        IsoCoord::new(manifold_x, mid_y, 0.0),
+                        IsoCoord::new(col2_x, mid_y, 0.0),
+                        IsoCoord::new(col2_x, dock_y, 0.0),
+                        IsoCoord::new(dock_entry_x, dock_y, 0.0),
+                    ])
+                };
+                proj_spur_waypoints.insert(pidx, spur_pts.clone());
+                primitives.push(RenderPrimitive::BeltRun {
+                    id: format!("belt_branch_proj_{pidx}"),
+                    node_id: "router_splitter".into(),
+                    route_key: format!("project:{pidx}"),
+                    waypoints: spur_pts,
+                    width: 1.65,
+                    palette: pal,
+                    rail_style: BeltRailStyle::Solid,
+                    chevron_style: BeltChevronStyle::Single,
+                    active_flow: spur_active,
+                    label: Some(letter.clone()),
+                    inspect: Some(InspectInfo {
+                        title: format!(
+                            "Project {} Branch Belt ({})",
+                            letter,
+                            pid_opt.as_deref().unwrap_or("pending")
+                        ),
+                        badge: format!("slot {pidx}"),
+                        accent: pal.colors().stroke.into(),
+                        subtitle: Some("Solid-rail project spur feeding the project floor's input dock".into()),
+                        body: None,
+                        fields: vec![],
+                    }),
+                });
+
+                // If `ClauseRouted` arrived before `ProjectUpserted`, render a receiving stub dock at the reserved slot
+                if pidx >= self.projects.len()
+                    && let Some(pending_pid) = pid_opt
+                {
+                    primitives.push(RenderPrimitive::PortDock {
+                        id: format!("p_in_dock_{pending_pid}"),
+                        node_id: "router_splitter".into(),
+                        role: "input".into(),
+                        x: pcell.x - 2.1,
+                        y: pcell.y + 4.9,
+                        z: 0.0,
+                        w: 2.1,
+                        d: 2.6,
+                        facing: IsoDir::NegX,
+                        stencil: format!("+{letter}"),
+                        palette: IsoPalette::Purple,
+                        active: true,
+                        queued_count: 1,
+                        inspect: Some(InspectInfo {
+                            title: format!("Incoming Project Dock ({pending_pid})"),
+                            badge: "REGISTERING".into(),
+                            accent: "#7e22ce".into(),
+                            subtitle: Some("Reserved project floor slot awaiting ProjectUpserted".into()),
+                            body: None,
+                            fields: vec![],
+                        }),
+                    });
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // INTERACTIVE ROUTING DECISIONS & PHYSICAL CONVEYOR PARCELS
+        // -------------------------------------------------------------------
+        let mut burst_totals: HashMap<&str, usize> = HashMap::new();
+        for clause in &self.routed_clauses {
+            *burst_totals.entry(clause.burst_id.as_str()).or_insert(0) += 1;
+        }
+        let mut burst_seen: HashMap<&str, usize> = HashMap::new();
+
+        let mut routes: Vec<RouteDecisionViz> = Vec::with_capacity(self.routed_clauses.len());
+
+        for clause in &self.routed_clauses {
+            let route_id = format!("route_{}_{}", clause.burst_id, clause.clause_index);
+            let parcel_id = format!("parcel_{}_{}", clause.burst_id, clause.clause_index);
+            let batch_slot = {
+                let entry = burst_seen.entry(clause.burst_id.as_str()).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            let batch_size = burst_totals
+                .get(clause.burst_id.as_str())
+                .copied()
+                .unwrap_or(1);
+
+            let burst_seq = self
+                .flushed_bursts
+                .iter()
+                .find(|b| b.burst_id == clause.burst_id)
+                .map(|b| b.burst_seq);
+            let mut linked_prim_ids = vec![parcel_id.clone()];
+
+            // Common trunk prefix ending at Splitter Hub center (index = 2 in normalized path)
+            let mut parcel_path: Vec<IsoCoord> = vec![
+                cat_out_center,
+                IsoCoord::new(splitter_center.x, cat_out_center.y, 0.56),
+                splitter_center,
+            ];
+            let splitter_waypoint_index = parcel_path.len() - 1;
+
+            let (
+                target_node_id,
+                target_label,
+                to,
+                palette,
+                short_badge,
+                exit_id,
+                shape,
+                glyph,
+                sub_glyph,
+                entry_target,
+                factory_claimed,
+            ) = match clause.lane.as_str() {
+                "general" => {
+                    linked_prim_ids.push(format!(
+                        "lane_q_item_{}_{}",
+                        clause.burst_id, clause.clause_index
+                    ));
+                    for pt in &q_belt_waypoints {
+                        parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
+                    }
+                    let dock_center = lane_q_cell.add(2.75, 3.85, 0.85);
+                    parcel_path.push(dock_center);
+                    let claimed = self.q_call.burst_id.as_deref() == Some(clause.burst_id.as_str())
+                        && self.q_call.status != "idle";
+                    (
+                        "lane_q".to_string(),
+                        "General Q AI Building".to_string(),
+                        dock_center,
+                        IsoPalette::Cyan,
+                        "→ Q AI · in".to_string(),
+                        "exit_general".to_string(),
+                        ParcelShape::Pill,
+                        "Q".to_string(),
+                        intent_sub_glyph(&clause.intent).map(str::to_string),
+                        lane_q_cell.add(6.6, 3.85, 1.35),
+                        claimed,
+                    )
+                }
+                "unsure" => {
+                    linked_prim_ids.push(format!(
+                        "lane_unsure_item_{}_{}",
+                        clause.burst_id, clause.clause_index
+                    ));
+                    for pt in &u_belt_waypoints {
+                        parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
+                    }
+                    let dock_center = lane_unsure_cell.add(2.75, 3.85, 0.85);
+                    parcel_path.push(dock_center);
+                    let claimed = self.unsure_call.burst_id.as_deref()
+                        == Some(clause.burst_id.as_str())
+                        && self.unsure_call.status != "idle";
+                    (
+                        "lane_unsure".to_string(),
+                        "? Lookback AI Building".to_string(),
+                        dock_center,
+                        IsoPalette::Yellow,
+                        "→ ? AI · in".to_string(),
+                        "exit_unsure".to_string(),
+                        ParcelShape::Parcel,
+                        "?".to_string(),
+                        None,
+                        lane_unsure_cell.add(6.6, 3.85, 1.35),
+                        claimed,
+                    )
+                }
+                "fluff" => {
+                    for pt in &f_belt_waypoints {
+                        parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
+                    }
+                    let bin_drop = bin_cell.add(4.5, 3.45, 1.6);
+                    parcel_path.push(bin_drop);
+                    (
+                        "fluff_bin".to_string(),
+                        "Cancel / Fluff Bin".to_string(),
+                        bin_drop,
+                        IsoPalette::Red,
+                        "→ bin · fluff".to_string(),
+                        "exit_fluff".to_string(),
+                        ParcelShape::Chip,
+                        "⊘".to_string(),
+                        None,
+                        bin_cell.add(4.5, 3.45, 1.0),
+                        false,
+                    )
+                }
+                _ => {
+                    let slot_opt = clause
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| resolve_project_slot(pid));
+                    if let Some((pidx, proj_name, is_registered)) = slot_opt.filter(|(i, _, _)| *i < 4) {
+                        let pid = clause.project_id.clone().unwrap_or_else(|| proj_name.clone());
+                        let node_key = format!("project:{pidx}");
+                        let pcell = self.anchor(&node_key, project_fallback(pidx));
+                        let pal = if clause.lane == "new_project" {
+                            IsoPalette::Purple
+                        } else {
+                            project_palette(pidx)
+                        };
+                        let letter = ((b'A' + (pidx as u8).min(25)) as char).to_string();
+                        if let Some(wid) = &clause.work_id {
+                            linked_prim_ids.push(format!("pwork_{pid}_{wid}"));
+                            linked_prim_ids.push(format!("pactive_{pid}_{wid}"));
+                        } else {
+                            linked_prim_ids.push(format!("p_in_dock_{pid}"));
+                            linked_prim_ids.push(format!("pagent_cube_{pid}"));
+                        }
+                        parcel_path.push(IsoCoord::new(exit_proj_pt.x, exit_proj_pt.y, 0.56));
+                        if let Some(spur) = proj_spur_waypoints.get(&pidx) {
+                            for pt in spur {
+                                parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
+                            }
+                        }
+                        let dock_center = pcell.add(-1.05, 6.2, 0.72);
+                        parcel_path.push(dock_center);
+                        let entry_pt = pcell.add(1.85, 6.1, 1.35);
+                        let badge = if let Some(wid) = &clause.work_id {
+                            if clause.priority > 0 {
+                                format!("→ {pid} · {wid} (p={})", clause.priority)
+                            } else {
+                                format!("→ {pid} · {wid}")
+                            }
+                        } else if clause.lane == "new_project" {
+                            format!("→ NEW · {pid}")
+                        } else if clause.intent == "question" {
+                            format!("→ {pid} · question")
+                        } else {
+                            format!("→ {pid} · in")
+                        };
+                        let claimed = if clause.lane == "new_project" {
+                            is_registered
+                        } else {
+                            self.project_calls.get(&pid).is_some_and(|c| {
+                                c.burst_id.as_deref() == Some(clause.burst_id.as_str())
+                                    && c.status != "idle"
+                            })
+                        };
+                        let glyph = if clause.lane == "new_project" {
+                            format!("+{letter}")
+                        } else {
+                            letter
+                        };
+                        let sub = if clause.lane == "new_project" {
+                            Some("★".to_string())
+                        } else {
+                            intent_sub_glyph(&clause.intent).map(str::to_string)
+                        };
+                        (
+                            node_key,
+                            format!("{proj_name} ({pid})"),
+                            dock_center,
+                            pal,
+                            badge,
+                            "exit_project".to_string(),
+                            ParcelShape::Ticket,
+                            glyph,
+                            sub,
+                            entry_pt,
+                            claimed,
+                        )
+                    } else {
+                        let pid = clause
+                            .project_id
+                            .clone()
+                            .unwrap_or_else(|| clause.lane.clone());
+                        let fallback_pt = global_cell.add(8.0, 4.0, 2.5);
+                        parcel_path.push(IsoCoord::new(exit_proj_pt.x, exit_proj_pt.y, 0.56));
+                        parcel_path.push(IsoCoord::new(manifold_x, exit_proj_pt.y, 0.56));
+                        let shape = if clause.lane == "discovery" {
+                            ParcelShape::Loupe
+                        } else {
+                            ParcelShape::Ticket
+                        };
+                        let glyph = if clause.lane == "discovery" {
+                            "⌕".to_string()
+                        } else {
+                            "P".to_string()
+                        };
+                        (
+                            "global".to_string(),
+                            format!("Project ({pid})"),
+                            fallback_pt,
+                            IsoPalette::Purple,
+                            format!("→ {pid}"),
+                            "exit_project".to_string(),
+                            shape,
+                            glyph,
+                            None,
+                            IsoCoord::new(manifold_x + 1.4, exit_proj_pt.y, 0.8),
+                            false,
+                        )
+                    }
+                }
+            };
+
+            let parcel_path = dedup_waypoints(parcel_path);
+            let inspect = InspectInfo {
+                title: format!("Clause #{}: {}", clause.clause_index + 1, clause.title),
+                badge: format!("{} · {}", clause.lane, clause.intent),
+                accent: palette.colors().stroke.into(),
+                subtitle: Some(clause.action_summary.clone()),
+                body: Some(clause.directive.clone()),
+                fields: vec![
+                    ("Destination".into(), target_label.clone()),
+                    ("LLM Reasoning".into(), clause.reasoning.clone()),
+                ],
+            };
+
+            if self
+                .rules
+                .find(VizEventKind::ClauseRouted, BehaviorOp::EmitClauseTray)
+                .is_some()
+            {
+                primitives.push(RenderPrimitive::ConveyorParcel {
+                    id: parcel_id,
+                    route_id: route_id.clone(),
+                    burst_id: clause.burst_id.clone(),
+                    clause_index: clause.clause_index,
+                    route_seq: clause.route_seq,
+                    batch_slot,
+                    batch_size,
+                    lane: clause.lane.clone(),
+                    target_node_id: target_node_id.clone(),
+                    exit_id,
+                    shape,
+                    glyph,
+                    sub_glyph,
+                    palette,
+                    path: parcel_path,
+                    splitter_waypoint_index,
+                    entry_target,
+                    factory_claimed,
+                    inspect: Some(inspect),
+                });
+            }
+
+            let color = palette.colors().stroke.to_string();
+            routes.push(RouteDecisionViz {
+                id: route_id,
+                burst_id: clause.burst_id.clone(),
+                burst_seq,
+                clause_index: clause.clause_index,
+                lane: clause.lane.clone(),
+                intent: clause.intent.clone(),
+                flow_kind: "route".to_string(),
+                from_node_id: "belt".to_string(),
+                project_id: clause.project_id.clone(),
+                work_id: clause.work_id.clone(),
+                model: Some(self.categorizer_call.model_label().to_string()),
+                priority: clause.priority,
+                title: clause.title.clone(),
+                directive: clause.directive.clone(),
+                reasoning: clause.reasoning.clone(),
+                action_summary: clause.action_summary.clone(),
+                target_node_id,
+                target_label,
+                linked_prim_ids,
+                from: cat_out_center,
+                to,
+                palette,
+                color,
+                short_badge,
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // PROJECT AGENT AI TOOL ARCS (Exact Tool Deck Cube -> Todo Stack / Lease / Builder / Bus)
+        // Driven by real LLM tool choices observed via `harness::Hook::before_tool` & `after_tool`!
+        // -------------------------------------------------------------------
+        for tc in self.project_tool_calls.iter().rev().take(6).rev() {
+            let Some(pidx) = self.projects.iter().position(|p| p.id == tc.project_id) else {
+                continue;
+            };
+            if pidx >= 4 {
+                continue;
+            }
+            let proj = &self.projects[pidx];
+            let node_key = format!("project:{pidx}");
+            let pcell = self.anchor(&node_key, project_fallback(pidx));
+
+            let from_coord = project_tool_center(pcell, &tc.tool_name);
+            let tool_meta = ProjectManagerTool::from_name(&tc.tool_name);
+            let target = tool_meta
+                .map(|t| t.target())
+                .unwrap_or(ToolTarget::TodoStack);
+            let is_read_only_inspect = tool_meta.is_some_and(|t| t.group() == ToolGroup::Inspect);
+
+            let (to_coord, target_label) = match target {
+                ToolTarget::TodoStack => (
+                    pcell.add(9.8, 3.8, 2.55),
+                    format!("{} Todo Stack", proj.id),
+                ),
+                ToolTarget::Summary => (
+                    pcell.add(13.2, 6.8, 1.85),
+                    format!("{} Rolling Summary (sum)", proj.id),
+                ),
+                ToolTarget::PropertySteward => (
+                    pcell.add(4.85, 1.8, 1.85),
+                    format!("{} Property Steward (git_repo)", proj.id),
+                ),
+                ToolTarget::StackLease => (
+                    pcell.add(4.2, 22.3, 1.55),
+                    format!(
+                        "{} Protocol Bridge (StackLease: {})",
+                        proj.id,
+                        proj.active_lease_state.as_deref().unwrap_or("open")
+                    ),
+                ),
+                ToolTarget::BuilderThread => (
+                    pcell.add(3.05, 27.5, 2.6),
+                    format!("{} Builder Agent ({})", proj.id, proj.builder_harness),
+                ),
+                ToolTarget::BuilderWorkspace => (
+                    pcell.add(8.3, 27.5, 1.5),
+                    format!("{} Builder Git Workspace", proj.id),
+                ),
+                ToolTarget::OutboundBus => (
+                    outbound_bus_cell.add(2.7, 4.0, 1.55),
+                    "Outbound Chat Bus (in)".to_string(),
+                ),
+                ToolTarget::StackUnchanged
+                | ToolTarget::ModelTurn
+                | ToolTarget::ClauseChute
+                | ToolTarget::ChatOutput => (
+                    pcell.add(9.8, 3.8, 2.0),
+                    format!("{} Stack (kept unchanged)", proj.id),
+                ),
+            };
+
+            let (pal, color, suffix) = match tc.status.as_str() {
+                "calling" => (IsoPalette::Orange, "#ea580c".to_string(), "…"),
+                "failed" => (IsoPalette::Red, "#dc2626".to_string(), " !"),
+                _ if is_read_only_inspect || target == ToolTarget::StackUnchanged => {
+                    (IsoPalette::Cyan, "#0e7490".to_string(), " ✓")
+                }
+                _ => (IsoPalette::Green, "#15803d".to_string(), " ✓"),
+            };
+
+            let burst_seq = self
+                .flushed_bursts
+                .iter()
+                .find(|b| b.burst_id == tc.burst_id)
+                .map(|b| b.burst_seq);
+            let model_opt = self
+                .project_calls
+                .get(&proj.id)
+                .map(|c| c.model_label().to_string());
+
+            routes.push(RouteDecisionViz {
+                id: format!("tool_hook_{}_{}", tc.project_id, tc.tool_call_id),
+                burst_id: tc.burst_id.clone(),
+                burst_seq,
+                clause_index: 0,
+                lane: "tool_hook".to_string(),
+                intent: tc.tool_name.clone(),
+                flow_kind: "tool_hook".to_string(),
+                from_node_id: node_key.clone(),
+                project_id: Some(proj.id.clone()),
+                work_id: None,
+                model: model_opt,
+                priority: 0,
+                title: format!("AI Tool Call: {}", tc.tool_name),
+                directive: tc
+                    .result_summary
+                    .clone()
+                    .unwrap_or_else(|| tc.arguments_summary.clone()),
+                reasoning: format!(
+                    "`{}` Project Manager LLM chose to call tool `{}` ({}) — observed via `harness::Hook` ({}).",
+                    proj.id, tc.tool_name, tc.arguments_summary, tc.status
+                ),
+                action_summary: format!("{} LLM → tool `{}` ({})", proj.id, tc.tool_name, tc.status),
+                target_node_id: node_key,
+                target_label,
+                linked_prim_ids: vec![
+                    format!("pagent_cube_{}", proj.id),
+                    format!("ptool_{}_{}", proj.id, tc.tool_name),
+                ],
+                from: from_coord,
+                to: to_coord,
+                palette: pal,
+                color,
+                short_badge: format!("tool · {}{}", tc.tool_name, suffix),
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // FEEDER DISPATCH & BUILDER CHECKPOINT ARCS (Project AI <-> Builder Station)
+        // -------------------------------------------------------------------
+        for flow in self.feeder_flows.iter().rev().take(6).rev() {
+            let Some(pidx) = self.projects.iter().position(|p| p.id == flow.project_id) else {
+                continue;
+            };
+            if pidx >= 4 {
+                continue;
+            }
+            let proj = &self.projects[pidx];
+            let node_key = format!("project:{pidx}");
+            let pcell = self.anchor(&node_key, project_fallback(pidx));
+            let ai_pos = pcell.add(2.95, 6.1, 4.0);
+            let bridge_pos = pcell.add(4.2, 22.3, 1.55);
+            let builder_pos = pcell.add(3.05, 27.5, 2.65);
+
+            let is_feed = flow.direction == "feed";
+            let (from, to, pal, color, short_badge, title, target_label) = if is_feed {
+                let is_steer = flow.mode_or_reason.starts_with("steer");
+                let is_negotiate = flow.mode_or_reason.starts_with("negotiate");
+                (
+                    bridge_pos,
+                    builder_pos,
+                    if is_steer {
+                        IsoPalette::Red
+                    } else if is_negotiate {
+                        IsoPalette::Orange
+                    } else {
+                        IsoPalette::Cyan
+                    },
+                    if is_steer {
+                        "#dc2626".to_string()
+                    } else if is_negotiate {
+                        "#ea580c".to_string()
+                    } else {
+                        "#0e7490".to_string()
+                    },
+                    format!("{} → {}", flow.mode_or_reason, flow.harness),
+                    format!("Bridge → {} ({})", flow.harness, flow.mode_or_reason),
+                    format!("{} Builder Station ({} @ {})", proj.id, flow.harness, flow.worker_id),
+                )
+            } else {
+                (
+                    pcell.add(12.2, 27.5, 2.0),
+                    ai_pos,
+                    IsoPalette::Green,
+                    "#15803d".to_string(),
+                    format!("{} → PM", flow.mode_or_reason),
+                    format!("Builder Checkpoint ({})", flow.mode_or_reason),
+                    format!("{} Project Manager AI", proj.id),
+                )
+            };
+
+            routes.push(RouteDecisionViz {
+                id: flow.id.clone(),
+                burst_id: flow.id.clone(),
+                burst_seq: None,
+                clause_index: 0,
+                lane: if is_feed { "feeder".into() } else { "checkpoint".into() },
+                intent: flow.mode_or_reason.clone(),
+                flow_kind: if is_feed { "feeder".into() } else { "checkpoint".into() },
+                from_node_id: node_key.clone(),
+                project_id: Some(proj.id.clone()),
+                work_id: flow.work_ids.first().cloned(),
+                model: flow.model.clone(),
+                priority: 0,
+                title,
+                directive: flow.summary.clone(),
+                reasoning: format!(
+                    "{} on `{}` [{} @ {}] ({})",
+                    if is_feed { "Dispatched work to builder" } else { "Received builder checkpoint" },
+                    proj.id,
+                    flow.harness,
+                    flow.worker_id,
+                    flow.mode_or_reason
+                ),
+                action_summary: format!("{} · {}", proj.id, short_badge),
+                target_node_id: node_key,
+                target_label,
+                linked_prim_ids: vec![
+                    format!("pagent_cube_{}", proj.id),
+                    format!("pbuilder_cube_{}", proj.id),
+                ],
+                from,
+                to,
+                palette: pal,
+                color,
+                short_badge,
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // OUTGOING ANSWER FLOWS (Legacy direct AI Building -> History Stack when bus wasn't used)
+        // -------------------------------------------------------------------
+        let history_top_z = (0.72 + (self.history_messages.len().min(12) as f64) * 1.05).min(13.5);
+        let history_target = history_cell.add(5.0, 4.0, history_top_z);
+
+        let bus_covered_burst = |bid: &str| -> bool {
+            self.outbound_pending
+                .iter()
+                .any(|i| i.burst_id.as_deref() == Some(bid))
+                || self
+                    .outbound_composing_items
+                    .iter()
+                    .any(|i| i.burst_id.as_deref() == Some(bid))
+                || self
+                    .outbound_deliveries
+                    .iter()
+                    .any(|d| d.burst_id.as_deref() == Some(bid))
+        };
+
+        for ans in &self.answer_flows {
+            if bus_covered_burst(&ans.burst_id) {
+                continue;
+            }
+            let burst_seq = self
+                .flushed_bursts
+                .iter()
+                .find(|b| b.burst_id == ans.burst_id)
+                .map(|b| b.burst_seq);
+
+            let (from_node_id, from_coord, mut linked, source_label) = match ans.lane.as_str() {
+                "general" => (
+                    "lane_q".to_string(),
+                    lane_q_cell.add(12.0, 4.3, 1.9),
+                    vec![
+                        format!("lane_q_out_packet_{}", ans.call_id),
+                        "lane_q_ai_model".to_string(),
+                    ],
+                    "General Q AI Building".to_string(),
+                ),
+                "unsure" => (
+                    "lane_unsure".to_string(),
+                    lane_unsure_cell.add(12.0, 4.3, 1.9),
+                    vec![
+                        format!("lane_unsure_out_packet_{}", ans.call_id),
+                        "lane_unsure_ai_model".to_string(),
+                    ],
+                    "? Lookback AI Building".to_string(),
+                ),
+                "project" => {
+                    let pidx_opt = ans
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| self.projects.iter().position(|p| p.id == pid));
+                    if let Some(pidx) = pidx_opt.filter(|&i| i < 4) {
+                        let proj = &self.projects[pidx];
+                        let node_key = format!("project:{pidx}");
+                        let pcell = self.anchor(&node_key, project_fallback(pidx));
+                        (
+                            node_key,
+                            pcell.add(5.9, 8.1, 1.5),
+                            vec![format!("pagent_out_{}", proj.id), format!("pagent_cube_{}", proj.id)],
+                            format!("{} AI Building", proj.name),
+                        )
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+
+            if let Some(seq) = ans.reply_seq {
+                linked.push(format!("hist_msg_{seq}"));
+            }
+            let seq_tag = ans
+                .reply_seq
+                .map(|s| format!("a{s}"))
+                .unwrap_or_else(|| "Chat".to_string());
+            let short_badge = format!("out · {} → {}", ans.model, seq_tag);
+            routes.push(RouteDecisionViz {
+                id: format!("answer_{}", ans.call_id),
+                burst_id: ans.burst_id.clone(),
+                burst_seq,
+                clause_index: 0,
+                lane: "answer_out".to_string(),
+                intent: "answer".to_string(),
+                flow_kind: "answer".to_string(),
+                from_node_id,
+                project_id: ans.project_id.clone(),
+                work_id: None,
+                model: Some(ans.model.clone()),
+                priority: 0,
+                title: format!("Answer Out ({})", ans.model),
+                directive: ans.output_preview.clone(),
+                reasoning: format!(
+                    "{source_label} completed real LLM call {} on `{}` ({} in / {} out tokens) and dispatched answer to Chat ({seq_tag}).",
+                    ans.call_id, ans.model, ans.input_tokens, ans.output_tokens
+                ),
+                action_summary: format!("Dispatched answer from {source_label} → Chat ({seq_tag})"),
+                target_node_id: "history".to_string(),
+                target_label: format!("Chat & History Stack ({seq_tag})"),
+                linked_prim_ids: linked,
+                from: from_coord,
+                to: history_target,
+                palette: IsoPalette::Green,
+                color: "#15803d".to_string(),
+                short_badge,
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // SHARED OUTBOUND CHAT BUS FLOWS (Any Component -> Outbound Bus -> Local Chat `a{seq}`)
+        // -------------------------------------------------------------------
+        let bus_in_target = outbound_bus_cell.add(2.7, 4.0, 1.55);
+        let bus_out_origin = outbound_bus_cell.add(12.35, 4.05, 1.9);
+
+        let resolve_bus_source = |item: &crate::events::OutboundItemViz| -> (String, IsoCoord, String) {
+            if item.source_component == "general_q" || item.lane == "general" {
+                return (
+                    "lane_q".to_string(),
+                    lane_q_cell.add(12.0, 4.3, 1.9),
+                    "Q AI".to_string(),
+                );
+            }
+            if item.source_component == "lookback_ai" || item.lane == "unsure" {
+                return (
+                    "lane_unsure".to_string(),
+                    lane_unsure_cell.add(12.0, 4.3, 1.9),
+                    "? AI".to_string(),
+                );
+            }
+            if let Some(pid) = item.project_id.as_deref()
+                && let Some(pidx) = self.projects.iter().position(|p| p.id == pid)
+                && pidx < 4
+            {
+                let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
+                return (
+                    format!("project:{pidx}"),
+                    pcell.add(5.9, 8.1, 1.5),
+                    pid.to_string(),
+                );
+            }
+            (
+                "global".to_string(),
+                global_cell.add(3.0, 4.0, 2.1),
+                item.source_component.clone(),
+            )
+        };
+
+        // 1. Live pending or currently-composing items arriving onto the shared bus
+        let inflight_group_id = self
+            .outbound_composer_call
+            .burst_id
+            .clone()
+            .unwrap_or_else(|| "outbound-pending".to_string());
+        for (idx, item) in self
+            .outbound_pending
+            .iter()
+            .chain(self.outbound_composing_items.iter())
+            .enumerate()
+        {
+            let (from_node, from_coord, src_short) = resolve_bus_source(item);
+            let (pal, kind_tag) = outbound_kind_visual(&item.kind);
+            routes.push(RouteDecisionViz {
+                id: format!("bus_in_live_{}", item.id),
+                burst_id: inflight_group_id.clone(),
+                burst_seq: None,
+                clause_index: idx,
+                lane: "bus_in".to_string(),
+                intent: item.kind.clone(),
+                flow_kind: "bus_in".to_string(),
+                from_node_id: from_node,
+                project_id: item.project_id.clone(),
+                work_id: item.work_id.clone(),
+                model: None,
+                priority: 0,
+                title: item
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("{src_short} {kind_tag}")),
+                directive: item.content.clone(),
+                reasoning: format!(
+                    "Published `{}` ({}) from `{}` onto the shared Outbound Chat Bus (short bounded batching window).",
+                    item.kind, kind_tag, item.source_component
+                ),
+                action_summary: format!("{src_short} published {kind_tag} → Outbound Chat Bus"),
+                target_node_id: "outbound_bus".to_string(),
+                target_label: "Outbound Chat Bus (in)".to_string(),
+                linked_prim_ids: vec![format!("outbound_item_{}", item.id)],
+                from: from_coord,
+                to: bus_in_target,
+                palette: pal,
+                color: pal.colors().stroke.to_string(),
+                short_badge: format!("{src_short} · {kind_tag} → bus"),
+            });
+        }
+
+        // 2. Delivered bus batches (both incoming component->bus arcs and outgoing bus->Chat arc!)
+        let recent_deliveries: Vec<_> = self
+            .outbound_deliveries
+            .iter()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        for deliv in recent_deliveries {
+            let group_key = deliv.batch_id.clone();
+            let burst_seq = deliv.burst_id.as_deref().and_then(|bid| {
+                self.flushed_bursts
+                    .iter()
+                    .find(|b| b.burst_id == bid)
+                    .map(|b| b.burst_seq)
+            });
+
+            for (idx, item) in deliv.items.iter().enumerate() {
+                let (from_node, from_coord, src_short) = resolve_bus_source(item);
+                let (pal, kind_tag) = outbound_kind_visual(&item.kind);
+                routes.push(RouteDecisionViz {
+                    id: format!("bus_in_{}_{}", deliv.batch_id, item.id),
+                    burst_id: format!("in-{group_key}"),
+                    burst_seq,
+                    clause_index: idx,
+                    lane: "bus_in".to_string(),
+                    intent: item.kind.clone(),
+                    flow_kind: "bus_in".to_string(),
+                    from_node_id: from_node,
+                    project_id: item.project_id.clone(),
+                    work_id: item.work_id.clone(),
+                    model: None,
+                    priority: 0,
+                    title: item
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("{src_short} · {kind_tag}")),
+                    directive: item.content.clone(),
+                    reasoning: format!(
+                        "`{}` published typed `{}` onto the shared Outbound Chat Bus (batch `{}`).",
+                        item.source_component, item.kind, deliv.batch_id
+                    ),
+                    action_summary: format!("{src_short} published {kind_tag} → Outbound Bus"),
+                    target_node_id: "outbound_bus".to_string(),
+                    target_label: "Outbound Chat Bus (in)".to_string(),
+                    linked_prim_ids: vec![format!("outbound_item_{}", item.id)],
+                    from: from_coord,
+                    to: bus_in_target,
+                    palette: pal,
+                    color: pal.colors().stroke.to_string(),
+                    short_badge: format!("{src_short} · {kind_tag} → bus"),
+                });
+            }
+
+            let (out_pal, out_color, short_badge, summary, reasoning) = if deliv.composed {
+                let m = deliv.model.as_deref().unwrap_or("unknown");
+                let sources: Vec<String> = deliv
+                    .items
+                    .iter()
+                    .map(|i| format!("{} ({})", i.source_component, i.kind))
+                    .collect();
+                (
+                    IsoPalette::Green,
+                    "#15803d".to_string(),
+                    format!("bus · {}→1 · {} → a{}", deliv.items.len(), m, deliv.seq),
+                    format!(
+                        "Composed {} outbound items on `{}` → Chat (a{})",
+                        deliv.items.len(),
+                        m,
+                        deliv.seq
+                    ),
+                    format!(
+                        "Grouped {} compatible items [{}] into one Chat update with a single LLM call on `{}` ({} in / {} out tokens). Delivered directly to local Chat without re-entering input.",
+                        deliv.items.len(),
+                        sources.join(" + "),
+                        m,
+                        deliv.input_tokens,
+                        deliv.output_tokens
+                    ),
+                )
+            } else if deliv.fallback_used {
+                (
+                    IsoPalette::Yellow,
+                    "#b45309".to_string(),
+                    format!("fallback (orig) → a{}", deliv.seq),
+                    format!("Composer failed; delivered original unchanged → Chat (a{})", deliv.seq),
+                    format!(
+                        "Composer failed ({}); fell back to delivering the original item verbatim directly to local Chat without re-entering input.",
+                        deliv.fallback_error.as_deref().unwrap_or("unknown error")
+                    ),
+                )
+            } else {
+                let src = deliv
+                    .items
+                    .first()
+                    .map(|i| i.source_component.as_str())
+                    .unwrap_or("component");
+                (
+                    IsoPalette::Cyan,
+                    "#0f766e".to_string(),
+                    format!("direct (1) → a{}", deliv.seq),
+                    format!("Single-item passthrough from `{src}` → Chat (a{})", deliv.seq),
+                    format!(
+                        "Single item from `{src}` arrived alone in the bounded window — delivered unchanged directly to local Chat with ZERO composer LLM call and no feedback into input."
+                    ),
+                )
+            };
+
+            let mut linked = vec![
+                format!("outbound_bus_out_packet_{}", deliv.batch_id),
+                format!("hist_msg_{}", deliv.seq),
+            ];
+            if deliv.composed {
+                linked.push("outbound_composer_model".to_string());
+            }
+
+            routes.push(RouteDecisionViz {
+                id: format!("bus_out_{}", deliv.batch_id),
+                burst_id: group_key,
+                burst_seq,
+                clause_index: deliv.items.len(),
+                lane: if deliv.composed {
+                    "bus_composed".to_string()
+                } else if deliv.fallback_used {
+                    "bus_fallback".to_string()
+                } else {
+                    "bus_direct".to_string()
+                },
+                intent: deliv.mode.clone(),
+                flow_kind: "bus_out".to_string(),
+                from_node_id: "outbound_bus".to_string(),
+                project_id: deliv.project_id.clone(),
+                work_id: None,
+                model: deliv.model.clone(),
+                priority: 0,
+                title: if deliv.composed {
+                    format!(
+                        "Bus Composed {}→1 ({})",
+                        deliv.items.len(),
+                        deliv.model.as_deref().unwrap_or("unknown")
+                    )
+                } else if deliv.fallback_used {
+                    "Bus Fallback Original".to_string()
+                } else {
+                    "Bus Direct Passthrough (0 LLM calls)".to_string()
+                },
+                directive: deliv.content.clone(),
+                reasoning,
+                action_summary: summary,
+                target_node_id: "history".to_string(),
+                target_label: format!("Local Chat & History Stack (a{})", deliv.seq),
+                linked_prim_ids: linked,
+                from: bus_out_origin,
+                to: history_target,
+                palette: out_pal,
+                color: out_color,
+                short_badge,
+            });
+        }
+
+        RenderScene {
+            show_grid: self.show_grid,
+            show_fs_tree: self.show_fs_tree,
+            snap_step: self.snap_step,
+            nodes,
+            primitives,
+            routes,
+            active_route_id: self.latest_route_id.clone(),
+        }
+    }
+
+    /// Emit the draggable 3D Isometric Filesystem Island (`fs:<project_id>`) attached beside a project's
+    /// bound `git ws` station, complete with foldable folders, folded notification badges, on-iso
+    /// `Unfold All` / `Fold All` controls, and live animated `FileEditBeam`s on harness edits.
+    fn emit_project_fs_island(
+        &self,
+        pidx: usize,
+        proj: &ProjectVizState,
+        pcell: IsoCoord,
+        nodes: &mut Vec<DraggableNodeInfo>,
+        primitives: &mut Vec<RenderPrimitive>,
+    ) {
+        struct VisibleFsRow<'a> {
+            path: String,
+            parent_path: Option<String>,
+            name: String,
+            is_dir: bool,
+            depth: usize,
+            status: String,
+            added_lines: u32,
+            removed_lines: u32,
+            entry_ref: Option<&'a crate::events::FsTreeEntryViz>,
+        }
+
+        let fs_node_id = format!("fs:{}", proj.id);
+        let fs_cell = self.fs_anchor_for(pidx, &proj.id);
+        let empty_folded = BTreeSet::new();
+        let folded_set = self
+            .fs_folded_by_project
+            .get(&proj.id)
+            .unwrap_or(&empty_folded);
+        let root_folded = folded_set.contains("");
+
+        // Count total files and changed files across the entire workspace
+        let total_files = proj.fs_entries.iter().filter(|e| !e.is_dir).count();
+        let total_changed_files = proj
+            .fs_entries
+            .iter()
+            .filter(|e| !e.is_dir && (e.status != "clean" || proj.fs_file_edit_seq.contains_key(&e.path)))
+            .count();
+
+        // Build visible hierarchical rows respecting folded directories
+        let mut visible: Vec<VisibleFsRow<'_>> = Vec::new();
+        visible.push(VisibleFsRow {
+            path: String::new(),
+            parent_path: None,
+            name: format!("{}/", proj.id),
+            is_dir: true,
+            depth: 0,
+            status: if total_changed_files > 0 {
+                "modified".to_string()
+            } else {
+                "clean".to_string()
+            },
+            added_lines: proj.fs_entries.iter().map(|e| e.added_lines).sum(),
+            removed_lines: proj.fs_entries.iter().map(|e| e.removed_lines).sum(),
+            entry_ref: None,
+        });
+
+        let mut overflow_hidden = 0usize;
+        const MAX_VISIBLE_ROWS: usize = 36;
+        if !root_folded {
+            for e in &proj.fs_entries {
+                let ancs = ancestor_dirs(&e.path);
+                if ancs.iter().any(|a| folded_set.contains(a)) {
+                    continue;
+                }
+                if visible.len() >= MAX_VISIBLE_ROWS {
+                    overflow_hidden += 1;
+                    continue;
+                }
+                let parent_path = ancs.last().cloned().or_else(|| Some(String::new()));
+                let depth = ancs.len() + 1;
+                let base_name = e.path.rsplit('/').next().unwrap_or(&e.path);
+                let display_name = if e.is_dir {
+                    format!("{base_name}/")
+                } else {
+                    base_name.to_string()
+                };
+                visible.push(VisibleFsRow {
+                    path: e.path.clone(),
+                    parent_path,
+                    name: display_name,
+                    is_dir: e.is_dir,
+                    depth,
+                    status: e.status.clone(),
+                    added_lines: e.added_lines,
+                    removed_lines: e.removed_lines,
+                    entry_ref: Some(e),
+                });
+            }
+        }
+
+        let max_depth = visible.iter().map(|r| r.depth).max().unwrap_or(1).min(5);
+        let plinth_w = (11.2 + (max_depth as f64) * 1.45).clamp(13.0, 19.0);
+        let row_pitch = 1.48;
+        let plinth_d = (3.4 + (visible.len() as f64) * row_pitch).max(6.2);
+
+        nodes.push(DraggableNodeInfo {
+            node_id: fs_node_id.clone(),
+            label: format!("FS · {}", proj.id),
+            anchor: fs_cell,
+            width: plinth_w,
+            depth: plinth_d,
+            accent: "#0f766e".into(),
+        });
+
+        // Dashed green bridge connector from the Builder `git ws` cube to this FS Island
+        let recently_edited = proj.fs_last_edit_seq > 0
+            && self.event_count.saturating_sub(proj.fs_last_edit_seq) <= 3;
+        primitives.push(RenderPrimitive::Connector {
+            id: format!("conn_git_fs_{}", proj.id),
+            from: pcell.add(10.4, 27.6, 0.95),
+            to: fs_cell.add(0.2, 2.3, 0.45),
+            color: if recently_edited {
+                "#ea580c".into()
+            } else {
+                "#0f766e".into()
+            },
+            dashed: true,
+            animated: recently_edited,
+        });
+
+        // Grounded FS Plinth Floor + Top Control Rail
+        primitives.push(RenderPrimitive::Box {
+            id: format!("fs_plinth_{}", proj.id),
+            node_id: fs_node_id.clone(),
+            x: fs_cell.x,
+            y: fs_cell.y,
+            z: 0.0,
+            w: plinth_w,
+            d: plinth_d,
+            h: 0.42,
+            palette: IsoPalette::Cyan,
+            opacity: 0.90,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: format!("Filesystem Island — {}/", proj.id),
+                badge: if total_changed_files > 0 {
+                    format!("{total_changed_files} Δ")
+                } else {
+                    format!("{total_files} FILES")
+                },
+                accent: "#0f766e".into(),
+                subtitle: proj.workspace_path.clone(),
+                body: Some(
+                    "Live isometric view of the bound git workspace. Click any folder prism to fold/unfold (folded folders display change badges); click any file slab to open a Visual Diff."
+                        .into(),
+                ),
+                fields: vec![
+                    ("Files".into(), total_files.to_string()),
+                    ("Changed".into(), total_changed_files.to_string()),
+                    ("Folded Dirs".into(), folded_set.len().to_string()),
+                ],
+            }),
+        });
+
+        primitives.push(RenderPrimitive::Box {
+            id: format!("fs_header_rail_{}", proj.id),
+            node_id: fs_node_id.clone(),
+            x: fs_cell.x + 0.35,
+            y: fs_cell.y + 0.35,
+            z: 0.42,
+            w: plinth_w - 0.7,
+            d: 1.5,
+            h: 0.16,
+            palette: IsoPalette::Dark,
+            opacity: 0.92,
+            dashed: false,
+            struck: false,
+            face_label: Some("FS TREE".into()),
+            anim: AnimHint::Static,
+            inspect: None,
+        });
+
+        // On-Iso UI Options directly mounted on the FS plinth: `Unfold All` & `Fold All`
+        let has_any_dir = proj.fs_entries.iter().any(|e| e.is_dir);
+        let any_folded = !folded_set.is_empty();
+        let any_unfolded_dir = !root_folded
+            && (!has_any_dir
+                || proj
+                    .fs_entries
+                    .iter()
+                    .any(|e| e.is_dir && !folded_set.contains(&e.path)));
+
+        primitives.push(RenderPrimitive::IsoActionChip {
+            id: format!("fs_btn_unfold_{}", proj.id),
+            node_id: fs_node_id.clone(),
+            at: fs_cell.add(plinth_w - 5.4, 1.05, 0.82),
+            label: "Unfold All".into(),
+            action: "fs_unfold_all".into(),
+            project_id: proj.id.clone(),
+            target_path: None,
+            accent: "#0f766e".into(),
+            disabled: !any_folded,
+        });
+        primitives.push(RenderPrimitive::IsoActionChip {
+            id: format!("fs_btn_fold_{}", proj.id),
+            node_id: fs_node_id.clone(),
+            at: fs_cell.add(plinth_w - 1.65, 1.05, 0.82),
+            label: "Fold All".into(),
+            action: "fs_fold_all".into(),
+            project_id: proj.id.clone(),
+            target_path: None,
+            accent: "#475569".into(),
+            disabled: !any_unfolded_dir,
+        });
+
+        // Floor caption below the FS Island
+        let metric = if total_files == 0 {
+            "empty repo".to_string()
+        } else if total_changed_files > 0 {
+            format!("{total_files} files · {total_changed_files} Δ")
+        } else {
+            format!("{total_files} files")
+        };
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: format!("cap_fs_{}", proj.id),
+            node_id: fs_node_id.clone(),
+            at: fs_cell.add(plinth_w * 0.5, plinth_d + 0.8, 0.0),
+            title: format!("FS · {}/", proj.id),
+            metric: Some(metric),
+            color: "#0f766e".into(),
+        });
+
+        // Render every visible folder prism and file slab + hierarchical connectors + notification badges
+        let mut node_centers: BTreeMap<String, IsoCoord> = BTreeMap::new();
+        let mut node_stems: BTreeMap<String, IsoCoord> = BTreeMap::new();
+        let mut file_status_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut file_stats_map: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        for e in &proj.fs_entries {
+            if !e.is_dir {
+                file_status_map.insert(e.path.clone(), e.status.clone());
+                file_stats_map.insert(e.path.clone(), (e.added_lines, e.removed_lines));
+            }
+        }
+
+        for (row_idx, row) in visible.iter().enumerate() {
+            let indent_x = fs_cell.x + 0.85 + (row.depth as f64) * 1.45;
+            let row_y = fs_cell.y + 2.35 + (row_idx as f64) * row_pitch;
+            let slab_w = (plinth_w - (indent_x - fs_cell.x) - 1.35).clamp(3.6, 8.6);
+            let slab_d = 1.04;
+            let slab_h = if row.is_dir { 0.64 } else { 0.42 };
+            let slab_z = 0.44;
+
+            let center = IsoCoord::new(
+                indent_x + slab_w * 0.5,
+                row_y + slab_d * 0.5,
+                slab_z + slab_h,
+            );
+            node_centers.insert(row.path.clone(), center);
+            node_stems.insert(
+                row.path.clone(),
+                IsoCoord::new(indent_x + 0.55, row_y + slab_d * 0.85, slab_z + 0.12),
+            );
+
+            // Hierarchy tree branch wire from parent folder down to this child
+            if let Some(parent_key) = &row.parent_path
+                && let Some(parent_stem) = node_stems.get(parent_key)
+            {
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("fs_edge_{}_{}", proj.id, row_idx),
+                    from: *parent_stem,
+                    to: IsoCoord::new(indent_x, row_y + slab_d * 0.5, slab_z + 0.14),
+                    color: "#64748b".into(),
+                    dashed: false,
+                    animated: false,
+                });
+            }
+
+            let is_folded = row.is_dir && folded_set.contains(&row.path);
+
+            // Compute folder descendant stats (for folded notification badges & tooltip!)
+            let (changed_descendants, dir_added, dir_removed, hidden_changed_list, last_edit_seq) =
+                if row.is_dir {
+                    let prefix = if row.path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/", row.path)
+                    };
+                    let mut changed = 0usize;
+                    let mut add_sum = 0u32;
+                    let mut rem_sum = 0u32;
+                    let mut max_seq = 0u64;
+                    let mut changed_names: Vec<String> = Vec::new();
+                    for e in &proj.fs_entries {
+                        if e.is_dir {
+                            continue;
+                        }
+                        if !prefix.is_empty() && !e.path.starts_with(&prefix) {
+                            continue;
+                        }
+                        let seq = proj.fs_file_edit_seq.get(&e.path).copied().unwrap_or(0);
+                        let is_changed = e.status != "clean" || seq > 0;
+                        if is_changed {
+                            changed += 1;
+                            add_sum = add_sum.saturating_add(e.added_lines);
+                            rem_sum = rem_sum.saturating_add(e.removed_lines);
+                            max_seq = max_seq.max(seq);
+                            if changed_names.len() < 8 {
+                                changed_names.push(format!("{} [{}]", e.path, e.status));
+                            }
+                        }
+                    }
+                    (changed, add_sum, rem_sum, changed_names, max_seq)
+                } else {
+                    let seq = proj.fs_file_edit_seq.get(&row.path).copied().unwrap_or(0);
+                    (0, row.added_lines, row.removed_lines, Vec::new(), seq)
+                };
+
+            let palette = if row.is_dir {
+                if is_folded && changed_descendants > 0 {
+                    IsoPalette::Orange
+                } else {
+                    IsoPalette::Yellow
+                }
+            } else {
+                fs_file_palette(&row.path, &row.status)
+            };
+
+            let mut fields = vec![
+                (
+                    "Path".into(),
+                    if row.path.is_empty() {
+                        format!("{}/", proj.id)
+                    } else {
+                        row.path.clone()
+                    },
+                ),
+                (
+                    "Action".into(),
+                    if row.is_dir {
+                        if is_folded {
+                            "Click folder to unfold".into()
+                        } else {
+                            "Click folder to fold".into()
+                        }
+                    } else {
+                        "Click file for Visual Diff".into()
+                    },
+                ),
+            ];
+            if row.is_dir {
+                fields.push(("Changed Files Inside".into(), changed_descendants.to_string()));
+                if dir_added > 0 || dir_removed > 0 {
+                    fields.push(("Lines".into(), format!("+{dir_added} -{dir_removed}")));
+                }
+            } else {
+                fields.push(("Status".into(), row.status.to_uppercase()));
+                if row.added_lines > 0 || row.removed_lines > 0 {
+                    fields.push((
+                        "Diff".into(),
+                        format!("+{} -{}", row.added_lines, row.removed_lines),
+                    ));
+                }
+            }
+
+            let inspect_body = if row.is_dir && !hidden_changed_list.is_empty() {
+                Some(format!("Changed files:\n{}", hidden_changed_list.join("\n")))
+            } else if !row.is_dir && row.entry_ref.is_some() {
+                proj.fs_diff_previews
+                    .get(&row.path)
+                    .map(|p| {
+                        let first_lines: Vec<&str> = p.unified_diff.lines().take(6).collect();
+                        first_lines.join("\n")
+                    })
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+
+            primitives.push(RenderPrimitive::FsNode {
+                id: format!("fs_node_{}_{}", proj.id, row_idx),
+                node_id: fs_node_id.clone(),
+                project_id: proj.id.clone(),
+                path: row.path.clone(),
+                name: row.name.clone(),
+                is_dir: row.is_dir,
+                folded: is_folded,
+                status: row.status.clone(),
+                changed_descendants,
+                added_lines: dir_added,
+                removed_lines: dir_removed,
+                last_edit_seq,
+                x: indent_x,
+                y: row_y,
+                z: slab_z,
+                w: slab_w,
+                d: slab_d,
+                h: slab_h,
+                palette,
+                inspect: Some(InspectInfo {
+                    title: if row.is_dir {
+                        format!("Folder · {}", row.name)
+                    } else {
+                        format!("File · {}", row.name)
+                    },
+                    badge: if row.is_dir {
+                        if is_folded {
+                            if changed_descendants > 0 {
+                                format!("FOLDED · {changed_descendants} Δ")
+                            } else {
+                                "FOLDED".into()
+                            }
+                        } else {
+                            "OPEN".into()
+                        }
+                    } else {
+                        row.status.to_uppercase()
+                    },
+                    accent: palette.colors().stroke.into(),
+                    subtitle: Some(format!("{} · {}", proj.id, row.path)),
+                    body: inspect_body,
+                    fields,
+                }),
+            });
+
+            // Folded folder notification badge!
+            if row.is_dir && is_folded && changed_descendants > 0 {
+                let pulsing = last_edit_seq > 0 && last_edit_seq == proj.fs_last_edit_seq;
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("fs_fold_badge_{}_{}", proj.id, row_idx),
+                    node_id: fs_node_id.clone(),
+                    at: IsoCoord::new(
+                        indent_x + slab_w - 0.1,
+                        row_y + 0.25,
+                        slab_z + slab_h + 0.42,
+                    ),
+                    text: format!("{changed_descendants} Δ"),
+                    bg: if pulsing { "#dc2626".into() } else { "#ea580c".into() },
+                    fg: "#ffffff".into(),
+                    pulse: pulsing,
+                    inspect: None,
+                });
+            }
+
+            // File change status / line delta badge
+            if !row.is_dir && (row.status != "clean" || row.added_lines > 0 || row.removed_lines > 0)
+            {
+                let pulsing = last_edit_seq > 0 && last_edit_seq == proj.fs_last_edit_seq;
+                let badge_text = if row.added_lines > 0 && row.removed_lines > 0 {
+                    format!("+{} -{}", row.added_lines, row.removed_lines)
+                } else if row.added_lines > 0 {
+                    format!("+{}", row.added_lines)
+                } else if row.removed_lines > 0 {
+                    format!("-{}", row.removed_lines)
+                } else {
+                    match row.status.as_str() {
+                        "added" => "NEW".into(),
+                        "deleted" => "DEL".into(),
+                        _ => "MOD".into(),
+                    }
+                };
+                let badge_bg = match row.status.as_str() {
+                    "added" => "#15803d",
+                    "deleted" => "#dc2626",
+                    _ => "#ea580c",
+                };
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("fs_file_badge_{}_{}", proj.id, row_idx),
+                    node_id: fs_node_id.clone(),
+                    at: IsoCoord::new(
+                        indent_x + slab_w + 0.22,
+                        row_y + 0.52,
+                        slab_z + slab_h + 0.28,
+                    ),
+                    text: badge_text,
+                    bg: badge_bg.into(),
+                    fg: "#ffffff".into(),
+                    pulse: pulsing,
+                    inspect: None,
+                });
+            }
+        }
+
+        if overflow_hidden > 0 {
+            primitives.push(RenderPrimitive::IsoBadge {
+                id: format!("fs_overflow_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                at: fs_cell.add(plinth_w * 0.5, plinth_d - 0.55, 0.72),
+                text: format!("+{overflow_hidden} more files"),
+                bg: "#334155".into(),
+                fg: "#f8fafc".into(),
+                pulse: false,
+                inspect: None,
+            });
+        }
+
+        // Animated 3D FileEditBeam(s) from the Builder Cube -> edited File slab (or nearest visible folded folder!)
+        if proj.fs_last_edit_seq > 0 && !proj.fs_last_edit_paths.is_empty() {
+            let builder_origin = pcell.add(3.05, 27.55, 2.65);
+            let builder_node_id = format!("project:{pidx}");
+            for (beam_idx, edited_path) in proj.fs_last_edit_paths.iter().take(4).enumerate() {
+                // Find the visible target: exact file if unfolded, else nearest visible folded ancestor folder!
+                let target = node_centers.get(edited_path).copied().or_else(|| {
+                    for anc in ancestor_dirs(edited_path).into_iter().rev() {
+                        if let Some(c) = node_centers.get(&anc) {
+                            return Some(*c);
+                        }
+                    }
+                    node_centers.get("").copied()
+                });
+                let Some(target_coord) = target else {
+                    continue;
+                };
+                let status = file_status_map
+                    .get(edited_path)
+                    .cloned()
+                    .unwrap_or_else(|| "modified".to_string());
+                let (add_l, rem_l) = file_stats_map.get(edited_path).copied().unwrap_or((0, 0));
+                let color = match status.as_str() {
+                    "added" => "#16a34a",
+                    "deleted" => "#dc2626",
+                    _ => "#ea580c",
+                };
+                let short_name = edited_path.rsplit('/').next().unwrap_or(edited_path);
+                let delta_str = if add_l > 0 || rem_l > 0 {
+                    format!(" (+{add_l} -{rem_l})")
+                } else {
+                    String::new()
+                };
+                primitives.push(RenderPrimitive::FileEditBeam {
+                    id: format!("fs_beam_{}_{}_{}", proj.id, proj.fs_last_edit_seq, beam_idx),
+                    project_id: proj.id.clone(),
+                    from_node_id: builder_node_id.clone(),
+                    to_node_id: fs_node_id.clone(),
+                    from: builder_origin,
+                    to: target_coord,
+                    color: color.into(),
+                    label: format!("{short_name}{delta_str}"),
+                    path: edited_path.clone(),
+                    status,
+                    event_seq: proj.fs_last_edit_seq,
+                });
+            }
+        }
+    }
+}
+
+fn fs_file_palette(path: &str, status: &str) -> IsoPalette {
+    match status {
+        "added" => return IsoPalette::Green,
+        "modified" => return IsoPalette::Orange,
+        "deleted" => return IsoPalette::Red,
+        _ => {}
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".rs") {
+        IsoPalette::Cyan
+    } else if lower.ends_with(".toml") || lower.ends_with(".json") || lower.ends_with(".yaml") {
+        IsoPalette::Purple
+    } else if lower.ends_with(".md") || lower.ends_with(".txt") {
+        IsoPalette::Blue
+    } else {
+        IsoPalette::Grey
+    }
+}
+
+fn outbound_kind_visual(kind: &str) -> (IsoPalette, &'static str) {
+    match kind {
+        "progress_report" => (IsoPalette::Blue, "PROG"),
+        "blocker" => (IsoPalette::Red, "BLOCK"),
+        "question" => (IsoPalette::Yellow, "ASK"),
+        "result" => (IsoPalette::Cyan, "RES"),
+        _ => (IsoPalette::Green, "OUT"),
+    }
+}
+
+struct LlmBuildingSpec<'a> {
+    prefix: &'a str,
+    node_id: &'a str,
+    origin: IsoCoord,
+    w: f64,
+    d: f64,
+    housing_h: f64,
+    building_title: &'a str,
+    building_subtitle: &'a str,
+    accent: &'a str,
+    state: &'a LlmCallSiteState,
+    detail_override: Option<String>,
+    context_fallback: &'a str,
+}
+
+fn build_llm_call_inspect(
+    title: &str,
+    subtitle: &str,
+    accent: &str,
+    state: &LlmCallSiteState,
+    context_fallback: &str,
+) -> InspectInfo {
+    let badge = match state.status.as_str() {
+        "calling" => format!("CALLING · {}", state.model_label()),
+        "completed" => format!("DONE · {}", state.model_label()),
+        "failed" => format!("FAILED · {}", state.model_label()),
+        _ => "IDLE".to_string(),
+    };
+    let mut fields = vec![
+        ("Model".to_string(), state.model_label().to_string()),
+        ("Call State".to_string(), state.status.clone()),
+        ("Completed Calls".to_string(), state.total_calls.to_string()),
+    ];
+    if let Some(cid) = &state.call_id {
+        fields.push(("Call ID".to_string(), cid.clone()));
+    }
+    if state.input_tokens > 0 || state.output_tokens > 0 {
+        fields.push((
+            "Token Usage".to_string(),
+            format!("{} in / {} out", state.input_tokens, state.output_tokens),
+        ));
+    }
+    if let Some(inp) = &state.input_preview {
+        fields.push(("Input".to_string(), inp.chars().take(120).collect()));
+    }
+    let body = if let Some(err) = &state.error {
+        Some(format!("Error: {err}"))
+    } else if let Some(out) = &state.output_preview {
+        Some(out.clone())
+    } else if let Some(ctx) = &state.context_preview {
+        Some(ctx.clone())
+    } else if !context_fallback.trim().is_empty() {
+        Some(context_fallback.to_string())
+    } else {
+        None
+    };
+
+    InspectInfo {
+        title: title.to_string(),
+        badge,
+        accent: if state.status == "failed" {
+            "#dc2626".to_string()
+        } else if state.is_calling() {
+            "#15803d".to_string()
+        } else {
+            accent.to_string()
+        },
+        subtitle: Some(subtitle.to_string()),
+        body,
+        fields,
+    }
+}
+
+/// Reusable dedicated isometric LLM building:
+/// 1. Architectural stone housing shell (`IsoPalette::Grey`)
+/// 2. Dark compute pedestal (`IsoPalette::Dark`)
+/// 3. Distinct Green Model Box (`IsoPalette::Green`) representing the real LLM model
+/// 4. Crisp readable [`RenderPrimitive::ModelTag`] displaying the real model name or explicit `unknown`
+fn emit_llm_building(out: &mut Vec<RenderPrimitive>, spec: LlmBuildingSpec<'_>) {
+    let inspect = build_llm_call_inspect(
+        spec.building_title,
+        spec.building_subtitle,
+        spec.accent,
+        spec.state,
+        spec.context_fallback,
+    );
+
+    // 1. Building housing shell
+    out.push(RenderPrimitive::Box {
+        id: format!("{}_housing", spec.prefix),
+        node_id: spec.node_id.into(),
+        x: spec.origin.x,
+        y: spec.origin.y,
+        z: spec.origin.z,
+        w: spec.w,
+        d: spec.d,
+        h: spec.housing_h,
+        palette: IsoPalette::Grey,
+        opacity: 0.96,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: Some(inspect.clone()),
+    });
+
+    // 2. Dark compute plinth on top of the housing
+    let plinth_w = (spec.w - 1.1).max(2.6);
+    let plinth_d = (spec.d - 1.1).max(2.6);
+    let plinth_x = spec.origin.x + (spec.w - plinth_w) * 0.5;
+    let plinth_y = spec.origin.y + (spec.d - plinth_d) * 0.5;
+    let plinth_z = spec.origin.z + spec.housing_h;
+    let plinth_h = 0.62;
+    out.push(RenderPrimitive::Box {
+        id: format!("{}_plinth", spec.prefix),
+        node_id: spec.node_id.into(),
+        x: plinth_x,
+        y: plinth_y,
+        z: plinth_z,
+        w: plinth_w,
+        d: plinth_d,
+        h: plinth_h,
+        palette: IsoPalette::Dark,
+        opacity: 0.98,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: Some(inspect.clone()),
+    });
+
+    // 3. Distinct Green Model Box representing the actual LLM model for this building!
+    let model_w = (plinth_w - 0.7).max(2.0);
+    let model_d = (plinth_d - 0.7).max(2.0);
+    let model_x = spec.origin.x + (spec.w - model_w) * 0.5;
+    let model_y = spec.origin.y + (spec.d - model_d) * 0.5;
+    let model_z = plinth_z + plinth_h;
+    let model_h = 1.65;
+    let is_calling = spec.state.is_calling();
+    let is_failed = spec.state.status == "failed";
+    out.push(RenderPrimitive::Box {
+        id: format!("{}_model", spec.prefix),
+        node_id: spec.node_id.into(),
+        x: model_x,
+        y: model_y,
+        z: model_z,
+        w: model_w,
+        d: model_d,
+        h: model_h,
+        palette: IsoPalette::Green,
+        opacity: if spec.state.status == "idle" { 0.80 } else { 1.0 },
+        dashed: false,
+        struck: is_failed,
+        face_label: Some(if is_calling { "LLM…".into() } else { "LLM".into() }),
+        anim: if is_calling {
+            AnimHint::PulseActive
+        } else {
+            AnimHint::Static
+        },
+        inspect: Some(inspect.clone()),
+    });
+
+    // 4. Readable ModelTag anchored right above the distinct green Model Box
+    let detail = spec.detail_override.or_else(|| match spec.state.status.as_str() {
+        "calling" => Some("calling…".to_string()),
+        "failed" => Some("failed".to_string()),
+        "completed" => Some(format!("{} out", spec.state.output_tokens)),
+        _ => Some("idle".to_string()),
+    });
+    out.push(RenderPrimitive::ModelTag {
+        id: format!("{}_model_tag", spec.prefix),
+        node_id: spec.node_id.into(),
+        at: IsoCoord::new(
+            model_x + model_w * 0.5,
+            model_y + model_d * 0.5,
+            model_z + model_h + 0.15,
+        ),
+        model_label: spec.state.model_label().to_string(),
+        status: spec.state.status.clone(),
+        detail,
+        inspect: Some(inspect),
+    });
+}
+
+struct MiniFactoryToolBoardSpec<'a> {
+    factory: HarnessFactoryId,
+    node_id: &'a str,
+    deck_origin: IsoCoord,
+    llm_anchor: IsoCoord,
+    accent: &'a str,
+    llm_state: &'a LlmCallSiteState,
+    history: &'a [FactoryCapabilityCallViz],
+}
+
+/// Reusable macro-driven Tool & Capability Board attached to each mini Rust `Harness` factory
+/// (`Categorizer`, `General Q`, `? Lookback`, `Outbound Composer`).
+///
+/// Mirrors the Project Manager's `ptool_deck_*` design language 1-to-1:
+/// - Driven directly from `factory.catalog()` (`#[derive(AnvilToolCatalog)]`) — zero code/UI drift.
+/// - Shows real `Hook` / `Contract` / `Tool` cubes that light up orange pulsing with a live wire
+///   from the LLM box while running, green on latest completion, group-colored on prior runs, and
+///   red on error.
+/// - Displays an explicit dashed `0 tools` slot whenever the factory currently registers 0 LLM tools,
+///   and automatically expands to render real tool cubes the moment any `kind = Tool` variant is added.
+fn emit_mini_factory_tool_board(
+    out: &mut Vec<RenderPrimitive>,
+    spec: MiniFactoryToolBoardSpec<'_>,
+) {
+    let factory_key = spec.factory.as_str();
+    let catalog = spec.factory.catalog();
+    let tool_count = catalog
+        .iter()
+        .filter(|d| d.kind == CapabilityKind::Tool)
+        .count();
+    let hook_count = catalog
+        .iter()
+        .filter(|d| d.kind == CapabilityKind::Hook)
+        .count();
+    let contract_count = catalog
+        .iter()
+        .filter(|d| d.kind == CapabilityKind::Contract)
+        .count();
+
+    let factory_history: Vec<&FactoryCapabilityCallViz> = spec
+        .history
+        .iter()
+        .filter(|c| c.factory_id == factory_key)
+        .collect();
+    let active_cap = factory_history.iter().rev().find(|c| c.status == "calling").copied();
+    let latest_completed_name = factory_history
+        .iter()
+        .rev()
+        .find(|c| c.status != "calling")
+        .map(|c| c.capability_name.as_str());
+
+    // Backwards-compatible fallback for older recorded sessions captured before
+    // `FactoryCapability*` events existed: reflect the building's real `LlmCallSiteState`.
+    let use_legacy_fallback = factory_history.is_empty()
+        && (spec.llm_state.is_calling()
+            || spec.llm_state.total_calls > 0
+            || spec.llm_state.status == "failed");
+
+    let max_row = catalog.iter().map(|d| d.row).max().unwrap_or(0);
+    let max_catalog_col = catalog.iter().map(|d| d.col).max().unwrap_or(0);
+    let show_zero_tools_slot = tool_count == 0;
+    let total_cols = if show_zero_tools_slot {
+        max_catalog_col + 2
+    } else {
+        max_catalog_col + 1
+    };
+    let total_rows = max_row + 1;
+
+    let slot_w = 2.02;
+    let slot_d = 1.55;
+    let col_step = 2.38;
+    let row_step = 1.92;
+    let pad_x = 0.45;
+    let pad_y = 0.42;
+    let deck_w = pad_x * 2.0 + ((total_cols.saturating_sub(1)) as f64) * col_step + slot_w;
+    let deck_d = pad_y * 2.0 + ((total_rows.saturating_sub(1)) as f64) * row_step + slot_d;
+
+    let any_active = active_cap.is_some() || (use_legacy_fallback && spec.llm_state.is_calling());
+    let used_distinct = if use_legacy_fallback {
+        catalog.len()
+    } else {
+        catalog
+            .iter()
+            .filter(|def| {
+                factory_history
+                    .iter()
+                    .any(|c| c.capability_name == def.name)
+            })
+            .count()
+    };
+
+    // Subtle tether connecting the building's green LLM box down to its Tool Board deck
+    out.push(RenderPrimitive::Connector {
+        id: format!("conn_llm_to_fdeck_{factory_key}"),
+        from: spec.llm_anchor,
+        to: IsoCoord::new(
+            spec.deck_origin.x + deck_w * 0.5,
+            spec.deck_origin.y + 0.15,
+            0.52,
+        ),
+        color: if any_active {
+            "#ea580c".into()
+        } else {
+            spec.accent.into()
+        },
+        dashed: !any_active,
+        animated: any_active,
+    });
+
+    // Base dark slate Tool Board deck (identical visual language to `ptool_deck_*`)
+    out.push(RenderPrimitive::Box {
+        id: format!("ftool_deck_{factory_key}"),
+        node_id: spec.node_id.into(),
+        x: spec.deck_origin.x,
+        y: spec.deck_origin.y,
+        z: 0.0,
+        w: deck_w,
+        d: deck_d,
+        h: 0.48,
+        palette: if any_active {
+            IsoPalette::Orange
+        } else {
+            IsoPalette::Dark
+        },
+        opacity: 0.90,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: Some(InspectInfo {
+            title: format!("Tool & Capability Board — {}", spec.factory.display_name()),
+            badge: format!("{tool_count} TOOLS · {hook_count} HOOKS · {contract_count} CTX"),
+            accent: if any_active {
+                "#ea580c".into()
+            } else {
+                spec.accent.into()
+            },
+            subtitle: Some(format!(
+                "Zero-drift #[derive(AnvilToolCatalog)] on anvil_tools::{}",
+                spec.factory.catalog_enum_name()
+            )),
+            body: Some(if tool_count == 0 {
+                "Single-turn mini harness factory: 0 LLM-chosen tools registered (zero extra tool turns). Every real hook and prompt contract lights up live via MiniFactoryCapabilityHook; adding a `kind = Tool` variant automatically renders and wires it here."
+                    .into()
+            } else {
+                "Live macro-driven capability board: every registered tool, harness::Hook, and prompt contract is tracked 1-to-1 with runtime code."
+                    .into()
+            }),
+            fields: vec![
+                ("LLM Tools".into(), tool_count.to_string()),
+                ("Harness Hooks".into(), hook_count.to_string()),
+                ("Prompt Contracts".into(), contract_count.to_string()),
+                (
+                    "Activated Slots".into(),
+                    format!("{used_distinct}/{}", catalog.len()),
+                ),
+                (
+                    "Observed Invocations".into(),
+                    factory_history.len().to_string(),
+                ),
+                (
+                    "Active Capability".into(),
+                    active_cap
+                        .map(|c| c.capability_name.clone())
+                        .unwrap_or_else(|| {
+                            if use_legacy_fallback && spec.llm_state.is_calling() {
+                                "calling…".into()
+                            } else {
+                                "idle".into()
+                            }
+                        }),
+                ),
+            ],
+        }),
+    });
+
+    for def in catalog {
+        let tx = spec.deck_origin.x + pad_x + (def.col as f64) * col_step;
+        let ty = spec.deck_origin.y + pad_y + (def.row as f64) * row_step;
+        let group_pal = palette_for_tool_group(def.group);
+
+        let matching: Vec<&FactoryCapabilityCallViz> = factory_history
+            .iter()
+            .copied()
+            .filter(|c| c.capability_name == def.name)
+            .collect();
+        let explicit_count = matching.len();
+        let latest_for_cap = matching.last().copied();
+
+        let (call_count, is_calling, is_failed, is_just_completed) = if !use_legacy_fallback {
+            let calling = latest_for_cap.is_some_and(|c| c.status == "calling");
+            let failed = latest_for_cap.is_some_and(|c| c.status == "failed");
+            let just_done = !calling && !failed && latest_completed_name == Some(def.name);
+            (explicit_count, calling, failed, just_done)
+        } else {
+            let calling = spec.llm_state.is_calling() && def.kind == CapabilityKind::Hook;
+            let failed = spec.llm_state.status == "failed" && def.kind == CapabilityKind::Hook;
+            let just_done = !calling
+                && !failed
+                && spec.llm_state.status == "completed"
+                && def.kind == CapabilityKind::Hook;
+            let count = spec.llm_state.total_calls.max(usize::from(calling || failed));
+            (count, calling, failed, just_done)
+        };
+
+        let (t_pal, t_h, t_opacity, t_dashed, t_anim, t_badge, t_accent) = if is_calling {
+            (
+                IsoPalette::Orange,
+                1.42,
+                1.0,
+                false,
+                AnimHint::PulseActive,
+                if def.kind == CapabilityKind::Tool {
+                    "AI CALLING…".to_string()
+                } else {
+                    "HOOK RUNNING…".to_string()
+                },
+                "#ea580c",
+            )
+        } else if is_failed {
+            (
+                IsoPalette::Red,
+                0.92,
+                1.0,
+                false,
+                AnimHint::Static,
+                format!("FAILED (×{call_count})"),
+                "#dc2626",
+            )
+        } else if is_just_completed {
+            (
+                IsoPalette::Green,
+                0.96,
+                1.0,
+                false,
+                AnimHint::DropIn,
+                format!("LAST RAN ✓ (×{call_count})"),
+                "#15803d",
+            )
+        } else if call_count > 0 {
+            (
+                group_pal,
+                0.74,
+                0.93,
+                false,
+                AnimHint::Static,
+                format!("RAN ×{call_count} ✓"),
+                group_pal.colors().stroke,
+            )
+        } else {
+            (
+                IsoPalette::Grey,
+                0.42,
+                0.62,
+                true,
+                AnimHint::Static,
+                "READY".to_string(),
+                "#64748b",
+            )
+        };
+
+        let mut fields = vec![
+            ("Kind".into(), def.kind.display_name().into()),
+            ("Category".into(), def.group.display_name().into()),
+            ("Times Ran".into(), call_count.to_string()),
+        ];
+        if let Some(last) = latest_for_cap {
+            fields.push(("Latest Status".into(), last.status.clone()));
+            if !last.arguments_summary.trim().is_empty() {
+                fields.push(("Input / Context".into(), last.arguments_summary.clone()));
+            }
+            if let Some(ref res) = last.result_summary
+                && !res.trim().is_empty()
+            {
+                fields.push(("Latest Result".into(), res.clone()));
+            }
+        } else if use_legacy_fallback {
+            fields.push((
+                "Telemetry Source".into(),
+                "Synced from building LLM call state".into(),
+            ));
+        }
+
+        out.push(RenderPrimitive::Box {
+            id: format!("ftool_{factory_key}_{}", def.name),
+            node_id: spec.node_id.into(),
+            x: tx,
+            y: ty,
+            z: 0.52,
+            w: slot_w,
+            d: slot_d,
+            h: t_h,
+            palette: t_pal,
+            opacity: t_opacity,
+            dashed: t_dashed,
+            struck: is_failed,
+            face_label: Some(def.label.into()),
+            anim: t_anim,
+            inspect: Some(InspectInfo {
+                title: format!("{}: {}", def.kind.short_tag(), def.name),
+                badge: t_badge,
+                accent: t_accent.into(),
+                subtitle: Some(format!(
+                    "{} · {} (anvil_tools::{})",
+                    spec.factory.display_name(),
+                    def.group.display_name(),
+                    spec.factory.catalog_enum_name()
+                )),
+                body: Some(def.description.into()),
+                fields,
+            }),
+        });
+
+        if is_calling {
+            out.push(RenderPrimitive::Connector {
+                id: format!("conn_llm_to_ftool_{factory_key}_{}", def.name),
+                from: spec.llm_anchor,
+                to: IsoCoord::new(tx + slot_w * 0.5, ty + slot_d * 0.5, 0.52 + t_h),
+                color: "#ea580c".into(),
+                dashed: false,
+                animated: true,
+            });
+        }
+    }
+
+    // Explicit dashed `0 tools` slot so it is unmistakably clear when a mini factory has zero
+    // LLM-chosen tools (zero visual/code drift, ready to expand as soon as any tool is added).
+    if show_zero_tools_slot {
+        let tx = spec.deck_origin.x + pad_x + ((max_catalog_col + 1) as f64) * col_step;
+        let ty = spec.deck_origin.y + pad_y;
+        out.push(RenderPrimitive::Box {
+            id: format!("ftool_{factory_key}__no_tools"),
+            node_id: spec.node_id.into(),
+            x: tx,
+            y: ty,
+            z: 0.52,
+            w: slot_w,
+            d: slot_d,
+            h: 0.36,
+            palette: IsoPalette::Grey,
+            opacity: 0.52,
+            dashed: true,
+            struck: false,
+            face_label: Some("0 tools".into()),
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: format!("AI Tools: 0 Registered — {}", spec.factory.display_name()),
+                badge: "0 LLM TOOLS".into(),
+                accent: "#64748b".into(),
+                subtitle: Some(
+                    "Single-turn harness — zero extra tool-calling LLM turns".into(),
+                ),
+                body: Some(format!(
+                    "This mini harness factory intentionally registers 0 LLM-chosen tools right now. Add a `#[tool(..., kind = Tool)]` variant to `anvil_tools::{}` and register it on `Harness::builder` — `MiniFactoryCapabilityHook` will automatically render its cube here and light it up live.",
+                    spec.factory.catalog_enum_name()
+                )),
+                fields: vec![
+                    ("Catalog Enum".into(), spec.factory.catalog_enum_name().into()),
+                    ("Hook Observer".into(), "MiniFactoryCapabilityHook (ready)".into()),
+                ],
+            }),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_hollow_crate_back(
+    out: &mut Vec<RenderPrimitive>,
+    node_id: &str,
+    prefix: &str,
+    origin: IsoCoord,
+    w: f64,
+    d: f64,
+    h: f64,
+    palette: IsoPalette,
+) {
+    let wall = 0.55;
+    out.push(RenderPrimitive::Box {
+        id: format!("{prefix}_base"),
+        node_id: node_id.into(),
+        x: origin.x,
+        y: origin.y,
+        z: origin.z,
+        w,
+        d,
+        h: 0.42,
+        palette,
+        opacity: 0.92,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: None,
+    });
+    out.push(RenderPrimitive::Box {
+        id: format!("{prefix}_back_l"),
+        node_id: node_id.into(),
+        x: origin.x,
+        y: origin.y,
+        z: origin.z + 0.42,
+        w: wall,
+        d,
+        h,
+        palette,
+        opacity: 0.96,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: None,
+    });
+    out.push(RenderPrimitive::Box {
+        id: format!("{prefix}_back_r"),
+        node_id: node_id.into(),
+        x: origin.x,
+        y: origin.y,
+        z: origin.z + 0.42,
+        w,
+        d: wall,
+        h,
+        palette,
+        opacity: 0.96,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: None,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_hollow_crate_front(
+    out: &mut Vec<RenderPrimitive>,
+    node_id: &str,
+    prefix: &str,
+    origin: IsoCoord,
+    w: f64,
+    d: f64,
+    h: f64,
+    palette: IsoPalette,
+) {
+    let wall = 0.55;
+    let fh = h * 0.62;
+    out.push(RenderPrimitive::Box {
+        id: format!("{prefix}_front_l"),
+        node_id: node_id.into(),
+        x: origin.x,
+        y: origin.y + d - wall,
+        z: origin.z + 0.42,
+        w,
+        d: wall,
+        h: fh,
+        palette,
+        opacity: 0.84,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: None,
+    });
+    out.push(RenderPrimitive::Box {
+        id: format!("{prefix}_front_r"),
+        node_id: node_id.into(),
+        x: origin.x + w - wall,
+        y: origin.y,
+        z: origin.z + 0.42,
+        w: wall,
+        d,
+        h: fh,
+        palette,
+        opacity: 0.84,
+        dashed: false,
+        struck: false,
+        face_label: None,
+        anim: AnimHint::Static,
+        inspect: None,
+    });
+}

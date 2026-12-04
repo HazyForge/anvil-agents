@@ -1,0 +1,30 @@
+//! Abstraction #2 for Anvil Agents:
+//! - `Project`, `ProjectStack`, `ProjectSnapshot`, and `GlobalProjectContext`
+//! - Swappable `ProjectStore` DB adapter (`InMemoryProjectStore`, optional `SqliteProjectStore`)
+//! - Swappable `KnowledgeBase` adapter (`MarkdownKb` local `.md` files + `InMemoryKnowledgeBase`)
+//! - Swappable `GitLogReader` adapter (`LocalGitLogReader` + `NoopGitLogReader`)
+//! - Globally readable [`ProjectRegistry`] + capability-scoped [`AgentProjectHandle`] for coding agents
+
+pub mod error;
+pub mod git;
+pub mod kb;
+pub mod ports;
+pub mod registry;
+pub mod store;
+pub mod types;
+
+pub use error::{ProjectError, Result};
+pub use git::{LocalGitLogReader, NoopGitLogReader};
+pub use kb::{InMemoryKnowledgeBase, MarkdownKb};
+pub use ports::{GitLogReader, KnowledgeBase, ProjectStore};
+pub use registry::{AgentProjectHandle, ProjectRegistry};
+pub use store::InMemoryProjectStore;
+#[cfg(feature = "sqlite")]
+pub use store::SqliteProjectStore;
+pub use types::{
+    DEFAULT_BUILDER_MODEL, GitCommitSummary, GitRepoSnapshot, GlobalProjectContext,
+    HarnessEventRecord, HarnessKind, KbDoc, LOCAL_WORKER_ID, LeaseState, NewHarnessEvent,
+    NewWorkItem, Project, ProjectEvent, ProjectId, ProjectPlinthContext, ProjectProperties,
+    ProjectSnapshot, ProjectStack, PropertyState, StackLease, SteeringNote, ThreadOwnership,
+    ThreadStatus, TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
+};

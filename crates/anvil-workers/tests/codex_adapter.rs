@@ -1,0 +1,280 @@
+use anvil_projects::{HarnessKind, ProjectId, WorkerId};
+use anvil_workers::{
+    CanonicalThreadEvent, CodexLocalAdapter, WorkerHarnessAdapter, WorkerRegistry,
+    discover_codex_external_sessions, normalize_codex_model, parse_codex_exec_last_agent_message,
+    parse_codex_notification, summarize_codex_raw_event,
+};
+use serde_json::json;
+
+#[test]
+fn codex_model_normalization_strips_provider_prefix() {
+    assert_eq!(normalize_codex_model("openai-codex/gpt-6.2-sol"), "gpt-6.2-sol");
+    assert_eq!(normalize_codex_model("gpt-6.2-sol"), "gpt-6.2-sol");
+    assert_eq!(normalize_codex_model("   "), "gpt-6.2-sol");
+}
+
+#[test]
+fn parse_codex_notifications_normalize_tools_plans_messages_and_turn_completion() {
+    let pid = ProjectId::new("slime-codex");
+    let tid = "01a23d84-test";
+
+    let ev_start = parse_codex_notification(
+        &pid,
+        tid,
+        &json!({
+            "method": "item/started",
+            "params": {
+                "threadId": tid,
+                "turnId": "turn-1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd_1",
+                    "command": "cargo test --workspace",
+                    "status": "inProgress"
+                }
+            }
+        }),
+    )
+    .expect("command start parsed");
+    assert!(matches!(
+        ev_start,
+        CanonicalThreadEvent::ToolStarted { ref tool_name, ref args_summary, .. }
+            if tool_name == "bash" && args_summary.contains("cargo test")
+    ));
+
+    let ev_end = parse_codex_notification(
+        &pid,
+        tid,
+        &json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": tid,
+                "turnId": "turn-1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd_1",
+                    "command": "cargo test --workspace",
+                    "exitCode": 0,
+                    "status": "completed",
+                    "aggregatedOutput": "test result: ok. 56 passed"
+                }
+            }
+        }),
+    )
+    .expect("command end parsed");
+    assert!(matches!(
+        ev_end,
+        CanonicalThreadEvent::ToolFinished { is_error: false, ref result_summary, .. }
+            if result_summary.contains("56 passed")
+    ));
+
+    let ev_file = parse_codex_notification(
+        &pid,
+        tid,
+        &json!({
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc_1",
+                    "status": "completed",
+                    "changes": [{"path": "index.html", "kind": "add"}]
+                }
+            }
+        }),
+    )
+    .expect("fileChange parsed");
+    assert!(matches!(
+        ev_file,
+        CanonicalThreadEvent::ToolFinished { ref tool_name, is_error: false, ref result_summary, .. }
+            if tool_name == "file_change" && result_summary.contains("index.html")
+    ));
+
+    let ev_plan = parse_codex_notification(
+        &pid,
+        tid,
+        &json!({
+            "method": "turn/plan/updated",
+            "params": {
+                "threadId": tid,
+                "turnId": "turn-1",
+                "plan": [
+                    {"step": "Scaffold index.html", "status": "completed"},
+                    {"step": "Verify git diff", "status": "inProgress"}
+                ]
+            }
+        }),
+    )
+    .expect("plan updated parsed");
+    assert!(matches!(
+        ev_plan,
+        CanonicalThreadEvent::PlanUpdated { ref items, .. }
+            if items.len() == 2 && items[0].contains("Scaffold index.html")
+    ));
+
+    let ev_msg = parse_codex_notification(
+        &pid,
+        tid,
+        &json!({
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "type": "agentMessage",
+                    "id": "msg_1",
+                    "text": "Created index.html with Slime Lab heading."
+                }
+            }
+        }),
+    )
+    .expect("agentMessage parsed");
+    assert!(matches!(
+        ev_msg,
+        CanonicalThreadEvent::AssistantMessage { ref text, .. }
+            if text.contains("Created index.html")
+    ));
+
+    let ev_done = parse_codex_notification(
+        &pid,
+        tid,
+        &json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": tid,
+                "turn": {"id": "turn-1", "status": "completed"}
+            }
+        }),
+    )
+    .expect("turn completed parsed");
+    assert!(matches!(
+        ev_done,
+        CanonicalThreadEvent::AgentSettled { aborted: false, .. }
+    ));
+
+    let ev_aborted = parse_codex_notification(
+        &pid,
+        tid,
+        &json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": tid,
+                "turn": {"id": "turn-1", "status": "interrupted"}
+            }
+        }),
+    )
+    .expect("turn interrupted parsed");
+    assert!(matches!(
+        ev_aborted,
+        CanonicalThreadEvent::AgentSettled { aborted: true, .. }
+    ));
+}
+
+#[test]
+fn codex_raw_summarizer_skips_streaming_deltas_and_preserves_substantive_records() {
+    assert!(summarize_codex_raw_event(&json!({"method": "item/agentMessage/delta", "params": {}})).is_none());
+    assert!(summarize_codex_raw_event(&json!({"method": "item/commandExecution/outputDelta", "params": {}})).is_none());
+    assert!(summarize_codex_raw_event(&json!({"method": "item/reasoning/textDelta", "params": {}})).is_none());
+    assert!(summarize_codex_raw_event(&json!({"id": 1, "result": {}})).is_none());
+
+    let (ev_t, summary) = summarize_codex_raw_event(&json!({
+        "id": 2,
+        "error": {"code": -32000, "message": "turn mismatch"}
+    }))
+    .expect("rpc error captured");
+    assert_eq!(ev_t, "rpc_error");
+    assert!(summary.contains("turn mismatch"));
+
+    let (ev_t, summary) = summarize_codex_raw_event(&json!({
+        "method": "item/completed",
+        "params": {
+            "item": {
+                "type": "agentMessage",
+                "text": "Index page ready."
+            }
+        }
+    }))
+    .expect("agent message captured");
+    assert_eq!(ev_t, "item/completed");
+    assert!(summary.contains("Index page ready."));
+
+    let exec_out = [
+        json!({"type": "thread.started", "thread_id": "t1"}).to_string(),
+        json!({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "Checking files."}}).to_string(),
+        json!({"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": "README.md"}}).to_string(),
+    ]
+    .join("\n");
+    assert_eq!(
+        parse_codex_exec_last_agent_message(&exec_out).as_deref(),
+        Some("README.md")
+    );
+}
+
+#[test]
+fn discovers_external_codex_rollout_sessions_read_only() {
+    let tmp = std::env::temp_dir().join(format!("anvil-codex-ext-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("demo-repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_canon = std::fs::canonicalize(&ws).unwrap();
+    let sessions_dir = tmp.join("sessions/2026/12/03");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    let rollout = sessions_dir.join("rollout-2026-12-03-abc.jsonl");
+    let lines = [
+        json!({"timestamp":"2026-12-03T12:00:00Z","type":"session_meta","payload":{"id":"codex-ext-1","cwd":ws_canon.to_string_lossy(),"model":"gpt-6.2-sol"}}),
+        json!({"timestamp":"2026-12-03T12:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check tests"}]}}),
+        json!({"timestamp":"2026-12-03T12:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All Codex tests pass."}]}}),
+    ];
+    std::fs::write(
+        &rollout,
+        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
+
+    let found = discover_codex_external_sessions(
+        &tmp.join("sessions"),
+        &WorkerId::local(),
+        &ws_canon.to_string_lossy(),
+        5,
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].session_id, "codex-ext-1");
+    assert_eq!(found[0].harness_kind, HarnessKind::Codex);
+    assert!(found[0].summary.contains("All Codex tests pass."));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn worker_registry_defaults_register_both_pi_and_codex_with_distinct_capabilities() {
+    let tmp = std::env::temp_dir().join(format!("anvil-multi-harness-{}", uuid::Uuid::new_v4()));
+    let reg = WorkerRegistry::with_local_defaults(tmp.clone()).await;
+
+    let caps = reg.list_capabilities(&WorkerId::local()).await;
+    assert_eq!(caps.len(), 3);
+    let claude_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Claude).unwrap();
+    let codex_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Codex).unwrap();
+    let pi_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Pi).unwrap();
+
+    assert_eq!(claude_cap.transport, "claude-stream-json");
+    assert_eq!(claude_cap.default_model, "claude-opus-5-5");
+    assert!(!claude_cap.native_follow_up_queue);
+    assert!(claude_cap.native_plan_stream);
+
+    assert_eq!(codex_cap.transport, "codex-app-server-jsonrpc2");
+    assert!(!codex_cap.native_follow_up_queue);
+    assert!(codex_cap.native_plan_stream);
+
+    assert_eq!(pi_cap.transport, "pi-rpc-jsonl");
+    assert!(pi_cap.native_follow_up_queue);
+
+    // Syncing stack contract persists stack-contract.md cleanly before thread spawn.
+    let pid = ProjectId::new("multi-demo");
+    let codex_adapter = CodexLocalAdapter::new(tmp.join("codex-sessions"));
+    codex_adapter
+        .sync_stack_contract(&pid, "# Active Brokered Lease\n- wi-1")
+        .await
+        .unwrap();
+    assert!(tmp.join("codex-sessions/multi-demo/stack-contract.md").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

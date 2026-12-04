@@ -1,0 +1,23 @@
+[package]
+name = "anvil-projects"
+description = "Global project registry, per-project job stack, swappable ProjectStore adapter (in-memory + SQLite), local Markdown KB, and local Git plinth for Anvil Agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

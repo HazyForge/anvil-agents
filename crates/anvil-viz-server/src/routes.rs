@@ -1,0 +1,845 @@
+use anvil_categorizer::{OutboundItem, OutboundKind};
+use axum::extract::{Query, State};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::bridge::{BurstConfigDto, LiveBridge};
+
+pub fn build_router(bridge: LiveBridge) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/harnesses", get(list_harnesses))
+        .route("/api/editors", get(list_editors))
+        .route("/api/fs/browse", get(browse_local_fs))
+        .route("/api/state", get(state_snapshot))
+        .route("/api/recording", get(export_recording))
+        .route("/api/simulations/status", get(simulation_status))
+        .route("/api/simulations/full-lifecycle/start", post(start_full_lifecycle_simulation))
+        .route("/api/simulations/parallel-two/start", post(start_parallel_two_simulation))
+        .route("/api/simulations/parallel-chats/start", post(start_parallel_chats_simulation))
+        .route("/api/simulations/caveman-parallel/start", post(start_caveman_parallel_simulation))
+        .route("/api/simulations/hazy-sites-redesign/start", post(start_hazy_sites_redesign_simulation))
+        .route("/api/simulations/stop", post(stop_simulation))
+        .route("/api/messages", post(ingest_message))
+        .route("/api/messages/flush", post(flush_burst))
+        .route("/api/messages/config", post(update_burst_config))
+        .route("/api/projects", post(register_project))
+        .route("/api/projects/seed-workspace", post(seed_workspace))
+        .route("/api/projects/enqueue", post(enqueue_work))
+        .route("/api/projects/claim", post(claim_next))
+        .route("/api/projects/progress", post(update_progress))
+        .route("/api/projects/steer", post(steer_work))
+        .route("/api/projects/complete", post(complete_work))
+        .route("/api/projects/fail", post(fail_work))
+        .route("/api/projects/cancel", post(cancel_work))
+        .route("/api/projects/reroute", post(reroute_work))
+        .route("/api/projects/kb", post(write_kb))
+        .route("/api/projects/workspace/bind", post(bind_workspace))
+        .route("/api/projects/workspace/init-scratch", post(init_scratch_workspace))
+        .route("/api/projects/workspace/dismiss", post(dismiss_git_repo))
+        .route("/api/projects/builder/pause", post(set_builder_paused))
+        .route("/api/projects/builder/harness", post(set_builder_harness))
+        .route("/api/projects/builder/abort", post(abort_builder))
+        .route("/api/projects/builder/trigger", post(trigger_feeder))
+        .route("/api/projects/threads", get(project_threads))
+        .route("/api/projects/harness-events", get(project_harness_events))
+        .route("/api/projects/evidence", get(project_evidence))
+        .route("/api/projects/lease", get(project_lease))
+        .route("/api/projects/fs-tree", get(project_fs_tree))
+        .route("/api/projects/file-diff", get(project_file_diff))
+        .route("/api/projects/open-in-editor", post(project_open_in_editor))
+        .route("/api/outbound/publish", post(publish_outbound))
+        .route("/api/outbound/flush", post(flush_outbound))
+        .route("/api/reset", post(reset_all))
+        .route("/ws", get(ws_upgrade))
+        .layer(cors)
+        .with_state(bridge)
+}
+
+async fn health(State(bridge): State<LiveBridge>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "service": "anvil-viz-server",
+        "llm_status": bridge.llm_status(),
+    }))
+}
+
+async fn list_harnesses(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let harnesses = bridge.list_harnesses().await;
+    Json(json!({
+        "ok": true,
+        "harnesses": harnesses,
+    }))
+}
+
+async fn list_editors(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let editors = bridge.list_available_editors();
+    Json(json!({
+        "ok": true,
+        "editors": editors,
+    }))
+}
+
+#[derive(Deserialize)]
+struct BrowseFsQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn browse_local_fs(Query(q): Query<BrowseFsQuery>) -> impl IntoResponse {
+    let req_path = q.path;
+    match tokio::task::spawn_blocking(move || {
+        crate::fs_tree::browse_local_directories(req_path.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(listing)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "listing": listing })),
+        ),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("browse task failed: {err}") })),
+        ),
+    }
+}
+
+async fn state_snapshot(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let snap = bridge.snapshot().await;
+    Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+}
+
+async fn export_recording(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let rec = bridge.export_recording().await;
+    Json(serde_json::to_value(rec).unwrap_or_else(|_| json!({})))
+}
+
+async fn simulation_status(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let st = bridge.simulation_status().await;
+    Json(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+}
+
+async fn start_full_lifecycle_simulation(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.start_full_lifecycle_simulation().await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "simulation": status })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn start_parallel_two_simulation(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.start_parallel_two_simulation().await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "simulation": status })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn start_parallel_chats_simulation(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.start_parallel_chats_simulation().await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "simulation": status })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn start_caveman_parallel_simulation(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.start_caveman_parallel_simulation().await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "simulation": status })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn start_hazy_sites_redesign_simulation(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.start_hazy_sites_redesign_simulation().await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "simulation": status })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn stop_simulation(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let status = bridge.stop_simulation().await;
+    Json(json!({ "ok": true, "simulation": status }))
+}
+
+#[derive(Deserialize)]
+struct MessageReq {
+    content: String,
+    #[serde(default)]
+    sender: Option<String>,
+}
+
+async fn ingest_message(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<MessageReq>,
+) -> impl IntoResponse {
+    match bridge.ingest_message(req.content, req.sender).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn flush_burst(State(bridge): State<LiveBridge>) -> Json<Value> {
+    bridge.flush_burst().await;
+    Json(json!({ "ok": true }))
+}
+
+async fn update_burst_config(
+    State(bridge): State<LiveBridge>,
+    Json(cfg): Json<BurstConfigDto>,
+) -> impl IntoResponse {
+    match bridge.update_burst_config(cfg).await {
+        Ok(updated) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "burst_config": updated })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn seed_workspace(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.seed_tracked_projects().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectReq {
+    id: String,
+    name: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    default_agent: Option<String>,
+}
+
+async fn register_project(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ProjectReq>,
+) -> impl IntoResponse {
+    match bridge
+        .register_project(req.id, req.name, req.summary, req.default_agent)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnqueueReq {
+    project_id: String,
+    title: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    priority: i32,
+}
+
+async fn enqueue_work(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<EnqueueReq>,
+) -> impl IntoResponse {
+    let prompt = if req.prompt.trim().is_empty() {
+        req.title.clone()
+    } else {
+        req.prompt
+    };
+    match bridge
+        .enqueue_work(req.project_id, req.title, prompt, req.priority)
+        .await
+    {
+        Ok(work_id) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "work_id": work_id })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaimReq {
+    project_id: String,
+}
+
+async fn claim_next(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ClaimReq>,
+) -> impl IntoResponse {
+    match bridge.claim_next(req.project_id).await {
+        Ok(work_id) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "work_id": work_id })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProgressReq {
+    project_id: String,
+    work_id: String,
+    progress: String,
+}
+
+async fn update_progress(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ProgressReq>,
+) -> impl IntoResponse {
+    match bridge
+        .update_progress(req.project_id, req.work_id, req.progress)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SteerReq {
+    project_id: String,
+    #[serde(default)]
+    work_id: Option<String>,
+    directive: String,
+}
+
+async fn steer_work(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SteerReq>,
+) -> impl IntoResponse {
+    match bridge.steer(req.project_id, req.work_id, req.directive).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CompleteReq {
+    project_id: String,
+    work_id: String,
+    result_summary: String,
+    #[serde(default)]
+    updated_project_summary: Option<String>,
+}
+
+async fn complete_work(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<CompleteReq>,
+) -> impl IntoResponse {
+    match bridge
+        .complete(
+            req.project_id,
+            req.work_id,
+            req.result_summary,
+            req.updated_project_summary,
+        )
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct FailReq {
+    project_id: String,
+    work_id: String,
+    error: String,
+}
+
+async fn fail_work(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<FailReq>,
+) -> impl IntoResponse {
+    match bridge.fail(req.project_id, req.work_id, req.error).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CancelReq {
+    project_id: String,
+    #[serde(default)]
+    work_id: Option<String>,
+    reason: String,
+}
+
+async fn cancel_work(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<CancelReq>,
+) -> impl IntoResponse {
+    match bridge.cancel(req.project_id, req.work_id, req.reason).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct RerouteReq {
+    from_project_id: String,
+    work_id: String,
+    to_project_id: String,
+}
+
+async fn reroute_work(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<RerouteReq>,
+) -> impl IntoResponse {
+    match bridge
+        .reroute_work(req.from_project_id, req.work_id, req.to_project_id)
+        .await
+    {
+        Ok(work_id) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "work_id": work_id })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct KbReq {
+    project_id: String,
+    slug: String,
+    title: String,
+    content: String,
+}
+
+async fn write_kb(State(bridge): State<LiveBridge>, Json(req): Json<KbReq>) -> impl IntoResponse {
+    match bridge
+        .write_kb(req.project_id, req.slug, req.title, req.content)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct BindWorkspaceReq {
+    project_id: String,
+    #[serde(default)]
+    worker_id: Option<String>,
+    path: String,
+}
+
+async fn bind_workspace(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<BindWorkspaceReq>,
+) -> impl IntoResponse {
+    match bridge
+        .bind_workspace(req.project_id, req.worker_id, req.path)
+        .await
+    {
+        Ok(binding) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "binding": binding })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct InitScratchReq {
+    project_id: String,
+    #[serde(default)]
+    worker_id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn init_scratch_workspace(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<InitScratchReq>,
+) -> impl IntoResponse {
+    match bridge
+        .init_scratch_workspace(req.project_id, req.worker_id, req.path)
+        .await
+    {
+        Ok(binding) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "binding": binding })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectOnlyReq {
+    project_id: String,
+}
+
+async fn dismiss_git_repo(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ProjectOnlyReq>,
+) -> impl IntoResponse {
+    match bridge.dismiss_git_repo(req.project_id).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PauseBuilderReq {
+    project_id: String,
+    paused: bool,
+}
+
+async fn set_builder_paused(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<PauseBuilderReq>,
+) -> impl IntoResponse {
+    match bridge.set_builder_paused(req.project_id, req.paused).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetHarnessReq {
+    project_id: String,
+    harness: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn set_builder_harness(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SetHarnessReq>,
+) -> impl IntoResponse {
+    match bridge
+        .set_builder_harness(req.project_id, req.harness, req.model)
+        .await
+    {
+        Ok(properties) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "properties": properties })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn abort_builder(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ProjectOnlyReq>,
+) -> impl IntoResponse {
+    match bridge.abort_builder(req.project_id).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct TriggerFeederReq {
+    project_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn trigger_feeder(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<TriggerFeederReq>,
+) -> impl IntoResponse {
+    match bridge.trigger_feeder(req.project_id, req.reason).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThreadsQuery {
+    project_id: String,
+}
+
+async fn project_threads(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ThreadsQuery>,
+) -> impl IntoResponse {
+    match bridge.project_threads(q.project_id).await {
+        Ok((threads, live_snapshot)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "threads": threads,
+                "live_snapshot": live_snapshot,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct HarnessEventsQuery {
+    project_id: String,
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default = "default_harness_events_limit")]
+    limit: usize,
+}
+
+fn default_harness_events_limit() -> usize {
+    200
+}
+
+async fn project_harness_events(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<HarnessEventsQuery>,
+) -> impl IntoResponse {
+    match bridge
+        .project_harness_events(q.project_id, q.after_seq, q.limit)
+        .await
+    {
+        Ok(events) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "count": events.len(),
+                "events": events,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn project_evidence(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ThreadsQuery>,
+) -> impl IntoResponse {
+    match bridge.project_evidence(q.project_id).await {
+        Ok(evidence) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "evidence": evidence,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct LeaseQuery {
+    project_id: String,
+    #[serde(default = "default_lease_limit")]
+    limit: usize,
+}
+
+fn default_lease_limit() -> usize {
+    12
+}
+
+async fn project_lease(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<LeaseQuery>,
+) -> impl IntoResponse {
+    match bridge.project_leases(q.project_id, q.limit).await {
+        Ok((active_lease, leases, stack_revision)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "stack_revision": stack_revision,
+                "active_lease": active_lease,
+                "leases": leases,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct OutboundPublishReq {
+    source_component: String,
+    kind: OutboundKind,
+    content: String,
+    #[serde(default)]
+    lane: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    requires_reply: Option<bool>,
+    #[serde(default)]
+    batchable: Option<bool>,
+}
+
+async fn publish_outbound(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<OutboundPublishReq>,
+) -> impl IntoResponse {
+    let mut item = OutboundItem::new(req.source_component, req.kind, req.content);
+    if let Some(lane) = req.lane.filter(|s| !s.trim().is_empty()) {
+        item = item.with_lane(lane);
+    }
+    if let Some(pid) = req.project_id.filter(|s| !s.trim().is_empty()) {
+        item = item.with_project(pid);
+    }
+    if let Some(wid) = req.work_id.filter(|s| !s.trim().is_empty()) {
+        item = item.with_work(wid);
+    }
+    if let Some(title) = req.title.filter(|s| !s.trim().is_empty()) {
+        item = item.with_title(title);
+    }
+    if let Some(rr) = req.requires_reply {
+        item = item.with_requires_reply(rr);
+    }
+    if let Some(b) = req.batchable {
+        item = item.with_batchable(b);
+    }
+    match bridge.publish_outbound(item).await {
+        Ok(id) => (StatusCode::OK, Json(json!({ "ok": true, "item_id": id }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn flush_outbound(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let delivered = bridge.flush_outbound().await;
+    Json(json!({ "ok": true, "delivered_count": delivered.len() }))
+}
+
+#[derive(Deserialize)]
+struct FsTreeQuery {
+    project_id: String,
+}
+
+async fn project_fs_tree(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<FsTreeQuery>,
+) -> impl IntoResponse {
+    match bridge.refresh_project_fs_tree(&q.project_id).await {
+        Ok((workspace_path, entries)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "project_id": q.project_id,
+                "workspace_path": workspace_path,
+                "entries": entries,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct FileDiffQuery {
+    project_id: String,
+    path: String,
+}
+
+async fn project_file_diff(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<FileDiffQuery>,
+) -> impl IntoResponse {
+    match bridge.file_visual_diff(&q.project_id, &q.path).await {
+        Ok(diff) => (StatusCode::OK, Json(json!({ "ok": true, "diff": diff }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenInEditorReq {
+    project_id: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    editor: Option<String>,
+}
+
+async fn project_open_in_editor(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<OpenInEditorReq>,
+) -> impl IntoResponse {
+    match bridge
+        .open_in_editor(&req.project_id, &req.path, req.editor)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "opened": result }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn reset_all(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.reset().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))),
+    }
+}
+
+async fn ws_upgrade(ws: WebSocketUpgrade, State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, bridge))
+}
+
+async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {
+    let mut rx = bridge.subscribe();
+
+    let snap = bridge.snapshot().await;
+    if let Ok(text) = serde_json::to_string(&snap)
+        && socket.send(Message::Text(text.into())).await.is_err()
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(wire) => {
+                        if let Ok(text) = serde_json::to_string(&wire)
+                            && socket.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let snap = bridge.snapshot().await;
+                        if let Ok(text) = serde_json::to_string(&snap)
+                            && socket.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

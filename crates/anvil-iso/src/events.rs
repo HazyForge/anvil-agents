@@ -1,0 +1,616 @@
+use serde::{Deserialize, Serialize};
+
+/// Why a burst crate sealed and cut off incoming messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BurstFlushReason {
+    QuietWindow,
+    MaxWindow,
+    MaxMessages,
+    ManualFlush,
+    Shutdown,
+}
+
+impl BurstFlushReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QuietWindow => "quiet_window",
+            Self::MaxWindow => "max_window",
+            Self::MaxMessages => "max_messages",
+            Self::ManualFlush => "manual_flush",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Discriminant used by [`iso_behaviors!`](crate::iso_behaviors) to bind Rust runtime
+/// events to isometric library parts and scene mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VizEventKind {
+    MessageStored,
+    HistoryMessageSeeded,
+    BurstWindowTick,
+    BurstFlushed,
+    CategorizationStarted,
+    BurstCategorized,
+    ClauseRouted,
+    ResponderStarted,
+    ResponderCompleted,
+    ResponderFailed,
+    ProjectToolCallStarted,
+    ProjectToolCallCompleted,
+    FactoryCapabilityStarted,
+    FactoryCapabilityCompleted,
+    AssistantReplied,
+    OutboundQueued,
+    OutboundComposeStarted,
+    OutboundComposeCompleted,
+    OutboundComposeFailed,
+    OutboundDelivered,
+    CategorizationFailed,
+    ProjectUpserted,
+    ProjectSummaryUpdated,
+    WorkQueued,
+    WorkActivated,
+    WorkProgressUpdated,
+    WorkSteered,
+    WorkAmended,
+    WorkCompleted,
+    WorkCancelled,
+    WorkFailed,
+    KbUpdated,
+    ProjectPropertiesUpdated,
+    BuilderThreadUpdated,
+    BuilderToolActivity,
+    FeederDispatched,
+    BuilderCheckpointReceived,
+    LeaseUpdated,
+    WorkspaceTreeSnapshot,
+    WorkspaceFileEdited,
+}
+
+impl VizEventKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MessageStored => "message_stored",
+            Self::HistoryMessageSeeded => "history_message_seeded",
+            Self::BurstWindowTick => "burst_window_tick",
+            Self::BurstFlushed => "burst_flushed",
+            Self::CategorizationStarted => "categorization_started",
+            Self::BurstCategorized => "burst_categorized",
+            Self::ClauseRouted => "clause_routed",
+            Self::ResponderStarted => "responder_started",
+            Self::ResponderCompleted => "responder_completed",
+            Self::ResponderFailed => "responder_failed",
+            Self::ProjectToolCallStarted => "project_tool_call_started",
+            Self::ProjectToolCallCompleted => "project_tool_call_completed",
+            Self::FactoryCapabilityStarted => "factory_capability_started",
+            Self::FactoryCapabilityCompleted => "factory_capability_completed",
+            Self::AssistantReplied => "assistant_replied",
+            Self::OutboundQueued => "outbound_queued",
+            Self::OutboundComposeStarted => "outbound_compose_started",
+            Self::OutboundComposeCompleted => "outbound_compose_completed",
+            Self::OutboundComposeFailed => "outbound_compose_failed",
+            Self::OutboundDelivered => "outbound_delivered",
+            Self::CategorizationFailed => "categorization_failed",
+            Self::ProjectUpserted => "project_upserted",
+            Self::ProjectSummaryUpdated => "project_summary_updated",
+            Self::WorkQueued => "work_queued",
+            Self::WorkActivated => "work_activated",
+            Self::WorkProgressUpdated => "work_progress_updated",
+            Self::WorkSteered => "work_steered",
+            Self::WorkAmended => "work_amended",
+            Self::WorkCompleted => "work_completed",
+            Self::WorkCancelled => "work_cancelled",
+            Self::WorkFailed => "work_failed",
+            Self::KbUpdated => "kb_updated",
+            Self::ProjectPropertiesUpdated => "project_properties_updated",
+            Self::BuilderThreadUpdated => "builder_thread_updated",
+            Self::BuilderToolActivity => "builder_tool_activity",
+            Self::FeederDispatched => "feeder_dispatched",
+            Self::BuilderCheckpointReceived => "builder_checkpoint_received",
+            Self::LeaseUpdated => "lease_updated",
+            Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
+            Self::WorkspaceFileEdited => "workspace_file_edited",
+        }
+    }
+}
+
+/// Single file or folder entry in a project's live isometric filesystem tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsTreeEntryViz {
+    /// Relative POSIX path from the workspace root (e.g. `"src"`, `"src/main.rs"`, `"Cargo.toml"`).
+    pub path: String,
+    pub is_dir: bool,
+    /// `"clean"`, `"modified"`, `"added"`, `"deleted"`, or `"renamed"`.
+    #[serde(default = "default_fs_status")]
+    pub status: String,
+    #[serde(default)]
+    pub added_lines: u32,
+    #[serde(default)]
+    pub removed_lines: u32,
+}
+
+fn default_fs_status() -> String {
+    "clean".to_string()
+}
+
+/// Compact unified diff snapshot captured when a harness modifies a file (enables Visual Diff even in recorded replay).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiffPreviewViz {
+    pub path: String,
+    #[serde(default = "default_fs_status")]
+    pub status: String,
+    #[serde(default)]
+    pub added_lines: u32,
+    #[serde(default)]
+    pub removed_lines: u32,
+    #[serde(default)]
+    pub unified_diff: String,
+}
+
+/// Compact typed outbound message summary carried on shared bus visualization events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundItemViz {
+    pub id: String,
+    pub source_component: String,
+    pub lane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// `"progress_report"`, `"blocker"`, `"question"`, or `"result"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub requires_reply: bool,
+}
+
+/// Typed visualization event emitted by the real `anvil-messages` & `anvil-projects` runtime
+/// (or in-browser WASM simulator) into [`IsoSceneEngine`](crate::scene::IsoSceneEngine).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VizEvent {
+    /// Emitted when `HistoryStore::append` commits a verbatim message and pushes it into `BurstHandle`.
+    MessageStored {
+        seq: u64,
+        id: String,
+        sender: String,
+        content: String,
+    },
+    /// Prior historical chat turn pre-seeded into `HistoryStore` before live ingress begins
+    /// (populates `HISTORY STACK` and Chat Window without entering the open orange Burst Crate).
+    HistoryMessageSeeded {
+        seq: u64,
+        id: String,
+        sender: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        content: String,
+    },
+    /// Live burst-timer heartbeat while messages are buffered in the orange crate awaiting cutoff.
+    BurstWindowTick {
+        buffered_count: usize,
+        max_messages: usize,
+        quiet_remaining_ms: u64,
+        quiet_window_ms: u64,
+        max_remaining_ms: u64,
+        max_window_ms: u64,
+    },
+    /// Emitted when `BurstHandle` seals a crate (cutoff!) and delivers a `MessageBurst` downstream.
+    BurstFlushed {
+        burst_id: String,
+        burst_seq: u64,
+        first_seq: u64,
+        last_seq: u64,
+        message_seqs: Vec<u64>,
+        flush_reason: BurstFlushReason,
+        coalesced_preview: String,
+    },
+    /// Real LLM categorization request dispatched for a flushed burst.
+    CategorizationStarted {
+        burst_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        message_count: usize,
+        preview: String,
+    },
+    /// Real LLM returned validated structured clauses for a burst.
+    BurstCategorized {
+        burst_id: String,
+        model: String,
+        clause_count: usize,
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    /// Deterministic Router routed a single clause onto a project stack, `Q`, `?`, or Fluff bin.
+    ClauseRouted {
+        burst_id: String,
+        clause_index: usize,
+        lane: String,
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_id: Option<String>,
+        #[serde(default)]
+        priority: i32,
+        intent: String,
+        title: String,
+        directive: String,
+        reasoning: String,
+        action_summary: String,
+    },
+    /// Outbound AI responder (`Q` General AI, `?` Lookback AI, or Project Q&A) began an actual LLM call.
+    ResponderStarted {
+        #[serde(default)]
+        call_id: String,
+        burst_id: String,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        uses_global_context: bool,
+        #[serde(default)]
+        input_preview: String,
+        #[serde(default)]
+        context_preview: String,
+    },
+    /// Outbound AI responder completed its actual LLM call with real model & token usage.
+    ResponderCompleted {
+        #[serde(default)]
+        call_id: String,
+        burst_id: String,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+        #[serde(default)]
+        output_preview: String,
+    },
+    /// Outbound AI responder's actual LLM call failed.
+    ResponderFailed {
+        #[serde(default)]
+        call_id: String,
+        burst_id: String,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        error: String,
+    },
+    /// Real `harness::Hook::before_tool` fired when a Project AI Agent invoked a stack-organizing tool.
+    ProjectToolCallStarted {
+        call_id: String,
+        tool_call_id: String,
+        burst_id: String,
+        project_id: String,
+        tool_name: String,
+        arguments_summary: String,
+    },
+    /// Real `harness::Hook::after_tool` fired when a Project AI Agent's stack tool completed.
+    ProjectToolCallCompleted {
+        call_id: String,
+        tool_call_id: String,
+        burst_id: String,
+        project_id: String,
+        tool_name: String,
+        success: bool,
+        result_summary: String,
+    },
+    /// Real hook, prompt contract, or tool invocation began on a mini Rust `Harness` factory.
+    FactoryCapabilityStarted {
+        factory_id: String,
+        call_id: String,
+        invocation_id: String,
+        capability_name: String,
+        capability_kind: String,
+        arguments_summary: String,
+    },
+    /// Real hook, prompt contract, or tool invocation completed on a mini Rust `Harness` factory.
+    FactoryCapabilityCompleted {
+        factory_id: String,
+        call_id: String,
+        invocation_id: String,
+        capability_name: String,
+        capability_kind: String,
+        success: bool,
+        result_summary: String,
+    },
+    /// Outbound assistant message emitted to the Chat Window and stored in `HistoryStore`.
+    AssistantReplied {
+        burst_id: String,
+        message_id: String,
+        seq: u64,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        content: String,
+    },
+    /// Any component published a typed update onto the shared Outbound Chat Bus.
+    OutboundQueued {
+        item: OutboundItemViz,
+        pending_count: usize,
+        quiet_window_ms: u64,
+        max_window_ms: u64,
+    },
+    /// Two or more compatible items started LLM composition at the Outbound Composer building.
+    OutboundComposeStarted {
+        batch_id: String,
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        items: Vec<OutboundItemViz>,
+    },
+    /// Outbound Composer building completed its single LLM call with real model & token metrics.
+    OutboundComposeCompleted {
+        batch_id: String,
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        item_count: usize,
+        output_preview: String,
+    },
+    /// Outbound Composer LLM call failed; originals fall back to local Chat unchanged.
+    OutboundComposeFailed {
+        batch_id: String,
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        error: String,
+        item_count: usize,
+    },
+    /// Shared Outbound Chat Bus delivered a passthrough, composed, or fallback update to local Chat.
+    OutboundDelivered {
+        batch_id: String,
+        /// `"passthrough"`, `"composed"`, or `"fallback_originals"`.
+        mode: String,
+        items: Vec<OutboundItemViz>,
+        composed: bool,
+        fallback_used: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        message_id: String,
+        seq: u64,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        burst_id: Option<String>,
+        content: String,
+    },
+    /// Real LLM categorization failed (surfaced explicitly — never faked).
+    CategorizationFailed {
+        burst_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        error: String,
+    },
+    /// Project registered or updated in `ProjectRegistry`.
+    ProjectUpserted {
+        project_id: String,
+        name: String,
+        summary: String,
+        default_agent: String,
+    },
+    /// Rolling high-level project summary updated (visible globally in `GlobalProjectContext`).
+    ProjectSummaryUpdated {
+        project_id: String,
+        summary: String,
+    },
+    /// Work item pushed onto a project's job stack (`wi-N`).
+    WorkQueued {
+        project_id: String,
+        work_id: String,
+        title: String,
+        priority: i32,
+        agent_name: String,
+    },
+    /// Top queued item claimed by a coding agent and promoted to `Active`.
+    WorkActivated {
+        project_id: String,
+        work_id: String,
+        title: String,
+        agent_name: String,
+    },
+    /// Live progress breadcrumb written by a coding agent mid-run.
+    WorkProgressUpdated {
+        project_id: String,
+        work_id: String,
+        progress: String,
+    },
+    /// Coordinator attached a steering directive to an open work item.
+    WorkSteered {
+        project_id: String,
+        work_id: String,
+        directive: String,
+    },
+    /// Coordinator amended or reprioritized a queued work item before activation.
+    WorkAmended {
+        project_id: String,
+        work_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
+    },
+    /// Coding agent completed an active work item.
+    WorkCompleted {
+        project_id: String,
+        work_id: String,
+        title: String,
+        result_summary: String,
+    },
+    /// Coordinator cancelled an active or queued work item.
+    WorkCancelled {
+        project_id: String,
+        work_id: String,
+        title: String,
+        reason: String,
+    },
+    /// Coding agent failed an active work item.
+    WorkFailed {
+        project_id: String,
+        work_id: String,
+        title: String,
+        error: String,
+    },
+    /// Local `.md` knowledge base document created or updated by an agent or user.
+    KbUpdated {
+        project_id: String,
+        slug: String,
+        title: String,
+    },
+    /// Project Property Steward / workspace properties changed (`git_repo`, worker, harness, pause).
+    ProjectPropertiesUpdated {
+        project_id: String,
+        git_repo_state: String,
+        worker_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<String>,
+        verified_git: bool,
+        preferred_harness: String,
+        preferred_model: String,
+        builder_paused: bool,
+    },
+    /// Managed or read-only external builder thread state updated on a project floor.
+    BuilderThreadUpdated {
+        project_id: String,
+        thread_id: String,
+        worker_id: String,
+        harness: String,
+        model: String,
+        ownership: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_tool: Option<String>,
+        #[serde(default)]
+        rolling_summary: String,
+    },
+    /// Live zero-LLM-cost tool execution activity streamed from a running builder harness (`pi`, etc.).
+    BuilderToolActivity {
+        project_id: String,
+        thread_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        phase: String,
+        is_error: bool,
+        summary: String,
+    },
+    /// Unified Project Floor Agent dispatched work (`prompt`, `follow_up`, or `steer`) to a builder.
+    FeederDispatched {
+        project_id: String,
+        worker_id: String,
+        harness: String,
+        model: String,
+        mode: String,
+        work_ids: Vec<String>,
+        prompt_preview: String,
+        disposition: String,
+    },
+    /// Builder harness emitted a checkpoint (`agent_settled`, scheduled tick) into the Project Floor Agent.
+    BuilderCheckpointReceived {
+        project_id: String,
+        worker_id: String,
+        harness: String,
+        reason: String,
+        delta_preview: String,
+    },
+    /// Project Manager brokered or transitioned a 3-party `StackLease` (`active`, `negotiating`, `waiting_for_user`, `settled`, `released`).
+    LeaseUpdated {
+        project_id: String,
+        lease_id: String,
+        stack_revision: u64,
+        claimed_work_ids: Vec<String>,
+        state: String,
+        negotiation_round: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
+    WorkspaceTreeSnapshot {
+        project_id: String,
+        workspace_path: String,
+        #[serde(default)]
+        entries: Vec<FsTreeEntryViz>,
+    },
+    /// A builder harness modified, created, or deleted one or more files inside a project's workspace.
+    WorkspaceFileEdited {
+        project_id: String,
+        harness: String,
+        tool_name: String,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        statuses: Vec<String>,
+        #[serde(default)]
+        added_lines: u32,
+        #[serde(default)]
+        removed_lines: u32,
+        #[serde(default)]
+        diff_previews: Vec<FileDiffPreviewViz>,
+    },
+}
+
+impl VizEvent {
+    pub const fn kind(&self) -> VizEventKind {
+        match self {
+            Self::MessageStored { .. } => VizEventKind::MessageStored,
+            Self::HistoryMessageSeeded { .. } => VizEventKind::HistoryMessageSeeded,
+            Self::BurstWindowTick { .. } => VizEventKind::BurstWindowTick,
+            Self::BurstFlushed { .. } => VizEventKind::BurstFlushed,
+            Self::CategorizationStarted { .. } => VizEventKind::CategorizationStarted,
+            Self::BurstCategorized { .. } => VizEventKind::BurstCategorized,
+            Self::ClauseRouted { .. } => VizEventKind::ClauseRouted,
+            Self::ResponderStarted { .. } => VizEventKind::ResponderStarted,
+            Self::ResponderCompleted { .. } => VizEventKind::ResponderCompleted,
+            Self::ResponderFailed { .. } => VizEventKind::ResponderFailed,
+            Self::ProjectToolCallStarted { .. } => VizEventKind::ProjectToolCallStarted,
+            Self::ProjectToolCallCompleted { .. } => VizEventKind::ProjectToolCallCompleted,
+            Self::FactoryCapabilityStarted { .. } => VizEventKind::FactoryCapabilityStarted,
+            Self::FactoryCapabilityCompleted { .. } => VizEventKind::FactoryCapabilityCompleted,
+            Self::AssistantReplied { .. } => VizEventKind::AssistantReplied,
+            Self::OutboundQueued { .. } => VizEventKind::OutboundQueued,
+            Self::OutboundComposeStarted { .. } => VizEventKind::OutboundComposeStarted,
+            Self::OutboundComposeCompleted { .. } => VizEventKind::OutboundComposeCompleted,
+            Self::OutboundComposeFailed { .. } => VizEventKind::OutboundComposeFailed,
+            Self::OutboundDelivered { .. } => VizEventKind::OutboundDelivered,
+            Self::CategorizationFailed { .. } => VizEventKind::CategorizationFailed,
+            Self::ProjectUpserted { .. } => VizEventKind::ProjectUpserted,
+            Self::ProjectSummaryUpdated { .. } => VizEventKind::ProjectSummaryUpdated,
+            Self::WorkQueued { .. } => VizEventKind::WorkQueued,
+            Self::WorkActivated { .. } => VizEventKind::WorkActivated,
+            Self::WorkProgressUpdated { .. } => VizEventKind::WorkProgressUpdated,
+            Self::WorkSteered { .. } => VizEventKind::WorkSteered,
+            Self::WorkAmended { .. } => VizEventKind::WorkAmended,
+            Self::WorkCompleted { .. } => VizEventKind::WorkCompleted,
+            Self::WorkCancelled { .. } => VizEventKind::WorkCancelled,
+            Self::WorkFailed { .. } => VizEventKind::WorkFailed,
+            Self::KbUpdated { .. } => VizEventKind::KbUpdated,
+            Self::ProjectPropertiesUpdated { .. } => VizEventKind::ProjectPropertiesUpdated,
+            Self::BuilderThreadUpdated { .. } => VizEventKind::BuilderThreadUpdated,
+            Self::BuilderToolActivity { .. } => VizEventKind::BuilderToolActivity,
+            Self::FeederDispatched { .. } => VizEventKind::FeederDispatched,
+            Self::BuilderCheckpointReceived { .. } => VizEventKind::BuilderCheckpointReceived,
+            Self::LeaseUpdated { .. } => VizEventKind::LeaseUpdated,
+            Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
+            Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
+        }
+    }
+}

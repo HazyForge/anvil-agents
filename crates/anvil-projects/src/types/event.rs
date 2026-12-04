@@ -1,0 +1,69 @@
+use serde::{Deserialize, Serialize};
+
+use super::id::{ProjectId, WorkItemId};
+use super::project::Project;
+use super::work_item::{SteeringNote, WorkItem};
+use super::worker::{ProjectProperties, StackLease, TrackedThread};
+
+/// Observable events emitted whenever global project metadata, stacks, properties, leases, threads, or KB docs change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ProjectEvent {
+    ProjectUpserted {
+        project: Project,
+    },
+    ProjectSummaryUpdated {
+        project_id: ProjectId,
+        summary: String,
+    },
+    ProjectPropertiesUpdated {
+        project_id: ProjectId,
+        properties: ProjectProperties,
+    },
+    LeaseUpdated {
+        lease: StackLease,
+    },
+    ThreadUpdated {
+        thread: TrackedThread,
+    },
+    WorkQueued {
+        project_id: ProjectId,
+        work_item: WorkItem,
+    },
+    WorkActivated {
+        project_id: ProjectId,
+        work_item: WorkItem,
+    },
+    WorkProgressUpdated {
+        project_id: ProjectId,
+        work_item_id: WorkItemId,
+        progress: String,
+    },
+    WorkSteered {
+        project_id: ProjectId,
+        work_item_id: WorkItemId,
+        note: SteeringNote,
+    },
+    WorkAmended {
+        project_id: ProjectId,
+        work_item: WorkItem,
+    },
+    WorkCompleted {
+        project_id: ProjectId,
+        work_item: WorkItem,
+    },
+    WorkCancelled {
+        project_id: ProjectId,
+        work_item: WorkItem,
+        reason: String,
+    },
+    WorkFailed {
+        project_id: ProjectId,
+        work_item: WorkItem,
+        error: String,
+    },
+    KbUpdated {
+        project_id: ProjectId,
+        slug: String,
+    },
+}

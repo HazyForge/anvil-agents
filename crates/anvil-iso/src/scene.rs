@@ -1,0 +1,3717 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::events::{
+    BurstFlushReason, FileDiffPreviewViz, FsTreeEntryViz, OutboundItemViz, VizEvent, VizEventKind,
+};
+use crate::grid::{IsoCoord, ScreenPoint};
+use crate::iso_graph;
+use crate::library::{IsoLibrary, Result, make_card_element, make_line_element, make_text_element};
+use crate::parts::IsoPart;
+use crate::rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet};
+use crate::sop::{
+    IsoPalette, IsoSopBuilder, NodeTag, generate_iso_reference_grid, make_world_connector,
+};
+
+/// World screen origin for `(0, 0, 0)` on the isometric lattice.
+pub const WORLD_ORIGIN: ScreenPoint = ScreenPoint::new(120.0, 360.0);
+
+/// Canvas rendering mode for [`IsoSceneEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneMode {
+    /// Houdini-style procedural isometric geometry nodes snapped onto the exact `(x, y, z)` lattice.
+    /// Every node is freely draggable in Excalidraw and snaps cleanly to the iso grid on drag end.
+    #[default]
+    ProceduralGrid,
+    /// Uses hand-drawn parts from `anvil-agents-parts.excalidrawlib` anchored on the same iso grid.
+    LiveStage,
+    /// Full `anvil-agents-iso-redraw.excalidraw` base canvas with live dynamic mutations overlaid.
+    RedrawOverlay,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredMessageViz {
+    pub seq: u64,
+    pub id: String,
+    pub sender: String,
+    pub content: String,
+    /// `None` while still open inside the active burst crate; `Some(burst_seq)` once sealed.
+    pub burst_seq: Option<u64>,
+    /// Set on the last message of a sealed burst to draw the exact cutoff seam on the history stack.
+    pub cutoff_after: Option<BurstFlushReason>,
+}
+
+/// Conveyor lifecycle state of a sealed [`FlushedBurstViz`].
+/// Once `Consumed` by the Categorizer, the bundle leaves the input conveyor belt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BurstBeltStatus {
+    /// Sealed and rolling down the input conveyor toward the Cutter.
+    #[default]
+    Queued,
+    /// Currently inside the Cutter / Categorizer awaiting the real LLM response.
+    Processing,
+    /// Consumed by the Categorizer and transformed into routed output clauses (cleared off belt).
+    Consumed,
+    /// LLM categorization failed — halted red at the Cutter mouth.
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlushedBurstViz {
+    pub burst_id: String,
+    pub burst_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub count: usize,
+    pub flush_reason: BurstFlushReason,
+    pub preview: String,
+    #[serde(default)]
+    pub status: BurstBeltStatus,
+}
+
+impl FlushedBurstViz {
+    pub fn is_on_belt(&self) -> bool {
+        self.status != BurstBeltStatus::Consumed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BurstTimerViz {
+    pub buffered_count: usize,
+    pub max_messages: usize,
+    pub quiet_remaining_ms: u64,
+    pub quiet_window_ms: u64,
+    pub max_remaining_ms: u64,
+    pub max_window_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkItemViz {
+    pub id: String,
+    pub title: String,
+    pub priority: i32,
+    pub agent_name: String,
+    pub progress_note: Option<String>,
+    pub steering_notes: Vec<String>,
+    pub result_summary: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectVizState {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub default_agent: String,
+    pub active: Option<WorkItemViz>,
+    pub queued: Vec<WorkItemViz>,
+    pub recent_terminal: Vec<WorkItemViz>,
+    pub kb_docs: Vec<String>,
+    pub last_event_note: Option<String>,
+    pub last_touched_tick: u64,
+    // Property Steward + Worker-addressed Builder Station state
+    #[serde(default = "default_missing_state")]
+    pub git_repo_state: String,
+    #[serde(default = "default_local_worker")]
+    pub worker_id: String,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub verified_git: bool,
+    #[serde(default = "default_pi_harness")]
+    pub builder_harness: String,
+    #[serde(default = "default_pi_model")]
+    pub builder_model: String,
+    #[serde(default)]
+    pub builder_paused: bool,
+    #[serde(default = "default_unbound_status")]
+    pub builder_status: String,
+    #[serde(default)]
+    pub builder_active_tool: Option<String>,
+    #[serde(default)]
+    pub builder_thread_id: Option<String>,
+    #[serde(default)]
+    pub builder_summary: String,
+    #[serde(default)]
+    pub external_threads: Vec<String>,
+    // 3-party StackLease protocol state
+    #[serde(default)]
+    pub stack_revision: u64,
+    #[serde(default)]
+    pub active_lease_id: Option<String>,
+    #[serde(default)]
+    pub active_lease_state: Option<String>,
+    #[serde(default)]
+    pub active_lease_claimed: Vec<String>,
+    #[serde(default)]
+    pub active_lease_round: u8,
+    #[serde(default)]
+    pub active_lease_note: Option<String>,
+    // Live Isometric Filesystem Tree state (populated when git_repo / folder workspace is acquired)
+    #[serde(default)]
+    pub fs_entries: Vec<FsTreeEntryViz>,
+    #[serde(default)]
+    pub fs_file_edit_seq: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub fs_diff_previews: BTreeMap<String, FileDiffPreviewViz>,
+    #[serde(default)]
+    pub fs_last_edit_paths: Vec<String>,
+    #[serde(default)]
+    pub fs_last_edit_seq: u64,
+    #[serde(default)]
+    pub fs_last_edit_tool: Option<String>,
+    #[serde(default)]
+    pub fs_last_edit_harness: Option<String>,
+}
+
+fn default_missing_state() -> String {
+    "missing".to_string()
+}
+fn default_local_worker() -> String {
+    "local".to_string()
+}
+fn default_pi_harness() -> String {
+    "pi".to_string()
+}
+fn default_pi_model() -> String {
+    "openai-codex/gpt-6.2-sol".to_string()
+}
+fn default_unbound_status() -> String {
+    "unbound".to_string()
+}
+
+/// Recent feeder dispatch or builder checkpoint arc between Project AI and Builder Station.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeederFlowViz {
+    pub id: String,
+    pub project_id: String,
+    /// `"feed"` (Project AI -> Builder) or `"checkpoint"` (Builder -> Project AI).
+    pub direction: String,
+    pub worker_id: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub mode_or_reason: String,
+    pub work_ids: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BinEntryViz {
+    pub project_id: String,
+    pub work_id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategorizerRunViz {
+    pub burst_id: String,
+    pub model: String,
+    pub clause_count: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutedClauseViz {
+    #[serde(default)]
+    pub route_seq: u64,
+    pub burst_id: String,
+    pub clause_index: usize,
+    pub lane: String,
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub work_id: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    pub intent: String,
+    pub title: String,
+    pub directive: String,
+    pub reasoning: String,
+    pub action_summary: String,
+}
+
+/// Per-building live LLM call-site state strictly driven by actual start/completed/failed events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmCallSiteState {
+    /// `"idle"`, `"calling"`, `"completed"`, or `"failed"`.
+    pub status: String,
+    pub call_id: Option<String>,
+    pub burst_id: Option<String>,
+    /// Actual reported model name for the active/most recent call (`None` renders explicitly as `"unknown"`).
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_calls: usize,
+    pub input_preview: Option<String>,
+    pub output_preview: Option<String>,
+    pub context_preview: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for LlmCallSiteState {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            call_id: None,
+            burst_id: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_calls: 0,
+            input_preview: None,
+            output_preview: None,
+            context_preview: None,
+            error: None,
+        }
+    }
+}
+
+impl LlmCallSiteState {
+    pub fn is_calling(&self) -> bool {
+        self.status == "calling"
+    }
+
+    /// Readable model label for this building's green model box — explicit `"unknown"` if unavailable.
+    pub fn model_label(&self) -> &str {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+    }
+}
+
+/// Completed LLM answer leaving a dedicated AI building toward Chat / `HISTORY STACK`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerFlowViz {
+    pub call_id: String,
+    pub burst_id: String,
+    pub lane: String,
+    pub project_id: Option<String>,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub input_preview: String,
+    pub output_preview: String,
+    pub reply_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponderRunViz {
+    pub burst_id: String,
+    pub lane: String,
+    pub project_id: Option<String>,
+    pub uses_global_context: bool,
+    pub context_preview: String,
+    pub active: bool,
+}
+
+/// Live or completed tool call fired via `harness::Hook` by a Project AI Agent organizing its stack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectToolCallViz {
+    pub call_id: String,
+    pub tool_call_id: String,
+    pub burst_id: String,
+    pub project_id: String,
+    pub tool_name: String,
+    pub arguments_summary: String,
+    pub result_summary: Option<String>,
+    /// `"calling"`, `"completed"`, or `"failed"`.
+    pub status: String,
+}
+
+/// Real `harness::Hook`, prompt contract, or tool execution observed on a mini Rust `Harness` factory
+/// (`categorizer`, `general_q`, `lookback`, `outbound_composer`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactoryCapabilityCallViz {
+    pub factory_id: String,
+    pub call_id: String,
+    pub invocation_id: String,
+    pub capability_name: String,
+    /// `"tool"`, `"hook"`, or `"contract"`.
+    pub capability_kind: String,
+    pub arguments_summary: String,
+    pub result_summary: Option<String>,
+    /// `"calling"`, `"completed"`, or `"failed"`.
+    pub status: String,
+}
+
+/// Delivered outbound bus batch (single-item passthrough, multi-item LLM composition, or fallback).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundDeliveryViz {
+    pub batch_id: String,
+    pub mode: String,
+    pub items: Vec<OutboundItemViz>,
+    pub composed: bool,
+    pub fallback_used: bool,
+    pub fallback_error: Option<String>,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub message_id: String,
+    pub seq: u64,
+    pub lane: String,
+    pub project_id: Option<String>,
+    pub burst_id: Option<String>,
+    pub content: String,
+}
+
+/// Summary telemetry snapshot exposed alongside Excalidraw elements for HUD gauges.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneTelemetry {
+    pub mode: SceneMode,
+    pub show_grid: bool,
+    pub snap_step: f64,
+    pub event_count: u64,
+    pub total_messages: usize,
+    pub open_crate_count: usize,
+    pub total_bursts: usize,
+    pub project_count: usize,
+    pub bin_count: usize,
+    pub categorizer_inflight: bool,
+    pub routed_clauses: usize,
+    pub responder_inflight_lane: Option<String>,
+    pub responder_inflight_project: Option<String>,
+    pub active_llm_model: Option<String>,
+    pub outbound_pending_count: usize,
+    pub outbound_composer_inflight: bool,
+    pub outbound_composer_model: Option<String>,
+    pub outbound_total_passthrough: usize,
+    pub outbound_total_composed: usize,
+    pub active_timer: Option<BurstTimerViz>,
+    pub last_cutoff: Option<FlushedBurstViz>,
+    pub last_categorizer: Option<CategorizerRunViz>,
+}
+
+/// Default Houdini-style isometric graph coordinates declared via [`iso_graph!`].
+pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
+    iso_graph! {
+        node "ingress"         @ (  0,   0, 0),
+        node "belt"            @ ( 14,   2, 0),
+        node "router_splitter" @ ( 35,   6, 0),
+        node "history"         @ ( -2, -26, 0),
+        node "outbound_bus"    @ ( 18, -21, 0),
+        node "global"          @ ( 48, -17, 0),
+        node "fluff_bin"       @ ( -6,  16, 0),
+        node "lane_q"          @ ( 10,  21, 0),
+        node "lane_unsure"     @ ( -2,  31, 0),
+        node "project:0"       @ ( 48,   2, 0),
+        node "project:1"       @ ( 48,  37, 0),
+        node "project:2"       @ ( 84,   2, 0),
+        node "project:3"       @ ( 84,  37, 0),
+    }
+}
+
+/// Core Rust isometric scene mutator (runs identically on native Rust and in browser WASM).
+pub struct IsoSceneEngine {
+    pub(crate) library: IsoLibrary,
+    pub(crate) redraw_base_elements: Vec<Value>,
+    pub(crate) rules: BehaviorRuleSet,
+    pub(crate) mode: SceneMode,
+    pub(crate) show_grid: bool,
+    pub(crate) show_fs_tree: bool,
+    pub(crate) fs_folded_by_project: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) snap_step: f64,
+    pub(crate) node_anchors: BTreeMap<String, IsoCoord>,
+    pub(crate) event_count: u64,
+    pub(crate) history_messages: Vec<StoredMessageViz>,
+    pub(crate) open_crate_seqs: Vec<u64>,
+    pub(crate) active_timer: Option<BurstTimerViz>,
+    pub(crate) flushed_bursts: Vec<FlushedBurstViz>,
+    pub(crate) categorizer_inflight: Option<String>,
+    pub(crate) last_categorizer: Option<CategorizerRunViz>,
+    pub(crate) categorizer_call: LlmCallSiteState,
+    pub(crate) q_call: LlmCallSiteState,
+    pub(crate) unsure_call: LlmCallSiteState,
+    pub(crate) project_calls: BTreeMap<String, LlmCallSiteState>,
+    pub(crate) project_tool_calls: Vec<ProjectToolCallViz>,
+    pub(crate) factory_capability_calls: Vec<FactoryCapabilityCallViz>,
+    pub(crate) feeder_flows: Vec<FeederFlowViz>,
+    pub(crate) latest_route_id: Option<String>,
+    pub(crate) answer_flows: Vec<AnswerFlowViz>,
+    pub(crate) outbound_pending: Vec<OutboundItemViz>,
+    pub(crate) outbound_composing_items: Vec<OutboundItemViz>,
+    pub(crate) outbound_composer_call: LlmCallSiteState,
+    pub(crate) outbound_deliveries: Vec<OutboundDeliveryViz>,
+    pub(crate) outbound_total_passthrough: usize,
+    pub(crate) outbound_total_composed: usize,
+    pub(crate) outbound_total_fallback: usize,
+    pub(crate) outbound_last_batch_count: usize,
+    pub(crate) responder_state: Option<ResponderRunViz>,
+    pub(crate) last_q_context: Option<String>,
+    pub(crate) routed_clauses: Vec<RoutedClauseViz>,
+    pub(crate) next_route_seq: u64,
+    /// Project IDs seen in `ClauseRouted` before `ProjectUpserted` arrives (fixes async channel ordering race).
+    pub(crate) pending_project_slots: Vec<String>,
+    pub(crate) projects: Vec<ProjectVizState>,
+    pub(crate) bin_entries: Vec<BinEntryViz>,
+}
+
+impl IsoSceneEngine {
+    pub fn new(library_json: &str, redraw_json: Option<&str>) -> Result<Self> {
+        let library = IsoLibrary::from_json(library_json)?;
+        let redraw_base_elements = match redraw_json {
+            Some(raw) => extract_redraw_elements(raw)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            library,
+            redraw_base_elements,
+            rules: BehaviorRuleSet::default(),
+            mode: SceneMode::ProceduralGrid,
+            show_grid: true,
+            show_fs_tree: true,
+            fs_folded_by_project: BTreeMap::new(),
+            snap_step: 1.0,
+            node_anchors: default_node_anchors(),
+            event_count: 0,
+            history_messages: Vec::new(),
+            open_crate_seqs: Vec::new(),
+            active_timer: None,
+            flushed_bursts: Vec::new(),
+            categorizer_inflight: None,
+            last_categorizer: None,
+            categorizer_call: LlmCallSiteState::default(),
+            q_call: LlmCallSiteState::default(),
+            unsure_call: LlmCallSiteState::default(),
+            project_calls: BTreeMap::new(),
+            project_tool_calls: Vec::new(),
+            factory_capability_calls: Vec::new(),
+            feeder_flows: Vec::new(),
+            latest_route_id: None,
+            answer_flows: Vec::new(),
+            outbound_pending: Vec::new(),
+            outbound_composing_items: Vec::new(),
+            outbound_composer_call: LlmCallSiteState::default(),
+            outbound_deliveries: Vec::new(),
+            outbound_total_passthrough: 0,
+            outbound_total_composed: 0,
+            outbound_total_fallback: 0,
+            outbound_last_batch_count: 0,
+            responder_state: None,
+            last_q_context: None,
+            routed_clauses: Vec::new(),
+            next_route_seq: 0,
+            pending_project_slots: Vec::new(),
+            projects: Vec::new(),
+            bin_entries: Vec::new(),
+        })
+    }
+
+    pub fn library(&self) -> &IsoLibrary {
+        &self.library
+    }
+
+    pub fn rules(&self) -> &BehaviorRuleSet {
+        &self.rules
+    }
+
+    pub fn set_rule(&mut self, rule: BehaviorRule) {
+        self.rules.upsert_rule(rule);
+    }
+
+    pub fn reset_rules(&mut self) {
+        self.rules = BehaviorRuleSet::default();
+    }
+
+    pub fn mode(&self) -> SceneMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: SceneMode) {
+        self.mode = mode;
+    }
+
+    pub fn show_grid(&self) -> bool {
+        self.show_grid
+    }
+
+    pub fn set_show_grid(&mut self, show: bool) {
+        self.show_grid = show;
+    }
+
+    pub fn show_fs_tree(&self) -> bool {
+        self.show_fs_tree
+    }
+
+    pub fn set_show_fs_tree(&mut self, show: bool) {
+        self.show_fs_tree = show;
+    }
+
+    pub fn toggle_fs_folder(&mut self, project_id: &str, folder_path: &str) {
+        let norm = normalize_rel_path(folder_path, None).unwrap_or_default();
+        let set = self
+            .fs_folded_by_project
+            .entry(project_id.to_string())
+            .or_default();
+        if !set.remove(&norm) {
+            set.insert(norm);
+        }
+    }
+
+    pub fn set_fs_fold_all(&mut self, project_id: &str, folded: bool) {
+        let set = self
+            .fs_folded_by_project
+            .entry(project_id.to_string())
+            .or_default();
+        set.clear();
+        if folded
+            && let Some(proj) = self.projects.iter().find(|p| p.id == project_id)
+        {
+            let mut added_subdir = false;
+            for entry in &proj.fs_entries {
+                if entry.is_dir && !entry.path.is_empty() {
+                    set.insert(entry.path.clone());
+                    added_subdir = true;
+                }
+            }
+            if !added_subdir {
+                set.insert(String::new());
+            }
+        }
+    }
+
+    pub fn fs_diff_preview(&self, project_id: &str, path: &str) -> Option<&FileDiffPreviewViz> {
+        let norm = normalize_rel_path(path, None)?;
+        self.projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .and_then(|p| p.fs_diff_previews.get(&norm))
+    }
+
+    pub(crate) fn fs_anchor_for(&self, slot_idx: usize, project_id: &str) -> IsoCoord {
+        let fs_node_key = format!("fs:{project_id}");
+        if let Some(coord) = self.node_anchors.get(&fs_node_key) {
+            return *coord;
+        }
+        let proj_node_key = format!("project:{slot_idx}");
+        let pfallback = IsoCoord::new(
+            48.0 + ((slot_idx / 2) as f64) * 36.0,
+            2.0 + ((slot_idx % 2) as f64) * 35.0,
+            0.0,
+        );
+        let pcell = self.anchor(&proj_node_key, pfallback);
+        IsoCoord::new(pcell.x + 17.5, pcell.y + 15.0, 0.0)
+    }
+
+    pub fn snap_step(&self) -> f64 {
+        self.snap_step
+    }
+
+    pub fn set_snap_step(&mut self, step: f64) {
+        self.snap_step = step.clamp(0.5, 8.0);
+    }
+
+    pub fn node_anchors(&self) -> &BTreeMap<String, IsoCoord> {
+        &self.node_anchors
+    }
+
+    pub fn reset_layout(&mut self) {
+        self.node_anchors = default_node_anchors();
+    }
+
+    /// Snap a dragged node onto the exact isometric lattice after Excalidraw drag end!
+    ///
+    /// Takes the 2D screen displacement `(dx, dy)` observed on the dragged Excalidraw group,
+    /// inverse-projects it into `(x, y)` cell coordinates via [`IsoCoord::from_screen_delta`],
+    /// snaps to `self.snap_step`, and persists the updated anchor so all live stacks, crates,
+    /// cutoffs, and connectors stay locked to the moved node.
+    pub fn snap_node_delta(&mut self, node_id: &str, screen_dx: f64, screen_dy: f64) -> Option<IsoCoord> {
+        let current = if let Some(c) = self.node_anchors.get(node_id).copied() {
+            c
+        } else {
+            let pid = node_id.strip_prefix("fs:")?;
+            let slot_idx = self.projects.iter().position(|p| p.id == pid)?;
+            self.fs_anchor_for(slot_idx, pid)
+        };
+        let old_screen = current.project_from(WORLD_ORIGIN);
+        let moved_screen = old_screen.offset(screen_dx, screen_dy);
+        let snapped =
+            IsoCoord::unproject_from(moved_screen, WORLD_ORIGIN, current.z).snap_xy(self.snap_step);
+        self.node_anchors.insert(node_id.to_string(), snapped);
+        Some(snapped)
+    }
+
+    /// Render the current node layout as copy-pasteable Rust `anvil_iso::iso_graph! { ... }` macro code!
+    pub fn render_graph_macro_source(&self) -> String {
+        let mut out = String::from("anvil_iso::iso_graph! {\n");
+        for (name, coord) in &self.node_anchors {
+            out.push_str(&format!(
+                "    node {:?} @ ({:.1}, {:.1}, {:.1}),\n",
+                name, coord.x, coord.y, coord.z
+            ));
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    pub fn reset_state(&mut self) {
+        self.event_count = 0;
+        self.history_messages.clear();
+        self.open_crate_seqs.clear();
+        self.active_timer = None;
+        self.flushed_bursts.clear();
+        self.categorizer_inflight = None;
+        self.last_categorizer = None;
+        self.categorizer_call = LlmCallSiteState::default();
+        self.q_call = LlmCallSiteState::default();
+        self.unsure_call = LlmCallSiteState::default();
+        self.project_calls.clear();
+        self.project_tool_calls.clear();
+        self.factory_capability_calls.clear();
+        self.feeder_flows.clear();
+        self.latest_route_id = None;
+        self.answer_flows.clear();
+        self.outbound_pending.clear();
+        self.outbound_composing_items.clear();
+        self.outbound_composer_call = LlmCallSiteState::default();
+        self.outbound_deliveries.clear();
+        self.outbound_total_passthrough = 0;
+        self.outbound_total_composed = 0;
+        self.outbound_total_fallback = 0;
+        self.outbound_last_batch_count = 0;
+        self.responder_state = None;
+        self.last_q_context = None;
+        self.routed_clauses.clear();
+        self.next_route_seq = 0;
+        self.pending_project_slots.clear();
+        self.projects.clear();
+        self.bin_entries.clear();
+    }
+
+    pub fn telemetry(&self) -> SceneTelemetry {
+        SceneTelemetry {
+            mode: self.mode,
+            show_grid: self.show_grid,
+            snap_step: self.snap_step,
+            event_count: self.event_count,
+            total_messages: self.history_messages.len(),
+            open_crate_count: self.open_crate_seqs.len(),
+            total_bursts: self.flushed_bursts.len(),
+            project_count: self.projects.len(),
+            bin_count: self.bin_entries.len(),
+            categorizer_inflight: self.categorizer_inflight.is_some(),
+            routed_clauses: self.routed_clauses.len(),
+            responder_inflight_lane: self
+                .responder_state
+                .as_ref()
+                .filter(|r| r.active)
+                .map(|r| r.lane.clone()),
+            responder_inflight_project: self
+                .responder_state
+                .as_ref()
+                .filter(|r| r.active)
+                .and_then(|r| r.project_id.clone()),
+            active_llm_model: if self.categorizer_call.is_calling() {
+                Some(self.categorizer_call.model_label().to_string())
+            } else if self.q_call.is_calling() {
+                Some(self.q_call.model_label().to_string())
+            } else if self.unsure_call.is_calling() {
+                Some(self.unsure_call.model_label().to_string())
+            } else if self.outbound_composer_call.is_calling() {
+                Some(self.outbound_composer_call.model_label().to_string())
+            } else {
+                self.project_calls
+                    .values()
+                    .find(|c| c.is_calling())
+                    .map(|c| c.model_label().to_string())
+            },
+            outbound_pending_count: self.outbound_pending.len(),
+            outbound_composer_inflight: self.outbound_composer_call.is_calling(),
+            outbound_composer_model: if self.outbound_composer_call.is_calling()
+                || self.outbound_composer_call.total_calls > 0
+                || self.outbound_composer_call.status == "failed"
+            {
+                Some(self.outbound_composer_call.model_label().to_string())
+            } else {
+                None
+            },
+            outbound_total_passthrough: self.outbound_total_passthrough,
+            outbound_total_composed: self.outbound_total_composed,
+            active_timer: self.active_timer.clone(),
+            last_cutoff: self.flushed_bursts.last().cloned(),
+            last_categorizer: self.last_categorizer.clone(),
+        }
+    }
+
+    /// Apply a live runtime [`VizEvent`] and mutate the underlying scene state.
+    pub fn apply(&mut self, event: VizEvent) {
+        self.event_count += 1;
+        let tick = self.event_count;
+
+        // Track ONLY the exact active route for the current chronological step;
+        // once any non-route step arrives (or we move on), past routes fade cleanly into gray trails.
+        match &event {
+            VizEvent::BurstWindowTick { .. } => {}
+            VizEvent::ClauseRouted {
+                burst_id,
+                clause_index,
+                ..
+            } => {
+                self.latest_route_id = Some(format!("route_{burst_id}_{clause_index}"));
+            }
+            VizEvent::ProjectToolCallStarted {
+                project_id,
+                tool_call_id,
+                ..
+            }
+            | VizEvent::ProjectToolCallCompleted {
+                project_id,
+                tool_call_id,
+                ..
+            } => {
+                self.latest_route_id = Some(format!("tool_hook_{project_id}_{tool_call_id}"));
+            }
+            VizEvent::FeederDispatched { project_id, .. } => {
+                self.latest_route_id = Some(format!("feed_{project_id}_{tick}"));
+            }
+            VizEvent::BuilderCheckpointReceived { project_id, .. } => {
+                self.latest_route_id = Some(format!("chk_{project_id}_{tick}"));
+            }
+            VizEvent::OutboundQueued { item, .. } => {
+                self.latest_route_id = Some(format!("bus_in_live_{}", item.id));
+            }
+            VizEvent::OutboundDelivered { batch_id, .. } => {
+                self.latest_route_id = Some(format!("bus_out_{batch_id}"));
+            }
+            _ => {
+                self.latest_route_id = None;
+            }
+        }
+
+        match event {
+            VizEvent::MessageStored {
+                seq,
+                id,
+                sender,
+                content,
+            } => {
+                if !self.history_messages.iter().any(|m| m.seq == seq) {
+                    self.history_messages.push(StoredMessageViz {
+                        seq,
+                        id,
+                        sender,
+                        content,
+                        burst_seq: None,
+                        cutoff_after: None,
+                    });
+                }
+                if !self.open_crate_seqs.contains(&seq) {
+                    self.open_crate_seqs.push(seq);
+                }
+            }
+            VizEvent::HistoryMessageSeeded {
+                seq,
+                id,
+                sender,
+                project_id: _,
+                content,
+            } => {
+                if !self.history_messages.iter().any(|m| m.seq == seq) {
+                    self.history_messages.push(StoredMessageViz {
+                        seq,
+                        id,
+                        sender,
+                        content,
+                        burst_seq: Some(0),
+                        cutoff_after: None,
+                    });
+                }
+            }
+            VizEvent::BurstWindowTick {
+                buffered_count,
+                max_messages,
+                quiet_remaining_ms,
+                quiet_window_ms,
+                max_remaining_ms,
+                max_window_ms,
+            } => {
+                if buffered_count == 0 {
+                    self.active_timer = None;
+                } else {
+                    self.active_timer = Some(BurstTimerViz {
+                        buffered_count,
+                        max_messages,
+                        quiet_remaining_ms,
+                        quiet_window_ms,
+                        max_remaining_ms,
+                        max_window_ms,
+                    });
+                }
+            }
+            VizEvent::BurstFlushed {
+                burst_id,
+                burst_seq,
+                first_seq,
+                last_seq,
+                message_seqs,
+                flush_reason,
+                coalesced_preview,
+            } => {
+                let count = message_seqs.len().max(1);
+                for msg in &mut self.history_messages {
+                    if message_seqs.contains(&msg.seq)
+                        || (msg.seq >= first_seq && msg.seq <= last_seq)
+                    {
+                        msg.burst_seq = Some(burst_seq);
+                    }
+                    if msg.seq == last_seq {
+                        msg.cutoff_after = Some(flush_reason);
+                    }
+                }
+                self.open_crate_seqs
+                    .retain(|s| !message_seqs.contains(s) && (*s < first_seq || *s > last_seq));
+                if self.open_crate_seqs.is_empty() {
+                    self.active_timer = None;
+                }
+                self.flushed_bursts.push(FlushedBurstViz {
+                    burst_id,
+                    burst_seq,
+                    first_seq,
+                    last_seq,
+                    count,
+                    flush_reason,
+                    preview: coalesced_preview,
+                    status: BurstBeltStatus::Queued,
+                });
+            }
+            VizEvent::CategorizationStarted {
+                burst_id,
+                model,
+                message_count: _,
+                preview,
+            } => {
+                if let Some(b) = self
+                    .flushed_bursts
+                    .iter_mut()
+                    .find(|b| b.burst_id == burst_id)
+                {
+                    b.status = BurstBeltStatus::Processing;
+                }
+                self.categorizer_inflight = Some(burst_id.clone());
+                self.categorizer_call.status = "calling".to_string();
+                self.categorizer_call.call_id = Some(format!("cat-{burst_id}"));
+                self.categorizer_call.burst_id = Some(burst_id);
+                self.categorizer_call.model = model.filter(|s| !s.trim().is_empty());
+                self.categorizer_call.input_preview = Some(preview);
+                self.categorizer_call.error = None;
+            }
+            VizEvent::BurstCategorized {
+                burst_id,
+                model,
+                clause_count,
+                input_tokens,
+                output_tokens,
+            } => {
+                if let Some(b) = self
+                    .flushed_bursts
+                    .iter_mut()
+                    .find(|b| b.burst_id == burst_id)
+                {
+                    b.status = BurstBeltStatus::Consumed;
+                }
+                self.categorizer_inflight = None;
+                let clean_model = if model.trim().is_empty() {
+                    self.categorizer_call.model.clone()
+                } else {
+                    Some(model.clone())
+                };
+                self.categorizer_call.status = "completed".to_string();
+                self.categorizer_call.burst_id = Some(burst_id.clone());
+                self.categorizer_call.model = clean_model;
+                self.categorizer_call.input_tokens = input_tokens;
+                self.categorizer_call.output_tokens = output_tokens;
+                self.categorizer_call.total_calls += 1;
+                self.categorizer_call.output_preview =
+                    Some(format!("{clause_count} clause(s) extracted"));
+                self.categorizer_call.error = None;
+                self.last_categorizer = Some(CategorizerRunViz {
+                    burst_id,
+                    model,
+                    clause_count,
+                    input_tokens,
+                    output_tokens,
+                    error: None,
+                });
+            }
+            VizEvent::ClauseRouted {
+                burst_id,
+                clause_index,
+                lane,
+                project_id,
+                work_id,
+                priority,
+                intent,
+                title,
+                directive,
+                reasoning,
+                action_summary,
+            } => {
+                if lane == "fluff" {
+                    self.bin_entries.push(BinEntryViz {
+                        project_id: project_id.clone().unwrap_or_else(|| "fluff".to_string()),
+                        work_id: format!("fluff-{}", self.bin_entries.len() + 1),
+                        label: truncate(&directive, 26),
+                        kind: "fluff".to_string(),
+                    });
+                }
+                if (lane == "new_project" || lane == "project")
+                    && let Some(pid) = project_id.as_deref()
+                    && !self.projects.iter().any(|p| p.id == pid)
+                    && !self.pending_project_slots.iter().any(|p| p == pid)
+                {
+                    self.pending_project_slots.push(pid.to_string());
+                }
+                self.next_route_seq += 1;
+                let route_seq = self.next_route_seq;
+                self.routed_clauses.push(RoutedClauseViz {
+                    route_seq,
+                    burst_id,
+                    clause_index,
+                    lane,
+                    project_id,
+                    work_id,
+                    priority,
+                    intent,
+                    title,
+                    directive,
+                    reasoning,
+                    action_summary,
+                });
+                if self.routed_clauses.len() > 24 {
+                    let drop_n = self.routed_clauses.len() - 24;
+                    self.routed_clauses.drain(0..drop_n);
+                }
+            }
+            VizEvent::ResponderStarted {
+                call_id,
+                burst_id,
+                lane,
+                project_id,
+                model,
+                uses_global_context,
+                input_preview,
+                context_preview,
+            } => {
+                if lane == "general" && !context_preview.trim().is_empty() {
+                    self.last_q_context = Some(context_preview.clone());
+                }
+                let clean_model = model.filter(|s| !s.trim().is_empty());
+                let site = match lane.as_str() {
+                    "general" => &mut self.q_call,
+                    "unsure" => &mut self.unsure_call,
+                    "project" => {
+                        let key = project_id
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
+                        self.project_calls.entry(key).or_default()
+                    }
+                    _ => &mut self.q_call,
+                };
+                site.status = "calling".to_string();
+                site.call_id = if call_id.is_empty() {
+                    Some(format!("resp-{burst_id}"))
+                } else {
+                    Some(call_id)
+                };
+                site.burst_id = Some(burst_id.clone());
+                site.model = clean_model;
+                site.input_preview = if input_preview.trim().is_empty() {
+                    None
+                } else {
+                    Some(input_preview)
+                };
+                site.context_preview = if context_preview.trim().is_empty() {
+                    None
+                } else {
+                    Some(context_preview.clone())
+                };
+                site.error = None;
+                self.responder_state = Some(ResponderRunViz {
+                    burst_id,
+                    lane,
+                    project_id,
+                    uses_global_context,
+                    context_preview,
+                    active: true,
+                });
+            }
+            VizEvent::ResponderCompleted {
+                call_id,
+                burst_id,
+                lane,
+                project_id,
+                model,
+                input_tokens,
+                output_tokens,
+                output_preview,
+            } => {
+                if let Some(r) = &mut self.responder_state
+                    && r.burst_id == burst_id
+                    && r.lane == lane
+                {
+                    r.active = false;
+                }
+                let clean_model = model.filter(|s| !s.trim().is_empty());
+                let site = match lane.as_str() {
+                    "general" => &mut self.q_call,
+                    "unsure" => &mut self.unsure_call,
+                    "project" => {
+                        let key = project_id
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
+                        self.project_calls.entry(key).or_default()
+                    }
+                    _ => &mut self.q_call,
+                };
+                site.status = "completed".to_string();
+                site.model = clean_model.or_else(|| site.model.clone());
+                site.input_tokens = input_tokens;
+                site.output_tokens = output_tokens;
+                site.total_calls += 1;
+                site.output_preview = Some(output_preview.clone());
+                site.error = None;
+
+                let resolved_model = site.model_label().to_string();
+                let input_prev = site.input_preview.clone().unwrap_or_default();
+                let cid = if call_id.is_empty() {
+                    format!("resp-{burst_id}-{}", self.answer_flows.len())
+                } else {
+                    call_id
+                };
+                self.answer_flows.push(AnswerFlowViz {
+                    call_id: cid,
+                    burst_id,
+                    lane,
+                    project_id,
+                    model: resolved_model,
+                    input_tokens,
+                    output_tokens,
+                    input_preview: input_prev,
+                    output_preview,
+                    reply_seq: None,
+                });
+                if self.answer_flows.len() > 16 {
+                    let drop_n = self.answer_flows.len() - 16;
+                    self.answer_flows.drain(0..drop_n);
+                }
+            }
+            VizEvent::ResponderFailed {
+                call_id: _,
+                burst_id,
+                lane,
+                project_id,
+                model,
+                error,
+            } => {
+                if let Some(r) = &mut self.responder_state
+                    && r.burst_id == burst_id
+                    && r.lane == lane
+                {
+                    r.active = false;
+                }
+                let clean_model = model.filter(|s| !s.trim().is_empty());
+                let site = match lane.as_str() {
+                    "general" => &mut self.q_call,
+                    "unsure" => &mut self.unsure_call,
+                    "project" => {
+                        let key = project_id
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
+                        self.project_calls.entry(key).or_default()
+                    }
+                    _ => &mut self.q_call,
+                };
+                site.status = "failed".to_string();
+                site.model = clean_model.or_else(|| site.model.clone());
+                site.error = Some(error);
+            }
+            VizEvent::ProjectToolCallStarted {
+                call_id,
+                tool_call_id,
+                burst_id,
+                project_id,
+                tool_name,
+                arguments_summary,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.last_event_note = Some(format!("tool: {tool_name}…"));
+                proj.last_touched_tick = tick;
+                self.project_tool_calls.push(ProjectToolCallViz {
+                    call_id,
+                    tool_call_id,
+                    burst_id,
+                    project_id,
+                    tool_name,
+                    arguments_summary,
+                    result_summary: None,
+                    status: "calling".to_string(),
+                });
+                if self.project_tool_calls.len() > 80 {
+                    let drop_n = self.project_tool_calls.len() - 80;
+                    self.project_tool_calls.drain(0..drop_n);
+                }
+            }
+            VizEvent::ProjectToolCallCompleted {
+                call_id,
+                tool_call_id,
+                burst_id,
+                project_id,
+                tool_name,
+                success,
+                result_summary,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.last_event_note = Some(format!(
+                    "tool {}: {}",
+                    if success { "✓" } else { "!" },
+                    tool_name
+                ));
+                proj.last_touched_tick = tick;
+                if let Some(tc) = self
+                    .project_tool_calls
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.tool_call_id == tool_call_id && t.project_id == project_id)
+                {
+                    tc.status = if success { "completed" } else { "failed" }.to_string();
+                    tc.result_summary = Some(result_summary);
+                } else {
+                    self.project_tool_calls.push(ProjectToolCallViz {
+                        call_id,
+                        tool_call_id,
+                        burst_id,
+                        project_id,
+                        tool_name,
+                        arguments_summary: String::new(),
+                        result_summary: Some(result_summary),
+                        status: if success { "completed" } else { "failed" }.to_string(),
+                    });
+                }
+            }
+            VizEvent::FactoryCapabilityStarted {
+                factory_id,
+                call_id,
+                invocation_id,
+                capability_name,
+                capability_kind,
+                arguments_summary,
+            } => {
+                self.factory_capability_calls.push(FactoryCapabilityCallViz {
+                    factory_id,
+                    call_id,
+                    invocation_id,
+                    capability_name,
+                    capability_kind,
+                    arguments_summary,
+                    result_summary: None,
+                    status: "calling".to_string(),
+                });
+                if self.factory_capability_calls.len() > 160 {
+                    let drop_n = self.factory_capability_calls.len() - 160;
+                    self.factory_capability_calls.drain(0..drop_n);
+                }
+            }
+            VizEvent::FactoryCapabilityCompleted {
+                factory_id,
+                call_id,
+                invocation_id,
+                capability_name,
+                capability_kind,
+                success,
+                result_summary,
+            } => {
+                if let Some(cap) = self.factory_capability_calls.iter_mut().rev().find(|c| {
+                    c.invocation_id == invocation_id && c.factory_id == factory_id
+                }) {
+                    cap.status = if success { "completed" } else { "failed" }.to_string();
+                    cap.result_summary = Some(result_summary);
+                } else {
+                    self.factory_capability_calls.push(FactoryCapabilityCallViz {
+                        factory_id,
+                        call_id,
+                        invocation_id,
+                        capability_name,
+                        capability_kind,
+                        arguments_summary: String::new(),
+                        result_summary: Some(result_summary),
+                        status: if success { "completed" } else { "failed" }.to_string(),
+                    });
+                }
+            }
+            VizEvent::AssistantReplied {
+                burst_id,
+                message_id,
+                seq,
+                lane: _,
+                project_id: _,
+                content,
+            } => {
+                if let Some(r) = &mut self.responder_state {
+                    r.active = false;
+                }
+                for flow in self.answer_flows.iter_mut().rev() {
+                    if flow.burst_id == burst_id && flow.reply_seq.is_none() {
+                        flow.reply_seq = Some(seq);
+                    }
+                }
+                if !self.history_messages.iter().any(|m| m.seq == seq) {
+                    self.history_messages.push(StoredMessageViz {
+                        seq,
+                        id: message_id,
+                        sender: "assistant".to_string(),
+                        content,
+                        burst_seq: Some(0),
+                        cutoff_after: None,
+                    });
+                }
+            }
+            VizEvent::OutboundQueued { item, .. } => {
+                if !self.outbound_pending.iter().any(|p| p.id == item.id) {
+                    self.outbound_pending.push(item);
+                }
+            }
+            VizEvent::OutboundComposeStarted {
+                batch_id,
+                call_id,
+                model,
+                items,
+            } => {
+                let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+                self.outbound_pending.retain(|p| !ids.contains(&p.id));
+                let summary: Vec<String> = items
+                    .iter()
+                    .map(|i| format!("[{}] {}", i.source_component, i.kind))
+                    .collect();
+                self.outbound_last_batch_count = items.len();
+                self.outbound_composing_items = items;
+                self.outbound_composer_call.status = "calling".to_string();
+                self.outbound_composer_call.call_id = Some(call_id);
+                self.outbound_composer_call.burst_id = Some(batch_id);
+                self.outbound_composer_call.model = model.filter(|s| !s.trim().is_empty());
+                self.outbound_composer_call.input_preview = Some(format!(
+                    "Composing {} compatible items: {}",
+                    self.outbound_last_batch_count,
+                    summary.join(" + ")
+                ));
+                self.outbound_composer_call.error = None;
+            }
+            VizEvent::OutboundComposeCompleted {
+                batch_id,
+                call_id,
+                model,
+                input_tokens,
+                output_tokens,
+                item_count,
+                output_preview,
+            } => {
+                self.outbound_last_batch_count = item_count;
+                self.outbound_composer_call.status = "completed".to_string();
+                self.outbound_composer_call.call_id = Some(call_id);
+                self.outbound_composer_call.burst_id = Some(batch_id);
+                self.outbound_composer_call.model = model
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| self.outbound_composer_call.model.clone());
+                self.outbound_composer_call.input_tokens = input_tokens;
+                self.outbound_composer_call.output_tokens = output_tokens;
+                self.outbound_composer_call.total_calls += 1;
+                self.outbound_composer_call.output_preview = Some(output_preview);
+                self.outbound_composer_call.error = None;
+            }
+            VizEvent::OutboundComposeFailed {
+                batch_id,
+                call_id,
+                model,
+                error,
+                item_count,
+            } => {
+                self.outbound_last_batch_count = item_count;
+                self.outbound_composer_call.status = "failed".to_string();
+                self.outbound_composer_call.call_id = Some(call_id);
+                self.outbound_composer_call.burst_id = Some(batch_id);
+                self.outbound_composer_call.model = model
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| self.outbound_composer_call.model.clone());
+                self.outbound_composer_call.error = Some(error);
+            }
+            VizEvent::OutboundDelivered {
+                batch_id,
+                mode,
+                items,
+                composed,
+                fallback_used,
+                fallback_error,
+                model,
+                input_tokens,
+                output_tokens,
+                message_id,
+                seq,
+                lane,
+                project_id,
+                burst_id,
+                content,
+            } => {
+                if let Some(r) = &mut self.responder_state {
+                    r.active = false;
+                }
+                let delivered_ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+                self.outbound_pending
+                    .retain(|p| !delivered_ids.contains(&p.id));
+                self.outbound_composing_items
+                    .retain(|p| !delivered_ids.contains(&p.id));
+
+                if composed {
+                    self.outbound_total_composed += 1;
+                } else if fallback_used {
+                    self.outbound_total_fallback += 1;
+                } else {
+                    self.outbound_total_passthrough += 1;
+                }
+
+                if let Some(ref bid) = burst_id {
+                    for flow in self.answer_flows.iter_mut().rev() {
+                        if flow.burst_id == *bid && flow.reply_seq.is_none() {
+                            flow.reply_seq = Some(seq);
+                        }
+                    }
+                }
+                if !self.history_messages.iter().any(|m| m.seq == seq) {
+                    self.history_messages.push(StoredMessageViz {
+                        seq,
+                        id: message_id.clone(),
+                        sender: "assistant".to_string(),
+                        content: content.clone(),
+                        burst_seq: Some(0),
+                        cutoff_after: None,
+                    });
+                }
+
+                self.outbound_deliveries.push(OutboundDeliveryViz {
+                    batch_id,
+                    mode,
+                    items,
+                    composed,
+                    fallback_used,
+                    fallback_error,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    message_id,
+                    seq,
+                    lane,
+                    project_id,
+                    burst_id,
+                    content,
+                });
+                if self.outbound_deliveries.len() > 12 {
+                    let drop_n = self.outbound_deliveries.len() - 12;
+                    self.outbound_deliveries.drain(0..drop_n);
+                }
+            }
+            VizEvent::CategorizationFailed {
+                burst_id,
+                model,
+                error,
+            } => {
+                if let Some(b) = self
+                    .flushed_bursts
+                    .iter_mut()
+                    .find(|b| b.burst_id == burst_id)
+                {
+                    b.status = BurstBeltStatus::Failed;
+                }
+                self.categorizer_inflight = None;
+                self.categorizer_call.status = "failed".to_string();
+                self.categorizer_call.model = model
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| self.categorizer_call.model.clone());
+                self.categorizer_call.error = Some(error.clone());
+                self.last_categorizer = Some(CategorizerRunViz {
+                    burst_id,
+                    model: self.categorizer_call.model_label().to_string(),
+                    clause_count: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    error: Some(error),
+                });
+            }
+            VizEvent::ProjectUpserted {
+                project_id,
+                name,
+                summary,
+                default_agent,
+            } => {
+                self.pending_project_slots.retain(|p| p != &project_id);
+                if let Some(proj) = self.projects.iter_mut().find(|p| p.id == project_id) {
+                    proj.name = name;
+                    proj.summary = summary;
+                    proj.default_agent = default_agent;
+                    proj.last_touched_tick = tick;
+                } else {
+                    self.projects.push(ProjectVizState {
+                        id: project_id,
+                        name,
+                        summary,
+                        default_agent,
+                        active: None,
+                        queued: Vec::new(),
+                        recent_terminal: Vec::new(),
+                        kb_docs: vec!["overview".to_string()],
+                        last_event_note: None,
+                        last_touched_tick: tick,
+                        git_repo_state: default_missing_state(),
+                        worker_id: default_local_worker(),
+                        workspace_path: None,
+                        verified_git: false,
+                        builder_harness: default_pi_harness(),
+                        builder_model: default_pi_model(),
+                        builder_paused: false,
+                        builder_status: default_unbound_status(),
+                        builder_active_tool: None,
+                        builder_thread_id: None,
+                        builder_summary: String::new(),
+                        external_threads: Vec::new(),
+                        stack_revision: 0,
+                        active_lease_id: None,
+                        active_lease_state: None,
+                        active_lease_claimed: Vec::new(),
+                        active_lease_round: 0,
+                        active_lease_note: None,
+                        fs_entries: Vec::new(),
+                        fs_file_edit_seq: BTreeMap::new(),
+                        fs_diff_previews: BTreeMap::new(),
+                        fs_last_edit_paths: Vec::new(),
+                        fs_last_edit_seq: 0,
+                        fs_last_edit_tool: None,
+                        fs_last_edit_harness: None,
+                    });
+                }
+            }
+            VizEvent::ProjectSummaryUpdated {
+                project_id,
+                summary,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.summary = summary;
+                proj.last_event_note = Some("summary updated".to_string());
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkQueued {
+                project_id,
+                work_id,
+                title,
+                priority,
+                agent_name,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.queued.retain(|w| w.id != work_id);
+                proj.queued.push(WorkItemViz {
+                    id: work_id.clone(),
+                    title,
+                    priority,
+                    agent_name,
+                    progress_note: None,
+                    steering_notes: Vec::new(),
+                    result_summary: None,
+                    status: "queued".to_string(),
+                });
+                proj.queued
+                    .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+                proj.last_event_note = Some(format!("queued {work_id}"));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkActivated {
+                project_id,
+                work_id,
+                title,
+                agent_name,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let mut item = proj
+                    .queued
+                    .iter()
+                    .position(|w| w.id == work_id)
+                    .map(|idx| proj.queued.remove(idx))
+                    .unwrap_or(WorkItemViz {
+                        id: work_id.clone(),
+                        title: title.clone(),
+                        priority: 0,
+                        agent_name: agent_name.clone(),
+                        progress_note: None,
+                        steering_notes: Vec::new(),
+                        result_summary: None,
+                        status: "active".to_string(),
+                    });
+                item.status = "active".to_string();
+                item.title = title;
+                item.agent_name = agent_name;
+                proj.active = Some(item);
+                proj.last_event_note = Some(format!("active {work_id}"));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkProgressUpdated {
+                project_id,
+                work_id,
+                progress,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if let Some(active) = proj.active.as_mut()
+                    && active.id == work_id
+                {
+                    active.progress_note = Some(progress.clone());
+                }
+                proj.last_event_note = Some(format!("progress: {}", truncate(&progress, 28)));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkSteered {
+                project_id,
+                work_id,
+                directive,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if let Some(active) = proj.active.as_mut()
+                    && active.id == work_id
+                {
+                    active.steering_notes.push(directive.clone());
+                } else if let Some(q) = proj.queued.iter_mut().find(|w| w.id == work_id) {
+                    q.steering_notes.push(directive.clone());
+                }
+                proj.last_event_note = Some(format!("steer: {}", truncate(&directive, 26)));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkAmended {
+                project_id,
+                work_id,
+                title,
+                priority,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if let Some(q) = proj.queued.iter_mut().find(|w| w.id == work_id) {
+                    q.title = title;
+                    if let Some(p) = priority {
+                        q.priority = p;
+                    }
+                }
+                proj.queued
+                    .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+                proj.last_event_note = Some(format!("amended {work_id}"));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkCompleted {
+                project_id,
+                work_id,
+                title,
+                result_summary,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let mut item = proj
+                    .active
+                    .take()
+                    .filter(|w| w.id == work_id)
+                    .unwrap_or(WorkItemViz {
+                        id: work_id.clone(),
+                        title,
+                        priority: 0,
+                        agent_name: proj.default_agent.clone(),
+                        progress_note: None,
+                        steering_notes: Vec::new(),
+                        result_summary: None,
+                        status: "completed".to_string(),
+                    });
+                item.status = "completed".to_string();
+                item.result_summary = Some(result_summary);
+                proj.recent_terminal.insert(0, item);
+                proj.recent_terminal.truncate(4);
+                proj.last_event_note = Some(format!("completed {work_id}"));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkCancelled {
+                project_id,
+                work_id,
+                title,
+                reason,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let removed = if proj.active.as_ref().is_some_and(|w| w.id == work_id) {
+                    proj.active.take()
+                } else {
+                    proj.queued
+                        .iter()
+                        .position(|w| w.id == work_id)
+                        .map(|idx| proj.queued.remove(idx))
+                };
+                let mut item = removed.unwrap_or(WorkItemViz {
+                    id: work_id.clone(),
+                    title: title.clone(),
+                    priority: 0,
+                    agent_name: proj.default_agent.clone(),
+                    progress_note: None,
+                    steering_notes: Vec::new(),
+                    result_summary: None,
+                    status: "cancelled".to_string(),
+                });
+                item.status = "cancelled".to_string();
+                item.result_summary = Some(reason.clone());
+                proj.recent_terminal.insert(0, item);
+                proj.recent_terminal.truncate(4);
+                proj.last_event_note = Some(format!("cancelled {work_id}"));
+                proj.last_touched_tick = tick;
+                self.bin_entries.push(BinEntryViz {
+                    project_id,
+                    work_id: work_id.clone(),
+                    label: format!("{work_id}: {}", truncate(&reason, 22)),
+                    kind: "cancelled".to_string(),
+                });
+            }
+            VizEvent::WorkFailed {
+                project_id,
+                work_id,
+                title,
+                error,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let mut item = proj
+                    .active
+                    .take()
+                    .filter(|w| w.id == work_id)
+                    .unwrap_or(WorkItemViz {
+                        id: work_id.clone(),
+                        title,
+                        priority: 0,
+                        agent_name: proj.default_agent.clone(),
+                        progress_note: None,
+                        steering_notes: Vec::new(),
+                        result_summary: None,
+                        status: "failed".to_string(),
+                    });
+                item.status = "failed".to_string();
+                item.result_summary = Some(error.clone());
+                proj.recent_terminal.insert(0, item);
+                proj.recent_terminal.truncate(4);
+                proj.last_event_note = Some(format!("failed {work_id}"));
+                proj.last_touched_tick = tick;
+                self.bin_entries.push(BinEntryViz {
+                    project_id,
+                    work_id: work_id.clone(),
+                    label: format!("! {work_id}: {}", truncate(&error, 20)),
+                    kind: "failed".to_string(),
+                });
+            }
+            VizEvent::KbUpdated {
+                project_id,
+                slug,
+                title: _,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if !proj.kb_docs.iter().any(|s| s == &slug) {
+                    proj.kb_docs.push(slug.clone());
+                }
+                proj.last_event_note = Some(format!("KB: {slug}.md"));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::ProjectPropertiesUpdated {
+                project_id,
+                git_repo_state,
+                worker_id,
+                workspace_path,
+                verified_git,
+                preferred_harness,
+                preferred_model,
+                builder_paused,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.git_repo_state = git_repo_state.clone();
+                proj.worker_id = worker_id;
+                proj.workspace_path = workspace_path;
+                proj.verified_git = verified_git;
+                proj.builder_harness = preferred_harness;
+                proj.builder_model = preferred_model;
+                proj.builder_paused = builder_paused;
+                if git_repo_state == "acquired" && proj.builder_status == "unbound" {
+                    proj.builder_status = "idle".to_string();
+                } else if git_repo_state != "acquired" && proj.builder_status == "idle" {
+                    proj.builder_status = "unbound".to_string();
+                }
+                proj.last_event_note = Some(if builder_paused {
+                    "builder paused".to_string()
+                } else {
+                    format!("git_repo={git_repo_state}")
+                });
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::BuilderThreadUpdated {
+                project_id,
+                thread_id,
+                worker_id,
+                harness,
+                model,
+                ownership,
+                status,
+                active_tool,
+                rolling_summary,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if ownership == "external" {
+                    if !proj.external_threads.iter().any(|t| t == &thread_id) {
+                        proj.external_threads.push(thread_id);
+                    }
+                } else {
+                    proj.worker_id = worker_id;
+                    proj.builder_harness = harness;
+                    if !model.trim().is_empty() {
+                        proj.builder_model = model;
+                    }
+                    proj.builder_thread_id = Some(thread_id);
+                    proj.builder_status = status.clone();
+                    proj.builder_active_tool = active_tool;
+                    if !rolling_summary.trim().is_empty() {
+                        proj.builder_summary = rolling_summary;
+                    }
+                    proj.last_event_note = Some(format!("builder: {status}"));
+                }
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::BuilderToolActivity {
+                project_id,
+                thread_id,
+                tool_call_id: _,
+                tool_name,
+                phase,
+                is_error,
+                summary,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.builder_thread_id = Some(thread_id);
+                if phase == "started" {
+                    proj.builder_status = "busy".to_string();
+                    proj.builder_active_tool = Some(tool_name.clone());
+                    proj.last_event_note = Some(format!("pi tool: {tool_name}…"));
+                } else {
+                    proj.builder_active_tool = None;
+                    proj.last_event_note = Some(if is_error {
+                        format!("pi tool ! {tool_name}")
+                    } else {
+                        format!("pi tool ✓ {tool_name}")
+                    });
+                    if !summary.trim().is_empty() {
+                        proj.builder_summary = summary.clone();
+                    }
+                    // Fallback inference for recorded sessions that predate explicit WorkspaceFileEdited events:
+                    // if a file-editing tool completes with concrete file paths, synthesize/pulse those FS entries!
+                    if !is_error && is_file_edit_tool_name(&tool_name) {
+                        let inferred = extract_paths_from_tool_summary(
+                            &summary,
+                            proj.workspace_path.as_deref(),
+                        );
+                        if !inferred.is_empty() {
+                            let statuses: Vec<String> = inferred
+                                .iter()
+                                .map(|p| {
+                                    if proj.fs_entries.iter().any(|e| !e.is_dir && e.path == *p) {
+                                        "modified".to_string()
+                                    } else {
+                                        "added".to_string()
+                                    }
+                                })
+                                .collect();
+                            let harness = proj.builder_harness.clone();
+                            apply_fs_file_edits(
+                                proj,
+                                &harness,
+                                &tool_name,
+                                &inferred,
+                                &statuses,
+                                &[],
+                                tick,
+                            );
+                        }
+                    }
+                }
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::FeederDispatched {
+                project_id,
+                worker_id,
+                harness,
+                model,
+                mode,
+                work_ids,
+                prompt_preview,
+                disposition,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.worker_id = worker_id.clone();
+                proj.builder_harness = harness.clone();
+                if !model.trim().is_empty() {
+                    proj.builder_model = model.clone();
+                }
+                proj.builder_status = "busy".to_string();
+                proj.last_event_note = Some(format!("feed ({mode}) → {harness}"));
+                proj.last_touched_tick = tick;
+                self.feeder_flows.push(FeederFlowViz {
+                    id: format!("feed_{project_id}_{tick}"),
+                    project_id,
+                    direction: "feed".to_string(),
+                    worker_id,
+                    harness,
+                    model: Some(model),
+                    mode_or_reason: format!("{mode} ({disposition})"),
+                    work_ids,
+                    summary: prompt_preview,
+                });
+                if self.feeder_flows.len() > 16 {
+                    let drop_n = self.feeder_flows.len() - 16;
+                    self.feeder_flows.drain(0..drop_n);
+                }
+            }
+            VizEvent::BuilderCheckpointReceived {
+                project_id,
+                worker_id,
+                harness,
+                reason,
+                delta_preview,
+            } => {
+                let model = {
+                    let proj = self.ensure_project(&project_id, tick);
+                    if reason.contains("settled") || reason.contains("idle") {
+                        proj.builder_status = "idle".to_string();
+                        proj.builder_active_tool = None;
+                    }
+                    proj.last_event_note = Some(format!("checkpoint: {reason}"));
+                    proj.last_touched_tick = tick;
+                    proj.builder_model.clone()
+                };
+                self.feeder_flows.push(FeederFlowViz {
+                    id: format!("chk_{project_id}_{tick}"),
+                    project_id,
+                    direction: "checkpoint".to_string(),
+                    worker_id,
+                    harness,
+                    model: Some(model),
+                    mode_or_reason: reason,
+                    work_ids: Vec::new(),
+                    summary: delta_preview,
+                });
+                if self.feeder_flows.len() > 16 {
+                    let drop_n = self.feeder_flows.len() - 16;
+                    self.feeder_flows.drain(0..drop_n);
+                }
+            }
+            VizEvent::LeaseUpdated {
+                project_id,
+                lease_id,
+                stack_revision,
+                claimed_work_ids,
+                state,
+                negotiation_round,
+                note,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.stack_revision = stack_revision;
+                proj.active_lease_id = Some(lease_id.clone());
+                proj.active_lease_state = Some(state.clone());
+                proj.active_lease_claimed = claimed_work_ids.clone();
+                proj.active_lease_round = negotiation_round;
+                proj.active_lease_note = note.clone();
+                let claimed_txt = if claimed_work_ids.is_empty() {
+                    "none".to_string()
+                } else {
+                    claimed_work_ids.join(",")
+                };
+                proj.last_event_note = Some(format!(
+                    "lease {state} [{claimed_txt}] r{stack_revision}"
+                ));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkspaceTreeSnapshot {
+                project_id,
+                workspace_path,
+                entries,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if !workspace_path.trim().is_empty() {
+                    proj.workspace_path = Some(workspace_path);
+                    if proj.git_repo_state == "missing" {
+                        proj.git_repo_state = "acquired".to_string();
+                    }
+                }
+                let mut normalized: Vec<FsTreeEntryViz> = Vec::with_capacity(entries.len());
+                let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+                for mut e in entries {
+                    let Some(norm) = normalize_rel_path(&e.path, proj.workspace_path.as_deref())
+                    else {
+                        continue;
+                    };
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    e.path = norm.clone();
+                    if e.is_dir {
+                        seen_dirs.insert(norm);
+                    } else {
+                        for anc in ancestor_dirs(&norm) {
+                            if !anc.is_empty() && seen_dirs.insert(anc.clone()) {
+                                normalized.push(FsTreeEntryViz {
+                                    path: anc,
+                                    is_dir: true,
+                                    status: "clean".to_string(),
+                                    added_lines: 0,
+                                    removed_lines: 0,
+                                });
+                            }
+                        }
+                    }
+                    normalized.push(e);
+                }
+                sort_fs_entries(&mut normalized);
+                proj.fs_entries = normalized;
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkspaceFileEdited {
+                project_id,
+                harness,
+                tool_name,
+                paths,
+                statuses,
+                added_lines,
+                removed_lines,
+                diff_previews,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let normalized: Vec<String> = paths
+                    .iter()
+                    .filter_map(|p| normalize_rel_path(p, proj.workspace_path.as_deref()))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if !normalized.is_empty() {
+                    apply_fs_file_edits(
+                        proj,
+                        &harness,
+                        &tool_name,
+                        &normalized,
+                        &statuses,
+                        &diff_previews,
+                        tick,
+                    );
+                    let delta = if added_lines > 0 || removed_lines > 0 {
+                        format!(" (+{added_lines} -{removed_lines})")
+                    } else {
+                        String::new()
+                    };
+                    proj.last_event_note = Some(format!(
+                        "fs edit: {}{}",
+                        normalized.join(", "),
+                        delta
+                    ));
+                }
+                proj.last_touched_tick = tick;
+            }
+        }
+    }
+
+    /// Generate the complete Excalidraw v2 `elements` array for the current mode, anchors, and rules.
+    pub fn render_elements(&self) -> Vec<Value> {
+        match self.mode {
+            SceneMode::ProceduralGrid => self.render_procedural_grid(),
+            SceneMode::LiveStage => self.render_live_stage(),
+            SceneMode::RedrawOverlay => self.render_redraw_overlay(),
+        }
+    }
+
+    pub(crate) fn anchor(&self, node_id: &str, fallback: IsoCoord) -> IsoCoord {
+        self.node_anchors.get(node_id).copied().unwrap_or(fallback)
+    }
+
+    /// Export a complete standalone `.excalidraw` v2 JSON file document for the current scene.
+    pub fn export_excalidraw_document(&self) -> Value {
+        json!({
+            "type": "excalidraw",
+            "version": 2,
+            "source": "https://github.com/hazyforge/anvil-agents",
+            "elements": self.render_elements(),
+            "appState": {
+                "gridSize": null,
+                "viewBackgroundColor": "#ffffff"
+            },
+            "files": {}
+        })
+    }
+
+    // =========================================================================
+    // MODE 1: HOUDINI-STYLE PROCEDURAL ISOMETRIC GRID + DRAG-END SNAPPING
+    // =========================================================================
+    fn render_procedural_grid(&self) -> Vec<Value> {
+        let mut elements: Vec<Value> = Vec::with_capacity(320);
+
+        // 0. Optional locked isometric diamond lattice underneath all nodes
+        if self.show_grid {
+            elements.extend(generate_iso_reference_grid(
+                WORLD_ORIGIN,
+                -10,
+                68,
+                -26,
+                34,
+                2,
+            ));
+        }
+
+        // Header banner
+        elements.push(make_text_element(
+            "av_stage_title",
+            -120.0,
+            -115.0,
+            "ANVIL AGENTS — PROCEDURAL HOUDINI ISO ENGINE (drag any node; snaps on release)",
+            16.0,
+            "#1e1e1e",
+            "header",
+            95,
+        ));
+        elements.push(make_text_element(
+            "av_stage_subtitle",
+            -120.0,
+            -89.0,
+            &format!(
+                "snap={} cell(s) · events={} · stored={} · open_crate={} · bursts={} · projects={}",
+                self.snap_step,
+                self.event_count,
+                self.history_messages.len(),
+                self.open_crate_seqs.len(),
+                self.flushed_bursts.len(),
+                self.projects.len()
+            ),
+            11.5,
+            "#495057",
+            "header",
+            88,
+        ));
+
+        let ingress_cell = self.anchor("ingress", IsoCoord::new(0.0, 0.0, 0.0));
+        let belt_cell = self.anchor("belt", IsoCoord::new(14.0, 2.0, 0.0));
+        let history_cell = self.anchor("history", IsoCoord::new(4.0, -19.0, 0.0));
+        let global_cell = self.anchor("global", IsoCoord::new(28.0, -19.0, 0.0));
+        let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-2.0, 16.0, 0.0));
+
+        // Dynamic world connectors that automatically follow dragged/snapped nodes!
+        elements.push(make_world_connector(
+            "conn_ingress_to_history",
+            ingress_cell.add(6.0, 0.0, 1.0),
+            history_cell.add(5.0, 8.0, 0.8),
+            WORLD_ORIGIN,
+            "#1971c2",
+            "dashed",
+        ));
+        elements.push(make_world_connector(
+            "conn_ingress_to_belt",
+            ingress_cell.add(12.0, 4.0, 0.8),
+            belt_cell.add(0.0, 2.0, 0.8),
+            WORLD_ORIGIN,
+            "#d9480f",
+            "solid",
+        ));
+        elements.push(make_world_connector(
+            "conn_global_to_belt",
+            global_cell.add(4.0, 8.0, 0.8),
+            belt_cell.add(11.0, 0.0, 1.5),
+            WORLD_ORIGIN,
+            "#1971c2",
+            "dashed",
+        ));
+
+        // ---------------------------------------------------------------------
+        // NODE 1: INGRESS BURST CRATE (hollow 4-wall procedural crate + timer)
+        // ---------------------------------------------------------------------
+        {
+            let tag = NodeTag::new("ingress", "burst_crate", ingress_cell, WORLD_ORIGIN);
+            let mut sop = IsoSopBuilder::new(tag);
+
+            sop.floor(0.0, 0.0, 0.0, 12.0, 8.0, IsoPalette::Orange);
+            sop.label(
+                0.2,
+                8.8,
+                0.0,
+                &format!(
+                    "ingress @ ({:.0},{:.0}) — burst crate",
+                    ingress_cell.x, ingress_cell.y
+                ),
+                11.0,
+                "#d9480f",
+            );
+
+            // Hollow crate BACK walls drawn first
+            sop.crate_back(1.5, 1.0, 0.6, 9.0, 6.0, 3.2, IsoPalette::Orange);
+
+            // Open messages sitting INSIDE the hollow crate!
+            if let Some(crate_rule) = self
+                .rules
+                .find(VizEventKind::MessageStored, BehaviorOp::FillCrate)
+            {
+                let msg_palette = palette_for_part(crate_rule.part, IsoPalette::Blue);
+                for (i, seq) in self.open_crate_seqs.iter().enumerate() {
+                    let col = (i % 2) as f64;
+                    let layer = (i / 2) as f64;
+                    let mx = 2.3 + col * 3.6;
+                    let my = 2.0;
+                    let mz = 1.05 + layer * 1.1;
+                    sop.iso_box(mx, my, mz, 3.1, 3.8, 0.85, msg_palette, 100, "solid");
+                    let label =
+                        render_template(&crate_rule.label_template, &[("seq", &seq.to_string())]);
+                    sop.label(mx + 0.6, my + 0.8, mz + 0.95, &label, 10.0, msg_palette.colors().text);
+                }
+            }
+
+            // Hollow crate FRONT walls drawn over the messages!
+            sop.crate_front(1.5, 1.0, 0.6, 9.0, 6.0, 3.2, IsoPalette::Orange);
+
+            // Timer countdown pill above crate
+            if self
+                .rules
+                .find(VizEventKind::BurstWindowTick, BehaviorOp::PulseCountdown)
+                .is_some()
+            {
+                let (pill_txt, pal) = if let Some(t) = &self.active_timer {
+                    (
+                        format!(
+                            "OPEN {}/{} · quiet {}ms · max {}ms",
+                            t.buffered_count,
+                            t.max_messages,
+                            t.quiet_remaining_ms,
+                            t.max_remaining_ms
+                        ),
+                        IsoPalette::Orange,
+                    )
+                } else if let Some(last) = self.flushed_bursts.last() {
+                    (
+                        format!(
+                            "SEALED B{} (m{}..m{}) [{}]",
+                            last.burst_seq,
+                            last.first_seq,
+                            last.last_seq,
+                            last.flush_reason.as_str()
+                        ),
+                        IsoPalette::Green,
+                    )
+                } else {
+                    ("CRATE IDLE — send messages fast".to_string(), IsoPalette::Grey)
+                };
+                sop.pill(-0.5, -2.5, 4.2, 270.0, 28.0, &pill_txt, pal);
+            }
+
+            elements.extend(sop.finish());
+        }
+
+        // ---------------------------------------------------------------------
+        // NODE 2: OUTGOING CONVEYOR BELT + CUTTER/CATEGORIZER + FLUSHED BUNDLES
+        // ---------------------------------------------------------------------
+        {
+            let tag = NodeTag::new("belt", "burst_belt", belt_cell, WORLD_ORIGIN);
+            let mut sop = IsoSopBuilder::new(tag);
+
+            sop.belt_x(0.0, 0.0, 0.0, 12.0, 3.5, IsoPalette::Dark);
+            // Cutter (orange cube) + Categorizer (grey cube) at end of belt
+            sop.iso_box(9.5, -0.5, 0.65, 2.2, 4.5, 2.6, IsoPalette::Orange, 96, "solid");
+            sop.iso_box(11.8, -1.0, 0.65, 3.2, 5.5, 3.2, IsoPalette::Grey, 96, "solid");
+            sop.label(12.2, 0.4, 4.0, "cutter +\ncategorizer", 9.5, "#343a40");
+            sop.label(
+                0.2,
+                4.2,
+                0.0,
+                &format!("belt @ ({:.0},{:.0})", belt_cell.x, belt_cell.y),
+                10.5,
+                "#495057",
+            );
+
+            // Flushed MessageBurst bundles riding along `+x` conveyor belt
+            if let Some(belt_rule) = self
+                .rules
+                .find(VizEventKind::BurstFlushed, BehaviorOp::SlideOnBelt)
+            {
+                let pal = palette_for_part(belt_rule.part, IsoPalette::Orange);
+                let recent: Vec<&FlushedBurstViz> = self
+                    .flushed_bursts
+                    .iter()
+                    .filter(|b| b.is_on_belt())
+                    .take(3)
+                    .collect();
+                for (slot, burst) in recent.iter().enumerate() {
+                    let bx = 0.8 + (slot as f64) * 3.0;
+                    sop.iso_box(
+                        bx,
+                        0.5,
+                        0.68,
+                        2.3,
+                        2.5,
+                        1.4,
+                        pal,
+                        if slot == 0 { 100 } else { 78 },
+                        "solid",
+                    );
+                    sop.label(
+                        bx + 0.1,
+                        0.8,
+                        2.3,
+                        &format!("B{}", burst.burst_seq),
+                        9.5,
+                        pal.colors().text,
+                    );
+                    sop.label(
+                        bx,
+                        3.8,
+                        0.0,
+                        &format!("m{}..m{} [{}]", burst.first_seq, burst.last_seq, burst.flush_reason.as_str()),
+                        9.0,
+                        if slot == 0 { "#d9480f" } else { "#495057" },
+                    );
+                }
+            }
+
+            elements.extend(sop.finish());
+        }
+
+        // ---------------------------------------------------------------------
+        // NODE 3: DURABLE HISTORY STACK WITH LIVE GROWTH + CUTOFF SLICING PLANES
+        // ---------------------------------------------------------------------
+        {
+            let tag = NodeTag::new("history", "history_stack", history_cell, WORLD_ORIGIN);
+            let mut sop = IsoSopBuilder::new(tag);
+
+            sop.floor(0.0, 0.0, 0.0, 10.0, 8.0, IsoPalette::Blue);
+            sop.label(
+                0.2,
+                8.8,
+                0.0,
+                &format!(
+                    "history stack @ ({:.0},{:.0}) — {} stored",
+                    history_cell.x,
+                    history_cell.y,
+                    self.history_messages.len()
+                ),
+                11.0,
+                "#1971c2",
+            );
+
+            let stack_rule = self
+                .rules
+                .find(VizEventKind::MessageStored, BehaviorOp::StackZ);
+            let cutoff_rule = self
+                .rules
+                .find(VizEventKind::BurstFlushed, BehaviorOp::MarkCutoff);
+
+            let visible_start = self.history_messages.len().saturating_sub(10);
+            if visible_start > 0 {
+                sop.label(
+                    1.0,
+                    6.8,
+                    0.7,
+                    &format!("(+{visible_start} older in HistoryStore)"),
+                    9.5,
+                    "#868e96",
+                );
+            }
+
+            let mut z = 0.7;
+            for msg in &self.history_messages[visible_start..] {
+                let is_open = msg.burst_seq.is_none();
+                if let Some(rule) = stack_rule {
+                    let pal = if is_open {
+                        IsoPalette::Orange
+                    } else {
+                        palette_for_part(rule.part, IsoPalette::Blue)
+                    };
+                    sop.iso_box(
+                        1.8,
+                        1.4,
+                        z,
+                        6.4,
+                        5.0,
+                        1.05,
+                        pal,
+                        if is_open { 100 } else { 82 },
+                        "solid",
+                    );
+                    let slab_lbl =
+                        render_template(&rule.label_template, &[("seq", &msg.seq.to_string())]);
+                    sop.label(2.5, 2.2, z + 1.12, &slab_lbl, 9.5, pal.colors().text);
+                }
+
+                let tag_lbl = match msg.burst_seq {
+                    Some(b) => format!("B{b}"),
+                    None => "OPEN CRATE".to_string(),
+                };
+                sop.label(
+                    8.8,
+                    2.6,
+                    z + 0.5,
+                    &format!("m{} [{}] \"{}\"", msg.seq, tag_lbl, truncate(&msg.content, 24)),
+                    10.0,
+                    if is_open { "#d9480f" } else { "#1971c2" },
+                );
+
+                z += 1.35;
+
+                // Exact translucent crimson isometric CUTOFF slicing plane at the burst seam!
+                if let Some(reason) = msg.cutoff_after
+                    && let Some(crule) = cutoff_rule
+                {
+                    let cut_lbl = render_template(
+                        &crule.label_template,
+                        &[("reason", reason.as_str())],
+                    );
+                    sop.cutoff_plane(1.8, 1.4, z + 0.15, 6.4, 5.0, &format!("CUTOFF: {cut_lbl}"));
+                    z += 0.95;
+                }
+            }
+
+            elements.extend(sop.finish());
+        }
+
+        // ---------------------------------------------------------------------
+        // NODE 4: BLUE GLOBAL PROJECT CONTEXT PLATFORM (ordered by recency)
+        // ---------------------------------------------------------------------
+        {
+            let tag = NodeTag::new("global", "global_platform", global_cell, WORLD_ORIGIN);
+            let mut sop = IsoSopBuilder::new(tag);
+
+            sop.floor(0.0, 0.0, 0.0, 16.0, 8.0, IsoPalette::Blue);
+            sop.label(
+                0.2,
+                8.8,
+                0.0,
+                &format!(
+                    "GlobalProjectContext @ ({:.0},{:.0}) — most-recently-active first",
+                    global_cell.x, global_cell.y
+                ),
+                11.0,
+                "#1971c2",
+            );
+
+            if self.projects.is_empty() {
+                sop.label(2.5, 3.0, 0.9, "(no tracked projects yet)", 10.5, "#495057");
+            } else {
+                for (idx, proj) in self.projects.iter().take(4).enumerate() {
+                    let px = 1.0 + (idx as f64) * 3.7;
+                    let badge_pal = project_palette(idx);
+                    // Miniature growing stack proportional to open work items!
+                    let stack_layers = (proj.queued.len() + usize::from(proj.active.is_some())).clamp(1, 5);
+                    for l in 0..stack_layers {
+                        let lpal = if l == stack_layers - 1 && proj.active.is_some() {
+                            IsoPalette::Orange
+                        } else {
+                            IsoPalette::Grey
+                        };
+                        sop.iso_box(px, 2.0, 0.65 + (l as f64) * 0.7, 2.8, 3.4, 0.55, lpal, 95, "solid");
+                    }
+                    // Project letter cube perched on top of the mini stack
+                    let top_z = 0.65 + (stack_layers as f64) * 0.7;
+                    sop.iso_box(px + 0.6, 2.8, top_z, 1.5, 1.5, 1.3, badge_pal, 100, "solid");
+                    let letter = ((b'A' + (idx as u8).min(25)) as char).to_string();
+                    sop.label(px + 0.9, 3.0, top_z + 1.4, &letter, 10.0, badge_pal.colors().text);
+
+                    let active_str = proj
+                        .active
+                        .as_ref()
+                        .map(|a| format!("ACT {}", a.id))
+                        .unwrap_or_else(|| "idle".to_string());
+                    sop.label(
+                        px - 0.2,
+                        6.0,
+                        0.7,
+                        &format!("#{} {}\n{} q={}", idx + 1, proj.id, active_str, proj.queued.len()),
+                        9.0,
+                        if idx == 0 { "#2b8a3e" } else { "#1971c2" },
+                    );
+                }
+            }
+
+            elements.extend(sop.finish());
+        }
+
+        // ---------------------------------------------------------------------
+        // NODE 5+: PER-PROJECT PURPLE EXECUTION FLOORS (draggable individually!)
+        // ---------------------------------------------------------------------
+        let floor_rule_part = self
+            .rules
+            .find(VizEventKind::ProjectUpserted, BehaviorOp::PlaceFloor)
+            .map(|r| r.part)
+            .unwrap_or(IsoPart::FloorPurple);
+        let floor_pal = palette_for_part(floor_rule_part, IsoPalette::Purple);
+        let work_stack_rule = self
+            .rules
+            .find(VizEventKind::WorkQueued, BehaviorOp::StackZ);
+        let active_agent_rule = self
+            .rules
+            .find(VizEventKind::WorkActivated, BehaviorOp::ActivateAgent);
+        let steer_rule = self
+            .rules
+            .find(VizEventKind::WorkSteered, BehaviorOp::AttachBadge);
+        let kb_rule = self.rules.find(VizEventKind::KbUpdated, BehaviorOp::StackZ);
+
+        for (pidx, proj) in self.projects.iter().take(3).enumerate() {
+            let node_key = format!("project:{pidx}");
+            let fallback = IsoCoord::new(26.0 + (pidx as f64) * 18.0, 2.0 + (pidx as f64) * 14.0, 0.0);
+            let pcell = self.anchor(&node_key, fallback);
+            let badge_pal = project_palette(pidx);
+            let letter = ((b'A' + (pidx as u8).min(25)) as char).to_string();
+
+            // Connector from global platform down to this project's floor
+            elements.push(make_world_connector(
+                &format!("conn_global_to_proj_{pidx}"),
+                global_cell.add(8.0, 8.0, 0.8),
+                pcell.add(6.0, 0.0, 0.8),
+                WORLD_ORIGIN,
+                badge_pal.colors().stroke,
+                "dashed",
+            ));
+
+            let tag = NodeTag::new(&node_key, "project_floor", pcell, WORLD_ORIGIN);
+            let mut sop = IsoSopBuilder::new(tag);
+
+            // Purple execution floor
+            sop.floor(0.0, 0.0, 0.0, 16.0, 10.0, floor_pal);
+            // Project badge cube
+            sop.iso_box(0.6, 0.6, 0.65, 2.0, 2.0, 1.8, badge_pal, 100, "solid");
+            sop.label(1.1, 0.9, 2.55, &letter, 11.0, badge_pal.colors().text);
+            sop.label(
+                0.2,
+                10.8,
+                0.0,
+                &format!(
+                    "{} ({}) @ ({:.0},{:.0}) · agent={}",
+                    proj.name, proj.id, pcell.x, pcell.y, proj.default_agent
+                ),
+                10.5,
+                "#862e9c",
+            );
+
+            // Coding Agent socket (dark base + green agent cube + empty `+` socket beside it)
+            sop.iso_box(1.5, 4.5, 0.65, 3.2, 3.2, 1.6, IsoPalette::Dark, 98, "solid");
+            sop.iso_box(2.1, 5.1, 2.25, 2.0, 2.0, 1.8, IsoPalette::Green, 100, "solid");
+            sop.label(2.2, 5.3, 4.2, "agent", 9.0, "#2b8a3e");
+            // Empty `+` pluggable socket
+            sop.iso_box(5.0, 5.2, 0.65, 1.8, 1.8, 1.2, IsoPalette::Grey, 78, "dashed");
+            sop.label(5.5, 5.5, 1.95, "+", 10.5, "#495057");
+
+            // Active work item cube + progress + steering
+            if let Some(active) = &proj.active {
+                if let Some(arule) = active_agent_rule {
+                    let apal = palette_for_part(arule.part, IsoPalette::Orange);
+                    sop.iso_box(2.1, 5.1, 4.3, 2.0, 2.0, 1.7, apal, 100, "solid");
+                    sop.label(2.1, 5.1, 6.1, &active.id, 9.5, apal.colors().text);
+                }
+                let mut active_txt = format!("ACTIVE {}: {}", active.id, truncate(&active.title, 24));
+                if let Some(prog) = &active.progress_note {
+                    active_txt.push_str(&format!("\nprogress: {}", truncate(prog, 26)));
+                }
+                sop.pill(-1.0, 1.0, 7.6, 225.0, 44.0, &active_txt, IsoPalette::Orange);
+
+                if !active.steering_notes.is_empty()
+                    && let Some(srule) = steer_rule
+                {
+                    let spal = palette_for_part(srule.part, IsoPalette::Red);
+                    let last = active.steering_notes.last().map(String::as_str).unwrap_or("");
+                    sop.iso_box(0.5, 8.0, 0.65, 2.6, 1.6, 0.9, spal, 100, "solid");
+                    sop.arrow(
+                        IsoCoord::new(1.8, 8.0, 1.6),
+                        IsoCoord::new(2.8, 6.5, 4.5),
+                        "#e03131",
+                        "solid",
+                    );
+                    sop.label(
+                        -0.5,
+                        9.6,
+                        1.8,
+                        &format!("steer ({}): {}", active.steering_notes.len(), truncate(last, 22)),
+                        9.5,
+                        "#c92a2a",
+                    );
+                }
+            }
+
+            // Storage Plinth (grey slab holding Project Stack, Summary, KB, Git)
+            sop.iso_box(7.2, 1.5, 0.65, 7.8, 7.2, 1.1, IsoPalette::Grey, 95, "solid");
+
+            // Growing Queued WorkItem Stack rising along `+z` on the plinth!
+            if let Some(wrule) = work_stack_rule {
+                let wpal = palette_for_part(wrule.part, IsoPalette::Grey);
+                for (widx, item) in proj.queued.iter().take(6).enumerate() {
+                    let wz = 1.85 + (widx as f64) * 1.15;
+                    let pal = if item.priority > 0 {
+                        IsoPalette::Yellow
+                    } else {
+                        wpal
+                    };
+                    sop.iso_box(7.8, 2.0, wz, 3.6, 3.2, 0.85, pal, 100, "solid");
+                    sop.label(8.1, 2.3, wz + 0.92, &item.id, 9.0, pal.colors().text);
+                    sop.label(
+                        11.9,
+                        2.5,
+                        wz + 0.4,
+                        &format!("p={} {}", item.priority, truncate(&item.title, 18)),
+                        9.0,
+                        "#343a40",
+                    );
+                }
+            }
+
+            // Green Summary slab on plinth
+            sop.iso_box(11.8, 2.0, 1.8, 2.6, 2.4, 0.7, IsoPalette::Green, 100, "solid");
+            sop.label(11.9, 2.2, 2.6, "sum", 8.5, "#2b8a3e");
+            if !proj.summary.trim().is_empty() {
+                sop.label(
+                    15.2,
+                    2.5,
+                    2.0,
+                    &format!("summary: {}", truncate(&proj.summary, 26)),
+                    9.5,
+                    "#2b8a3e",
+                );
+            }
+
+            // Growing Pink/Purple KB stack on plinth
+            if let Some(krule) = kb_rule {
+                let kpal = palette_for_part(krule.part, IsoPalette::Pink);
+                for (kidx, _slug) in proj.kb_docs.iter().take(5).enumerate() {
+                    let kz = 1.8 + (kidx as f64) * 0.65;
+                    sop.iso_box(11.6, 5.4, kz, 2.8, 2.6, 0.5, kpal, 100, "solid");
+                }
+                let kb_top = 1.8 + (proj.kb_docs.len().min(5) as f64) * 0.65;
+                sop.label(12.1, 5.8, kb_top + 0.1, "KB", 9.0, "#ae3ec9");
+                sop.label(
+                    15.0,
+                    6.2,
+                    1.6,
+                    &format!("KB ({}): {}", proj.kb_docs.len(), proj.kb_docs.join(", ")),
+                    9.0,
+                    "#ae3ec9",
+                );
+            }
+
+            elements.extend(sop.finish());
+        }
+
+        // ---------------------------------------------------------------------
+        // NODE 6: CANCELLED / FAILED / FLUFF BIN (hollow grey bin + struck slabs)
+        // ---------------------------------------------------------------------
+        {
+            let tag = NodeTag::new("fluff_bin", "fluff_bin", bin_cell, WORLD_ORIGIN);
+            let mut sop = IsoSopBuilder::new(tag);
+
+            sop.floor(0.0, 0.0, 0.0, 9.0, 7.0, IsoPalette::Green);
+            sop.label(
+                0.2,
+                7.8,
+                0.0,
+                &format!(
+                    "cancel / fail / fluff bin @ ({:.0},{:.0}) — {}",
+                    bin_cell.x,
+                    bin_cell.y,
+                    self.bin_entries.len()
+                ),
+                10.5,
+                "#2b8a3e",
+            );
+
+            sop.crate_back(2.0, 1.2, 0.65, 5.0, 4.4, 2.4, IsoPalette::Grey);
+            for (bidx, entry) in self.bin_entries.iter().rev().take(4).enumerate() {
+                let bz = 1.15 + (bidx as f64) * 0.95;
+                let part = if entry.kind == "failed" {
+                    self.rules
+                        .find(VizEventKind::WorkFailed, BehaviorOp::DropToBin)
+                        .map(|r| r.part)
+                        .unwrap_or(IsoPart::Struck)
+                } else {
+                    self.rules
+                        .find(VizEventKind::WorkCancelled, BehaviorOp::DropToBin)
+                        .map(|r| r.part)
+                        .unwrap_or(IsoPart::Struck)
+                };
+                let pal = palette_for_part(part, IsoPalette::Red);
+                sop.struck_slab(2.6, 1.8, bz, 3.6, 3.0, 0.7, pal);
+                sop.label(
+                    7.4,
+                    2.2,
+                    bz + 0.3,
+                    &format!("[{}] {}", entry.project_id, entry.label),
+                    9.5,
+                    "#c92a2a",
+                );
+            }
+            sop.crate_front(2.0, 1.2, 0.65, 5.0, 4.4, 2.4, IsoPalette::Grey);
+
+            elements.extend(sop.finish());
+        }
+
+        elements
+    }
+
+    // =========================================================================
+    // MODE 2: HAND-DRAWN `.excalidrawlib` PARTS STAGE (also anchored on iso grid)
+    // =========================================================================
+    fn render_live_stage(&self) -> Vec<Value> {
+        let mut elements: Vec<Value> = Vec::with_capacity(256);
+
+        if self.show_grid {
+            elements.extend(generate_iso_reference_grid(
+                WORLD_ORIGIN,
+                -8,
+                60,
+                -24,
+                32,
+                2,
+            ));
+        }
+
+        elements.push(make_text_element(
+            "av_stage_title",
+            -120.0,
+            -90.0,
+            "ANVIL AGENTS — ISOMETRIC LIBRARY STAGE (82 parts from anvil-agents-parts.excalidrawlib)",
+            16.0,
+            "#1e1e1e",
+            "header",
+            95,
+        ));
+        elements.push(make_text_element(
+            "av_stage_subtitle",
+            -120.0,
+            -62.0,
+            &format!(
+                "events={} · stored={} msgs · open_crate={} · bursts_flushed={} · projects={}",
+                self.event_count,
+                self.history_messages.len(),
+                self.open_crate_seqs.len(),
+                self.flushed_bursts.len(),
+                self.projects.len()
+            ),
+            12.0,
+            "#495057",
+            "header",
+            85,
+        ));
+
+        let ingress_origin = self
+            .anchor("ingress", IsoCoord::new(0.0, 0.0, 0.0))
+            .project_from(WORLD_ORIGIN);
+        let belt_origin = self
+            .anchor("belt", IsoCoord::new(14.0, 2.0, 0.0))
+            .project_from(WORLD_ORIGIN);
+        let stack_base = self
+            .anchor("history", IsoCoord::new(2.0, -16.0, 0.0))
+            .project_from(WORLD_ORIGIN);
+        let global_origin = self
+            .anchor("global", IsoCoord::new(22.0, -16.0, 0.0))
+            .project_from(WORLD_ORIGIN);
+        let bin_origin = self
+            .anchor("fluff_bin", IsoCoord::new(0.0, 14.0, 0.0))
+            .project_from(WORLD_ORIGIN);
+
+        // 1. INGRESS BURST CRATE + TIMER + CONVEYOR BELT
+        elements.extend(self.library.instantiate(
+            IsoPart::FloorOrange,
+            "zone_ingress_floor",
+            ingress_origin.x,
+            ingress_origin.y,
+            1.28,
+            Some(95),
+            None,
+            "burst_crate",
+        ));
+        elements.extend(self.library.instantiate(
+            IsoPart::BeltDark,
+            "zone_belt_1",
+            belt_origin.x,
+            belt_origin.y,
+            1.0,
+            Some(95),
+            None,
+            "burst_belt",
+        ));
+        let belt_2 = belt_origin.shift_iso(IsoCoord::new(12.5, 0.0, 0.0));
+        elements.extend(self.library.instantiate(
+            IsoPart::BeltDark,
+            "zone_belt_2",
+            belt_2.x,
+            belt_2.y,
+            1.0,
+            Some(95),
+            None,
+            "burst_belt",
+        ));
+        let cat_origin = belt_2.shift_iso(IsoCoord::new(8.0, -2.0, 0.0));
+        elements.extend(self.library.instantiate(
+            IsoPart::Cutter,
+            "zone_cutter",
+            cat_origin.x - 16.0,
+            cat_origin.y - 8.0,
+            0.85,
+            Some(92),
+            None,
+            "burst_belt",
+        ));
+        elements.extend(self.library.instantiate(
+            IsoPart::Categorizer,
+            "zone_categorizer",
+            cat_origin.x + 36.0,
+            cat_origin.y - 36.0,
+            0.78,
+            Some(92),
+            None,
+            "burst_belt",
+        ));
+
+        let crate_origin = ingress_origin.offset(56.0, -32.0);
+        elements.extend(self.library.instantiate(
+            IsoPart::Crate,
+            "zone_burst_crate",
+            crate_origin.x,
+            crate_origin.y,
+            0.96,
+            Some(100),
+            None,
+            "burst_crate",
+        ));
+
+        if let Some(timer_rule) = self
+            .rules
+            .find(VizEventKind::BurstWindowTick, BehaviorOp::PulseCountdown)
+        {
+            let timer_pos = ingress_origin.offset(6.0, -90.0);
+            elements.extend(self.library.instantiate(
+                timer_rule.part,
+                "zone_burst_timer",
+                timer_pos.x,
+                timer_pos.y,
+                1.1,
+                Some(100),
+                None,
+                "burst_timer",
+            ));
+
+            let (status_text, stroke, bg) = if let Some(t) = &self.active_timer {
+                (
+                    format!(
+                        "BURST WINDOW OPEN\nbuffered: {}/{} msgs\nquiet cutoff: {}ms / {}ms\nmax cutoff:   {}ms / {}ms",
+                        t.buffered_count,
+                        t.max_messages,
+                        t.quiet_remaining_ms,
+                        t.quiet_window_ms,
+                        t.max_remaining_ms,
+                        t.max_window_ms
+                    ),
+                    "#d9480f",
+                    "#fff4e6",
+                )
+            } else if let Some(last) = self.flushed_bursts.last() {
+                (
+                    format!(
+                        "CRATE IDLE (cutoff: {})\nB{} sealed m{}..m{} ({} msgs)",
+                        last.flush_reason.as_str(),
+                        last.burst_seq,
+                        last.first_seq,
+                        last.last_seq,
+                        last.count
+                    ),
+                    "#2b8a3e",
+                    "#ebfbee",
+                )
+            } else {
+                (
+                    "BURST CRATE IDLE\nSend messages fast to watch\ncoalescing & cutoff live"
+                        .to_string(),
+                    "#495057",
+                    "#f8f9fa",
+                )
+            };
+
+            elements.push(make_card_element(
+                "av_timer_card",
+                timer_pos.x + 50.0,
+                timer_pos.y - 10.0,
+                250.0,
+                72.0,
+                stroke,
+                bg,
+                "solid",
+                "burst_timer",
+            ));
+            elements.push(make_text_element(
+                "av_timer_text",
+                timer_pos.x + 60.0,
+                timer_pos.y - 2.0,
+                &status_text,
+                11.0,
+                stroke,
+                "burst_timer",
+                100,
+            ));
+        }
+
+        if let Some(crate_rule) = self
+            .rules
+            .find(VizEventKind::MessageStored, BehaviorOp::FillCrate)
+        {
+            for (i, seq) in self.open_crate_seqs.iter().enumerate() {
+                let row = (i % 2) as f64;
+                let layer = (i / 2) as f64;
+                let pos = crate_origin
+                    .offset(54.0, 44.0)
+                    .shift_iso(IsoCoord::new(row * 4.5, layer * 1.0, layer * 1.4));
+                let label = render_template(&crate_rule.label_template, &[("seq", &seq.to_string())]);
+                elements.extend(self.library.instantiate(
+                    crate_rule.part,
+                    &format!("crate_msg_{seq}"),
+                    pos.x,
+                    pos.y,
+                    0.66,
+                    Some(100),
+                    Some(&label),
+                    "burst_crate",
+                ));
+            }
+        }
+
+        if let Some(belt_rule) = self
+            .rules
+            .find(VizEventKind::BurstFlushed, BehaviorOp::SlideOnBelt)
+        {
+            let recent_bursts: Vec<&FlushedBurstViz> = self
+                .flushed_bursts
+                .iter()
+                .filter(|b| b.is_on_belt())
+                .take(3)
+                .collect();
+            for (slot, burst) in recent_bursts.iter().enumerate() {
+                let belt_pos = belt_origin
+                    .offset(24.0, -14.0)
+                    .shift_iso(IsoCoord::new((slot as f64) * 7.8, 0.0, 0.5));
+                let label = render_template(
+                    &belt_rule.label_template,
+                    &[
+                        ("burst_seq", &burst.burst_seq.to_string()),
+                        ("first", &burst.first_seq.to_string()),
+                        ("last", &burst.last_seq.to_string()),
+                        ("reason", burst.flush_reason.as_str()),
+                    ],
+                );
+                elements.extend(self.library.instantiate(
+                    belt_rule.part,
+                    &format!("belt_burst_{}", burst.burst_seq),
+                    belt_pos.x,
+                    belt_pos.y,
+                    0.92,
+                    Some(if slot == 0 { 100 } else { 78 }),
+                    Some(&label),
+                    "burst_belt",
+                ));
+            }
+        }
+
+        // 2. HISTORY STACK + CUTOFF MARKERS
+        elements.extend(self.library.instantiate(
+            IsoPart::FloorBlue,
+            "zone_history_floor",
+            stack_base.x - 52.0,
+            stack_base.y - 12.0,
+            0.82,
+            Some(90),
+            None,
+            "history_stack",
+        ));
+        let stack_rule = self
+            .rules
+            .find(VizEventKind::MessageStored, BehaviorOp::StackZ);
+        let cutoff_rule = self
+            .rules
+            .find(VizEventKind::BurstFlushed, BehaviorOp::MarkCutoff);
+
+        let visible_start = self.history_messages.len().saturating_sub(10);
+        let mut z_cursor: f64 = 0.0;
+        for msg in &self.history_messages[visible_start..] {
+            let slab_pos = stack_base
+                .offset(10.0, 24.0)
+                .shift_iso(IsoCoord::new(0.0, 0.0, z_cursor));
+            let is_open = msg.burst_seq.is_none();
+
+            if let Some(rule) = stack_rule {
+                let label = render_template(&rule.label_template, &[("seq", &msg.seq.to_string())]);
+                elements.extend(self.library.instantiate(
+                    rule.part,
+                    &format!("hist_msg_{}", msg.seq),
+                    slab_pos.x,
+                    slab_pos.y,
+                    0.76,
+                    Some(if is_open { 100 } else { 78 }),
+                    Some(&label),
+                    "history_stack",
+                ));
+            }
+            elements.push(make_text_element(
+                &format!("av_hist_txt_{}", msg.seq),
+                slab_pos.x + 104.0,
+                slab_pos.y + 16.0,
+                &format!(
+                    "m{} [{}] \"{}\"",
+                    msg.seq,
+                    msg.burst_seq
+                        .map(|b| format!("B{b}"))
+                        .unwrap_or_else(|| "OPEN".to_string()),
+                    truncate(&msg.content, 24)
+                ),
+                10.5,
+                if is_open { "#d9480f" } else { "#1971c2" },
+                "history_stack",
+                100,
+            ));
+
+            z_cursor += 2.35;
+            if let Some(reason) = msg.cutoff_after
+                && let Some(crule) = cutoff_rule
+            {
+                let cut_pos = stack_base
+                    .offset(6.0, 32.0)
+                    .shift_iso(IsoCoord::new(0.0, 0.0, z_cursor - 0.55));
+                elements.push(make_line_element(
+                    &format!("av_cutoff_line_{}", msg.seq),
+                    cut_pos.x - 12.0,
+                    cut_pos.y + 12.0,
+                    cut_pos.x + 285.0,
+                    cut_pos.y + 12.0,
+                    "#e03131",
+                    "dashed",
+                    "history_stack",
+                ));
+                elements.extend(self.library.instantiate(
+                    crule.part,
+                    &format!("hist_cut_{}", msg.seq),
+                    cut_pos.x - 62.0,
+                    cut_pos.y - 6.0,
+                    0.56,
+                    Some(100),
+                    Some("cut"),
+                    "history_stack",
+                ));
+                elements.push(make_text_element(
+                    &format!("av_cutoff_txt_{}", msg.seq),
+                    cut_pos.x + 106.0,
+                    cut_pos.y - 4.0,
+                    &format!("CUTOFF -> {}", reason.as_str()),
+                    10.0,
+                    "#e03131",
+                    "history_stack",
+                    100,
+                ));
+                z_cursor += 1.35;
+            }
+        }
+
+        // 3. GLOBAL PROJECT CONTEXT PLATFORM
+        elements.extend(self.library.instantiate(
+            IsoPart::FloorBlue,
+            "zone_global_platform",
+            global_origin.x,
+            global_origin.y,
+            1.42,
+            Some(95),
+            None,
+            "global_platform",
+        ));
+        let global_rule_part = self
+            .rules
+            .find(VizEventKind::ProjectUpserted, BehaviorOp::SyncGlobalPlatform)
+            .map(|r| r.part)
+            .unwrap_or(IsoPart::ProjectStack);
+        for (idx, proj) in self.projects.iter().take(4).enumerate() {
+            let slot_pos = global_origin
+                .offset(115.0, 26.0)
+                .shift_iso(IsoCoord::new((idx as f64) * 7.8, 0.0, 0.0));
+            let letter = ((b'A' + (idx as u8).min(25)) as char).to_string();
+            elements.extend(self.library.instantiate(
+                global_rule_part,
+                &format!("global_proj_{}", proj.id),
+                slot_pos.x,
+                slot_pos.y,
+                0.72,
+                Some(100),
+                Some(&letter),
+                "global_platform",
+            ));
+        }
+
+        // 4. PER-PROJECT FLOORS
+        let floor_part = self
+            .rules
+            .find(VizEventKind::ProjectUpserted, BehaviorOp::PlaceFloor)
+            .map(|r| r.part)
+            .unwrap_or(IsoPart::FloorPurple);
+        let active_agent_rule = self
+            .rules
+            .find(VizEventKind::WorkActivated, BehaviorOp::ActivateAgent);
+        let steer_rule = self
+            .rules
+            .find(VizEventKind::WorkSteered, BehaviorOp::AttachBadge);
+        let kb_rule = self.rules.find(VizEventKind::KbUpdated, BehaviorOp::StackZ);
+        let work_stack_rule = self
+            .rules
+            .find(VizEventKind::WorkQueued, BehaviorOp::StackZ);
+
+        for (pidx, proj) in self.projects.iter().take(3).enumerate() {
+            let origin = self
+                .anchor(
+                    &format!("project:{pidx}"),
+                    IsoCoord::new(26.0 + (pidx as f64) * 18.0, 2.0 + (pidx as f64) * 14.0, 0.0),
+                )
+                .project_from(WORLD_ORIGIN);
+            elements.extend(self.library.instantiate(
+                floor_part,
+                &format!("proj_floor_{}", proj.id),
+                origin.x,
+                origin.y,
+                1.35,
+                Some(95),
+                None,
+                "project_floor",
+            ));
+            let agent_pos = origin.offset(52.0, 26.0);
+            elements.extend(self.library.instantiate(
+                IsoPart::Agent,
+                &format!("proj_agent_{}", proj.id),
+                agent_pos.x,
+                agent_pos.y,
+                0.95,
+                Some(100),
+                Some("agent"),
+                "project_agent",
+            ));
+            if let Some(active) = &proj.active {
+                if let Some(arule) = active_agent_rule {
+                    elements.extend(self.library.instantiate(
+                        arule.part,
+                        &format!("proj_active_cube_{}", proj.id),
+                        agent_pos.x + 4.0,
+                        agent_pos.y - 46.0,
+                        0.85,
+                        Some(100),
+                        Some(&active.id),
+                        "project_agent",
+                    ));
+                }
+                if !active.steering_notes.is_empty()
+                    && let Some(srule) = steer_rule
+                {
+                    elements.extend(self.library.instantiate(
+                        srule.part,
+                        &format!("proj_steer_badge_{}", proj.id),
+                        agent_pos.x - 86.0,
+                        agent_pos.y - 26.0,
+                        0.72,
+                        Some(100),
+                        Some("steer"),
+                        "project_agent",
+                    ));
+                }
+            }
+            let plinth_pos = origin.offset(138.0, 34.0);
+            elements.extend(self.library.instantiate(
+                IsoPart::Plinth,
+                &format!("proj_plinth_{}", proj.id),
+                plinth_pos.x,
+                plinth_pos.y,
+                0.85,
+                Some(95),
+                None,
+                "project_floor",
+            ));
+            if let Some(krule) = kb_rule {
+                for (kidx, slug) in proj.kb_docs.iter().take(5).enumerate() {
+                    let kpos = plinth_pos
+                        .offset(112.0, 62.0)
+                        .shift_iso(IsoCoord::new(0.0, 0.0, (kidx as f64) * 0.9));
+                    elements.extend(self.library.instantiate(
+                        krule.part,
+                        &format!("proj_kb_{}_{}", proj.id, slug),
+                        kpos.x,
+                        kpos.y,
+                        0.66,
+                        Some(100),
+                        Some("KB"),
+                        "project_kb",
+                    ));
+                }
+            }
+            if let Some(wrule) = work_stack_rule {
+                for (widx, item) in proj.queued.iter().take(6).enumerate() {
+                    let wpos = plinth_pos
+                        .offset(42.0, -8.0)
+                        .shift_iso(IsoCoord::new(0.0, 0.0, (widx as f64) * 1.95));
+                    elements.extend(self.library.instantiate(
+                        wrule.part,
+                        &format!("proj_wi_{}_{}", proj.id, item.id),
+                        wpos.x,
+                        wpos.y,
+                        0.64,
+                        Some(100),
+                        Some(&item.id),
+                        "project_stack",
+                    ));
+                }
+            }
+        }
+
+        // 5. CANCEL / FAIL / FLUFF BIN
+        elements.extend(self.library.instantiate(
+            IsoPart::FloorGreen,
+            "zone_bin_floor",
+            bin_origin.x,
+            bin_origin.y,
+            0.88,
+            Some(90),
+            None,
+            "fluff_bin",
+        ));
+        elements.extend(self.library.instantiate(
+            IsoPart::Bin,
+            "zone_fluff_bin",
+            bin_origin.x + 76.0,
+            bin_origin.y + 8.0,
+            0.95,
+            Some(100),
+            None,
+            "fluff_bin",
+        ));
+        let cancel_part = self
+            .rules
+            .find(VizEventKind::WorkCancelled, BehaviorOp::DropToBin)
+            .map(|r| r.part)
+            .unwrap_or(IsoPart::Struck);
+        let fail_part = self
+            .rules
+            .find(VizEventKind::WorkFailed, BehaviorOp::DropToBin)
+            .map(|r| r.part)
+            .unwrap_or(IsoPart::Struck);
+        for (bidx, entry) in self.bin_entries.iter().rev().take(4).enumerate() {
+            let bpos = bin_origin
+                .offset(96.0, -34.0)
+                .shift_iso(IsoCoord::new(0.0, 0.0, (bidx as f64) * 1.6));
+            let part = if entry.kind == "failed" {
+                fail_part
+            } else {
+                cancel_part
+            };
+            elements.extend(self.library.instantiate(
+                part,
+                &format!("bin_entry_{bidx}_{}", entry.work_id),
+                bpos.x,
+                bpos.y,
+                0.55,
+                Some(95),
+                Some(&entry.work_id),
+                "fluff_bin",
+            ));
+        }
+
+        elements
+    }
+
+    // =========================================================================
+    // MODE 3: FULL `anvil-agents-iso-redraw.excalidraw` WITH LIVE OVERLAYS
+    // =========================================================================
+    fn render_redraw_overlay(&self) -> Vec<Value> {
+        let mut elements = self.redraw_base_elements.clone();
+
+        let stack_origin = ScreenPoint::new(-145.0, 445.0);
+        let stack_rule = self
+            .rules
+            .find(VizEventKind::MessageStored, BehaviorOp::StackZ);
+        let cutoff_rule = self
+            .rules
+            .find(VizEventKind::BurstFlushed, BehaviorOp::MarkCutoff);
+
+        let visible_start = self.history_messages.len().saturating_sub(8);
+        let mut z_cursor = 0.0;
+        for msg in &self.history_messages[visible_start..] {
+            let pos = stack_origin.shift_iso(IsoCoord::new(0.0, 0.0, z_cursor));
+            let is_open = msg.burst_seq.is_none();
+            if let Some(rule) = stack_rule {
+                let label = render_template(&rule.label_template, &[("seq", &msg.seq.to_string())]);
+                elements.extend(self.library.instantiate(
+                    rule.part,
+                    &format!("ov_hist_{}", msg.seq),
+                    pos.x,
+                    pos.y,
+                    0.72,
+                    Some(if is_open { 100 } else { 82 }),
+                    Some(&label),
+                    "history_stack",
+                ));
+            }
+            elements.push(make_text_element(
+                &format!("av_ov_hist_txt_{}", msg.seq),
+                pos.x + 98.0,
+                pos.y + 14.0,
+                &format!(
+                    "m{} {} \"{}\"",
+                    msg.seq,
+                    msg.burst_seq
+                        .map(|b| format!("[B{b}]"))
+                        .unwrap_or_else(|| "[OPEN]".to_string()),
+                    truncate(&msg.content, 20)
+                ),
+                10.0,
+                if is_open { "#d9480f" } else { "#1971c2" },
+                "history_stack",
+                100,
+            ));
+            z_cursor += 2.2;
+            if let Some(reason) = msg.cutoff_after
+                && let Some(crule) = cutoff_rule
+            {
+                let cpos = stack_origin.shift_iso(IsoCoord::new(0.0, 0.0, z_cursor - 0.5));
+                elements.push(make_line_element(
+                    &format!("av_ov_cut_line_{}", msg.seq),
+                    cpos.x - 10.0,
+                    cpos.y + 10.0,
+                    cpos.x + 250.0,
+                    cpos.y + 10.0,
+                    "#e03131",
+                    "dashed",
+                    "history_stack",
+                ));
+                elements.extend(self.library.instantiate(
+                    crule.part,
+                    &format!("ov_cut_{}", msg.seq),
+                    cpos.x - 58.0,
+                    cpos.y - 6.0,
+                    0.52,
+                    Some(100),
+                    Some("cut"),
+                    "history_stack",
+                ));
+                elements.push(make_text_element(
+                    &format!("av_ov_cut_txt_{}", msg.seq),
+                    cpos.x + 100.0,
+                    cpos.y - 5.0,
+                    &format!("CUTOFF ({})", reason.as_str()),
+                    9.5,
+                    "#e03131",
+                    "history_stack",
+                    100,
+                ));
+                z_cursor += 1.2;
+            }
+        }
+
+        let timer_text = if let Some(t) = &self.active_timer {
+            format!(
+                "LIVE CRATE: {}/{} msgs\nquiet={}ms · max={}ms",
+                t.buffered_count, t.max_messages, t.quiet_remaining_ms, t.max_remaining_ms
+            )
+        } else if let Some(last) = self.flushed_bursts.last() {
+            format!(
+                "LAST BURST B{}: m{}..m{}\ncutoff={}",
+                last.burst_seq,
+                last.first_seq,
+                last.last_seq,
+                last.flush_reason.as_str()
+            )
+        } else {
+            "LIVE BRIDGE READY\nSend messages to mutate".to_string()
+        };
+        elements.push(make_card_element(
+            "av_ov_timer_card",
+            -440.0,
+            515.0,
+            225.0,
+            48.0,
+            "#d9480f",
+            "#fff4e6",
+            "solid",
+            "burst_timer",
+        ));
+        elements.push(make_text_element(
+            "av_ov_timer_txt",
+            -430.0,
+            522.0,
+            &timer_text,
+            10.5,
+            "#d9480f",
+            "burst_timer",
+            100,
+        ));
+
+        if !self.projects.is_empty() {
+            let mut summary_lines = vec!["LIVE GLOBAL CONTEXT:".to_string()];
+            for (idx, p) in self.projects.iter().take(4).enumerate() {
+                let st = p
+                    .active
+                    .as_ref()
+                    .map(|a| format!("ACTIVE {}", a.id))
+                    .unwrap_or_else(|| "idle".to_string());
+                summary_lines.push(format!(
+                    "#{} {} ({}, q={}, kb={})",
+                    idx + 1,
+                    p.id,
+                    st,
+                    p.queued.len(),
+                    p.kb_docs.len()
+                ));
+            }
+            let h = 24.0 + (summary_lines.len() as f64) * 15.0;
+            elements.push(make_card_element(
+                "av_ov_global_card",
+                315.0,
+                555.0,
+                275.0,
+                h,
+                "#1971c2",
+                "#e7f5ff",
+                "solid",
+                "global_platform",
+            ));
+            elements.push(make_text_element(
+                "av_ov_global_txt",
+                325.0,
+                563.0,
+                &summary_lines.join("\n"),
+                10.5,
+                "#1971c2",
+                "global_platform",
+                100,
+            ));
+        }
+
+        elements
+    }
+
+    fn ensure_project(&mut self, project_id: &str, tick: u64) -> &mut ProjectVizState {
+        if let Some(idx) = self.projects.iter().position(|p| p.id == project_id) {
+            &mut self.projects[idx]
+        } else {
+            self.projects.push(ProjectVizState {
+                id: project_id.to_string(),
+                name: project_id.to_string(),
+                summary: String::new(),
+                default_agent: "default".to_string(),
+                active: None,
+                queued: Vec::new(),
+                recent_terminal: Vec::new(),
+                kb_docs: vec!["overview".to_string()],
+                last_event_note: None,
+                last_touched_tick: tick,
+                git_repo_state: default_missing_state(),
+                worker_id: default_local_worker(),
+                workspace_path: None,
+                verified_git: false,
+                builder_harness: default_pi_harness(),
+                builder_model: default_pi_model(),
+                builder_paused: false,
+                builder_status: default_unbound_status(),
+                builder_active_tool: None,
+                builder_thread_id: None,
+                builder_summary: String::new(),
+                external_threads: Vec::new(),
+                stack_revision: 0,
+                active_lease_id: None,
+                active_lease_state: None,
+                active_lease_claimed: Vec::new(),
+                active_lease_round: 0,
+                active_lease_note: None,
+                fs_entries: Vec::new(),
+                fs_file_edit_seq: BTreeMap::new(),
+                fs_diff_previews: BTreeMap::new(),
+                fs_last_edit_paths: Vec::new(),
+                fs_last_edit_seq: 0,
+                fs_last_edit_tool: None,
+                fs_last_edit_harness: None,
+            });
+            let idx = self.projects.len() - 1;
+            &mut self.projects[idx]
+        }
+    }
+}
+
+pub(crate) fn project_palette(idx: usize) -> IsoPalette {
+    match idx % 4 {
+        0 => IsoPalette::Green,
+        1 => IsoPalette::Blue,
+        2 => IsoPalette::Grey,
+        _ => IsoPalette::Pink,
+    }
+}
+
+pub(crate) fn palette_for_part(part: IsoPart, fallback: IsoPalette) -> IsoPalette {
+    match part {
+        IsoPart::FloorOrange | IsoPart::BeltOrange | IsoPart::Crate | IsoPart::Bundle | IsoPart::Cutter | IsoPart::InProgress => IsoPalette::Orange,
+        IsoPart::FloorBlue | IsoPart::Message | IsoPart::ProjectB | IsoPart::ThreadTail => IsoPalette::Blue,
+        IsoPart::FloorPurple | IsoPart::NewProject | IsoPart::BadgeNew => IsoPalette::Purple,
+        IsoPart::Kb => IsoPalette::Pink,
+        IsoPart::FloorGreen | IsoPart::LaneBelt | IsoPart::Summary | IsoPart::Agent | IsoPart::ProjectA | IsoPart::LlmGem => IsoPalette::Green,
+        IsoPart::Struck | IsoPart::Correction => IsoPalette::Red,
+        IsoPart::Yeet | IsoPart::BadgeUnsure => IsoPalette::Yellow,
+        IsoPart::BadgeNoProject => IsoPalette::Cyan,
+        IsoPart::BeltDark => IsoPalette::Dark,
+        IsoPart::FloorGrey | IsoPart::Tray | IsoPart::Request | IsoPart::Stack | IsoPart::Plinth | IsoPart::Bin => IsoPalette::Grey,
+        _ => fallback,
+    }
+}
+
+fn extract_redraw_elements(raw_json: &str) -> Result<Vec<Value>> {
+    let root: Value = serde_json::from_str(raw_json)?;
+    let elems = root
+        .get("elements")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(elems
+        .into_iter()
+        .filter(|e| !e.get("isDeleted").and_then(Value::as_bool).unwrap_or(false))
+        .map(|mut e| {
+            if let Some(obj) = e.as_object_mut() {
+                obj.insert(
+                    "customData".into(),
+                    json!({ "anvilViz": true, "zone": "redraw_base" }),
+                );
+            }
+            e
+        })
+        .collect())
+}
+
+pub(crate) fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{k}}}"), v);
+    }
+    out
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = clean.chars().count();
+    if count <= max_chars {
+        clean
+    } else {
+        let head: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+pub(crate) fn normalize_rel_path(raw: &str, workspace_root: Option<&str>) -> Option<String> {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';'))
+        .replace('\\', "/");
+    if s.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(root) = workspace_root {
+        let norm_root = root.trim().replace('\\', "/");
+        let trimmed_root = norm_root.trim_end_matches('/');
+        if !trimmed_root.is_empty() {
+            if s == trimmed_root {
+                return Some(String::new());
+            }
+            let prefix = format!("{trimmed_root}/");
+            if let Some(rest) = s.strip_prefix(&prefix) {
+                s = rest.to_string();
+            }
+        }
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s = s.trim_start_matches('/').trim_end_matches('/').to_string();
+    if s.is_empty() {
+        return Some(String::new());
+    }
+    // Reject traversal or ignored build artifacts
+    if s.split('/').any(|seg| {
+        matches!(
+            seg,
+            ".." | ".git" | "target" | "node_modules" | ".next" | "__pycache__" | ".venv"
+        )
+    }) {
+        return None;
+    }
+    Some(s)
+}
+
+pub(crate) fn ancestor_dirs(rel_path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 1 {
+        return out;
+    }
+    let mut acc = String::new();
+    for seg in &parts[..parts.len() - 1] {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        out.push(acc.clone());
+    }
+    out
+}
+
+pub(crate) fn sort_fs_entries(entries: &mut Vec<FsTreeEntryViz>) {
+    // Deduplicate by path (keeping last) then sort hierarchically: parent before child, dirs before files per folder
+    let mut map: BTreeMap<String, FsTreeEntryViz> = BTreeMap::new();
+    for e in entries.drain(..) {
+        map.insert(e.path.clone(), e);
+    }
+    let mut list: Vec<FsTreeEntryViz> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        let a_segs: Vec<&str> = a.path.split('/').collect();
+        let b_segs: Vec<&str> = b.path.split('/').collect();
+        let common = a_segs.len().min(b_segs.len());
+        for i in 0..common {
+            if a_segs[i] != b_segs[i] {
+                let a_is_dir_here = if i + 1 < a_segs.len() { true } else { a.is_dir };
+                let b_is_dir_here = if i + 1 < b_segs.len() { true } else { b.is_dir };
+                return b_is_dir_here
+                    .cmp(&a_is_dir_here)
+                    .then_with(|| a_segs[i].to_lowercase().cmp(&b_segs[i].to_lowercase()));
+            }
+        }
+        a_segs.len().cmp(&b_segs.len())
+    });
+    *entries = list;
+}
+
+fn is_file_edit_tool_name(tool_name: &str) -> bool {
+    let t = tool_name.to_ascii_lowercase();
+    matches!(
+        t.as_str(),
+        "file_change"
+            | "write"
+            | "edit"
+            | "multi_edit"
+            | "apply_patch"
+            | "create_file"
+            | "delete_file"
+            | "write_file"
+            | "edit_file"
+            | "replace_file_content"
+    )
+}
+
+fn extract_paths_from_tool_summary(summary: &str, workspace_root: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    // Codex file_change summaries look like "/path/to/ws/src/main.rs, /path/to/ws/tests/cli.rs"
+    // or "M src/main.rs, A tests/cli.rs"
+    for chunk in summary.split([',', '\n']) {
+        let token = chunk.trim();
+        if token.is_empty() {
+            continue;
+        }
+        // Strip leading single-letter git prefixes or key= prefixes
+        let candidate = token
+            .split_whitespace()
+            .find(|w| w.contains('/') || w.contains('.'))
+            .unwrap_or(token);
+        let candidate = candidate
+            .strip_prefix("path=")
+            .or_else(|| candidate.strip_prefix("file="))
+            .unwrap_or(candidate);
+        // Only accept paths matching workspace_root if absolute, or clean relative paths with extension/slash
+        if candidate.starts_with('/') {
+            let Some(root) = workspace_root else {
+                continue;
+            };
+            let norm_root = root.trim().trim_end_matches('/');
+            if !candidate.starts_with(&format!("{norm_root}/")) {
+                continue;
+            }
+        } else if !candidate.contains('.') && !candidate.contains('/') {
+            continue;
+        }
+        if let Some(norm) = normalize_rel_path(candidate, workspace_root)
+            && !norm.is_empty()
+            && seen.insert(norm.clone())
+        {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn apply_fs_file_edits(
+    proj: &mut ProjectVizState,
+    harness: &str,
+    tool_name: &str,
+    paths: &[String],
+    statuses: &[String],
+    diff_previews: &[FileDiffPreviewViz],
+    tick: u64,
+) {
+    let mut existing_dirs: BTreeSet<String> = proj
+        .fs_entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| e.path.clone())
+        .collect();
+    let preview_map: BTreeMap<String, &FileDiffPreviewViz> = diff_previews
+        .iter()
+        .filter_map(|p| {
+            normalize_rel_path(&p.path, proj.workspace_path.as_deref()).map(|k| (k, p))
+        })
+        .collect();
+
+    for (idx, rel) in paths.iter().enumerate() {
+        for anc in ancestor_dirs(rel) {
+            if !anc.is_empty() && existing_dirs.insert(anc.clone()) {
+                proj.fs_entries.push(FsTreeEntryViz {
+                    path: anc,
+                    is_dir: true,
+                    status: "clean".to_string(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                });
+            }
+        }
+        let preview = preview_map.get(rel).copied();
+        let status = preview
+            .map(|p| p.status.clone())
+            .or_else(|| statuses.get(idx).cloned())
+            .unwrap_or_else(|| "modified".to_string());
+        let added = preview.map(|p| p.added_lines).unwrap_or(0);
+        let removed = preview.map(|p| p.removed_lines).unwrap_or(0);
+
+        if let Some(existing) = proj
+            .fs_entries
+            .iter_mut()
+            .find(|e| !e.is_dir && e.path == *rel)
+        {
+            existing.status = status;
+            if added > 0 || removed > 0 {
+                existing.added_lines = added;
+                existing.removed_lines = removed;
+            }
+        } else {
+            proj.fs_entries.push(FsTreeEntryViz {
+                path: rel.clone(),
+                is_dir: false,
+                status,
+                added_lines: added,
+                removed_lines: removed,
+            });
+        }
+        proj.fs_file_edit_seq.insert(rel.clone(), tick);
+        if let Some(prev) = preview {
+            let mut stored = prev.clone();
+            stored.path = rel.clone();
+            proj.fs_diff_previews.insert(rel.clone(), stored);
+        }
+    }
+
+    sort_fs_entries(&mut proj.fs_entries);
+    proj.fs_last_edit_paths = paths.to_vec();
+    proj.fs_last_edit_seq = tick;
+    proj.fs_last_edit_tool = Some(tool_name.to_string());
+    proj.fs_last_edit_harness = Some(harness.to_string());
+}

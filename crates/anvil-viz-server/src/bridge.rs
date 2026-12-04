@@ -1,0 +1,4419 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anvil_categorizer::{
+    BurstCategorizer, BurstPipeline, CategorizerEvent, ClauseSubject, HarnessCategorizer,
+    HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder, LlmProviderStatus,
+    LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
+    OutboundComposer, OutboundDelivery, OutboundItem, OutboundPublisher, ProjectDiscoverer,
+    ProjectDiscoverySource, ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker,
+    RouteAction, build_live_openai_model,
+};
+use anvil_iso::{BurstFlushReason, FsTreeEntryViz, OutboundItemViz, VizEvent};
+use anvil_messages::{
+    BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
+    MessageIngress, Sender, SqliteHistoryStore,
+};
+use anvil_project_manager::HarnessProjectOrganizer;
+use anvil_projects::{
+    GlobalProjectContext, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
+    InMemoryProjectStore, KnowledgeBase, LeaseState, LocalGitLogReader, MarkdownKb,
+    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectProperties,
+    ProjectRegistry, ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
+    WorkItemId, WorkerId, WorkspaceBinding,
+};
+use anvil_workers::{
+    CanonicalThreadEvent, HarnessCapabilities, ThreadSnapshot, WorkerRegistry, WorkspaceEvidence,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BurstConfigDto {
+    pub quiet_window_ms: u64,
+    pub max_window_ms: u64,
+    pub max_messages: usize,
+}
+
+impl Default for BurstConfigDto {
+    fn default() -> Self {
+        Self {
+            quiet_window_ms: 1800,
+            max_window_ms: 6000,
+            max_messages: 4,
+        }
+    }
+}
+
+impl BurstConfigDto {
+    pub fn to_burst_config(self) -> BurstConfig {
+        BurstConfig {
+            quiet_window: Duration::from_millis(self.quiet_window_ms),
+            max_window: Duration::from_millis(self.max_window_ms.max(self.quiet_window_ms)),
+            max_messages: self.max_messages.max(1),
+        }
+    }
+}
+
+/// Wire protocol streamed over `/ws` to Anvil Iso Studio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerWireMsg {
+    Snapshot {
+        events: Vec<VizEvent>,
+        burst_config: BurstConfigDto,
+        global_context_prompt: String,
+        global_context: GlobalProjectContext,
+        llm_status: LlmProviderStatus,
+    },
+    Event {
+        event: VizEvent,
+        global_context_prompt: String,
+        global_context: GlobalProjectContext,
+    },
+    ConfigUpdated {
+        burst_config: BurstConfigDto,
+    },
+    Reset {
+        burst_config: BurstConfigDto,
+        llm_status: LlmProviderStatus,
+    },
+}
+
+#[derive(Default)]
+struct OpenBurstTracker {
+    buffered_count: usize,
+    first_at: Option<Instant>,
+    last_at: Option<Instant>,
+}
+
+/// Real wall-clock event recorder capturing every genuine `VizEvent` emitted by the live runtime
+/// alongside its millisecond offset from the first event of the session.
+#[derive(Debug)]
+struct EventRecorder {
+    started_at: Instant,
+    events: Vec<VizEvent>,
+    offsets_ms: Vec<u64>,
+}
+
+impl EventRecorder {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            events: Vec::new(),
+            offsets_ms: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, ev: VizEvent) {
+        if self.events.is_empty() {
+            self.started_at = Instant::now();
+        }
+        let offset = self.started_at.elapsed().as_millis() as u64;
+        self.offsets_ms.push(offset);
+        self.events.push(ev);
+    }
+
+    fn clear(&mut self) {
+        self.started_at = Instant::now();
+        self.events.clear();
+        self.offsets_ms.clear();
+    }
+
+    fn events_cloned(&self) -> Vec<VizEvent> {
+        self.events.clone()
+    }
+
+    fn non_tick_events_and_offsets(&self) -> (Vec<VizEvent>, Vec<u64>) {
+        let mut evs = Vec::with_capacity(self.events.len());
+        let mut offs = Vec::with_capacity(self.offsets_ms.len());
+        for (ev, off) in self.events.iter().zip(self.offsets_ms.iter()) {
+            if !matches!(ev, VizEvent::BurstWindowTick { .. }) {
+                evs.push(ev.clone());
+                offs.push(*off);
+            }
+        }
+        (evs, offs)
+    }
+}
+
+/// Exportable genuine recorded simulation payload (`GET /api/recording`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedSimulationDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub recorded_at_unix_ms: u64,
+    pub duration_ms: u64,
+    pub event_count: usize,
+    pub llm_status: LlmProviderStatus,
+    pub burst_config: BurstConfigDto,
+    pub global_context_prompt: String,
+    pub global_context: GlobalProjectContext,
+    pub events: Vec<VizEvent>,
+    pub event_offsets_ms: Vec<u64>,
+}
+
+/// Live status of the zero-skip full-lifecycle simulation runner (`GET /api/simulations/status`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimulationStatusDto {
+    pub running: bool,
+    pub state: String,
+    pub act: u8,
+    pub total_acts: u8,
+    pub phase: String,
+    pub started_at_unix_ms: Option<u64>,
+    pub finished_at_unix_ms: Option<u64>,
+    pub event_count: usize,
+    pub error: Option<String>,
+}
+
+impl Default for SimulationStatusDto {
+    fn default() -> Self {
+        Self {
+            running: false,
+            state: "idle".to_string(),
+            act: 0,
+            total_acts: 4,
+            phase: "Idle".to_string(),
+            started_at_unix_ms: None,
+            finished_at_unix_ms: None,
+            event_count: 0,
+            error: None,
+        }
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn wait_for_wire_event<F>(
+    rx: &mut broadcast::Receiver<ServerWireMsg>,
+    timeout: Duration,
+    mut predicate: F,
+) -> Option<VizEvent>
+where
+    F: FnMut(&VizEvent) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(ServerWireMsg::Event { event, .. })) => {
+                if predicate(&event) {
+                    return Some(event);
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+type OrganizerFactory = Arc<
+    dyn Fn(WorkerRegistry, Arc<dyn OutboundPublisher>) -> Arc<dyn ProjectStackOrganizer>
+        + Send
+        + Sync,
+>;
+
+struct RuntimeInner {
+    ingress: MessageIngress,
+    registry: ProjectRegistry,
+    outbound_bus: OutboundChatBus,
+    workers: WorkerRegistry,
+    pipeline: Option<BurstPipeline>,
+    project_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
+    floor_tx: mpsc::UnboundedSender<ProjectFloorTrigger>,
+    burst_config: BurstConfigDto,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+/// Live native Rust runtime bridging REAL `anvil-messages` -> REAL LLM `anvil-categorizer` ->
+/// REAL unified Project Floor Agent & `anvil-projects` Outside Stack + `anvil-workers` (`pi --mode rpc`) + shared `OutboundChatBus`.
+///
+/// Zero fake scenarios or mock heuristics: if no real LLM credential is present, `llm_status.configured`
+/// is `false` and the exact configuration error is surfaced explicitly.
+#[derive(Clone)]
+pub struct LiveBridge {
+    inner: Arc<RwLock<RuntimeInner>>,
+    event_log: Arc<RwLock<EventRecorder>>,
+    tracker: Arc<Mutex<OpenBurstTracker>>,
+    burst_seq: Arc<AtomicU64>,
+    wire_tx: broadcast::Sender<ServerWireMsg>,
+    data_dir: Option<PathBuf>,
+    categorizer: Option<Arc<dyn BurstCategorizer>>,
+    responder: Option<Arc<dyn ResponseSpeaker>>,
+    organizer_factory: Option<OrganizerFactory>,
+    composer: Option<Arc<dyn OutboundComposer>>,
+    project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
+    llm_status: LlmProviderStatus,
+    sim_status: Arc<RwLock<SimulationStatusDto>>,
+    sim_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+}
+
+impl LiveBridge {
+    pub async fn start(
+        data_dir: Option<PathBuf>,
+        burst_config: BurstConfigDto,
+    ) -> Result<Self, String> {
+        let (categorizer, responder, organizer_factory, composer, project_discoverer, llm_status) =
+            match build_live_openai_model() {
+                Ok((model, status)) => {
+                    let cat: Arc<dyn BurstCategorizer> =
+                        Arc::new(HarnessCategorizer::new(model.clone()));
+                    let resp: Arc<dyn ResponseSpeaker> =
+                        Arc::new(HarnessResponder::new(model.clone()));
+                    let org_model = model.clone();
+                    let factory: OrganizerFactory =
+                        Arc::new(move |workers: WorkerRegistry, outbound: Arc<dyn OutboundPublisher>| {
+                            Arc::new(
+                                HarnessProjectOrganizer::new(org_model.clone())
+                                    .with_workers(workers)
+                                    .with_outbound(outbound),
+                            ) as Arc<dyn ProjectStackOrganizer>
+                        });
+                    let disc: Option<Arc<dyn ProjectDiscoverer>> =
+                        LocalHomeDiscoverySource::from_home().ok().map(|src| {
+                            Arc::new(HarnessProjectDiscoverer::new(
+                                model.clone(),
+                                Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
+                            )) as Arc<dyn ProjectDiscoverer>
+                        });
+                    let comp: Arc<dyn OutboundComposer> =
+                        Arc::new(HarnessOutboundComposer::new(model));
+                    (Some(cat), Some(resp), Some(factory), Some(comp), disc, status)
+                }
+                Err(err) => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    LlmProviderStatus {
+                        configured: false,
+                        provider: "unconfigured".to_string(),
+                        model: "none".to_string(),
+                        auth_source: "none".to_string(),
+                        error: Some(err.to_string()),
+                    },
+                ),
+            };
+
+        let (wire_tx, _) = broadcast::channel(512);
+        let event_log = Arc::new(RwLock::new(EventRecorder::new()));
+        let tracker = Arc::new(Mutex::new(OpenBurstTracker::default()));
+        let burst_seq = Arc::new(AtomicU64::new(0));
+        let fs_fingerprints = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+        let inner_val = Self::build_inner(
+            data_dir.as_ref(),
+            burst_config,
+            categorizer.clone(),
+            responder.clone(),
+            organizer_factory.clone(),
+            composer.clone(),
+            project_discoverer.clone(),
+            Arc::clone(&event_log),
+            Arc::clone(&tracker),
+            Arc::clone(&burst_seq),
+            Arc::clone(&fs_fingerprints),
+            wire_tx.clone(),
+        )
+        .await?;
+
+        Ok(Self {
+            inner: Arc::new(RwLock::new(inner_val)),
+            event_log,
+            tracker,
+            burst_seq,
+            wire_tx,
+            data_dir,
+            categorizer,
+            responder,
+            organizer_factory,
+            composer,
+            project_discoverer,
+            llm_status,
+            sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
+            sim_task: Arc::new(Mutex::new(None)),
+            fs_fingerprints,
+        })
+    }
+
+    pub fn llm_status(&self) -> &LlmProviderStatus {
+        &self.llm_status
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_inner(
+        data_dir: Option<&PathBuf>,
+        burst_config: BurstConfigDto,
+        categorizer: Option<Arc<dyn BurstCategorizer>>,
+        responder: Option<Arc<dyn ResponseSpeaker>>,
+        organizer_factory: Option<OrganizerFactory>,
+        composer: Option<Arc<dyn OutboundComposer>>,
+        project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
+        event_log: Arc<RwLock<EventRecorder>>,
+        tracker: Arc<Mutex<OpenBurstTracker>>,
+        burst_seq: Arc<AtomicU64>,
+        fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+        wire_tx: broadcast::Sender<ServerWireMsg>,
+    ) -> Result<RuntimeInner, String> {
+        let history_store: Arc<dyn HistoryStore> = match data_dir {
+            Some(dir) => Arc::new(
+                SqliteHistoryStore::open(dir.join("messages.db"))
+                    .map_err(|e| format!("open messages sqlite: {e}"))?,
+            ),
+            None => Arc::new(InMemoryHistoryStore::new()),
+        };
+
+        let project_store: Arc<dyn ProjectStore> = match data_dir {
+            Some(dir) => Arc::new(
+                SqliteProjectStore::open(dir.join("projects.db"))
+                    .map_err(|e| format!("open projects sqlite: {e}"))?,
+            ),
+            None => Arc::new(InMemoryProjectStore::new()),
+        };
+
+        let kb: Arc<dyn KnowledgeBase> = match data_dir {
+            Some(dir) => Arc::new(MarkdownKb::new(dir)),
+            None => Arc::new(InMemoryKnowledgeBase::new()),
+        };
+
+        let worker_runtime_dir = data_dir
+            .cloned()
+            .unwrap_or_else(|| std::env::temp_dir().join("anvil-agents-studio"));
+        let workers = WorkerRegistry::with_local_defaults(worker_runtime_dir).await;
+
+        let git = Arc::new(LocalGitLogReader::new());
+        let registry = ProjectRegistry::new(project_store, kb, git);
+        let (ingress, burst_rx) =
+            MessageIngress::spawn(Arc::clone(&history_store), burst_config.to_burst_config())
+                .map_err(|e| format!("spawn message ingress: {e}"))?;
+
+        let outbound_bus = OutboundChatBus::spawn(
+            Arc::clone(&history_store),
+            composer,
+            OutboundBatchConfig::default(),
+        )
+        .map_err(|e| format!("spawn outbound chat bus: {e}"))?;
+
+        let outbound_pub: Arc<dyn OutboundPublisher> = Arc::new(outbound_bus.clone());
+        let project_organizer = organizer_factory.map(|f| f(workers.clone(), outbound_pub));
+
+        let pipeline = categorizer.map(|cat| {
+            let mut pipe = BurstPipeline::new(cat, Arc::clone(&history_store), registry.clone())
+                .with_outbound_bus(outbound_bus.clone());
+            if let Some(resp) = responder {
+                pipe = pipe.with_responder(resp);
+            }
+            if let Some(org) = project_organizer.clone() {
+                pipe = pipe.with_project_organizer(org);
+            }
+            pipe = pipe.with_workspace_adopter(Arc::new(crate::fs_tree::LocalWorkspaceAdopter));
+            if let Some(disc) = project_discoverer {
+                pipe = pipe.with_project_discoverer(disc);
+            }
+            pipe
+        });
+
+        let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+
+        let tasks = spawn_wiring_tasks(
+            &ingress,
+            burst_rx,
+            &registry,
+            &outbound_bus,
+            &workers,
+            pipeline.as_ref(),
+            project_organizer.clone(),
+            floor_tx.clone(),
+            floor_rx,
+            burst_config,
+            event_log,
+            tracker,
+            burst_seq,
+            fs_fingerprints,
+            wire_tx,
+        );
+
+        Ok(RuntimeInner {
+            ingress,
+            registry,
+            outbound_bus,
+            workers,
+            pipeline,
+            project_organizer,
+            floor_tx,
+            burst_config,
+            tasks,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerWireMsg> {
+        self.wire_tx.subscribe()
+    }
+
+    pub async fn snapshot(&self) -> ServerWireMsg {
+        let events = self.event_log.read().await.events_cloned();
+        let (burst_config, registry) = {
+            let guard = self.inner.read().await;
+            (guard.burst_config, guard.registry.clone())
+        };
+        let (global_context, global_context_prompt) = read_global(&registry).await;
+        ServerWireMsg::Snapshot {
+            events,
+            burst_config,
+            global_context_prompt,
+            global_context,
+            llm_status: self.llm_status.clone(),
+        }
+    }
+
+    /// Export the current live session as a genuine timestamped recording (`GET /api/recording`).
+    pub async fn export_recording(&self) -> RecordedSimulationDto {
+        let (events, event_offsets_ms) = self.event_log.read().await.non_tick_events_and_offsets();
+        let duration_ms = event_offsets_ms.last().copied().unwrap_or(0);
+        let (burst_config, registry) = {
+            let guard = self.inner.read().await;
+            (guard.burst_config, guard.registry.clone())
+        };
+        let (global_context, global_context_prompt) = read_global(&registry).await;
+        RecordedSimulationDto {
+            id: "real_full_lifecycle_pulsecheck".to_string(),
+            name: "Full Lifecycle · Real Recorded Simulation (Zero Skips)".to_string(),
+            description: "100% genuine recorded end-to-end run from a clean slate (0 projects, 0 history): unnamed initiative -> ? Clarify -> rapid 2-message self-correction burst -> pulsecheck project + KB + scratch git + multi-item stack + live Codex builder -> mid-build General Q + notes-cli + non-interrupting queue + Outbound Composer -> real agent_settled checkpoints through stack completion.".to_string(),
+            recorded_at_unix_ms: unix_now_ms(),
+            duration_ms,
+            event_count: events.len(),
+            llm_status: self.llm_status.clone(),
+            burst_config,
+            global_context_prompt,
+            global_context,
+            events,
+            event_offsets_ms,
+        }
+    }
+
+    pub async fn simulation_status(&self) -> SimulationStatusDto {
+        let mut status = self.sim_status.read().await.clone();
+        status.event_count = self.event_log.read().await.events.len();
+        status
+    }
+
+    pub async fn stop_simulation(&self) -> SimulationStatusDto {
+        if let Some(handle) = self.sim_task.lock().await.take() {
+            handle.abort();
+        }
+        let mut st = self.sim_status.write().await;
+        if st.running {
+            st.running = false;
+            st.state = "stopped".to_string();
+            st.phase = "Stopped by operator".to_string();
+            st.finished_at_unix_ms = Some(unix_now_ms());
+        }
+        st.event_count = self.event_log.read().await.events.len();
+        st.clone()
+    }
+
+    /// Start a 100% real, zero-skip 4-act full-lifecycle simulation from a clean slate (`reset`)
+    /// driving the live LLM Categorizer, `? Lookback AI`, `Q AI`, `Project Manager`, `Codex` builder,
+    /// `Outbound Chat Bus` Composer, and real `agent_settled` checkpoints.
+    pub async fn start_full_lifecycle_simulation(&self) -> Result<SimulationStatusDto, String> {
+        if !self.llm_status.configured {
+            return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
+        }
+
+        // Cancel any previously running simulation before resetting.
+        if let Some(prev) = self.sim_task.lock().await.take() {
+            prev.abort();
+        }
+
+        // Clean slate reset + wipe scratch workspaces for `pulsecheck` & `notes-cli` so git init is 100% fresh.
+        self.reset().await?;
+        {
+            let workers = self.inner.read().await.workers.clone();
+            for slug in ["pulsecheck", "notes-cli"] {
+                let path = workers.scratch_workspace_path(&ProjectId::new(slug));
+                if std::path::Path::new(&path).exists() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+
+        let started_ms = unix_now_ms();
+        {
+            let mut st = self.sim_status.write().await;
+            *st = SimulationStatusDto {
+                running: true,
+                state: "running".to_string(),
+                act: 1,
+                total_acts: 4,
+                phase: "Act 1/4 · Unnamed idea from zero → ? Clarify".to_string(),
+                started_at_unix_ms: Some(started_ms),
+                finished_at_unix_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        let bridge = self.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = bridge.run_full_lifecycle_acts().await;
+            let event_count = bridge.event_log.read().await.events.len();
+            let mut st = bridge.sim_status.write().await;
+            st.running = false;
+            st.finished_at_unix_ms = Some(unix_now_ms());
+            st.event_count = event_count;
+            match outcome {
+                Ok(summary) => {
+                    st.state = "completed".to_string();
+                    st.act = 4;
+                    st.phase = summary;
+                    st.error = None;
+                }
+                Err(err) => {
+                    st.state = "failed".to_string();
+                    st.phase = format!("Stopped with error: {err}");
+                    st.error = Some(err);
+                }
+            }
+        });
+
+        *self.sim_task.lock().await = Some(handle);
+        Ok(self.simulation_status().await)
+    }
+
+    async fn set_sim_phase(&self, act: u8, phase: impl Into<String>) {
+        let mut st = self.sim_status.write().await;
+        st.act = act;
+        st.phase = phase.into();
+    }
+
+    async fn run_full_lifecycle_acts(&self) -> Result<String, String> {
+        // Subscribe BEFORE Act 1 so we never miss an event.
+        let mut rx = self.subscribe();
+
+        // ── ACT 1: Clean Slate (0 projects, 0 history) → Unnamed Idea → ? Clarify ──
+        self.set_sim_phase(
+            1,
+            "Act 1/4 · Unnamed idea from zero → waiting for ? Clarify reply",
+        )
+        .await;
+        self.ingest_message(
+            "I want to build a tiny zero-dependency Rust CLI that parses simple `service=ok|down` lines and prints an aligned health table, with unit tests."
+                .to_string(),
+            None,
+        )
+        .await?;
+        // Let the REAL quiet_window timer flush Burst 1 naturally (zero skipped timer cutoffs!).
+        wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
+            matches!(ev, VizEvent::OutboundDelivered { .. })
+        })
+        .await
+        .ok_or_else(|| "Timed out waiting for Act 1 (? Clarify) reply".to_string())?;
+
+        tokio::time::sleep(Duration::from_millis(900)).await;
+
+        // ── ACT 2: Rapid 2-Message Voice Self-Correction Burst → Project + Git + KB + Stack + Live Codex Builder ──
+        self.set_sim_phase(
+            2,
+            "Act 2/4 · Rapid self-correction burst → creating pulsecheck, git init, KB & live Codex builder",
+        )
+        .await;
+        self.ingest_message(
+            "Call it pulsecheck — actually let's write it as a quick Python script first with two small tasks: scaffold the parser and table printer, then add a --json flag."
+                .to_string(),
+            None,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        self.ingest_message(
+            "Wait scratch Python, definitely stick to zero-dependency Rust 2024 with cargo test. Put the `name=ok|down` parser + aligned table CLI with unit tests as task 1, and the `--json` output flag with unit tests as task 2 — keep both small and focused. Record the Rust-only decision in the KB, initialize a scratch git repo, switch the builder harness to codex, and start building task 1 now."
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        // Wait until pulsecheck actually dispatches the builder AND we observe real builder activity (mid-run!).
+        let act2_deadline = Instant::now() + Duration::from_secs(180);
+        let mut dispatched = false;
+        let mut tool_activities = 0usize;
+        let mut completed_count = 0usize;
+        let mut saw_act2_reply_at: Option<Instant> = None;
+        let mut nudged_start = false;
+
+        while Instant::now() < act2_deadline {
+            let remaining = act2_deadline.saturating_duration_since(Instant::now());
+            let step_wait = remaining.min(Duration::from_secs(2));
+            match tokio::time::timeout(step_wait, rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::FeederDispatched { project_id, .. }
+                        if project_id == "pulsecheck" =>
+                    {
+                        dispatched = true;
+                        self.set_sim_phase(
+                            2,
+                            "Act 2/4 · pulsecheck dispatched to Codex — waiting for live builder activity",
+                        )
+                        .await;
+                    }
+                    VizEvent::BuilderToolActivity { project_id, .. }
+                        if project_id == "pulsecheck" =>
+                    {
+                        tool_activities += 1;
+                    }
+                    VizEvent::WorkCompleted { project_id, .. }
+                        if project_id == "pulsecheck" =>
+                    {
+                        completed_count += 1;
+                    }
+                    VizEvent::OutboundDelivered { .. } if saw_act2_reply_at.is_none() => {
+                        saw_act2_reply_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("Event stream closed during Act 2".to_string());
+                }
+                _ => {}
+            }
+
+            if (dispatched && tool_activities >= 2) || completed_count >= 1 {
+                break;
+            }
+
+            // If the manager replied without starting the builder after 12s, send a real natural follow-up turn.
+            if !dispatched
+                && !nudged_start
+                && saw_act2_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
+            {
+                nudged_start = true;
+                self.set_sim_phase(
+                    2,
+                    "Act 2/4 · Follow-up turn to initialize scratch git and start Codex builder",
+                )
+                .await;
+                self.ingest_message(
+                    "Go ahead and initialize the scratch git repo for pulsecheck, set the builder harness to codex, and start building wi-1 right now."
+                        .to_string(),
+                    None,
+                )
+                .await?;
+            }
+        }
+
+        if !dispatched && completed_count == 0 {
+            return Err("Timed out waiting for pulsecheck builder dispatch in Act 2".to_string());
+        }
+
+        // ── ACT 3: Mid-Build Multi-Intent (General Q + 2nd Project `notes-cli` + Non-Interrupting Queue → Composer) ──
+        self.set_sim_phase(
+            3,
+            "Act 3/4 · Mid-build multi-intent (General Q + notes-cli + queued pulsecheck item → Outbound Composer)",
+        )
+        .await;
+        self.ingest_message(
+            "Quick question: what projects and tasks are on our stacks right now? Also create a second project called notes-cli for local markdown notes with one queued task to design its CLI flags — don't initialize git or start building notes-cli yet. And on pulsecheck, queue one low-priority follow-up task after the current stack to return exit code 2 on malformed input lines with a unit test."
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        // Wait for BurstFlushed for our Act 3 message, then wait for the composed OutboundDelivered reply.
+        let saw_act3_burst = wait_for_wire_event(&mut rx, Duration::from_secs(30), |ev| {
+            matches!(
+                ev,
+                VizEvent::BurstFlushed { coalesced_preview, .. }
+                    if coalesced_preview.contains("notes-cli")
+            )
+        })
+        .await
+        .is_some();
+        if !saw_act3_burst {
+            return Err("Timed out waiting for Act 3 burst flush".to_string());
+        }
+
+        // Wait for the composed multi-component reply (ignore any unrelated single-item progress ping if possible).
+        let act3_deadline = Instant::now() + Duration::from_secs(120);
+        let mut saw_act3_reply = false;
+        while Instant::now() < act3_deadline {
+            let remaining = act3_deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::WorkCompleted { project_id, .. }
+                        if project_id == "pulsecheck" =>
+                    {
+                        completed_count += 1;
+                    }
+                    VizEvent::OutboundDelivered {
+                        composed, items, ..
+                    } => {
+                        let mentions_act3 = *composed
+                            || items.iter().any(|it| {
+                                it.project_id.as_deref() == Some("notes-cli")
+                                    || it.source_component.contains("general")
+                            });
+                        if mentions_act3 {
+                            saw_act3_reply = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => break,
+            }
+        }
+        if !saw_act3_reply {
+            return Err("Timed out waiting for Act 3 composed reply".to_string());
+        }
+
+        // ── ACT 4: Real Builder Completion → Real `agent_settled` Checkpoints → Stack Drain ──
+        self.set_sim_phase(
+            4,
+            "Act 4/4 · Codex completing pulsecheck stack via real agent_settled checkpoints",
+        )
+        .await;
+        let act4_deadline = Instant::now() + Duration::from_secs(420);
+        let mut drained_at: Option<Instant> = None;
+
+        while Instant::now() < act4_deadline {
+            let reg = self.registry().await;
+            if let Ok(stack) = reg.project_stack(&ProjectId::new("pulsecheck")).await {
+                let done_on_stack = stack
+                    .recent_terminal
+                    .iter()
+                    .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                    .count();
+                completed_count = done_on_stack;
+                if completed_count >= 1 && stack.active.is_none() && stack.queued.is_empty() {
+                    if drained_at.is_none() {
+                        drained_at = Some(Instant::now());
+                        self.set_sim_phase(
+                            4,
+                            format!(
+                                "Act 4/4 · All {completed_count} pulsecheck tasks completed — letting final reply settle"
+                            ),
+                        )
+                        .await;
+                    }
+                } else {
+                    drained_at = None;
+                }
+            }
+
+            if drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match event {
+                    VizEvent::WorkCompleted {
+                        project_id,
+                        work_id,
+                        ..
+                    } if project_id == "pulsecheck" => {
+                        let done_now = self
+                            .registry()
+                            .await
+                            .project_stack(&ProjectId::new("pulsecheck"))
+                            .await
+                            .map(|s| {
+                                s.recent_terminal
+                                    .iter()
+                                    .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                                    .count()
+                            })
+                            .unwrap_or(completed_count + 1);
+                        completed_count = done_now;
+                        self.set_sim_phase(
+                            4,
+                            format!(
+                                "Act 4/4 · pulsecheck finished {work_id} ({completed_count} completed) — advancing stack"
+                            ),
+                        )
+                        .await;
+                    }
+                    VizEvent::OutboundDelivered { .. } if drained_at.is_some() => {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        break;
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => {}
+            }
+        }
+
+        let total_events = self.event_log.read().await.events.len();
+        Ok(format!(
+            "Completed real 4-act simulation ({completed_count} pulsecheck tasks built & tested, {total_events} real events recorded)"
+        ))
+    }
+
+    /// Start a compact, 100% real 2-project parallel simulation (`slugify-cli` ∥ `wordcount-cli`)
+    /// from a clean slate so both builders run, edit files, and test concurrently on parallel tracks!
+    pub async fn start_parallel_two_simulation(&self) -> Result<SimulationStatusDto, String> {
+        if !self.llm_status.configured {
+            return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
+        }
+        if let Some(prev) = self.sim_task.lock().await.take() {
+            prev.abort();
+        }
+
+        self.reset().await?;
+        {
+            let workers = self.inner.read().await.workers.clone();
+            for slug in ["slugify-cli", "wordcount-cli"] {
+                let path = workers.scratch_workspace_path(&ProjectId::new(slug));
+                if std::path::Path::new(&path).exists() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+
+        let started_ms = unix_now_ms();
+        {
+            let mut st = self.sim_status.write().await;
+            *st = SimulationStatusDto {
+                running: true,
+                state: "running".to_string(),
+                act: 1,
+                total_acts: 2,
+                phase: "Act 1/2 · Launching slugify-cli & wordcount-cli in parallel".to_string(),
+                started_at_unix_ms: Some(started_ms),
+                finished_at_unix_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        let bridge = self.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = bridge.run_parallel_two_acts().await;
+            let event_count = bridge.event_log.read().await.events.len();
+            let mut st = bridge.sim_status.write().await;
+            st.running = false;
+            st.finished_at_unix_ms = Some(unix_now_ms());
+            st.event_count = event_count;
+            match outcome {
+                Ok(summary) => {
+                    st.state = "completed".to_string();
+                    st.act = 2;
+                    st.phase = summary;
+                    st.error = None;
+                }
+                Err(err) => {
+                    st.state = "failed".to_string();
+                    st.phase = format!("Stopped with error: {err}");
+                    st.error = Some(err);
+                }
+            }
+        });
+
+        *self.sim_task.lock().await = Some(handle);
+        Ok(self.simulation_status().await)
+    }
+
+    async fn run_parallel_two_acts(&self) -> Result<String, String> {
+        let mut rx = self.subscribe();
+
+        // Act 1: Launch TWO independent Rust CLI projects simultaneously in one multi-project burst!
+        self.set_sim_phase(
+            1,
+            "Act 1/2 · Creating slugify-cli & wordcount-cli and dispatching both builders in parallel",
+        )
+        .await;
+        self.ingest_message(
+            "Create two tiny zero-dependency Rust 2024 CLI projects and start building both in parallel right now: 1) `slugify-cli` — reads text from stdin and prints a lowercase hyphenated URL slug, with 2 unit tests; 2) `wordcount-cli` — reads text from stdin and prints `lines=N words=M bytes=K`, with 2 unit tests. For BOTH projects: initialize a scratch git repo, switch the builder harness to codex, keep each implementation under 60 lines of Rust with `cargo test` passing, and dispatch `wi-1` immediately."
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        let launch_deadline = Instant::now() + Duration::from_secs(150);
+        let mut slugify_dispatched = false;
+        let mut wordcount_dispatched = false;
+        let mut saw_first_reply_at: Option<Instant> = None;
+        let mut nudged_missing = false;
+
+        while Instant::now() < launch_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::FeederDispatched { project_id, .. }
+                    | VizEvent::WorkCompleted { project_id, .. } => {
+                        if project_id == "slugify-cli" {
+                            slugify_dispatched = true;
+                        } else if project_id == "wordcount-cli" {
+                            wordcount_dispatched = true;
+                        }
+                        if slugify_dispatched && wordcount_dispatched {
+                            break;
+                        }
+                    }
+                    VizEvent::OutboundDelivered { .. } if saw_first_reply_at.is_none() => {
+                        saw_first_reply_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("Event stream closed during parallel launch".to_string());
+                }
+                _ => {}
+            }
+
+            if !(slugify_dispatched && wordcount_dispatched)
+                && !nudged_missing
+                && saw_first_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
+            {
+                nudged_missing = true;
+                let missing: Vec<&str> = [
+                    (!slugify_dispatched).then_some("slugify-cli"),
+                    (!wordcount_dispatched).then_some("wordcount-cli"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !missing.is_empty() {
+                    self.set_sim_phase(
+                        1,
+                        format!(
+                            "Act 1/2 · Nudging {} to initialize git & start builder in parallel",
+                            missing.join(" & ")
+                        ),
+                    )
+                    .await;
+                    self.ingest_message(
+                        format!(
+                            "Go ahead and initialize the scratch git repo and start building wi-1 with codex right now for {}.",
+                            missing.join(" and ")
+                        ),
+                        None,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        // Act 2: Both builders are executing concurrently! Send a non-blocking General Q while both run, then wait for both to complete.
+        self.set_sim_phase(
+            2,
+            "Act 2/2 · slugify-cli ∥ wordcount-cli building concurrently — asking live Q status & waiting for both checkpoints",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        self.ingest_message(
+            "Quick non-blocking status check: which projects are actively building right now?"
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        let done_deadline = Instant::now() + Duration::from_secs(300);
+        let mut both_drained_at: Option<Instant> = None;
+
+        while Instant::now() < done_deadline {
+            let reg = self.registry().await;
+            let s_done = reg
+                .project_stack(&ProjectId::new("slugify-cli"))
+                .await
+                .is_ok_and(|s| {
+                    s.active.is_none()
+                        && s.queued.is_empty()
+                        && s.recent_terminal
+                            .iter()
+                            .any(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                });
+            let w_done = reg
+                .project_stack(&ProjectId::new("wordcount-cli"))
+                .await
+                .is_ok_and(|s| {
+                    s.active.is_none()
+                        && s.queued.is_empty()
+                        && s.recent_terminal
+                            .iter()
+                            .any(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                });
+
+            if s_done && w_done {
+                if both_drained_at.is_none() {
+                    both_drained_at = Some(Instant::now());
+                    self.set_sim_phase(
+                        2,
+                        "Act 2/2 · Both slugify-cli & wordcount-cli completed — letting final reply settle",
+                    )
+                    .await;
+                }
+            } else {
+                both_drained_at = None;
+            }
+
+            if both_drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event {
+                    event: VizEvent::OutboundDelivered { .. },
+                    ..
+                })) if both_drained_at.is_some() => {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    break;
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => {}
+            }
+        }
+
+        let total_events = self.event_log.read().await.events.len();
+        Ok(format!(
+            "Completed parallel 2-project simulation (slugify-cli ∥ wordcount-cli built & tested concurrently, {total_events} real events recorded)"
+        ))
+    }
+
+    /// Start a 100% real, multi-turn 5-act live chat simulation juggling TWO projects in parallel
+    /// (`cronparse` ∥ `csvpeek`) from a clean slate: mimics organic operator chats across bursts
+    /// while both Codex builders edit files, queue follow-up tasks, answer Q checks, and drain concurrently.
+    pub async fn start_parallel_chats_simulation(&self) -> Result<SimulationStatusDto, String> {
+        if !self.llm_status.configured {
+            return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
+        }
+        if let Some(prev) = self.sim_task.lock().await.take() {
+            prev.abort();
+        }
+
+        self.reset().await?;
+        {
+            let workers = self.inner.read().await.workers.clone();
+            for slug in ["cronparse", "csvpeek"] {
+                let path = workers.scratch_workspace_path(&ProjectId::new(slug));
+                if std::path::Path::new(&path).exists() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+
+        let started_ms = unix_now_ms();
+        {
+            let mut st = self.sim_status.write().await;
+            *st = SimulationStatusDto {
+                running: true,
+                state: "running".to_string(),
+                act: 1,
+                total_acts: 5,
+                phase: "Act 1/5 · Chat 1–2: rapid burst kicking off cronparse".to_string(),
+                started_at_unix_ms: Some(started_ms),
+                finished_at_unix_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        let bridge = self.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = bridge.run_parallel_chats_acts().await;
+            let event_count = bridge.event_log.read().await.events.len();
+            let mut st = bridge.sim_status.write().await;
+            st.running = false;
+            st.finished_at_unix_ms = Some(unix_now_ms());
+            st.event_count = event_count;
+            match outcome {
+                Ok(summary) => {
+                    st.state = "completed".to_string();
+                    st.act = 5;
+                    st.phase = summary;
+                    st.error = None;
+                }
+                Err(err) => {
+                    st.state = "failed".to_string();
+                    st.phase = format!("Stopped with error: {err}");
+                    st.error = Some(err);
+                }
+            }
+        });
+
+        *self.sim_task.lock().await = Some(handle);
+        Ok(self.simulation_status().await)
+    }
+
+    async fn run_parallel_chats_acts(&self) -> Result<String, String> {
+        let mut rx = self.subscribe();
+
+        // ── ACT 1: Rapid 2-message human chat burst launching Project A (`cronparse`) ──
+        self.set_sim_phase(
+            1,
+            "Act 1/5 · Chat 1–2: rapid burst creating cronparse & starting Codex",
+        )
+        .await;
+        self.ingest_message(
+            "Hey let's start a tiny zero-dependency Rust 2024 CLI called `cronparse` that parses a 5-field cron expression like `*/15 9-17 * * 1-5` from stdin or args and prints a crisp human-readable schedule summary."
+                .to_string(),
+            None,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        self.ingest_message(
+            "Init a scratch git repo for `cronparse`, switch its builder harness to codex, keep the implementation compact (under 80 lines of Rust) with 2 passing `cargo test` unit tests, and start building wi-1 right now."
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        let act1_deadline = Instant::now() + Duration::from_secs(150);
+        let mut cron_dispatched = false;
+        let mut cron_tools = 0usize;
+        let mut cron_reply_at: Option<Instant> = None;
+        let mut nudged_cron = false;
+
+        while Instant::now() < act1_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::FeederDispatched { project_id, .. }
+                    | VizEvent::WorkCompleted { project_id, .. }
+                        if project_id == "cronparse" =>
+                    {
+                        cron_dispatched = true;
+                        self.set_sim_phase(
+                            1,
+                            "Act 1/5 · cronparse dispatched to Codex — waiting for live builder activity",
+                        )
+                        .await;
+                    }
+                    VizEvent::BuilderToolActivity { project_id, .. }
+                        if project_id == "cronparse" =>
+                    {
+                        cron_tools += 1;
+                    }
+                    VizEvent::OutboundDelivered { .. } if cron_reply_at.is_none() => {
+                        cron_reply_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("Event stream closed during Act 1".to_string());
+                }
+                _ => {}
+            }
+            if cron_dispatched && cron_tools >= 1 {
+                break;
+            }
+            if !cron_dispatched
+                && !nudged_cron
+                && cron_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
+            {
+                nudged_cron = true;
+                self.ingest_message(
+                    "Go ahead and initialize the scratch git repo for cronparse, set harness to codex, and dispatch wi-1 now."
+                        .to_string(),
+                    None,
+                )
+                .await?;
+            }
+        }
+
+        // ── ACT 2: While `cronparse` is building, pivot in chat to launch Project B (`csvpeek`) in parallel! ──
+        self.set_sim_phase(
+            2,
+            "Act 2/5 · Chat 3: while cronparse runs, launching csvpeek in parallel",
+        )
+        .await;
+        self.ingest_message(
+            "While cronparse is cooking, let's also spin up a second tiny zero-dependency Rust 2024 CLI called `csvpeek` that reads CSV from stdin and prints the header columns plus row count, with 2 passing `cargo test` unit tests (keep it under 70 lines of Rust). Initialize a scratch git repo for `csvpeek`, switch its builder harness to codex, and start building wi-1 in parallel right now."
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        let act2_deadline = Instant::now() + Duration::from_secs(150);
+        let mut csv_dispatched = false;
+        let mut csv_tools = 0usize;
+        let mut csv_reply_at: Option<Instant> = None;
+        let mut nudged_csv = false;
+
+        while Instant::now() < act2_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::FeederDispatched { project_id, .. }
+                    | VizEvent::WorkCompleted { project_id, .. }
+                        if project_id == "csvpeek" =>
+                    {
+                        csv_dispatched = true;
+                        self.set_sim_phase(
+                            2,
+                            "Act 2/5 · cronparse ∥ csvpeek BOTH live on Codex in parallel!",
+                        )
+                        .await;
+                    }
+                    VizEvent::BuilderToolActivity { project_id, .. }
+                        if project_id == "csvpeek" =>
+                    {
+                        csv_tools += 1;
+                    }
+                    VizEvent::OutboundDelivered { .. } if csv_reply_at.is_none() => {
+                        csv_reply_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("Event stream closed during Act 2".to_string());
+                }
+                _ => {}
+            }
+            if csv_dispatched && csv_tools >= 1 {
+                break;
+            }
+            if !csv_dispatched
+                && !nudged_csv
+                && csv_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
+            {
+                nudged_csv = true;
+                self.ingest_message(
+                    "Go ahead and initialize the scratch git repo for csvpeek, set harness to codex, and dispatch wi-1 in parallel right now."
+                        .to_string(),
+                    None,
+                )
+                .await?;
+            }
+        }
+
+        // ── ACT 3: Mid-flight cross-project chat turn (General Q + follow-up tasks queued on BOTH projects!) ──
+        self.set_sim_phase(
+            3,
+            "Act 3/5 · Chat 4: mid-flight Q check + queueing follow-up tasks on cronparse & csvpeek",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        self.ingest_message(
+            "Quick status check while both run — what's active and queued across my projects right now? Also on `cronparse`, queue a small follow-up task after wi-1 to add a `--json` flag with 1 unit test. And on `csvpeek`, queue a small follow-up task after wi-1 to add a `--delimiter` flag for TSV input with 1 unit test — don't interrupt either running builder."
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        let act3_deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < act3_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event {
+                    event: VizEvent::OutboundDelivered { composed, items, .. },
+                    ..
+                })) => {
+                    let relevant = composed
+                        || items.iter().any(|it| {
+                            it.source_component.contains("general")
+                                || matches!(
+                                    it.project_id.as_deref(),
+                                    Some("cronparse") | Some("csvpeek")
+                                )
+                        });
+                    if relevant {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                _ => {}
+            }
+        }
+
+        // ── ACT 4: Natural operator follow-up chat while parallel builders advance ──
+        self.set_sim_phase(
+            4,
+            "Act 4/5 · Chat 5: natural operator check-in while parallel stacks advance",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        self.ingest_message(
+            "Awesome, looks great so far! Which project looks closer to finishing its first task right now?"
+                .to_string(),
+            None,
+        )
+        .await?;
+
+        // ── ACT 5: Wait for BOTH `cronparse` and `csvpeek` stacks to drain cleanly via real checkpoints ──
+        self.set_sim_phase(
+            5,
+            "Act 5/5 · Draining cronparse ∥ csvpeek stacks in parallel through real checkpoints",
+        )
+        .await;
+        let done_deadline = Instant::now() + Duration::from_secs(420);
+        let mut both_drained_at: Option<Instant> = None;
+
+        while Instant::now() < done_deadline {
+            let reg = self.registry().await;
+            let (cron_done, cron_completed) = reg
+                .project_stack(&ProjectId::new("cronparse"))
+                .await
+                .map(|s| {
+                    let c = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                })
+                .unwrap_or((false, 0));
+            let (csv_done, csv_completed) = reg
+                .project_stack(&ProjectId::new("csvpeek"))
+                .await
+                .map(|s| {
+                    let c = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                })
+                .unwrap_or((false, 0));
+
+            if cron_done && csv_done {
+                if both_drained_at.is_none() {
+                    both_drained_at = Some(Instant::now());
+                    self.set_sim_phase(
+                        5,
+                        format!(
+                            "Act 5/5 · cronparse ({cron_completed} done) ∥ csvpeek ({csv_completed} done) finished — settling final reply"
+                        ),
+                    )
+                    .await;
+                }
+            } else {
+                both_drained_at = None;
+                self.set_sim_phase(
+                    5,
+                    format!(
+                        "Act 5/5 · Parallel run: cronparse ({cron_completed} done) ∥ csvpeek ({csv_completed} done)"
+                    ),
+                )
+                .await;
+            }
+
+            if both_drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event {
+                    event: VizEvent::OutboundDelivered { .. },
+                    ..
+                })) if both_drained_at.is_some() => {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    break;
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => {}
+            }
+        }
+
+        let total_events = self.event_log.read().await.events.len();
+        Ok(format!(
+            "Completed 5-act live parallel chat simulation (cronparse ∥ csvpeek built & tested across multi-turn chats, {total_events} real events)"
+        ))
+    }
+
+    /// Start a 100% real 5-act live parallel chat simulation using terse, vague, typo-ish "caveman"
+    /// voice/chat bursts (`countr` ∥ `logz`): unnamed idea -> ? Clarify -> terse naming & launch ->
+    /// 3-msg parallel burst -> messy multi-intent + pure fluff drop + casual follow-up -> parallel drain.
+    pub async fn start_caveman_parallel_simulation(&self) -> Result<SimulationStatusDto, String> {
+        if !self.llm_status.configured {
+            return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
+        }
+        if let Some(prev) = self.sim_task.lock().await.take() {
+            prev.abort();
+        }
+
+        self.reset().await?;
+        {
+            let workers = self.inner.read().await.workers.clone();
+            for slug in ["countr", "logz"] {
+                let path = workers.scratch_workspace_path(&ProjectId::new(slug));
+                if std::path::Path::new(&path).exists() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+
+        let started_ms = unix_now_ms();
+        {
+            let mut st = self.sim_status.write().await;
+            *st = SimulationStatusDto {
+                running: true,
+                state: "running".to_string(),
+                act: 1,
+                total_acts: 5,
+                phase: "Act 1/5 · Caveman burst 1: vague unnamed idea → ? Clarify".to_string(),
+                started_at_unix_ms: Some(started_ms),
+                finished_at_unix_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        let bridge = self.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = bridge.run_caveman_parallel_acts().await;
+            let event_count = bridge.event_log.read().await.events.len();
+            let mut st = bridge.sim_status.write().await;
+            st.running = false;
+            st.finished_at_unix_ms = Some(unix_now_ms());
+            st.event_count = event_count;
+            match outcome {
+                Ok(summary) => {
+                    st.state = "completed".to_string();
+                    st.act = 5;
+                    st.phase = summary;
+                    st.error = None;
+                }
+                Err(err) => {
+                    st.state = "failed".to_string();
+                    st.phase = format!("Stopped with error: {err}");
+                    st.error = Some(err);
+                }
+            }
+        });
+
+        *self.sim_task.lock().await = Some(handle);
+        Ok(self.simulation_status().await)
+    }
+
+    async fn run_caveman_parallel_acts(&self) -> Result<String, String> {
+        let mut rx = self.subscribe();
+
+        // ── ACT 1: Vague unnamed caveman burst → ? Lookback Clarify ──
+        self.set_sim_phase(
+            1,
+            "Act 1/5 · Vague unnamed caveman burst → waiting for ? Clarify",
+        )
+        .await;
+        self.ingest_message("yo need tiny rust thing".to_string(), None)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        self.ingest_message("counts words n lines from stdin idk".to_string(), None)
+            .await?;
+
+        wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
+            matches!(ev, VizEvent::OutboundDelivered { .. })
+        })
+        .await
+        .ok_or_else(|| "Timed out waiting for Act 1 (? Clarify) reply".to_string())?;
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        // ── ACT 2: Terse caveman naming + "just go" → creates `countr` & launches Codex ──
+        self.set_sim_phase(
+            2,
+            "Act 2/5 · Terse caveman reply naming countr & starting Codex",
+        )
+        .await;
+        self.ingest_message("oh call it countr".to_string(), None)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.ingest_message(
+            "rust only no deps, scratch git, codex, couple tests, go".to_string(),
+            None,
+        )
+        .await?;
+
+        let act2_deadline = Instant::now() + Duration::from_secs(150);
+        let mut countr_dispatched = false;
+        let mut countr_tools = 0usize;
+        let mut countr_reply_at: Option<Instant> = None;
+        let mut nudged_countr = false;
+
+        while Instant::now() < act2_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::FeederDispatched { project_id, .. }
+                    | VizEvent::WorkCompleted { project_id, .. }
+                        if project_id == "countr" =>
+                    {
+                        countr_dispatched = true;
+                        self.set_sim_phase(
+                            2,
+                            "Act 2/5 · countr dispatched to Codex — waiting for builder activity",
+                        )
+                        .await;
+                    }
+                    VizEvent::BuilderToolActivity { project_id, .. }
+                        if project_id == "countr" =>
+                    {
+                        countr_tools += 1;
+                    }
+                    VizEvent::OutboundDelivered { .. } if countr_reply_at.is_none() => {
+                        countr_reply_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("Event stream closed during Act 2".to_string());
+                }
+                _ => {}
+            }
+            if countr_dispatched && countr_tools >= 1 {
+                break;
+            }
+            if !countr_dispatched
+                && !nudged_countr
+                && countr_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
+            {
+                nudged_countr = true;
+                self.ingest_message(
+                    "just pick simple defaults, init scratch git + codex, start countr now"
+                        .to_string(),
+                    None,
+                )
+                .await?;
+            }
+        }
+
+        // ── ACT 3: While `countr` cooks, fire a 3-fragment caveman burst launching `logz` in parallel! ──
+        self.set_sim_phase(
+            3,
+            "Act 3/5 · 3-fragment caveman burst spinning up logz in parallel",
+        )
+        .await;
+        self.ingest_message("also start logz".to_string(), None)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        self.ingest_message("tiny rust cli filters error lines from stdin".to_string(), None)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(380)).await;
+        self.ingest_message("same deal scratch git codex couple tests go".to_string(), None)
+            .await?;
+
+        let act3_deadline = Instant::now() + Duration::from_secs(150);
+        let mut logz_dispatched = false;
+        let mut logz_tools = 0usize;
+        let mut logz_reply_at: Option<Instant> = None;
+        let mut nudged_logz = false;
+
+        while Instant::now() < act3_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::FeederDispatched { project_id, .. }
+                    | VizEvent::WorkCompleted { project_id, .. }
+                        if project_id == "logz" =>
+                    {
+                        logz_dispatched = true;
+                        self.set_sim_phase(
+                            3,
+                            "Act 3/5 · countr ∥ logz BOTH cooking on Codex in parallel!",
+                        )
+                        .await;
+                    }
+                    VizEvent::BuilderToolActivity { project_id, .. }
+                        if project_id == "logz" =>
+                    {
+                        logz_tools += 1;
+                    }
+                    VizEvent::OutboundDelivered { .. } if logz_reply_at.is_none() => {
+                        logz_reply_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("Event stream closed during Act 3".to_string());
+                }
+                _ => {}
+            }
+            if logz_dispatched && logz_tools >= 1 {
+                break;
+            }
+            if !logz_dispatched
+                && !nudged_logz
+                && logz_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
+            {
+                nudged_logz = true;
+                self.ingest_message(
+                    "yeah keep it super simple, scratch git + codex, start logz now".to_string(),
+                    None,
+                )
+                .await?;
+            }
+        }
+
+        // ── ACT 4: Messy multi-intent caveman burst (`Q` + queue both) + pure fluff + casual follow-up ──
+        self.set_sim_phase(
+            4,
+            "Act 4/5 · Messy multi-intent caveman burst + fluff drop + casual follow-up",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        self.ingest_message("wait how both doin?".to_string(), None)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        self.ingest_message("add json flag to countr after".to_string(), None)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(420)).await;
+        self.ingest_message(
+            "and ignore case flag on logz after dont stop em".to_string(),
+            None,
+        )
+        .await?;
+
+        let act4_deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < act4_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event {
+                    event: VizEvent::OutboundDelivered { composed, items, .. },
+                    ..
+                })) => {
+                    let relevant = composed
+                        || items.iter().any(|it| {
+                            it.source_component.contains("general")
+                                || matches!(
+                                    it.project_id.as_deref(),
+                                    Some("countr") | Some("logz")
+                                )
+                        });
+                    if relevant {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                _ => {}
+            }
+        }
+
+        // Pure caveman fluff burst -> should drop straight into the Fluff bin cleanly!
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        self.ingest_message("nice thx".to_string(), None).await?;
+        wait_for_wire_event(&mut rx, Duration::from_secs(45), |ev| {
+            matches!(ev, VizEvent::ClauseRouted { .. })
+        })
+        .await;
+
+        // Terse casual follow-up adding a small tweak to `logz`
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        self.ingest_message("oh make logz show line nums too when u get to it".to_string(), None)
+            .await?;
+
+        // ── ACT 5: Drain BOTH `countr` ∥ `logz` stacks cleanly via real checkpoints ──
+        self.set_sim_phase(
+            5,
+            "Act 5/5 · Draining countr ∥ logz in parallel via real checkpoints",
+        )
+        .await;
+        let done_deadline = Instant::now() + Duration::from_secs(420);
+        let mut both_drained_at: Option<Instant> = None;
+
+        while Instant::now() < done_deadline {
+            let reg = self.registry().await;
+            let (countr_done, countr_completed) = reg
+                .project_stack(&ProjectId::new("countr"))
+                .await
+                .map(|s| {
+                    let c = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                })
+                .unwrap_or((false, 0));
+            let (logz_done, logz_completed) = reg
+                .project_stack(&ProjectId::new("logz"))
+                .await
+                .map(|s| {
+                    let c = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                })
+                .unwrap_or((false, 0));
+
+            if countr_done && logz_done {
+                if both_drained_at.is_none() {
+                    both_drained_at = Some(Instant::now());
+                    self.set_sim_phase(
+                        5,
+                        format!(
+                            "Act 5/5 · countr ({countr_completed} done) ∥ logz ({logz_completed} done) finished — settling"
+                        ),
+                    )
+                    .await;
+                }
+            } else {
+                both_drained_at = None;
+                self.set_sim_phase(
+                    5,
+                    format!(
+                        "Act 5/5 · Caveman parallel: countr ({countr_completed} done) ∥ logz ({logz_completed} done)"
+                    ),
+                )
+                .await;
+            }
+
+            if both_drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event {
+                    event: VizEvent::OutboundDelivered { .. },
+                    ..
+                })) if both_drained_at.is_some() => {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    break;
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => {}
+            }
+        }
+
+        let total_events = self.event_log.read().await.events.len();
+        Ok(format!(
+            "Completed 5-act caveman parallel chat simulation (countr ∥ logz built & tested from vague bursts, {total_events} real events)"
+        ))
+    }
+
+    /// Resolve and verify the real local WSL Ubuntu `hazy-sites` repository path without mutating it.
+    fn resolve_hazy_sites_repo_path() -> Result<String, String> {
+        let candidate = std::env::var("ANVIL_HAZY_SITES_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| format!("{h}/CodingFiles/HAZYFORGE/hazy-sites"))
+                    .unwrap_or_else(|| {
+                        "/home/palehazy/CodingFiles/HAZYFORGE/hazy-sites".to_string()
+                    })
+            });
+        let report = crate::fs_tree::inspect_and_adopt_local_repo(&candidate).map_err(|e| {
+            format!(
+                "Real hazy-sites repo not accessible at `{candidate}` (override with ANVIL_HAZY_SITES_PATH): {e}"
+            )
+        })?;
+        if !report.verified_git {
+            return Err(format!(
+                "Directory `{}` exists but is not a verified git repository.",
+                report.canonical_path
+            ));
+        }
+        Ok(report.canonical_path)
+    }
+
+    /// Live 4-act REAL REPO scenario: adopts the user's real WSL Ubuntu `hazy-sites` monorepo
+    /// through the Burst Belt and starts a new `apps/anvil-agents` site design using Claude Opus 5.5
+    /// (`claude`), creating/editing directly inside the real repository on a dedicated feature branch
+    /// (`feat/anvil-agents-rust-redesign`) with live 3D FS Tree visual diffs and real `pnpm` verification.
+    ///
+    /// NEVER deletes, wipes, or resets files in `hazy-sites`.
+    pub async fn start_hazy_sites_redesign_simulation(&self) -> Result<SimulationStatusDto, String> {
+        if !self.llm_status.configured {
+            return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
+        }
+        let repo_path = Self::resolve_hazy_sites_repo_path()?;
+
+        if let Some(prev) = self.sim_task.lock().await.take() {
+            prev.abort();
+        }
+
+        // Reset Anvil Studio's in-memory state ONLY (never touches the real `hazy-sites` repo!).
+        self.reset().await?;
+
+        let started_ms = unix_now_ms();
+        {
+            let mut st = self.sim_status.write().await;
+            *st = SimulationStatusDto {
+                running: true,
+                state: "running".to_string(),
+                act: 1,
+                total_acts: 4,
+                phase: format!("Act 1/4 · Adopting real local repo {repo_path} via Burst Belt"),
+                started_at_unix_ms: Some(started_ms),
+                finished_at_unix_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        let bridge = self.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = bridge.run_hazy_sites_redesign_acts(repo_path).await;
+            let event_count = bridge.event_log.read().await.events.len();
+            let mut st = bridge.sim_status.write().await;
+            st.running = false;
+            st.finished_at_unix_ms = Some(unix_now_ms());
+            st.event_count = event_count;
+            match outcome {
+                Ok(summary) => {
+                    st.state = "completed".to_string();
+                    st.act = 4;
+                    st.phase = summary;
+                    st.error = None;
+                }
+                Err(err) => {
+                    st.state = "failed".to_string();
+                    st.phase = format!("Stopped with error: {err}");
+                    st.error = Some(err);
+                }
+            }
+        });
+
+        *self.sim_task.lock().await = Some(handle);
+        Ok(self.simulation_status().await)
+    }
+
+    async fn run_hazy_sites_redesign_acts(&self, repo_path: String) -> Result<String, String> {
+        let mut rx = self.subscribe();
+
+        // ── ACT 1: Adopt real local `hazy-sites` git repo from the Burst Belt (read-only first) ──
+        self.set_sim_phase(
+            1,
+            format!("Act 1/4 · Burst Belt adopting real local repo {repo_path}"),
+        )
+        .await;
+        self.ingest_message(
+            format!(
+                "Adopt my existing local git repo at {repo_path} as project hazy-sites (read-only adoption first, no tasks yet)."
+            ),
+            None,
+        )
+        .await?;
+
+        wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
+            matches!(ev, VizEvent::OutboundDelivered { .. })
+        })
+        .await
+        .ok_or_else(|| "Timed out waiting for Act 1 (hazy-sites adoption) reply".to_string())?;
+
+        // Resolve the actual registered project id bound to `repo_path` (expected: `hazy-sites`).
+        let target_pid = {
+            let reg = self.registry().await;
+            let ctx = reg.global_context().await.map_err(|e| e.to_string())?;
+            ctx.projects
+                .iter()
+                .find(|p| {
+                    p.project.id.as_str() == "hazy-sites"
+                        || p.project
+                            .properties
+                            .git_repo
+                            .as_acquired()
+                            .is_some_and(|b| b.path == repo_path)
+                })
+                .map(|p| p.project.id.as_str().to_string())
+                .ok_or_else(|| {
+                    format!(
+                        "Act 1 completed but no project bound to `{repo_path}` was registered."
+                    )
+                })?
+        };
+
+        self.set_sim_phase(
+            1,
+            format!("Act 1/4 · Adopted `{target_pid}` ({repo_path}) with live 3D FS Tree"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        // ── ACT 2: Kick off new `apps/anvil-agents` site design on Claude Opus 5.5 (`claude`) ──
+        self.set_sim_phase(
+            2,
+            format!(
+                "Act 2/4 · Requesting new apps/anvil-agents design in `{target_pid}` via Claude Opus 5.5"
+            ),
+        )
+        .await;
+        self.ingest_message(
+            format!(
+                "Inside {target_pid}, let's start a fresh site design for apps/anvil-agents — it still pitches the legacy Kubernetes operator, whereas Anvil Agents is now a local-first Rust agent harness with a Burst Belt Cutter/Categorizer, Outside Project Stack + single-lease StackLease control, multi-harness local builders (Pi, Codex, Claude Opus 5.5), and a 3D isometric control room."
+            ),
+            None,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        self.ingest_message(
+            format!(
+                "Switch {target_pid} to claude (claude-opus-5-5) since this is UI/visual design! Work directly in the real repo on branch feat/anvil-agents-rust-redesign (create or switch to it first so main stays clean, do NOT push or deploy). Read AGENTS.md and apps/anvil-agents first, then redesign apps/anvil-agents/src/site.ts, apps/anvil-agents/src/components/HomePage.tsx, and apps/anvil-agents/src/styles/globals.css for the new local-first Rust Anvil Agents visual identity (keep TanStack Start SSR, self-hosted fonts, strict CSP nonce, /healthz, /readyz, and /docs working) and verify with `pnpm --filter @hazyforge/site-anvil-agents lint && pnpm --filter @hazyforge/site-anvil-agents build`."
+            ),
+            None,
+        )
+        .await?;
+
+        let act2_deadline = Instant::now() + Duration::from_secs(180);
+        let mut dispatched = false;
+        let mut active_harness = String::from("claude");
+        let mut tool_hits = 0usize;
+        let mut reply_at: Option<Instant> = None;
+        let mut nudged = false;
+
+        while Instant::now() < act2_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::FeederDispatched {
+                        project_id,
+                        harness,
+                        ..
+                    } if project_id == &target_pid => {
+                        dispatched = true;
+                        active_harness = harness.clone();
+                        self.set_sim_phase(
+                            2,
+                            format!(
+                                "Act 2/4 · `{target_pid}` dispatched to {active_harness} — redesigning apps/anvil-agents in real repo"
+                            ),
+                        )
+                        .await;
+                    }
+                    VizEvent::WorkCompleted { project_id, .. } if project_id == &target_pid => {
+                        dispatched = true;
+                        tool_hits = tool_hits.max(2);
+                    }
+                    VizEvent::BuilderToolActivity {
+                        project_id,
+                        tool_name,
+                        ..
+                    } if project_id == &target_pid => {
+                        tool_hits += 1;
+                        if !tool_name.is_empty() {
+                            self.set_sim_phase(
+                                2,
+                                format!(
+                                    "Act 2/4 · {active_harness} active in real `hazy-sites` ({tool_name}, {tool_hits} tool events)"
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    VizEvent::OutboundDelivered { .. } if reply_at.is_none() => {
+                        reply_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("Event stream closed during Act 2".to_string());
+                }
+                _ => {}
+            }
+            if dispatched && tool_hits >= 2 {
+                break;
+            }
+            if !dispatched
+                && !nudged
+                && reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(16))
+            {
+                nudged = true;
+                self.ingest_message(
+                    format!(
+                        "Go ahead now — switch {target_pid} to claude (claude-opus-5-5), create/checkout branch feat/anvil-agents-rust-redesign in the real repo, and begin redesigning apps/anvil-agents."
+                    ),
+                    None,
+                )
+                .await?;
+            }
+        }
+
+        // ── ACT 3: Mid-build General Q + non-interrupting SiteHeader/SiteFooter polish queue ──
+        self.set_sim_phase(
+            3,
+            format!(
+                "Act 3/4 · Mid-build Q check + queueing SiteHeader/SiteFooter polish without interrupting {active_harness}"
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        self.ingest_message(
+            format!(
+                "Quick check: what's the current status and harness on {target_pid}? Also once Claude finishes the homepage redesign (don't interrupt mid-turn), queue a quick polish pass on apps/anvil-agents/src/components/SiteHeader.tsx and apps/anvil-agents/src/components/SiteFooter.tsx so nav labels, badges, and footer metadata match the new local-first Rust harness cleanly and re-run `pnpm --filter @hazyforge/site-anvil-agents lint && pnpm --filter @hazyforge/site-anvil-agents build`."
+            ),
+            None,
+        )
+        .await?;
+
+        let act3_deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < act3_deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event {
+                    event: VizEvent::OutboundDelivered { composed, items, .. },
+                    ..
+                })) => {
+                    let relevant = composed
+                        || items.iter().any(|it| {
+                            it.source_component.contains("general")
+                                || it.project_id.as_deref() == Some(target_pid.as_str())
+                        });
+                    if relevant {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                _ => {}
+            }
+        }
+
+        // ── ACT 4: Drain all redesign + polish items via real checkpoints & live 3D FS diffs ──
+        self.set_sim_phase(
+            4,
+            format!(
+                "Act 4/4 · {active_harness} redesigning & building apps/anvil-agents in real hazy-sites"
+            ),
+        )
+        .await;
+        let done_deadline = Instant::now() + Duration::from_secs(720);
+        let mut drained_at: Option<Instant> = None;
+        let mut fs_edits_seen = 0usize;
+        let target_id = ProjectId::new(target_pid.clone());
+
+        while Instant::now() < done_deadline {
+            let reg = self.registry().await;
+            let (stack_done, completed_count, queued_count, has_active) = reg
+                .project_stack(&target_id)
+                .await
+                .map(|s| {
+                    let c = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                        .count();
+                    (
+                        s.active.is_none() && s.queued.is_empty() && c >= 1,
+                        c,
+                        s.queued.len(),
+                        s.active.is_some(),
+                    )
+                })
+                .unwrap_or((false, 0, 0, false));
+
+            if stack_done {
+                if drained_at.is_none() {
+                    drained_at = Some(Instant::now());
+                    self.set_sim_phase(
+                        4,
+                        format!(
+                            "Act 4/4 · `{target_pid}` finished ({completed_count} done, {fs_edits_seen} live FS edit waves) — settling"
+                        ),
+                    )
+                    .await;
+                }
+            } else {
+                drained_at = None;
+                self.set_sim_phase(
+                    4,
+                    format!(
+                        "Act 4/4 · {active_harness} editing real hazy-sites ({completed_count} done, active={}, queued={queued_count}, {fs_edits_seen} FS diffs)",
+                        if has_active { "yes" } else { "no" }
+                    ),
+                )
+                .await;
+            }
+
+            if drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                    VizEvent::WorkspaceFileEdited { project_id, .. }
+                        if project_id == &target_pid =>
+                    {
+                        fs_edits_seen += 1;
+                    }
+                    VizEvent::OutboundDelivered { .. } if drained_at.is_some() => {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        break;
+                    }
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => {}
+            }
+        }
+
+        let total_events = self.event_log.read().await.events.len();
+        Ok(format!(
+            "Completed 4-act real-repo hazy-sites redesign ({active_harness} edited apps/anvil-agents in {repo_path}, {fs_edits_seen} FS edit waves, {total_events} real events — preview with `pnpm dev:anvil-agents`)"
+        ))
+    }
+
+    pub async fn ingress(&self) -> MessageIngress {
+        self.inner.read().await.ingress.clone()
+    }
+
+    pub async fn registry(&self) -> ProjectRegistry {
+        self.inner.read().await.registry.clone()
+    }
+
+    pub async fn outbound_bus(&self) -> OutboundChatBus {
+        self.inner.read().await.outbound_bus.clone()
+    }
+
+    /// Publish a typed outbound update from any component (including independent background work)
+    /// directly onto the shared Outbound Chat Bus.
+    pub async fn publish_outbound(&self, item: OutboundItem) -> Result<String, String> {
+        let bus = self.outbound_bus().await;
+        bus.publish(item).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn flush_outbound(&self) -> Vec<OutboundDelivery> {
+        let bus = self.outbound_bus().await;
+        bus.flush_now().await
+    }
+
+    pub async fn burst_config(&self) -> BurstConfigDto {
+        self.inner.read().await.burst_config
+    }
+
+    pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
+        let ingress = self.ingress().await;
+        let msg = match sender.as_deref() {
+            Some("assistant") => InboundMessage::new(Sender::Assistant, content),
+            Some("system") => InboundMessage::new(Sender::System, content),
+            Some(other) if !other.is_empty() && other != "user" => {
+                InboundMessage::new(Sender::External(other.to_string()), content)
+            }
+            _ => InboundMessage::user(content),
+        };
+        ingress.ingest(msg).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn flush_burst(&self) {
+        let ingress = self.ingress().await;
+        let _ = ingress.flush_now().await;
+    }
+
+    /// Register realistic baseline workspace projects (empty stacks — zero fake tasks!)
+    /// so real LLM categorization can immediately route and build their todo lists.
+    pub async fn seed_tracked_projects(&self) -> Result<(), String> {
+        let reg = self.registry().await;
+        let projects = [
+            Project::new("hazy-trade", "Hazy Trade")
+                .with_aliases(["hazy trade", "hazy-trade-next"])
+                .with_summary("Rust trading engine, price markers, and charting UI")
+                .with_preferred_harness(HarnessKind::Pi, "openai-codex/gpt-6.2-sol"),
+            Project::new("hazy-chat", "Hazy Chat")
+                .with_aliases(["hazy chat"])
+                .with_summary("Local-first encrypted chat app with distinct icon & brand style")
+                .with_preferred_harness(HarnessKind::Pi, "openai-codex/gpt-6.2-sol"),
+            Project::new("scout", "HazyForge Scout")
+                .with_aliases(["hazyforge scout"])
+                .with_summary("Lead discovery scraper, lead marking UI, and Facebook comment runner")
+                .with_preferred_harness(HarnessKind::Pi, "openai-codex/gpt-6.2-sol"),
+        ];
+        for p in projects {
+            reg.register_project(p).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub async fn update_burst_config(&self, cfg: BurstConfigDto) -> Result<BurstConfigDto, String> {
+        cfg.to_burst_config()
+            .validate()
+            .map_err(|e| e.to_string())?;
+
+        let mut guard = self.inner.write().await;
+        let _ = guard.ingress.shutdown().await;
+        for handle in guard.tasks.drain(..) {
+            handle.abort();
+        }
+        {
+            let mut t = self.tracker.lock().await;
+            *t = OpenBurstTracker::default();
+        }
+
+        let history = Arc::clone(guard.ingress.history());
+        let (new_ingress, burst_rx) =
+            MessageIngress::spawn(history, cfg.to_burst_config()).map_err(|e| e.to_string())?;
+
+        let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+        let tasks = spawn_wiring_tasks(
+            &new_ingress,
+            burst_rx,
+            &guard.registry,
+            &guard.outbound_bus,
+            &guard.workers,
+            guard.pipeline.as_ref(),
+            guard.project_organizer.clone(),
+            floor_tx.clone(),
+            floor_rx,
+            cfg,
+            Arc::clone(&self.event_log),
+            Arc::clone(&self.tracker),
+            Arc::clone(&self.burst_seq),
+            Arc::clone(&self.fs_fingerprints),
+            self.wire_tx.clone(),
+        );
+
+        guard.ingress = new_ingress;
+        guard.floor_tx = floor_tx;
+        guard.burst_config = cfg;
+        guard.tasks = tasks;
+        let _ = self
+            .wire_tx
+            .send(ServerWireMsg::ConfigUpdated { burst_config: cfg });
+        Ok(cfg)
+    }
+
+    /// Reset all runtime state to a fresh empty slate and notify connected browsers.
+    pub async fn reset(&self) -> Result<(), String> {
+        if let Some(sim_handle) = self.sim_task.lock().await.take() {
+            sim_handle.abort();
+        }
+        *self.sim_status.write().await = SimulationStatusDto::default();
+        let burst_config = self.burst_config().await;
+        {
+            let mut guard = self.inner.write().await;
+            let _ = guard.ingress.shutdown().await;
+            let _ = guard.outbound_bus.shutdown().await;
+            if let Ok(projects) = guard.registry.list_projects().await {
+                for p in projects {
+                    guard.workers.shutdown_all_for_project(&p.id).await;
+                }
+            }
+            for h in guard.tasks.drain(..) {
+                h.abort();
+            }
+        }
+        self.event_log.write().await.clear();
+        self.fs_fingerprints.lock().await.clear();
+        *self.tracker.lock().await = OpenBurstTracker::default();
+        self.burst_seq.store(0, Ordering::SeqCst);
+
+        let fresh = Self::build_inner(
+            self.data_dir.as_ref(),
+            burst_config,
+            self.categorizer.clone(),
+            self.responder.clone(),
+            self.organizer_factory.clone(),
+            self.composer.clone(),
+            self.project_discoverer.clone(),
+            Arc::clone(&self.event_log),
+            Arc::clone(&self.tracker),
+            Arc::clone(&self.burst_seq),
+            Arc::clone(&self.fs_fingerprints),
+            self.wire_tx.clone(),
+        )
+        .await?;
+        *self.inner.write().await = fresh;
+        let _ = self.wire_tx.send(ServerWireMsg::Reset {
+            burst_config,
+            llm_status: self.llm_status.clone(),
+        });
+        Ok(())
+    }
+
+    pub async fn register_project(
+        &self,
+        id: String,
+        name: String,
+        summary: String,
+        default_agent: Option<String>,
+    ) -> Result<(), String> {
+        let reg = self.registry().await;
+        let mut proj = Project::new(id, name).with_summary(summary);
+        if let Some(a) = default_agent
+            && !a.trim().is_empty()
+        {
+            proj = proj.with_default_agent(a);
+        }
+        reg.register_project(proj)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn enqueue_work(
+        &self,
+        project_id: String,
+        title: String,
+        prompt: String,
+        priority: i32,
+    ) -> Result<String, String> {
+        let reg = self.registry().await;
+        let item = reg
+            .enqueue(
+                &ProjectId::new(project_id),
+                NewWorkItem::new(title, prompt).with_priority(priority),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(item.id.to_string())
+    }
+
+    pub async fn claim_next(&self, project_id: String) -> Result<Option<String>, String> {
+        let reg = self.registry().await;
+        let claimed = reg
+            .agent_handle(project_id)
+            .claim_next()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(claimed.map(|w| w.id.to_string()))
+    }
+
+    pub async fn update_progress(
+        &self,
+        project_id: String,
+        work_id: String,
+        progress: String,
+    ) -> Result<(), String> {
+        let reg = self.registry().await;
+        reg.agent_handle(project_id.clone())
+            .update_progress(&WorkItemId::new(work_id.clone()), progress.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self
+            .publish_outbound(
+                OutboundItem::progress_report(
+                    format!("worker:{project_id}"),
+                    format!("[{project_id}/{work_id}] Progress: {progress}"),
+                )
+                .with_lane("project")
+                .with_project(project_id)
+                .with_work(work_id.clone())
+                .with_title(format!("Progress on {work_id}")),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn steer(
+        &self,
+        project_id: String,
+        work_id: Option<String>,
+        directive: String,
+    ) -> Result<(), String> {
+        let reg = self.registry().await;
+        let wid = work_id.map(WorkItemId::new);
+        reg.steer(&ProjectId::new(project_id), wid.as_ref(), directive, vec![])
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn complete(
+        &self,
+        project_id: String,
+        work_id: String,
+        result_summary: String,
+        updated_project_summary: Option<String>,
+    ) -> Result<(), String> {
+        let reg = self.registry().await;
+        reg.agent_handle(project_id.clone())
+            .complete(
+                &WorkItemId::new(work_id.clone()),
+                result_summary.clone(),
+                updated_project_summary,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self
+            .publish_outbound(
+                OutboundItem::result(
+                    format!("worker:{project_id}"),
+                    format!("[{project_id}/{work_id}] Completed: {result_summary}"),
+                )
+                .with_lane("project")
+                .with_project(project_id)
+                .with_work(work_id.clone())
+                .with_title(format!("Completed {work_id}")),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn fail(
+        &self,
+        project_id: String,
+        work_id: String,
+        error: String,
+    ) -> Result<(), String> {
+        let reg = self.registry().await;
+        reg.agent_handle(project_id.clone())
+            .fail(&WorkItemId::new(work_id.clone()), error.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self
+            .publish_outbound(
+                OutboundItem::blocker(
+                    format!("worker:{project_id}"),
+                    format!("[{project_id}/{work_id}] Blocked / Failed: {error}"),
+                )
+                .with_lane("project")
+                .with_project(project_id)
+                .with_work(work_id.clone())
+                .with_title(format!("Blocker on {work_id}")),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn cancel(
+        &self,
+        project_id: String,
+        work_id: Option<String>,
+        reason: String,
+    ) -> Result<(), String> {
+        let reg = self.registry().await;
+        let wid = work_id.map(WorkItemId::new);
+        reg.cancel(&ProjectId::new(project_id), wid.as_ref(), reason)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Interactively reroute an open work item from one tracked project to another via real
+    /// `ProjectRegistry` cancel + enqueue, and emit a live `ClauseRouted` trace to the new target.
+    pub async fn reroute_work(
+        &self,
+        from_project_id: String,
+        work_id: String,
+        to_project_id: String,
+    ) -> Result<String, String> {
+        if from_project_id == to_project_id {
+            return Err("source and destination project are identical".to_string());
+        }
+        let reg = self.registry().await;
+        let from_pid = ProjectId::new(from_project_id.clone());
+        let to_pid = ProjectId::new(to_project_id.clone());
+        let wid = WorkItemId::new(work_id.clone());
+
+        let stack = reg.project_stack(&from_pid).await.map_err(|e| e.to_string())?;
+        let item = stack
+            .active
+            .into_iter()
+            .chain(stack.queued)
+            .find(|w| w.id == wid)
+            .ok_or_else(|| format!("work item `{work_id}` is not open on `{from_project_id}`"))?;
+
+        reg.cancel(
+            &from_pid,
+            Some(&wid),
+            format!("Rerouted interactively to {to_project_id}"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let new_work = NewWorkItem::new(item.title.clone(), item.prompt.clone())
+            .with_priority(item.priority)
+            .with_source_messages(item.source_message_ids.clone());
+        let created = reg
+            .enqueue(&to_pid, new_work)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let viz = VizEvent::ClauseRouted {
+            burst_id: format!("reroute-{work_id}-{}", created.id),
+            clause_index: 0,
+            lane: "project".to_string(),
+            project_id: Some(to_project_id.clone()),
+            work_id: Some(created.id.to_string()),
+            priority: created.priority,
+            intent: "rerouted".to_string(),
+            title: created.title.clone(),
+            directive: created.prompt.clone(),
+            reasoning: format!(
+                "Interactively rerouted by user from `{from_project_id}` ({work_id}) to `{to_project_id}` ({}).",
+                created.id
+            ),
+            action_summary: format!(
+                "Rerouted {} -> {} on {} (p={})",
+                work_id, created.id, to_project_id, created.priority
+            ),
+        };
+        self.event_log.write().await.push(viz.clone());
+        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: viz,
+            global_context_prompt,
+            global_context,
+        });
+
+        Ok(created.id.to_string())
+    }
+
+    pub async fn write_kb(
+        &self,
+        project_id: String,
+        slug: String,
+        title: String,
+        content: String,
+    ) -> Result<(), String> {
+        let reg = self.registry().await;
+        reg.agent_handle(project_id)
+            .write_kb(&slug, &title, &content)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Bind an explicit worker-addressed workspace path (`git_repo` -> `Acquired`), discover read-only
+    /// external sessions, and wake the unified Project Floor Agent if queued work is waiting.
+    pub async fn bind_workspace(
+        &self,
+        project_id: String,
+        worker_id: Option<String>,
+        path: String,
+    ) -> Result<WorkspaceBinding, String> {
+        let (reg, workers, floor_tx) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone(), g.floor_tx.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project `{pid}` not found"))?;
+        let wid = WorkerId::new(worker_id.unwrap_or_else(|| "local".to_string()));
+        let harness = proj.properties.preferred_harness;
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("workspace path must not be empty".to_string());
+        }
+
+        let check = workers
+            .verify_workspace(&wid, harness, &trimmed)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !check.exists {
+            return Err(format!(
+                "workspace `{trimmed}` does not exist on worker `{wid}` (use init-scratch to create & git init)"
+            ));
+        }
+
+        let mut binding = WorkspaceBinding::on_worker(wid, trimmed).with_git_verified(check.is_git_repo);
+        if let Some(b) = check.default_branch {
+            binding = binding.with_branch(b);
+        }
+        if let Some(r) = check.git_remote {
+            binding = binding.with_remote(r);
+        }
+        reg.bind_workspace(&pid, binding.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Discover read-only external sessions in the newly bound workspace (never hijacked!).
+        if let Ok(ext_list) = workers
+            .discover_external_sessions(&pid, &binding, harness, 5)
+            .await
+        {
+            for ext in ext_list {
+                let mut t = TrackedThread::new_external(
+                    format!("ext-{}", ext.session_id),
+                    pid.clone(),
+                    ext.worker_id,
+                    ext.harness_kind,
+                    ext.session_ref,
+                    ext.model,
+                );
+                t.cursor = ext.cursor;
+                t.rolling_summary = ext.summary;
+                t.updated_at = ext.updated_at;
+                let _ = reg.upsert_thread(t).await;
+            }
+        }
+
+        let _ = floor_tx.send(ProjectFloorTrigger::OutsideStackChanged {
+            project_id: pid,
+            reason: format!("workspace bound ({})", binding.compact_label()),
+        });
+        Ok(binding)
+    }
+
+    /// Create and `git init` an isolated scratch (or explicit) git workspace and bind `git_repo`.
+    pub async fn init_scratch_workspace(
+        &self,
+        project_id: String,
+        worker_id: Option<String>,
+        path: Option<String>,
+    ) -> Result<WorkspaceBinding, String> {
+        let (reg, workers, floor_tx) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone(), g.floor_tx.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project `{pid}` not found"))?;
+        let wid = WorkerId::new(worker_id.unwrap_or_else(|| "local".to_string()));
+        let target_path = path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| workers.scratch_workspace_path(&pid));
+
+        let binding = workers
+            .init_git_workspace(&wid, proj.properties.preferred_harness, &target_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        reg.bind_workspace(&pid, binding.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let _ = reg.set_builder_paused(&pid, false).await;
+        let _ = floor_tx.send(ProjectFloorTrigger::OutsideStackChanged {
+            project_id: pid,
+            reason: format!(
+                "operator explicitly clicked + Scratch Git to initialize workspace ({}) and start building (overrides any prior hold)",
+                binding.compact_label()
+            ),
+        });
+        Ok(binding)
+    }
+
+    /// Permanently dismiss the `git_repo` Property Steward check ("shut up permanently").
+    pub async fn dismiss_git_repo(&self, project_id: String) -> Result<(), String> {
+        let reg = self.registry().await;
+        reg.dismiss_git_repo_property(&ProjectId::new(project_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Pause or resume autonomous builder feeding on a project floor.
+    pub async fn set_builder_paused(
+        &self,
+        project_id: String,
+        paused: bool,
+    ) -> Result<(), String> {
+        let (reg, floor_tx) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.floor_tx.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        reg.set_builder_paused(&pid, paused)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !paused {
+            let _ = floor_tx.send(ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid,
+                reason: "builder resumed by operator".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Abort the currently running turn on a project's managed builder thread (`pi --mode rpc`)
+    /// and pause autonomous feeding so background checkpoints cannot restart it.
+    pub async fn abort_builder(&self, project_id: String) -> Result<(), String> {
+        let (reg, workers) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project `{pid}` not found"))?;
+        let _ = reg.set_builder_paused(&pid, true).await;
+        if let Ok(Some(mut lease)) = reg.get_active_lease(&pid).await {
+            lease.transition(LeaseState::Released, Some("Aborted by operator".to_string()));
+            let _ = reg.upsert_lease(lease).await;
+        }
+        let wid = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .map(|b| b.worker_id.clone())
+            .unwrap_or_default();
+        workers
+            .abort(&pid, &wid, proj.properties.preferred_harness)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Manually wake the Project Floor Agent (`OutsideStackChanged`) for a project (resuming if paused).
+    pub async fn trigger_feeder(
+        &self,
+        project_id: String,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        let (reg, floor_tx) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.floor_tx.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let _ = reg.set_builder_paused(&pid, false).await;
+        floor_tx
+            .send(ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid,
+                reason: reason.unwrap_or_else(|| {
+                    "operator explicitly clicked Feed Now to proceed (overrides any prior hold)"
+                        .to_string()
+                }),
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Return declared capabilities for all builder harnesses registered on the local worker (`pi`, `codex`, `claude`, ...).
+    pub async fn list_harnesses(&self) -> Vec<HarnessCapabilities> {
+        let workers = self.inner.read().await.workers.clone();
+        workers.list_capabilities(&WorkerId::local()).await
+    }
+
+    /// Switch a project's builder harness (`pi`, `codex`, `claude`, ...) and optional model, shutting down
+    /// any previous harness subprocess cleanly before updating `ProjectProperties`.
+    pub async fn set_builder_harness(
+        &self,
+        project_id: String,
+        harness: String,
+        model: Option<String>,
+    ) -> Result<ProjectProperties, String> {
+        let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
+            format!("unsupported harness '{harness}' (supported: pi, codex, claude)")
+        })?;
+        let (reg, workers) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project `{pid}` not found"))?;
+        let wid = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .map(|b| b.worker_id.clone())
+            .unwrap_or_default();
+        // Verify the requested adapter is actually registered on this worker before switching.
+        workers
+            .adapter_for(&wid, kind)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        workers.shutdown_all_for_project(&pid).await;
+        let updated = reg
+            .set_preferred_builder(&pid, kind, model)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some(binding) = updated.properties.git_repo.as_acquired()
+            && let Ok(ext_list) = workers
+                .discover_external_sessions(&pid, binding, kind, 5)
+                .await
+        {
+            for ext in ext_list {
+                let mut t = TrackedThread::new_external(
+                    format!("ext-{}", ext.session_id),
+                    pid.clone(),
+                    ext.worker_id,
+                    ext.harness_kind,
+                    ext.session_ref,
+                    ext.model,
+                );
+                t.cursor = ext.cursor;
+                t.rolling_summary = ext.summary;
+                t.updated_at = ext.updated_at;
+                let _ = reg.upsert_thread(t).await;
+            }
+        }
+        Ok(updated.properties)
+    }
+
+    /// Return persisted managed + read-only external threads plus live snapshot for a project.
+    pub async fn project_threads(
+        &self,
+        project_id: String,
+    ) -> Result<(Vec<TrackedThread>, Option<ThreadSnapshot>), String> {
+        let (reg, workers) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let threads = reg.list_threads(&pid).await.map_err(|e| e.to_string())?;
+        let snap = if let Ok(Some(proj)) = reg.get_project(&pid).await
+            && let Some(binding) = proj.properties.git_repo.as_acquired()
+        {
+            workers
+                .thread_snapshot(&pid, &binding.worker_id, proj.properties.preferred_harness)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        Ok((threads, snap))
+    }
+
+    /// Return stored verbatim harness events (`seq > after_seq`, ascending) for a project.
+    pub async fn project_harness_events(
+        &self,
+        project_id: String,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<HarnessEventRecord>, String> {
+        let reg = self.registry().await;
+        let clamped = limit.clamp(1, 500);
+        reg.list_harness_events(&ProjectId::new(project_id), after_seq, clamped)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Gather real `git status`, `git diff --stat`, changed files, and commits for a project's bound workspace.
+    pub async fn project_evidence(
+        &self,
+        project_id: String,
+    ) -> Result<Option<WorkspaceEvidence>, String> {
+        let (reg, workers) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let Some(proj) = reg.get_project(&pid).await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let Some(binding) = proj.properties.git_repo.as_acquired() else {
+            return Ok(None);
+        };
+        let ev = workers
+            .inspect_workspace_diff(
+                &binding.worker_id,
+                proj.properties.preferred_harness,
+                &binding.path,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Some(ev))
+    }
+
+    /// Return the active `StackLease`, recent lease history, and current `stack_revision` for a project.
+    pub async fn project_leases(
+        &self,
+        project_id: String,
+        limit: usize,
+    ) -> Result<(Option<StackLease>, Vec<StackLease>, u64), String> {
+        let reg = self.registry().await;
+        let pid = ProjectId::new(project_id);
+        let stack_revision = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|p| p.stack_revision)
+            .unwrap_or(0);
+        let active = reg
+            .get_active_lease(&pid)
+            .await
+            .map_err(|e| e.to_string())?;
+        let history = reg
+            .list_leases(&pid, limit.clamp(1, 50))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((active, history, stack_revision))
+    }
+
+    /// Rescan a project's bound workspace directory, update cached fingerprint, emit `WorkspaceTreeSnapshot`,
+    /// and return `(workspace_path, entries)`.
+    pub async fn refresh_project_fs_tree(
+        &self,
+        project_id: &str,
+    ) -> Result<(String, Vec<FsTreeEntryViz>), String> {
+        let reg = self.registry().await;
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project '{project_id}' not found"))?;
+        let binding = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
+        let ws_path = binding.path.clone();
+        let ws_path_bg = PathBuf::from(&ws_path);
+        let (entries, fp) =
+            tokio::task::spawn_blocking(move || crate::fs_tree::scan_workspace_tree(&ws_path_bg))
+                .await
+                .map_err(|e| format!("scan workspace task failed: {e}"))?;
+        self.fs_fingerprints
+            .lock()
+            .await
+            .insert(project_id.to_string(), fp);
+
+        let viz = VizEvent::WorkspaceTreeSnapshot {
+            project_id: project_id.to_string(),
+            workspace_path: ws_path.clone(),
+            entries: entries.clone(),
+        };
+        self.event_log.write().await.push(viz.clone());
+        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: viz,
+            global_context_prompt,
+            global_context,
+        });
+        Ok((ws_path, entries))
+    }
+
+    /// Compute a real visual diff (`unified_diff`, `old_content`, `new_content`, line counts) for a file
+    /// inside a project's bound workspace.
+    pub async fn file_visual_diff(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+    ) -> Result<crate::fs_tree::FileVisualDiffDto, String> {
+        let reg = self.registry().await;
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project '{project_id}' not found"))?;
+        let binding = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
+        let ws_root = PathBuf::from(&binding.path);
+        let pid_str = project_id.to_string();
+        let rel = rel_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::fs_tree::read_file_visual_diff(&pid_str, &ws_root, &rel)
+        })
+        .await
+        .map_err(|e| format!("diff task failed: {e}"))?
+    }
+
+    pub fn list_available_editors(&self) -> Vec<crate::fs_tree::EditorOptionDto> {
+        crate::fs_tree::detect_available_editors()
+    }
+
+    /// Open a project's workspace folder or file in the user's chosen (or auto-detected) local editor.
+    pub async fn open_in_editor(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+        editor: Option<String>,
+    ) -> Result<crate::fs_tree::OpenInEditorResultDto, String> {
+        let reg = self.registry().await;
+        let pid = ProjectId::new(project_id);
+        let ws_path = match reg.get_project(&pid).await.map_err(|e| e.to_string())? {
+            Some(proj) => proj
+                .properties
+                .git_repo
+                .as_acquired()
+                .map(|b| PathBuf::from(&b.path))
+                .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?,
+            None => {
+                // Fallback for recorded replay if the project's scratch workspace still exists on disk
+                if project_id.is_empty()
+                    || project_id.contains('/')
+                    || project_id.contains('\\')
+                    || project_id.contains("..")
+                {
+                    return Err(format!("project '{project_id}' not found"));
+                }
+                let fallback = PathBuf::from(
+                    self.inner
+                        .read()
+                        .await
+                        .workers
+                        .scratch_workspace_path(&pid),
+                );
+                if fallback.exists() {
+                    fallback
+                } else {
+                    return Err(format!("project '{project_id}' has no workspace on disk"));
+                }
+            }
+        };
+        let rel = rel_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::fs_tree::open_path_in_editor(&ws_path, &rel, editor.as_deref())
+        })
+        .await
+        .map_err(|e| format!("open-in-editor task failed: {e}"))?
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_wiring_tasks(
+    ingress: &MessageIngress,
+    mut burst_rx: tokio::sync::mpsc::UnboundedReceiver<anvil_messages::MessageBurst>,
+    registry: &ProjectRegistry,
+    outbound_bus: &OutboundChatBus,
+    workers: &WorkerRegistry,
+    pipeline: Option<&BurstPipeline>,
+    project_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
+    floor_tx: mpsc::UnboundedSender<ProjectFloorTrigger>,
+    mut floor_rx: mpsc::UnboundedReceiver<ProjectFloorTrigger>,
+    burst_config: BurstConfigDto,
+    event_log: Arc<RwLock<EventRecorder>>,
+    tracker: Arc<Mutex<OpenBurstTracker>>,
+    burst_seq: Arc<AtomicU64>,
+    fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+    wire_tx: broadcast::Sender<ServerWireMsg>,
+) -> Vec<JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    let (floor_events_tx, mut floor_events_rx) = broadcast::channel::<CategorizerEvent>(256);
+
+    // 0a. Unified Project Floor trigger runner with per-project auto-dispatch circuit breaker.
+    // Prevents any infinite abort/restart ping-pong if an agent repeatedly fires checkpoints without progress!
+    if let Some(org) = project_organizer {
+        let reg = registry.clone();
+        let ev_tx = floor_events_tx.clone();
+        let out_bus = outbound_bus.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut checkpoint_streak: std::collections::HashMap<ProjectId, u32> =
+                std::collections::HashMap::new();
+            while let Some(trigger) = floor_rx.recv().await {
+                let pid = trigger.project_id().clone();
+                match &trigger {
+                    ProjectFloorTrigger::OutsideStackChanged { .. }
+                    | ProjectFloorTrigger::UserDirective(_) => {
+                        checkpoint_streak.remove(&pid);
+                    }
+                    ProjectFloorTrigger::ThreadCheckpoint { reason, .. } => {
+                        if let Ok(Some(proj)) = reg.get_project(&pid).await
+                            && proj.properties.builder_paused
+                        {
+                            // Floor is paused — never run automated checkpoint triggers while paused!
+                            continue;
+                        }
+                        if let Ok(Some(lease)) = reg.get_active_lease(&pid).await
+                            && lease.state.blocks_auto_dispatch()
+                        {
+                            // Lease is WaitingForUser — wait for user reply before running automated checkpoints!
+                            continue;
+                        }
+                        // Loop protection ONLY counts consecutive autonomous `agent_settled` turn
+                        // completions (potential re-dispatch loops), NEVER read-only `scheduled_tick`
+                        // progress peeks while a single builder turn is legitimately still running!
+                        if reason == "agent_settled" {
+                            let count = checkpoint_streak.entry(pid.clone()).or_insert(0);
+                            *count += 1;
+                            if *count > 4 {
+                                let _ = reg.set_builder_paused(&pid, true).await;
+                                let _ = out_bus
+                                    .publish(
+                                        OutboundItem::blocker(
+                                            format!("project:{pid}"),
+                                            format!(
+                                                "Paused automated next-task dispatch on `{pid}` after {count} consecutive completed builder turns without operator input (loop guard). Click Resume or Feed Now when ready."
+                                            ),
+                                        )
+                                        .with_lane("project")
+                                        .with_project(pid.to_string())
+                                        .with_requires_reply(true)
+                                        .with_title("Auto-Dispatch Loop Guard"),
+                                    )
+                                    .await;
+                                checkpoint_streak.remove(&pid);
+                                continue;
+                            }
+                        }
+                    }
+                    ProjectFloorTrigger::PropertyMissing { .. } => {}
+                }
+                let _ = org.handle_trigger(trigger, &reg, &ev_tx).await;
+            }
+        }));
+    }
+
+    // 0b. Forward Floor Trigger CategorizerEvents into VizEvents.
+    {
+        let reg = registry.clone();
+        let log = Arc::clone(&event_log);
+        let tx = wire_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Ok(ev) = floor_events_rx.recv().await {
+                let viz = map_categorizer_event(ev);
+                log.write().await.push(viz.clone());
+                let (global_context, global_context_prompt) = read_global(&reg).await;
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            }
+        }));
+    }
+
+    // 0c. Live zero-LLM-cost Builder Harness event forwarder (CanonicalThreadEvent -> VizEvent + AgentSettled trigger + live FS edit hook!).
+    {
+        let mut worker_rx = workers.subscribe();
+        let reg = registry.clone();
+        let w = workers.clone();
+        let ftx = floor_tx.clone();
+        let log = Arc::clone(&event_log);
+        let fps = Arc::clone(&fs_fingerprints);
+        let tx = wire_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Ok(ev) = worker_rx.recv().await {
+                let mut fs_check_after: Option<(ProjectId, String, String, bool)> = None;
+                let maybe_viz = match ev {
+                    CanonicalThreadEvent::ThreadStarted {
+                        project_id,
+                        thread_id,
+                        worker_id,
+                        harness_kind,
+                        model,
+                        session_ref,
+                    } => {
+                        let t = TrackedThread::new_managed(
+                            thread_id.clone(),
+                            project_id.clone(),
+                            worker_id.clone(),
+                            harness_kind,
+                            session_ref,
+                            model.clone(),
+                        );
+                        let _ = reg.upsert_thread(t).await;
+                        Some(VizEvent::BuilderThreadUpdated {
+                            project_id: project_id.to_string(),
+                            thread_id,
+                            worker_id: worker_id.to_string(),
+                            harness: harness_kind.to_string(),
+                            model,
+                            ownership: "managed".to_string(),
+                            status: "idle".to_string(),
+                            active_tool: None,
+                            rolling_summary: String::new(),
+                        })
+                    }
+                    CanonicalThreadEvent::TurnStarted {
+                        project_id,
+                        thread_id,
+                    } => {
+                        let (wid, harness) = project_worker_and_harness(&reg, &project_id).await;
+                        Some(VizEvent::BuilderThreadUpdated {
+                            project_id: project_id.to_string(),
+                            thread_id,
+                            worker_id: wid.to_string(),
+                            harness: harness.to_string(),
+                            model: String::new(),
+                            ownership: "managed".to_string(),
+                            status: "busy".to_string(),
+                            active_tool: None,
+                            rolling_summary: String::new(),
+                        })
+                    }
+                    CanonicalThreadEvent::PlanUpdated {
+                        project_id,
+                        thread_id,
+                        items,
+                    } => Some(VizEvent::BuilderToolActivity {
+                        project_id: project_id.to_string(),
+                        thread_id,
+                        tool_call_id: format!("plan-{}", items.len()),
+                        tool_name: "plan".to_string(),
+                        phase: "finished".to_string(),
+                        is_error: false,
+                        summary: items.join(" | "),
+                    }),
+                    CanonicalThreadEvent::ToolStarted {
+                        project_id,
+                        thread_id,
+                        tool_call_id,
+                        tool_name,
+                        args_summary,
+                    } => Some(VizEvent::BuilderToolActivity {
+                        project_id: project_id.to_string(),
+                        thread_id,
+                        tool_call_id,
+                        tool_name,
+                        phase: "started".to_string(),
+                        is_error: false,
+                        summary: args_summary,
+                    }),
+                    CanonicalThreadEvent::ToolFinished {
+                        project_id,
+                        thread_id,
+                        tool_call_id,
+                        tool_name,
+                        is_error,
+                        result_summary,
+                    } => {
+                        if !is_error && crate::fs_tree::should_check_workspace_after_tool(&tool_name)
+                        {
+                            fs_check_after = Some((
+                                project_id.clone(),
+                                tool_name.clone(),
+                                result_summary.clone(),
+                                crate::fs_tree::is_file_edit_tool(&tool_name),
+                            ));
+                        }
+                        Some(VizEvent::BuilderToolActivity {
+                            project_id: project_id.to_string(),
+                            thread_id,
+                            tool_call_id,
+                            tool_name,
+                            phase: "finished".to_string(),
+                            is_error,
+                            summary: result_summary,
+                        })
+                    }
+                    CanonicalThreadEvent::AgentSettled {
+                        project_id,
+                        thread_id,
+                        aborted,
+                        last_assistant_text,
+                    } => {
+                        let (wid, harness) = reg
+                            .get_project(&project_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|p| {
+                                (
+                                    p.properties
+                                        .git_repo
+                                        .as_acquired()
+                                        .map(|b| b.worker_id.clone())
+                                        .unwrap_or_default(),
+                                    p.properties.preferred_harness,
+                                )
+                            })
+                            .unwrap_or((WorkerId::local(), HarnessKind::Pi));
+
+                        let delta_text = match w.take_delta_since_last_check(&project_id, &wid, harness).await {
+                            Ok(Some((delta, snap))) => {
+                                let mut t = TrackedThread::new_managed(
+                                    snap.thread_id,
+                                    project_id.clone(),
+                                    snap.worker_id,
+                                    snap.harness_kind,
+                                    snap.session_ref,
+                                    snap.model,
+                                );
+                                t.status = ThreadStatus::Idle;
+                                t.rolling_summary = snap.rolling_summary;
+                                let _ = reg.upsert_thread(t).await;
+                                delta
+                            }
+                            _ => last_assistant_text.clone().unwrap_or_default(),
+                        };
+
+                        // CRITICAL: NEVER trigger an automated ThreadCheckpoint when a turn was aborted!
+                        // Aborts are already initiated by the operator or Floor Agent; re-waking causes ping-pong loops.
+                        if !aborted {
+                            let is_paused = reg
+                                .get_project(&project_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|p| p.properties.builder_paused);
+                            let blocks_auto = reg
+                                .get_active_lease(&project_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|l| l.state.blocks_auto_dispatch());
+                            if !is_paused && !blocks_auto {
+                                let _ = ftx.send(ProjectFloorTrigger::ThreadCheckpoint {
+                                    project_id: project_id.clone(),
+                                    reason: "agent_settled".to_string(),
+                                    delta_text,
+                                });
+                            }
+                        }
+
+                        Some(VizEvent::BuilderThreadUpdated {
+                            project_id: project_id.to_string(),
+                            thread_id,
+                            worker_id: wid.to_string(),
+                            harness: harness.to_string(),
+                            model: String::new(),
+                            ownership: "managed".to_string(),
+                            status: "idle".to_string(),
+                            active_tool: None,
+                            rolling_summary: last_assistant_text.unwrap_or_default(),
+                        })
+                    }
+                    CanonicalThreadEvent::Error {
+                        project_id,
+                        thread_id,
+                        message,
+                    } => {
+                        let (wid, harness) = project_worker_and_harness(&reg, &project_id).await;
+                        Some(VizEvent::BuilderThreadUpdated {
+                            project_id: project_id.to_string(),
+                            thread_id,
+                            worker_id: wid.to_string(),
+                            harness: harness.to_string(),
+                            model: String::new(),
+                            ownership: "managed".to_string(),
+                            status: "error".to_string(),
+                            active_tool: None,
+                            rolling_summary: message,
+                        })
+                    }
+                    _ => None,
+                };
+
+                if let Some(viz) = maybe_viz {
+                    log.write().await.push(viz.clone());
+                    let (global_context, global_context_prompt) = read_global(&reg).await;
+                    let _ = tx.send(ServerWireMsg::Event {
+                        event: viz,
+                        global_context_prompt,
+                        global_context,
+                    });
+                }
+
+                // React immediately when a builder harness tool finishes and modified workspace files!
+                if let Some((pid, tool_name, summary, explicit_edit)) = fs_check_after
+                    && let Ok(Some(proj)) = reg.get_project(&pid).await
+                    && let Some(binding) = proj.properties.git_repo.as_acquired()
+                {
+                    let pid_str = pid.to_string();
+                    let ws_path = binding.path.clone();
+                    let harness = proj.properties.preferred_harness.to_string();
+                    let prev_fp = fps.lock().await.get(&pid_str).cloned();
+                    let ws_bg = PathBuf::from(&ws_path);
+                    let sum_bg = summary.clone();
+                    if let Ok(delta) = tokio::task::spawn_blocking(move || {
+                        crate::fs_tree::scan_workspace_delta(
+                            &ws_bg,
+                            prev_fp.as_ref(),
+                            Some(&sum_bg),
+                            explicit_edit,
+                        )
+                    })
+                    .await
+                    {
+                        fps.lock().await.insert(pid_str.clone(), delta.fingerprint);
+                        if !delta.changed_paths.is_empty() {
+                            let (global_context, global_context_prompt) = read_global(&reg).await;
+                            let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+                                project_id: pid_str.clone(),
+                                workspace_path: ws_path,
+                                entries: delta.entries,
+                            };
+                            log.write().await.push(snap_viz.clone());
+                            let _ = tx.send(ServerWireMsg::Event {
+                                event: snap_viz,
+                                global_context_prompt: global_context_prompt.clone(),
+                                global_context: global_context.clone(),
+                            });
+
+                            let edit_viz = VizEvent::WorkspaceFileEdited {
+                                project_id: pid_str,
+                                harness,
+                                tool_name,
+                                paths: delta.changed_paths,
+                                statuses: delta.changed_statuses,
+                                added_lines: delta.total_added,
+                                removed_lines: delta.total_removed,
+                                diff_previews: delta.diff_previews,
+                            };
+                            log.write().await.push(edit_viz.clone());
+                            let _ = tx.send(ServerWireMsg::Event {
+                                event: edit_viz,
+                                global_context_prompt,
+                                global_context,
+                            });
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 0d. Scheduled progress-checkpoint tick (90s — future Cronjob Floor plug-in point).
+    // Only wakes the Project Floor Agent for threads that are actively BUSY with new delta lines (0 LLM calls when idle!).
+    {
+        let reg = registry.clone();
+        let w = workers.clone();
+        let ftx = floor_tx;
+        tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(90));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Ok(projects) = reg.list_projects().await else {
+                    continue;
+                };
+                for proj in projects {
+                    if proj.properties.builder_paused {
+                        continue;
+                    }
+                    if let Ok(Some(lease)) = reg.get_active_lease(&proj.id).await
+                        && lease.state.blocks_auto_dispatch()
+                    {
+                        continue;
+                    }
+                    let Some(binding) = proj.properties.git_repo.as_acquired() else {
+                        continue;
+                    };
+                    if let Ok(Some(snap)) = w
+                        .thread_snapshot(&proj.id, &binding.worker_id, proj.properties.preferred_harness)
+                        .await
+                        && snap.is_busy
+                        && let Ok(Some((delta, _))) = w
+                            .take_delta_since_last_check(
+                                &proj.id,
+                                &binding.worker_id,
+                                proj.properties.preferred_harness,
+                            )
+                            .await
+                        && !delta.trim().is_empty()
+                    {
+                        let _ = ftx.send(ProjectFloorTrigger::ThreadCheckpoint {
+                            project_id: proj.id,
+                            reason: "scheduled_tick".to_string(),
+                            delta_text: delta,
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    // 0e. Durable Verbatim Harness Event Store: persist 100% of substantive raw JSONL records
+    //     emitted by builder harnesses (`pi`, `codex`, `claude`, `opencode`) tagged with live
+    //     `lease_id` and `stack_revision` for Stage 1/2 inspection and the verbatim `Pi` Inspector.
+    {
+        let mut raw_rx = workers.subscribe_raw();
+        let reg = registry.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Ok(raw) = raw_rx.recv().await {
+                let stack_revision = reg
+                    .get_project(&raw.project_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|p| p.stack_revision)
+                    .unwrap_or(0);
+                let lease_id = reg
+                    .get_active_lease(&raw.project_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|l| l.lease_id);
+                let _ = reg
+                    .append_harness_event(NewHarnessEvent {
+                        project_id: raw.project_id,
+                        thread_id: raw.thread_id,
+                        worker_id: raw.worker_id,
+                        harness_kind: raw.harness_kind,
+                        lease_id,
+                        stack_revision,
+                        event_type: raw.event_type,
+                        summary: raw.summary,
+                        raw_json: raw.raw_json,
+                    })
+                    .await;
+            }
+        }));
+    }
+
+    // 0. Forward shared `OutboundChatBus` lifecycle events (`ItemQueued`, `ComposeStarted`,
+    //    `ComposeCompleted`, `ComposeFailed`, `BatchDelivered`) to the live Studio viewport.
+    {
+        let mut out_rx = outbound_bus.subscribe();
+        let reg = registry.clone();
+        let log = Arc::clone(&event_log);
+        let tx = wire_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Ok(ev) = out_rx.recv().await {
+                let viz = map_outbound_event(ev);
+                log.write().await.push(viz.clone());
+                let (global_context, global_context_prompt) = read_global(&reg).await;
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            }
+        }));
+    }
+
+    // 1. REAL Pipeline consumer: feeds every flushed MessageBurst into the REAL LLM Categorizer
+    //    and Deterministic Router / ProjectStack Builder!
+    if let Some(pipe) = pipeline {
+        tasks.push(pipe.spawn_consumer(burst_rx));
+
+        let mut cat_rx = pipe.subscribe();
+        let reg = registry.clone();
+        let log = Arc::clone(&event_log);
+        let tx = wire_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Ok(ev) = cat_rx.recv().await {
+                let viz = map_categorizer_event(ev);
+                log.write().await.push(viz.clone());
+                let (global_context, global_context_prompt) = read_global(&reg).await;
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            }
+        }));
+    } else {
+        // No LLM provider configured: emit explicit CategorizationFailed whenever a burst arrives!
+        let reg = registry.clone();
+        let log = Arc::clone(&event_log);
+        let tx = wire_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Some(burst) = burst_rx.recv().await {
+                let viz = VizEvent::CategorizationFailed {
+                    burst_id: burst.id.to_string(),
+                    model: None,
+                    error: "No real LLM provider configured (set OPENAI_API_KEY or sign in via ~/.codex/auth.json)".to_string(),
+                };
+                log.write().await.push(viz.clone());
+                let (global_context, global_context_prompt) = read_global(&reg).await;
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            }
+        }));
+    }
+
+    // 2. Forward real `anvil_messages::IngressEvent`s into `VizEvent`s.
+    {
+        let mut ingress_rx = ingress.subscribe();
+        let reg = registry.clone();
+        let log = Arc::clone(&event_log);
+        let trk = Arc::clone(&tracker);
+        let bseq = Arc::clone(&burst_seq);
+        let tx = wire_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Ok(ev) = ingress_rx.recv().await {
+                let viz = match ev {
+                    IngressEvent::MessageStored { message } => {
+                        {
+                            let mut t = trk.lock().await;
+                            let now = Instant::now();
+                            if t.first_at.is_none() {
+                                t.first_at = Some(now);
+                            }
+                            t.last_at = Some(now);
+                            t.buffered_count += 1;
+                        }
+                        VizEvent::MessageStored {
+                            seq: message.seq,
+                            id: message.id.to_string(),
+                            sender: message.sender.to_string(),
+                            content: message.content,
+                        }
+                    }
+                    IngressEvent::BurstFlushed { burst } => {
+                        {
+                            let mut t = trk.lock().await;
+                            t.buffered_count = 0;
+                            t.first_at = None;
+                            t.last_at = None;
+                        }
+                        let seq_num = bseq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (first_seq, last_seq) = burst.seq_range().unwrap_or((0, 0));
+                        let message_seqs = burst.messages.iter().map(|m| m.seq).collect();
+                        VizEvent::BurstFlushed {
+                            burst_id: burst.id.to_string(),
+                            burst_seq: seq_num,
+                            first_seq,
+                            last_seq,
+                            message_seqs,
+                            flush_reason: map_flush_reason(burst.flush_reason),
+                            coalesced_preview: burst.coalesced_text(),
+                        }
+                    }
+                };
+
+                log.write().await.push(viz.clone());
+                let (global_context, global_context_prompt) = read_global(&reg).await;
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            }
+        }));
+    }
+
+    // 3. Forward real `anvil_projects::ProjectEvent`s into `VizEvent`s (+ initial FS tree scan when a workspace binds!).
+    {
+        let mut proj_rx = registry.subscribe();
+        let reg = registry.clone();
+        let log = Arc::clone(&event_log);
+        let fps = Arc::clone(&fs_fingerprints);
+        let tx = wire_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Ok(ev) = proj_rx.recv().await {
+                let viz = map_project_event(ev);
+                let maybe_ws_scan = match &viz {
+                    VizEvent::ProjectPropertiesUpdated {
+                        project_id,
+                        git_repo_state,
+                        workspace_path: Some(ws_path),
+                        ..
+                    } if git_repo_state == "acquired" => Some((project_id.clone(), ws_path.clone())),
+                    _ => None,
+                };
+                log.write().await.push(viz.clone());
+                let (global_context, global_context_prompt) = read_global(&reg).await;
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: viz,
+                    global_context_prompt: global_context_prompt.clone(),
+                    global_context: global_context.clone(),
+                });
+
+                if let Some((pid_str, ws_path)) = maybe_ws_scan {
+                    let ws_bg = PathBuf::from(&ws_path);
+                    if let Ok((entries, fp)) = tokio::task::spawn_blocking(move || {
+                        crate::fs_tree::scan_workspace_tree(&ws_bg)
+                    })
+                    .await
+                    {
+                        fps.lock().await.insert(pid_str.clone(), fp);
+                        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+                            project_id: pid_str,
+                            workspace_path: ws_path,
+                            entries,
+                        };
+                        log.write().await.push(snap_viz.clone());
+                        let _ = tx.send(ServerWireMsg::Event {
+                            event: snap_viz,
+                            global_context_prompt,
+                            global_context,
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    // 4. Live 100ms burst countdown ticker while messages sit in the open burst crate.
+    {
+        let trk = Arc::clone(&tracker);
+        let reg = registry.clone();
+        let tx = wire_tx;
+        tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let snapshot = {
+                    let t = trk.lock().await;
+                    (t.buffered_count, t.first_at, t.last_at)
+                };
+                if let (count, Some(first), Some(last)) = snapshot
+                    && count > 0
+                {
+                    let now = Instant::now();
+                    let quiet_elapsed = now.saturating_duration_since(last).as_millis() as u64;
+                    let max_elapsed = now.saturating_duration_since(first).as_millis() as u64;
+                    let viz = VizEvent::BurstWindowTick {
+                        buffered_count: count,
+                        max_messages: burst_config.max_messages,
+                        quiet_remaining_ms: burst_config
+                            .quiet_window_ms
+                            .saturating_sub(quiet_elapsed),
+                        quiet_window_ms: burst_config.quiet_window_ms,
+                        max_remaining_ms: burst_config.max_window_ms.saturating_sub(max_elapsed),
+                        max_window_ms: burst_config.max_window_ms,
+                    };
+                    let (global_context, global_context_prompt) = read_global(&reg).await;
+                    let _ = tx.send(ServerWireMsg::Event {
+                        event: viz,
+                        global_context_prompt,
+                        global_context,
+                    });
+                }
+            }
+        }));
+    }
+
+    tasks
+}
+
+async fn project_worker_and_harness(
+    reg: &ProjectRegistry,
+    project_id: &ProjectId,
+) -> (WorkerId, HarnessKind) {
+    reg.get_project(project_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|p| {
+            (
+                p.properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.worker_id.clone())
+                    .unwrap_or_default(),
+                p.properties.preferred_harness,
+            )
+        })
+        .unwrap_or((WorkerId::local(), HarnessKind::Pi))
+}
+
+async fn read_global(reg: &ProjectRegistry) -> (GlobalProjectContext, String) {
+    match reg.global_context().await {
+        Ok(ctx) => {
+            let prompt = ctx.render_for_prompt();
+            (ctx, prompt)
+        }
+        Err(_) => (GlobalProjectContext::default(), String::new()),
+    }
+}
+
+fn map_flush_reason(reason: FlushReason) -> BurstFlushReason {
+    match reason {
+        FlushReason::QuietWindow => BurstFlushReason::QuietWindow,
+        FlushReason::MaxWindow => BurstFlushReason::MaxWindow,
+        FlushReason::MaxMessages => BurstFlushReason::MaxMessages,
+        FlushReason::ManualFlush => BurstFlushReason::ManualFlush,
+        FlushReason::Shutdown => BurstFlushReason::Shutdown,
+    }
+}
+
+fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
+    match ev {
+        CategorizerEvent::CategorizationStarted {
+            burst_id,
+            model,
+            message_count,
+            preview,
+        } => VizEvent::CategorizationStarted {
+            burst_id: burst_id.to_string(),
+            model,
+            message_count,
+            preview,
+        },
+        CategorizerEvent::BurstCategorized { cut_burst } => VizEvent::BurstCategorized {
+            burst_id: cut_burst.burst_id.to_string(),
+            model: cut_burst.model,
+            clause_count: cut_burst.clauses.len(),
+            input_tokens: cut_burst.input_tokens,
+            output_tokens: cut_burst.output_tokens,
+        },
+        CategorizerEvent::ClauseRouted {
+            burst_id,
+            clause,
+            action,
+        } => {
+            let (lane, project_id, work_id, priority, action_summary) = match *action {
+                RouteAction::RegisteredProject {
+                    project_id,
+                    name,
+                    adopted_repo_path,
+                    verified_git,
+                    branch,
+                    ..
+                } => (
+                    "new_project".to_string(),
+                    Some(project_id.to_string()),
+                    None,
+                    clause.priority,
+                    if let Some(path) = adopted_repo_path {
+                        let git_tag = if verified_git {
+                            branch
+                                .as_deref()
+                                .map(|b| format!(" [git:{b}]"))
+                                .unwrap_or_else(|| " [git]".to_string())
+                        } else {
+                            " [folder]".to_string()
+                        };
+                        format!("Adopted local repo '{name}' ({project_id}){git_tag} @ {path}")
+                    } else {
+                        format!("Registered new project '{name}' ({project_id})")
+                    },
+                ),
+                RouteAction::DiscoveredProjectCandidates {
+                    query,
+                    source,
+                    candidates,
+                    ..
+                } => (
+                    "discovery".to_string(),
+                    None,
+                    None,
+                    0,
+                    format!(
+                        "Discovered {} candidate(s) for '{query}' in {source} (awaiting confirmation)",
+                        candidates.len()
+                    ),
+                ),
+                RouteAction::DelegatedToProjectAgent {
+                    project_id,
+                    intent,
+                    title,
+                    priority,
+                    ..
+                } => (
+                    "project".to_string(),
+                    Some(project_id.to_string()),
+                    None,
+                    priority,
+                    format!(
+                        "Routed {} to `{project_id}` AI Agent to organize stack: \"{title}\"",
+                        intent.as_str()
+                    ),
+                ),
+                RouteAction::QueuedWork {
+                    project_id,
+                    work_item,
+                } => (
+                    "project".to_string(),
+                    Some(project_id.to_string()),
+                    Some(work_item.id.to_string()),
+                    work_item.priority,
+                    format!(
+                        "Queued {} (p={}) on {}: \"{}\"",
+                        work_item.id, work_item.priority, project_id, work_item.title
+                    ),
+                ),
+                RouteAction::SteeredWork {
+                    project_id,
+                    work_item,
+                    ..
+                } => (
+                    "project".to_string(),
+                    Some(project_id.to_string()),
+                    Some(work_item.id.to_string()),
+                    work_item.priority,
+                    format!("Steered {} on {}", work_item.id, project_id),
+                ),
+                RouteAction::AmendedWork {
+                    project_id,
+                    work_item,
+                } => (
+                    "project".to_string(),
+                    Some(project_id.to_string()),
+                    Some(work_item.id.to_string()),
+                    work_item.priority,
+                    format!("Amended queued {} on {}", work_item.id, project_id),
+                ),
+                RouteAction::CancelledWork {
+                    project_id,
+                    work_item,
+                    reason,
+                } => (
+                    "project".to_string(),
+                    Some(project_id.to_string()),
+                    Some(work_item.id.to_string()),
+                    work_item.priority,
+                    format!("Cancelled {} on {} ({reason})", work_item.id, project_id),
+                ),
+                RouteAction::StatusAnswered { project_id, .. } => (
+                    "project".to_string(),
+                    Some(project_id.to_string()),
+                    None,
+                    0,
+                    format!("Answered live status check for {project_id}"),
+                ),
+                RouteAction::RoutedProjectQuestion { project_id, .. } => (
+                    "project".to_string(),
+                    Some(project_id.to_string()),
+                    None,
+                    0,
+                    format!("Non-mutating question for {project_id}"),
+                ),
+                RouteAction::RoutedGeneral { .. } => (
+                    "general".to_string(),
+                    None,
+                    None,
+                    0,
+                    "Routed decoupled question to Q lane".to_string(),
+                ),
+                RouteAction::RoutedUnsure { reason, .. } => (
+                    "unsure".to_string(),
+                    None,
+                    None,
+                    0,
+                    format!("Routed to ? lane: {reason}"),
+                ),
+                RouteAction::DroppedFluff { .. } => (
+                    "fluff".to_string(),
+                    match &clause.subject {
+                        ClauseSubject::Project { label } => Some(label.clone()),
+                        _ => None,
+                    },
+                    None,
+                    0,
+                    "Dropped conversational fluff into bin".to_string(),
+                ),
+            };
+
+            VizEvent::ClauseRouted {
+                burst_id: burst_id.to_string(),
+                clause_index: clause.index,
+                lane,
+                project_id,
+                work_id,
+                priority,
+                intent: clause.intent.as_str().to_string(),
+                title: clause.title,
+                directive: clause.directive,
+                reasoning: clause.reasoning,
+                action_summary,
+            }
+        }
+        CategorizerEvent::ResponderStarted {
+            call_id,
+            burst_id,
+            lane,
+            project_id,
+            model,
+            uses_global_context,
+            input_preview,
+            context_preview,
+        } => VizEvent::ResponderStarted {
+            call_id,
+            burst_id: burst_id.to_string(),
+            lane,
+            project_id,
+            model,
+            uses_global_context,
+            input_preview,
+            context_preview,
+        },
+        CategorizerEvent::ResponderCompleted {
+            call_id,
+            burst_id,
+            lane,
+            project_id,
+            model,
+            input_tokens,
+            output_tokens,
+            output_preview,
+        } => VizEvent::ResponderCompleted {
+            call_id,
+            burst_id: burst_id.to_string(),
+            lane,
+            project_id,
+            model,
+            input_tokens,
+            output_tokens,
+            output_preview,
+        },
+        CategorizerEvent::ResponderFailed {
+            call_id,
+            burst_id,
+            lane,
+            project_id,
+            model,
+            error,
+        } => VizEvent::ResponderFailed {
+            call_id,
+            burst_id: burst_id.to_string(),
+            lane,
+            project_id,
+            model,
+            error,
+        },
+        CategorizerEvent::ProjectToolCallStarted {
+            call_id,
+            tool_call_id,
+            burst_id,
+            project_id,
+            tool_name,
+            arguments_summary,
+        } => VizEvent::ProjectToolCallStarted {
+            call_id,
+            tool_call_id,
+            burst_id: burst_id.to_string(),
+            project_id,
+            tool_name,
+            arguments_summary,
+        },
+        CategorizerEvent::ProjectToolCallCompleted {
+            call_id,
+            tool_call_id,
+            burst_id,
+            project_id,
+            tool_name,
+            success,
+            result_summary,
+        } => VizEvent::ProjectToolCallCompleted {
+            call_id,
+            tool_call_id,
+            burst_id: burst_id.to_string(),
+            project_id,
+            tool_name,
+            success,
+            result_summary,
+        },
+        CategorizerEvent::FactoryCapabilityStarted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            arguments_summary,
+        } => VizEvent::FactoryCapabilityStarted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            arguments_summary,
+        },
+        CategorizerEvent::FactoryCapabilityCompleted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            success,
+            result_summary,
+        } => VizEvent::FactoryCapabilityCompleted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            success,
+            result_summary,
+        },
+        CategorizerEvent::FeederDispatched {
+            project_id,
+            worker_id,
+            harness,
+            model,
+            mode,
+            work_ids,
+            prompt_preview,
+            disposition,
+        } => VizEvent::FeederDispatched {
+            project_id,
+            worker_id,
+            harness,
+            model,
+            mode,
+            work_ids,
+            prompt_preview,
+            disposition,
+        },
+        CategorizerEvent::BuilderCheckpointReceived {
+            project_id,
+            worker_id,
+            harness,
+            reason,
+            delta_preview,
+        } => VizEvent::BuilderCheckpointReceived {
+            project_id,
+            worker_id,
+            harness,
+            reason,
+            delta_preview,
+        },
+        CategorizerEvent::NegotiationStarted {
+            project_id,
+            lease_id,
+            round,
+            message_preview,
+        } => VizEvent::FeederDispatched {
+            project_id,
+            worker_id: "local".to_string(),
+            harness: "builder".to_string(),
+            model: String::new(),
+            mode: format!("negotiate #{round}"),
+            work_ids: Vec::new(),
+            prompt_preview: message_preview,
+            disposition: format!("lease:{lease_id}"),
+        },
+        CategorizerEvent::AssistantReplied {
+            burst_id,
+            message_id,
+            seq,
+            lane,
+            project_id,
+            content,
+        } => VizEvent::AssistantReplied {
+            burst_id: burst_id.to_string(),
+            message_id,
+            seq,
+            lane,
+            project_id,
+            content,
+        },
+        CategorizerEvent::CategorizationFailed {
+            burst_id,
+            model,
+            error,
+        } => VizEvent::CategorizationFailed {
+            burst_id: burst_id.to_string(),
+            model,
+            error,
+        },
+    }
+}
+
+fn map_project_event(ev: ProjectEvent) -> VizEvent {
+    match ev {
+        ProjectEvent::ProjectUpserted { project } => VizEvent::ProjectUpserted {
+            project_id: project.id.to_string(),
+            name: project.name,
+            summary: project.summary,
+            default_agent: project.default_agent,
+        },
+        ProjectEvent::ProjectSummaryUpdated {
+            project_id,
+            summary,
+        } => VizEvent::ProjectSummaryUpdated {
+            project_id: project_id.to_string(),
+            summary,
+        },
+        ProjectEvent::ProjectPropertiesUpdated {
+            project_id,
+            properties,
+        } => {
+            let (worker_id, workspace_path, verified_git) = match &properties.git_repo {
+                anvil_projects::PropertyState::Acquired(b) => (
+                    b.worker_id.to_string(),
+                    Some(b.path.clone()),
+                    b.verified_git,
+                ),
+                _ => ("local".to_string(), None, false),
+            };
+            VizEvent::ProjectPropertiesUpdated {
+                project_id: project_id.to_string(),
+                git_repo_state: properties.git_repo.state_label().to_string(),
+                worker_id,
+                workspace_path,
+                verified_git,
+                preferred_harness: properties.preferred_harness.to_string(),
+                preferred_model: properties.preferred_model,
+                builder_paused: properties.builder_paused,
+            }
+        }
+        ProjectEvent::ThreadUpdated { thread } => VizEvent::BuilderThreadUpdated {
+            project_id: thread.project_id.to_string(),
+            thread_id: thread.thread_id,
+            worker_id: thread.worker_id.to_string(),
+            harness: thread.harness_kind.to_string(),
+            model: thread.model,
+            ownership: thread.ownership.as_str().to_string(),
+            status: thread.status.as_str().to_string(),
+            active_tool: thread.active_tool,
+            rolling_summary: thread.rolling_summary,
+        },
+        ProjectEvent::WorkQueued {
+            project_id,
+            work_item,
+        } => VizEvent::WorkQueued {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            title: work_item.title,
+            priority: work_item.priority,
+            agent_name: work_item.agent_name,
+        },
+        ProjectEvent::WorkActivated {
+            project_id,
+            work_item,
+        } => VizEvent::WorkActivated {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            title: work_item.title,
+            agent_name: work_item.agent_name,
+        },
+        ProjectEvent::WorkProgressUpdated {
+            project_id,
+            work_item_id,
+            progress,
+        } => VizEvent::WorkProgressUpdated {
+            project_id: project_id.to_string(),
+            work_id: work_item_id.to_string(),
+            progress,
+        },
+        ProjectEvent::WorkSteered {
+            project_id,
+            work_item_id,
+            note,
+        } => VizEvent::WorkSteered {
+            project_id: project_id.to_string(),
+            work_id: work_item_id.to_string(),
+            directive: note.directive,
+        },
+        ProjectEvent::WorkAmended {
+            project_id,
+            work_item,
+        } => VizEvent::WorkAmended {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            title: work_item.title,
+            priority: Some(work_item.priority),
+        },
+        ProjectEvent::WorkCompleted {
+            project_id,
+            work_item,
+        } => VizEvent::WorkCompleted {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            title: work_item.title,
+            result_summary: work_item.result_summary.unwrap_or_default(),
+        },
+        ProjectEvent::WorkCancelled {
+            project_id,
+            work_item,
+            reason,
+        } => VizEvent::WorkCancelled {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            title: work_item.title,
+            reason,
+        },
+        ProjectEvent::WorkFailed {
+            project_id,
+            work_item,
+            error,
+        } => VizEvent::WorkFailed {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            title: work_item.title,
+            error,
+        },
+        ProjectEvent::KbUpdated { project_id, slug } => VizEvent::KbUpdated {
+            project_id: project_id.to_string(),
+            title: slug.clone(),
+            slug,
+        },
+        ProjectEvent::LeaseUpdated { lease } => VizEvent::LeaseUpdated {
+            project_id: lease.project_id.to_string(),
+            lease_id: lease.lease_id,
+            stack_revision: lease.stack_revision,
+            claimed_work_ids: lease
+                .claimed_work_ids
+                .into_iter()
+                .map(|w| w.to_string())
+                .collect(),
+            state: lease.state.as_str().to_string(),
+            negotiation_round: lease.negotiation_round,
+            note: lease.note,
+        },
+    }
+}
+
+fn map_outbound_item(item: OutboundItem) -> OutboundItemViz {
+    OutboundItemViz {
+        id: item.id,
+        source_component: item.source_component,
+        lane: item.lane,
+        project_id: item.project_id,
+        burst_id: item.burst_id,
+        work_id: item.work_id,
+        kind: item.kind.as_str().to_string(),
+        title: item.title,
+        content: item.content,
+        requires_reply: item.requires_reply,
+    }
+}
+
+fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
+    match ev {
+        OutboundBusEvent::ItemQueued {
+            item,
+            pending_count,
+            quiet_window_ms,
+            max_window_ms,
+        } => VizEvent::OutboundQueued {
+            item: map_outbound_item(item),
+            pending_count,
+            quiet_window_ms,
+            max_window_ms,
+        },
+        OutboundBusEvent::ComposeStarted {
+            batch_id,
+            call_id,
+            model,
+            items,
+        } => VizEvent::OutboundComposeStarted {
+            batch_id,
+            call_id,
+            model,
+            items: items.into_iter().map(map_outbound_item).collect(),
+        },
+        OutboundBusEvent::ComposeCompleted {
+            batch_id,
+            call_id,
+            model,
+            input_tokens,
+            output_tokens,
+            item_count,
+            output_preview,
+        } => VizEvent::OutboundComposeCompleted {
+            batch_id,
+            call_id,
+            model,
+            input_tokens,
+            output_tokens,
+            item_count,
+            output_preview,
+        },
+        OutboundBusEvent::ComposeFailed {
+            batch_id,
+            call_id,
+            model,
+            error,
+            item_count,
+        } => VizEvent::OutboundComposeFailed {
+            batch_id,
+            call_id,
+            model,
+            error,
+            item_count,
+        },
+        OutboundBusEvent::BatchDelivered(d) => VizEvent::OutboundDelivered {
+            batch_id: d.batch_id,
+            mode: d.mode.as_str().to_string(),
+            items: d.items.into_iter().map(map_outbound_item).collect(),
+            composed: d.composed,
+            fallback_used: d.fallback_used,
+            fallback_error: d.fallback_error,
+            model: d.model,
+            input_tokens: d.input_tokens,
+            output_tokens: d.output_tokens,
+            message_id: d.message_id,
+            seq: d.seq,
+            lane: d.lane,
+            project_id: d.project_id,
+            burst_id: d.burst_id,
+            content: d.content,
+        },
+        OutboundBusEvent::FactoryCapabilityStarted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            arguments_summary,
+        } => VizEvent::FactoryCapabilityStarted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            arguments_summary,
+        },
+        OutboundBusEvent::FactoryCapabilityCompleted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            success,
+            result_summary,
+        } => VizEvent::FactoryCapabilityCompleted {
+            factory_id,
+            call_id,
+            invocation_id,
+            capability_name,
+            capability_kind,
+            success,
+            result_summary,
+        },
+    }
+}

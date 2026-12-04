@@ -1,0 +1,178 @@
+use anvil_projects::{HarnessKind, ProjectId, WorkerId};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// How the Project Floor Agent delivers work or redirection to a builder harness thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchMode {
+    /// Start a turn immediately when the builder is idle.
+    Prompt,
+    /// Queue a follow-up that runs only after the builder naturally settles (zero mid-turn disturbance).
+    FollowUp,
+    /// Interrupt/redirect the active run after the current tool completes (use only on cancel/conflict).
+    Steer,
+}
+
+impl DispatchMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::FollowUp => "follow_up",
+            Self::Steer => "steer",
+        }
+    }
+}
+
+/// Harness-agnostic canonical stream of builder activity emitted at zero LLM cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CanonicalThreadEvent {
+    ThreadStarted {
+        project_id: ProjectId,
+        thread_id: String,
+        worker_id: WorkerId,
+        harness_kind: HarnessKind,
+        model: String,
+        session_ref: String,
+    },
+    TurnStarted {
+        project_id: ProjectId,
+        thread_id: String,
+    },
+    ToolStarted {
+        project_id: ProjectId,
+        thread_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        args_summary: String,
+    },
+    ToolFinished {
+        project_id: ProjectId,
+        thread_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        is_error: bool,
+        result_summary: String,
+    },
+    /// Emitted by harnesses that expose native plan/todo updates (e.g. Codex `update_plan`, Claude `TodoWrite`).
+    PlanUpdated {
+        project_id: ProjectId,
+        thread_id: String,
+        items: Vec<String>,
+    },
+    AssistantMessage {
+        project_id: ProjectId,
+        thread_id: String,
+        text: String,
+    },
+    QueueUpdated {
+        project_id: ProjectId,
+        thread_id: String,
+        steering_count: usize,
+        follow_up_count: usize,
+    },
+    AgentSettled {
+        project_id: ProjectId,
+        thread_id: String,
+        aborted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_assistant_text: Option<String>,
+    },
+    Error {
+        project_id: ProjectId,
+        thread_id: String,
+        message: String,
+    },
+}
+
+impl CanonicalThreadEvent {
+    pub fn project_id(&self) -> &ProjectId {
+        match self {
+            Self::ThreadStarted { project_id, .. }
+            | Self::TurnStarted { project_id, .. }
+            | Self::ToolStarted { project_id, .. }
+            | Self::ToolFinished { project_id, .. }
+            | Self::PlanUpdated { project_id, .. }
+            | Self::AssistantMessage { project_id, .. }
+            | Self::QueueUpdated { project_id, .. }
+            | Self::AgentSettled { project_id, .. }
+            | Self::Error { project_id, .. } => project_id,
+        }
+    }
+}
+
+/// Compact runtime state of an active managed builder thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSnapshot {
+    pub project_id: ProjectId,
+    pub thread_id: String,
+    pub worker_id: WorkerId,
+    pub harness_kind: HarnessKind,
+    pub model: String,
+    pub session_ref: String,
+    pub is_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    pub pending_steering: usize,
+    pub pending_follow_up: usize,
+    pub tool_calls_since_start: u64,
+    pub rolling_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_assistant_text: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Read-only summary of an external harness session discovered on a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSessionSummary {
+    pub session_id: String,
+    pub session_ref: String,
+    pub worker_id: WorkerId,
+    pub harness_kind: HarnessKind,
+    pub cwd: String,
+    pub model: String,
+    pub cursor: u64,
+    pub summary: String,
+    pub recent_turns: Vec<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Result of inspecting a candidate workspace directory on a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCheckResult {
+    pub exists: bool,
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_remote: Option<String>,
+}
+
+/// Real git and filesystem evidence gathered directly from a bound workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEvidence {
+    pub workspace_path: String,
+    pub exists: bool,
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    pub status_short: String,
+    pub diff_stat: String,
+    pub changed_files: Vec<String>,
+    pub recent_commits: Vec<String>,
+}
+
+/// Verbatim structured record emitted by a builder harness subprocess (stored 100% durably).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawHarnessEmit {
+    pub project_id: ProjectId,
+    pub thread_id: String,
+    pub worker_id: WorkerId,
+    pub harness_kind: HarnessKind,
+    pub event_type: String,
+    pub summary: String,
+    pub raw_json: String,
+}

@@ -1,0 +1,1146 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::{ProjectError, Result};
+use crate::ports::ProjectStore;
+use crate::store::memory::build_stack;
+use crate::types::{
+    GlobalProjectContext, HarnessEventRecord, HarnessKind, LeaseState, NewHarnessEvent,
+    NewWorkItem, Project, ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack,
+    PropertyState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
+    WorkItemStatus, WorkerId, WorkspaceBinding,
+};
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    aliases_json TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    repo_path TEXT,
+    properties_json TEXT NOT NULL DEFAULT '{}',
+    stack_revision INTEGER NOT NULL DEFAULT 0,
+    default_agent TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_active_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_leases (
+    project_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    harness_kind TEXT NOT NULL,
+    stack_revision INTEGER NOT NULL,
+    claimed_work_ids_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL,
+    negotiation_round INTEGER NOT NULL DEFAULT 0,
+    baseline_git_head TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, lease_id)
+);
+
+CREATE TABLE IF NOT EXISTS harness_events (
+    project_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    harness_kind TEXT NOT NULL,
+    lease_id TEXT,
+    stack_revision INTEGER NOT NULL DEFAULT 0,
+    event_type TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    PRIMARY KEY (project_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_harness_events_project_seq
+    ON harness_events (project_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS project_threads (
+    project_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    harness_kind TEXT NOT NULL,
+    session_ref TEXT NOT NULL,
+    model TEXT NOT NULL,
+    ownership TEXT NOT NULL,
+    status TEXT NOT NULL,
+    active_tool TEXT,
+    cursor INTEGER NOT NULL DEFAULT 0,
+    rolling_summary TEXT NOT NULL DEFAULT '',
+    active_work_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS work_item_counters (
+    project_id TEXT PRIMARY KEY,
+    next_seq INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_items (
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    agent_name TEXT NOT NULL,
+    source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+    steering_notes_json TEXT NOT NULL DEFAULT '[]',
+    progress_note TEXT,
+    result_summary TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_items_stack
+    ON work_items (project_id, status, priority DESC, seq ASC);
+"#;
+
+/// Local-first SQLite adapter implementing [`ProjectStore`].
+#[derive(Clone)]
+pub struct SqliteProjectStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteProjectStore {
+    /// Open or create a SQLite database file at `path` (creating parent directories if needed).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).map_err(sqlite_err)?;
+        Self::init(conn)
+    }
+
+    /// Create an ephemeral in-memory SQLite project store.
+    pub fn in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(sqlite_err)?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(sqlite_err)?;
+        conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
+        // Backfill columns on existing SQLite databases without failing if already present.
+        let _ = conn.execute(
+            "ALTER TABLE projects ADD COLUMN properties_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE projects ADD COLUMN stack_revision INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    async fn with_conn<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| ProjectError::Store("sqlite connection mutex poisoned".to_string()))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| ProjectError::Store(format!("sqlite worker join error: {e}")))?
+    }
+}
+
+#[async_trait]
+impl ProjectStore for SqliteProjectStore {
+    async fn upsert_project(&self, project: &Project) -> Result<()> {
+        let project = project.clone();
+        self.with_conn(move |conn| {
+            let aliases_json = serde_json::to_string(&project.aliases)?;
+            let properties_json = serde_json::to_string(&project.properties)?;
+            let repo_path = project
+                .local_repo_path()
+                .map(|p| p.to_string_lossy().into_owned());
+            conn.execute(
+                "INSERT INTO projects (id, name, aliases_json, summary, repo_path, properties_json, stack_revision, default_agent, created_at, updated_at, last_active_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   aliases_json = excluded.aliases_json,
+                   summary = excluded.summary,
+                   repo_path = excluded.repo_path,
+                   properties_json = excluded.properties_json,
+                   default_agent = excluded.default_agent,
+                   updated_at = excluded.updated_at,
+                   last_active_at = excluded.last_active_at",
+                params![
+                    project.id.as_str(),
+                    project.name,
+                    aliases_json,
+                    project.summary,
+                    repo_path,
+                    properties_json,
+                    project.stack_revision as i64,
+                    project.default_agent,
+                    format_ts(&project.created_at),
+                    format_ts(&project.updated_at),
+                    format_ts(&project.last_active_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_project(&self, project_id: &ProjectId) -> Result<Option<Project>> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| get_project_sync(conn, &pid))
+            .await
+    }
+
+    async fn list_projects(&self) -> Result<Vec<Project>> {
+        self.with_conn(move |conn| list_projects_sync(conn)).await
+    }
+
+    async fn touch_project(&self, project_id: &ProjectId) -> Result<()> {
+        let pid = project_id.as_str().to_string();
+        let now = format_ts(&Utc::now());
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET last_active_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    params![&pid, &now],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Err(ProjectError::ProjectNotFound(pid));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_project_summary(&self, project_id: &ProjectId, summary: &str) -> Result<()> {
+        let pid = project_id.as_str().to_string();
+        let summary = summary.to_string();
+        let now = format_ts(&Utc::now());
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET summary = ?2, updated_at = ?3, last_active_at = ?3 WHERE id = ?1",
+                    params![&pid, &summary, &now],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Err(ProjectError::ProjectNotFound(pid));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_project_properties(
+        &self,
+        project_id: &ProjectId,
+        properties: &ProjectProperties,
+    ) -> Result<Project> {
+        let pid = project_id.as_str().to_string();
+        let properties = properties.clone();
+        let now = format_ts(&Utc::now());
+        self.with_conn(move |conn| {
+            let properties_json = serde_json::to_string(&properties)?;
+            let repo_path: Option<String> = properties
+                .git_repo
+                .as_acquired()
+                .filter(|b| b.worker_id.is_local())
+                .map(|b| b.path.clone());
+            let default_agent = properties.preferred_harness.as_str().to_string();
+            let changed = conn
+                .execute(
+                    "UPDATE projects
+                     SET properties_json = ?2, repo_path = ?3, default_agent = ?4, updated_at = ?5, last_active_at = ?5
+                     WHERE id = ?1",
+                    params![&pid, &properties_json, &repo_path, &default_agent, &now],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Err(ProjectError::ProjectNotFound(pid));
+            }
+            get_project_sync(conn, &pid)?.ok_or(ProjectError::ProjectNotFound(pid))
+        })
+        .await
+    }
+
+    async fn upsert_thread(&self, thread: &TrackedThread) -> Result<()> {
+        let thread = thread.clone();
+        self.with_conn(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    params![thread.project_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(thread.project_id.to_string()));
+            }
+            let active_ids_json = serde_json::to_string(&thread.active_work_ids)?;
+            conn.execute(
+                "INSERT INTO project_threads (
+                    project_id, thread_id, worker_id, harness_kind, session_ref, model,
+                    ownership, status, active_tool, cursor, rolling_summary, active_work_ids_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(project_id, thread_id) DO UPDATE SET
+                   worker_id = excluded.worker_id,
+                   harness_kind = excluded.harness_kind,
+                   session_ref = excluded.session_ref,
+                   model = excluded.model,
+                   ownership = excluded.ownership,
+                   status = excluded.status,
+                   active_tool = excluded.active_tool,
+                   cursor = excluded.cursor,
+                   rolling_summary = excluded.rolling_summary,
+                   active_work_ids_json = excluded.active_work_ids_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    thread.project_id.as_str(),
+                    thread.thread_id,
+                    thread.worker_id.as_str(),
+                    thread.harness_kind.as_str(),
+                    thread.session_ref,
+                    thread.model,
+                    thread.ownership.as_str(),
+                    thread.status.as_str(),
+                    thread.active_tool,
+                    thread.cursor as i64,
+                    thread.rolling_summary,
+                    active_ids_json,
+                    format_ts(&thread.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_threads(&self, project_id: &ProjectId) -> Result<Vec<TrackedThread>> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, thread_id, worker_id, harness_kind, session_ref, model,
+                            ownership, status, active_tool, cursor, rolling_summary,
+                            active_work_ids_json, updated_at
+                     FROM project_threads
+                     WHERE project_id = ?1
+                     ORDER BY CASE ownership WHEN 'managed' THEN 0 ELSE 1 END, updated_at DESC, thread_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&pid], map_thread_row)
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)??);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn upsert_lease(&self, lease: &StackLease) -> Result<()> {
+        let lease = lease.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    params![lease.project_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
+            }
+            if lease.state.is_open() {
+                let now_str = format_ts(&Utc::now());
+                tx.execute(
+                    "UPDATE project_leases
+                     SET state = 'released', updated_at = ?3
+                     WHERE project_id = ?1 AND lease_id != ?2 AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                    params![lease.project_id.as_str(), &lease.lease_id, &now_str],
+                )
+                .map_err(sqlite_err)?;
+            }
+            let claimed_json = serde_json::to_string(&lease.claimed_work_ids)?;
+            tx.execute(
+                "INSERT INTO project_leases (
+                    project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                    claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(project_id, lease_id) DO UPDATE SET
+                   thread_id = excluded.thread_id,
+                   worker_id = excluded.worker_id,
+                   harness_kind = excluded.harness_kind,
+                   stack_revision = excluded.stack_revision,
+                   claimed_work_ids_json = excluded.claimed_work_ids_json,
+                   state = excluded.state,
+                   negotiation_round = excluded.negotiation_round,
+                   baseline_git_head = excluded.baseline_git_head,
+                   note = excluded.note,
+                   updated_at = excluded.updated_at",
+                params![
+                    lease.project_id.as_str(),
+                    &lease.lease_id,
+                    &lease.thread_id,
+                    lease.worker_id.as_str(),
+                    lease.harness_kind.as_str(),
+                    lease.stack_revision as i64,
+                    claimed_json,
+                    lease.state.as_str(),
+                    lease.negotiation_round as i64,
+                    &lease.baseline_git_head,
+                    &lease.note,
+                    format_ts(&lease.created_at),
+                    format_ts(&lease.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                            claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                            created_at, updated_at
+                     FROM project_leases
+                     WHERE project_id = ?1 AND state IN ('active', 'negotiating', 'waiting_for_user')
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                )
+                .map_err(sqlite_err)?;
+            stmt.query_row(params![&pid], map_lease_row)
+                .optional()
+                .map_err(sqlite_err)?
+                .transpose()
+        })
+        .await
+    }
+
+    async fn list_leases(&self, project_id: &ProjectId, limit: usize) -> Result<Vec<StackLease>> {
+        let pid = project_id.as_str().to_string();
+        let cap = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                            claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                            created_at, updated_at
+                     FROM project_leases
+                     WHERE project_id = ?1
+                     ORDER BY updated_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&pid, cap], map_lease_row)
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)??);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord> {
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    params![event.project_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(event.project_id.to_string()));
+            }
+            let max_seq: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(seq) FROM harness_events WHERE project_id = ?1",
+                    params![event.project_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            let next_seq = (max_seq.unwrap_or(0) + 1) as u64;
+            let now = Utc::now();
+            tx.execute(
+                "INSERT INTO harness_events (
+                    project_id, seq, thread_id, worker_id, harness_kind, lease_id,
+                    stack_revision, event_type, summary, raw_json, timestamp
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    event.project_id.as_str(),
+                    next_seq as i64,
+                    &event.thread_id,
+                    event.worker_id.as_str(),
+                    event.harness_kind.as_str(),
+                    &event.lease_id,
+                    event.stack_revision as i64,
+                    &event.event_type,
+                    &event.summary,
+                    &event.raw_json,
+                    format_ts(&now),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(HarnessEventRecord {
+                seq: next_seq,
+                project_id: event.project_id,
+                thread_id: event.thread_id,
+                worker_id: event.worker_id,
+                harness_kind: event.harness_kind,
+                lease_id: event.lease_id,
+                stack_revision: event.stack_revision,
+                event_type: event.event_type,
+                summary: event.summary,
+                raw_json: event.raw_json,
+                timestamp: now,
+            })
+        })
+        .await
+    }
+
+    async fn list_harness_events(
+        &self,
+        project_id: &ProjectId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<HarnessEventRecord>> {
+        let pid = project_id.as_str().to_string();
+        let after = after_seq as i64;
+        let cap = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, seq, thread_id, worker_id, harness_kind, lease_id,
+                            stack_revision, event_type, summary, raw_json, timestamp
+                     FROM harness_events
+                     WHERE project_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC
+                     LIMIT ?3",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&pid, after, cap], map_harness_event_row)
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)??);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn enqueue_work(
+        &self,
+        project_id: &ProjectId,
+        input: NewWorkItem,
+    ) -> Result<WorkItem> {
+        let pid = project_id.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let default_agent: Option<String> = tx
+                .query_row(
+                    "SELECT default_agent FROM projects WHERE id = ?1",
+                    params![pid.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let default_agent =
+                default_agent.ok_or_else(|| ProjectError::ProjectNotFound(pid.to_string()))?;
+
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT next_seq FROM work_item_counters WHERE project_id = ?1",
+                    params![pid.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let seq = current.unwrap_or(1) as u64;
+            tx.execute(
+                "INSERT INTO work_item_counters (project_id, next_seq) VALUES (?1, ?2)
+                 ON CONFLICT(project_id) DO UPDATE SET next_seq = excluded.next_seq",
+                params![pid.as_str(), (seq + 1) as i64],
+            )
+            .map_err(sqlite_err)?;
+
+            let now = Utc::now();
+            let now_str = format_ts(&now);
+            let item = WorkItem {
+                id: WorkItemId::from_seq(seq),
+                project_id: pid.clone(),
+                title: input.title,
+                prompt: input.prompt,
+                status: WorkItemStatus::Queued,
+                priority: input.priority,
+                agent_name: input.agent_name.unwrap_or(default_agent),
+                source_message_ids: input.source_message_ids,
+                steering_notes: Vec::new(),
+                progress_note: None,
+                result_summary: None,
+                created_at: now,
+                updated_at: now,
+            };
+
+            let src_json = serde_json::to_string(&item.source_message_ids)?;
+            let steer_json = serde_json::to_string(&item.steering_notes)?;
+
+            tx.execute(
+                "INSERT INTO work_items (
+                    project_id, id, seq, title, prompt, status, priority, agent_name,
+                    source_message_ids_json, steering_notes_json, progress_note, result_summary,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    item.project_id.as_str(),
+                    item.id.as_str(),
+                    seq as i64,
+                    &item.title,
+                    &item.prompt,
+                    item.status.as_str(),
+                    item.priority,
+                    &item.agent_name,
+                    src_json,
+                    steer_json,
+                    &item.progress_note,
+                    &item.result_summary,
+                    &now_str,
+                    &now_str,
+                ],
+            )
+            .map_err(sqlite_err)?;
+
+            tx.execute(
+                "UPDATE projects SET stack_revision = stack_revision + 1, last_active_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![pid.as_str(), &now_str],
+            )
+            .map_err(sqlite_err)?;
+
+            tx.commit().map_err(sqlite_err)?;
+            Ok(item)
+        })
+        .await
+    }
+
+    async fn activate_next_work(&self, project_id: &ProjectId) -> Result<Option<WorkItem>> {
+        let pid = project_id.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE id = ?1",
+                    params![pid.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(pid.to_string()));
+            }
+
+            // Enforce max-1 active work item per project inside the transaction.
+            let active_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM work_items WHERE project_id = ?1 AND status = 'active'",
+                    params![pid.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_err)?;
+            if active_count > 0 {
+                return Ok(None);
+            }
+
+            let next_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM work_items
+                     WHERE project_id = ?1 AND status = 'queued'
+                     ORDER BY priority DESC, seq ASC
+                     LIMIT 1",
+                    params![pid.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+
+            let Some(wi_id) = next_id else {
+                return Ok(None);
+            };
+
+            let now_str = format_ts(&Utc::now());
+            tx.execute(
+                "UPDATE work_items SET status = 'active', updated_at = ?3
+                 WHERE project_id = ?1 AND id = ?2",
+                params![pid.as_str(), &wi_id, &now_str],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
+                "UPDATE projects SET stack_revision = stack_revision + 1, last_active_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![pid.as_str(), &now_str],
+            )
+            .map_err(sqlite_err)?;
+
+            let item = tx
+                .query_row(
+                    "SELECT project_id, id, title, prompt, status, priority, agent_name,
+                            source_message_ids_json, steering_notes_json, progress_note,
+                            result_summary, created_at, updated_at
+                     FROM work_items WHERE project_id = ?1 AND id = ?2",
+                    params![pid.as_str(), &wi_id],
+                    map_work_item_row,
+                )
+                .map_err(sqlite_err)??;
+
+            tx.commit().map_err(sqlite_err)?;
+            Ok(Some(item))
+        })
+        .await
+    }
+
+    async fn get_work_item(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+    ) -> Result<Option<WorkItem>> {
+        let pid = project_id.as_str().to_string();
+        let wid = id.as_str().to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, id, title, prompt, status, priority, agent_name,
+                            source_message_ids_json, steering_notes_json, progress_note,
+                            result_summary, created_at, updated_at
+                     FROM work_items WHERE project_id = ?1 AND id = ?2",
+                )
+                .map_err(sqlite_err)?;
+            stmt.query_row(params![pid, wid], map_work_item_row)
+                .optional()
+                .map_err(sqlite_err)?
+                .transpose()
+        })
+        .await
+    }
+
+    async fn update_work_item(&self, item: &WorkItem) -> Result<()> {
+        let item = item.clone();
+        self.with_conn(move |conn| {
+            let src_json = serde_json::to_string(&item.source_message_ids)?;
+            let steer_json = serde_json::to_string(&item.steering_notes)?;
+            let changed = conn
+                .execute(
+                    "UPDATE work_items
+                     SET title = ?3,
+                         prompt = ?4,
+                         status = ?5,
+                         priority = ?6,
+                         agent_name = ?7,
+                         source_message_ids_json = ?8,
+                         steering_notes_json = ?9,
+                         progress_note = ?10,
+                         result_summary = ?11,
+                         updated_at = ?12
+                     WHERE project_id = ?1 AND id = ?2",
+                    params![
+                        item.project_id.as_str(),
+                        item.id.as_str(),
+                        &item.title,
+                        &item.prompt,
+                        item.status.as_str(),
+                        item.priority,
+                        &item.agent_name,
+                        src_json,
+                        steer_json,
+                        &item.progress_note,
+                        &item.result_summary,
+                        format_ts(&item.updated_at),
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Err(ProjectError::WorkItemNotFound {
+                    project_id: item.project_id.to_string(),
+                    work_item_id: item.id.to_string(),
+                });
+            }
+            let _ = conn.execute(
+                "UPDATE projects SET stack_revision = stack_revision + 1, updated_at = ?2 WHERE id = ?1",
+                params![item.project_id.as_str(), format_ts(&Utc::now())],
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_work_items(&self, project_id: &ProjectId) -> Result<Vec<WorkItem>> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| list_work_items_sync(conn, &pid))
+            .await
+    }
+
+    async fn project_stack(
+        &self,
+        project_id: &ProjectId,
+        recent_terminal_limit: usize,
+    ) -> Result<ProjectStack> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| {
+            if get_project_sync(conn, &pid)?.is_none() {
+                return Err(ProjectError::ProjectNotFound(pid));
+            }
+            let items = list_work_items_sync(conn, &pid)?;
+            Ok(build_stack(items, recent_terminal_limit))
+        })
+        .await
+    }
+
+    async fn project_snapshot(
+        &self,
+        project_id: &ProjectId,
+        recent_terminal_limit: usize,
+    ) -> Result<Option<ProjectSnapshot>> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| {
+            let Some(project) = get_project_sync(conn, &pid)? else {
+                return Ok(None);
+            };
+            let items = list_work_items_sync(conn, &pid)?;
+            Ok(Some(ProjectSnapshot {
+                project,
+                stack: build_stack(items, recent_terminal_limit),
+            }))
+        })
+        .await
+    }
+
+    async fn global_context(&self, recent_terminal_limit: usize) -> Result<GlobalProjectContext> {
+        self.with_conn(move |conn| {
+            let projects = list_projects_sync(conn)?;
+            let mut snapshots = Vec::with_capacity(projects.len());
+            for project in projects {
+                let items = list_work_items_sync(conn, project.id.as_str())?;
+                snapshots.push(ProjectSnapshot {
+                    project,
+                    stack: build_stack(items, recent_terminal_limit),
+                });
+            }
+            Ok(GlobalProjectContext {
+                projects: snapshots,
+            })
+        })
+        .await
+    }
+}
+
+fn get_project_sync(conn: &Connection, project_id: &str) -> Result<Option<Project>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, aliases_json, summary, repo_path, properties_json, stack_revision, default_agent, created_at, updated_at, last_active_at
+             FROM projects WHERE id = ?1",
+        )
+        .map_err(sqlite_err)?;
+    stmt.query_row(params![project_id], map_project_row)
+        .optional()
+        .map_err(sqlite_err)?
+        .transpose()
+}
+
+fn list_projects_sync(conn: &Connection) -> Result<Vec<Project>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, aliases_json, summary, repo_path, properties_json, stack_revision, default_agent, created_at, updated_at, last_active_at
+             FROM projects ORDER BY last_active_at DESC, id ASC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt.query_map([], map_project_row).map_err(sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(sqlite_err)??);
+    }
+    Ok(out)
+}
+
+fn list_work_items_sync(conn: &Connection, project_id: &str) -> Result<Vec<WorkItem>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, id, title, prompt, status, priority, agent_name,
+                    source_message_ids_json, steering_notes_json, progress_note,
+                    result_summary, created_at, updated_at
+             FROM work_items
+             WHERE project_id = ?1
+             ORDER BY
+               CASE status
+                 WHEN 'active' THEN 0
+                 WHEN 'queued' THEN 1
+                 ELSE 2
+               END,
+               CASE WHEN status IN ('active', 'queued') THEN -priority ELSE 0 END ASC,
+               CASE WHEN status IN ('active', 'queued') THEN seq ELSE 0 END ASC,
+               CASE WHEN status NOT IN ('active', 'queued') THEN updated_at ELSE '' END DESC,
+               seq DESC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![project_id], map_work_item_row)
+        .map_err(sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(sqlite_err)??);
+    }
+    Ok(out)
+}
+
+fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Project>> {
+    let id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let aliases_json: String = row.get(2)?;
+    let summary: String = row.get(3)?;
+    let repo_path: Option<String> = row.get(4)?;
+    let properties_json: String = row.get(5)?;
+    let stack_revision: i64 = row.get(6)?;
+    let default_agent: String = row.get(7)?;
+    let created_at: String = row.get(8)?;
+    let updated_at: String = row.get(9)?;
+    let last_active_at: String = row.get(10)?;
+
+    Ok((|| -> Result<Project> {
+        let mut properties: ProjectProperties = serde_json::from_str(&properties_json)
+            .unwrap_or_default();
+        if properties.git_repo.is_missing()
+            && let Some(ref p) = repo_path
+            && !p.trim().is_empty()
+        {
+            properties.git_repo = PropertyState::Acquired(WorkspaceBinding::local(p.clone()));
+        }
+        Ok(Project {
+            id: ProjectId::new(id),
+            name,
+            aliases: serde_json::from_str(&aliases_json)?,
+            summary,
+            repo_path: repo_path.map(PathBuf::from),
+            properties,
+            stack_revision: stack_revision.max(0) as u64,
+            default_agent,
+            created_at: parse_ts(&created_at)?,
+            updated_at: parse_ts(&updated_at)?,
+            last_active_at: parse_ts(&last_active_at)?,
+        })
+    })())
+}
+
+fn map_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StackLease>> {
+    let project_id: String = row.get(0)?;
+    let lease_id: String = row.get(1)?;
+    let thread_id: String = row.get(2)?;
+    let worker_id: String = row.get(3)?;
+    let harness_kind: String = row.get(4)?;
+    let stack_revision: i64 = row.get(5)?;
+    let claimed_json: String = row.get(6)?;
+    let state: String = row.get(7)?;
+    let negotiation_round: i64 = row.get(8)?;
+    let baseline_git_head: Option<String> = row.get(9)?;
+    let note: Option<String> = row.get(10)?;
+    let created_at: String = row.get(11)?;
+    let updated_at: String = row.get(12)?;
+
+    Ok((|| -> Result<StackLease> {
+        Ok(StackLease {
+            lease_id,
+            project_id: ProjectId::new(project_id),
+            thread_id,
+            worker_id: WorkerId::new(worker_id),
+            harness_kind: HarnessKind::parse_loose(&harness_kind).unwrap_or_default(),
+            stack_revision: stack_revision.max(0) as u64,
+            claimed_work_ids: serde_json::from_str(&claimed_json).unwrap_or_default(),
+            state: LeaseState::parse_loose(&state).unwrap_or_default(),
+            negotiation_round: negotiation_round.clamp(0, 255) as u8,
+            baseline_git_head,
+            note,
+            created_at: parse_ts(&created_at)?,
+            updated_at: parse_ts(&updated_at)?,
+        })
+    })())
+}
+
+fn map_harness_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<HarnessEventRecord>> {
+    let project_id: String = row.get(0)?;
+    let seq: i64 = row.get(1)?;
+    let thread_id: String = row.get(2)?;
+    let worker_id: String = row.get(3)?;
+    let harness_kind: String = row.get(4)?;
+    let lease_id: Option<String> = row.get(5)?;
+    let stack_revision: i64 = row.get(6)?;
+    let event_type: String = row.get(7)?;
+    let summary: String = row.get(8)?;
+    let raw_json: String = row.get(9)?;
+    let timestamp: String = row.get(10)?;
+
+    Ok((|| -> Result<HarnessEventRecord> {
+        Ok(HarnessEventRecord {
+            seq: seq.max(0) as u64,
+            project_id: ProjectId::new(project_id),
+            thread_id,
+            worker_id: WorkerId::new(worker_id),
+            harness_kind: HarnessKind::parse_loose(&harness_kind).unwrap_or_default(),
+            lease_id,
+            stack_revision: stack_revision.max(0) as u64,
+            event_type,
+            summary,
+            raw_json,
+            timestamp: parse_ts(&timestamp)?,
+        })
+    })())
+}
+
+fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackedThread>> {
+    let project_id: String = row.get(0)?;
+    let thread_id: String = row.get(1)?;
+    let worker_id: String = row.get(2)?;
+    let harness_kind: String = row.get(3)?;
+    let session_ref: String = row.get(4)?;
+    let model: String = row.get(5)?;
+    let ownership: String = row.get(6)?;
+    let status: String = row.get(7)?;
+    let active_tool: Option<String> = row.get(8)?;
+    let cursor: i64 = row.get(9)?;
+    let rolling_summary: String = row.get(10)?;
+    let active_work_ids_json: String = row.get(11)?;
+    let updated_at: String = row.get(12)?;
+
+    Ok((|| -> Result<TrackedThread> {
+        Ok(TrackedThread {
+            thread_id,
+            project_id: ProjectId::new(project_id),
+            worker_id: WorkerId::new(worker_id),
+            harness_kind: HarnessKind::parse_loose(&harness_kind).unwrap_or_default(),
+            session_ref,
+            model,
+            ownership: if ownership == "external" {
+                ThreadOwnership::External
+            } else {
+                ThreadOwnership::Managed
+            },
+            status: match status.as_str() {
+                "idle" => ThreadStatus::Idle,
+                "busy" => ThreadStatus::Busy,
+                "error" => ThreadStatus::Error,
+                "external" => ThreadStatus::External,
+                _ => ThreadStatus::Unbound,
+            },
+            active_tool,
+            cursor: cursor.max(0) as u64,
+            rolling_summary,
+            active_work_ids: serde_json::from_str(&active_work_ids_json).unwrap_or_default(),
+            updated_at: parse_ts(&updated_at)?,
+        })
+    })())
+}
+
+fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkItem>> {
+    let project_id: String = row.get(0)?;
+    let id: String = row.get(1)?;
+    let title: String = row.get(2)?;
+    let prompt: String = row.get(3)?;
+    let status: String = row.get(4)?;
+    let priority: i32 = row.get(5)?;
+    let agent_name: String = row.get(6)?;
+    let src_json: String = row.get(7)?;
+    let steer_json: String = row.get(8)?;
+    let progress_note: Option<String> = row.get(9)?;
+    let result_summary: Option<String> = row.get(10)?;
+    let created_at: String = row.get(11)?;
+    let updated_at: String = row.get(12)?;
+
+    Ok((|| -> Result<WorkItem> {
+        Ok(WorkItem {
+            id: WorkItemId::new(id),
+            project_id: ProjectId::new(project_id),
+            title,
+            prompt,
+            status: parse_status(&status)?,
+            priority,
+            agent_name,
+            source_message_ids: serde_json::from_str(&src_json)?,
+            steering_notes: serde_json::from_str(&steer_json)?,
+            progress_note,
+            result_summary,
+            created_at: parse_ts(&created_at)?,
+            updated_at: parse_ts(&updated_at)?,
+        })
+    })())
+}
+
+fn parse_status(raw: &str) -> Result<WorkItemStatus> {
+    match raw {
+        "queued" => Ok(WorkItemStatus::Queued),
+        "active" => Ok(WorkItemStatus::Active),
+        "completed" => Ok(WorkItemStatus::Completed),
+        "cancelled" => Ok(WorkItemStatus::Cancelled),
+        "failed" => Ok(WorkItemStatus::Failed),
+        other => Err(ProjectError::Store(format!(
+            "unknown work_item status '{other}'"
+        ))),
+    }
+}
+
+fn format_ts(dt: &DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn parse_ts(raw: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| ProjectError::Store(format!("invalid RFC3339 timestamp '{raw}': {e}")))
+}
+
+fn sqlite_err(err: rusqlite::Error) -> ProjectError {
+    ProjectError::Store(err.to_string())
+}

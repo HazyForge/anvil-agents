@@ -1,0 +1,835 @@
+use std::sync::Arc;
+
+use chrono::Utc;
+use tokio::sync::broadcast;
+
+use crate::error::{ProjectError, Result};
+use crate::ports::{GitLogReader, KnowledgeBase, ProjectStore};
+use crate::types::{
+    GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc, NewHarnessEvent,
+    NewWorkItem, Project, ProjectEvent, ProjectId, ProjectPlinthContext, ProjectProperties,
+    ProjectSnapshot, ProjectStack, PropertyState, StackLease, SteeringNote, TrackedThread,
+    WorkItem, WorkItemId, WorkItemStatus, WorkspaceBinding,
+};
+
+/// Globally accessible project & job-stack registry.
+///
+/// Cheaply [`Clone`]able (`Arc`-backed). Used in two roles across the system:
+/// 1. **Global Context Reader:** Categorizer, `?` Deep Lookback, and status views call
+///    [`Self::global_context`], [`Self::project_snapshot`], and [`Self::project_plinth`].
+/// 2. **Stack & Plinth Mutator:** Coordinators queue/steer/amend/cancel work items, while
+///    coding agents receive a capability-scoped [`AgentProjectHandle`] via [`Self::agent_handle`]
+///    to report live progress, complete work, refresh the project summary, and update `.md` KB docs.
+#[derive(Clone)]
+pub struct ProjectRegistry {
+    store: Arc<dyn ProjectStore>,
+    kb: Arc<dyn KnowledgeBase>,
+    git: Arc<dyn GitLogReader>,
+    events: broadcast::Sender<ProjectEvent>,
+    recent_terminal_limit: usize,
+}
+
+impl ProjectRegistry {
+    pub fn new(
+        store: Arc<dyn ProjectStore>,
+        kb: Arc<dyn KnowledgeBase>,
+        git: Arc<dyn GitLogReader>,
+    ) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            store,
+            kb,
+            git,
+            events,
+            recent_terminal_limit: 5,
+        }
+    }
+
+    pub fn with_recent_terminal_limit(mut self, limit: usize) -> Self {
+        self.recent_terminal_limit = limit;
+        self
+    }
+
+    pub fn store(&self) -> &Arc<dyn ProjectStore> {
+        &self.store
+    }
+
+    pub fn kb(&self) -> &Arc<dyn KnowledgeBase> {
+        &self.kb
+    }
+
+    pub fn git(&self) -> &Arc<dyn GitLogReader> {
+        &self.git
+    }
+
+    /// Subscribe to real-time [`ProjectEvent`]s whenever any project, job stack, or KB changes.
+    pub fn subscribe(&self) -> broadcast::Receiver<ProjectEvent> {
+        self.events.subscribe()
+    }
+
+    /// Produce a strictly project-scoped handle for a coding agent working on `project_id`.
+    ///
+    /// Agents holding an [`AgentProjectHandle`] can read and update ONLY their own project's
+    /// summary, stack items, local `.md` KB, and Git log.
+    pub fn agent_handle(&self, project_id: impl Into<ProjectId>) -> AgentProjectHandle {
+        AgentProjectHandle {
+            registry: self.clone(),
+            project_id: project_id.into(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Global Context Read API
+    // -----------------------------------------------------------------------
+
+    /// Globally readable context across ALL tracked projects (ordered most-recently-active first),
+    /// carrying each project's summary and current job stack (active + queued + recent terminal).
+    pub async fn global_context(&self) -> Result<GlobalProjectContext> {
+        self.store.global_context(self.recent_terminal_limit).await
+    }
+
+    pub async fn get_project(&self, project_id: &ProjectId) -> Result<Option<Project>> {
+        self.store.get_project(project_id).await
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        self.store.list_projects().await
+    }
+
+    /// Resolve a project by ID, display name, or alias (case-insensitive).
+    pub async fn resolve_by_label(&self, label: &str) -> Result<Option<Project>> {
+        let projects = self.store.list_projects().await?;
+        Ok(projects.into_iter().find(|p| p.matches_label(label)))
+    }
+
+    pub async fn project_stack(&self, project_id: &ProjectId) -> Result<ProjectStack> {
+        self.store
+            .project_stack(project_id, self.recent_terminal_limit)
+            .await
+    }
+
+    pub async fn project_snapshot(&self, project_id: &ProjectId) -> Result<Option<ProjectSnapshot>> {
+        self.store
+            .project_snapshot(project_id, self.recent_terminal_limit)
+            .await
+    }
+
+    /// Load the complete scoped plinth context for ONE project (summary + stack + local `.md` KB + Git log).
+    pub async fn project_plinth(
+        &self,
+        project_id: &ProjectId,
+        kb_max_chars: usize,
+        git_commits: usize,
+    ) -> Result<ProjectPlinthContext> {
+        let snapshot = self
+            .project_snapshot(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+
+        let kb_summary = self
+            .kb
+            .summarize_kb(project_id, kb_max_chars)
+            .await
+            .unwrap_or_default();
+
+        let git = match snapshot.project.local_repo_path() {
+            Some(path) => self
+                .git
+                .read_repo_snapshot(&path, git_commits)
+                .await
+                .unwrap_or_else(|_| GitRepoSnapshot::default()),
+            None => GitRepoSnapshot::default(),
+        };
+
+        Ok(ProjectPlinthContext {
+            snapshot,
+            kb_summary,
+            git,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Project & Stack Lifecycle Mutation API
+    // -----------------------------------------------------------------------
+
+    /// Register or update a tracked project and ensure its local `.md` KB (`overview.md`) exists.
+    pub async fn register_project(&self, project: Project) -> Result<Project> {
+        if project.name.trim().is_empty() {
+            return Err(ProjectError::InvalidInput(
+                "project name must not be empty".to_string(),
+            ));
+        }
+        self.store.upsert_project(&project).await?;
+        self.kb.ensure_project_kb(&project).await?;
+        let _ = self.events.send(ProjectEvent::ProjectUpserted {
+            project: project.clone(),
+        });
+        Ok(project)
+    }
+
+    /// Update a project's rolling high-level summary (reflected immediately in global context).
+    pub async fn update_summary(
+        &self,
+        project_id: &ProjectId,
+        summary: impl Into<String>,
+    ) -> Result<()> {
+        let summary = summary.into();
+        self.store
+            .update_project_summary(project_id, &summary)
+            .await?;
+        let _ = self.events.send(ProjectEvent::ProjectSummaryUpdated {
+            project_id: project_id.clone(),
+            summary,
+        });
+        Ok(())
+    }
+
+    /// Acquire/bind a worker-addressed workspace (`git_repo` property -> `Acquired`).
+    /// Once acquired, the Property Steward permanently turns off for `git_repo`.
+    pub async fn bind_workspace(
+        &self,
+        project_id: &ProjectId,
+        binding: WorkspaceBinding,
+    ) -> Result<Project> {
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = project.properties;
+        props.git_repo = PropertyState::Acquired(binding);
+        self.update_properties(project_id, props).await
+    }
+
+    /// Permanently dismiss the `git_repo` property check ("shut up permanently").
+    pub async fn dismiss_git_repo_property(&self, project_id: &ProjectId) -> Result<Project> {
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = project.properties;
+        props.git_repo = PropertyState::Dismissed;
+        self.update_properties(project_id, props).await
+    }
+
+    /// Pause or resume autonomous builder feeding on a project floor.
+    pub async fn set_builder_paused(
+        &self,
+        project_id: &ProjectId,
+        paused: bool,
+    ) -> Result<Project> {
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = project.properties;
+        props.builder_paused = paused;
+        self.update_properties(project_id, props).await
+    }
+
+    /// Switch this project's preferred coding builder harness (`pi`, `codex`, `claude`, `opencode`)
+    /// and optionally its preferred model, emitting [`ProjectEvent::ProjectPropertiesUpdated`].
+    pub async fn set_preferred_builder(
+        &self,
+        project_id: &ProjectId,
+        harness: HarnessKind,
+        model: Option<String>,
+    ) -> Result<Project> {
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = project.properties;
+        props.preferred_harness = harness;
+        props.preferred_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| harness.default_model().to_string());
+        self.update_properties(project_id, props).await
+    }
+
+    /// Persist updated project properties and emit [`ProjectEvent::ProjectPropertiesUpdated`].
+    pub async fn update_properties(
+        &self,
+        project_id: &ProjectId,
+        properties: ProjectProperties,
+    ) -> Result<Project> {
+        let updated = self
+            .store
+            .update_project_properties(project_id, &properties)
+            .await?;
+        let _ = self.events.send(ProjectEvent::ProjectPropertiesUpdated {
+            project_id: project_id.clone(),
+            properties: updated.properties.clone(),
+        });
+        Ok(updated)
+    }
+
+    /// Upsert a tracked builder thread (managed or read-only external) and emit [`ProjectEvent::ThreadUpdated`].
+    pub async fn upsert_thread(&self, thread: TrackedThread) -> Result<()> {
+        self.store.upsert_thread(&thread).await?;
+        let _ = self.events.send(ProjectEvent::ThreadUpdated { thread });
+        Ok(())
+    }
+
+    /// List tracked builder threads for a project.
+    pub async fn list_threads(&self, project_id: &ProjectId) -> Result<Vec<TrackedThread>> {
+        self.store.list_threads(project_id).await
+    }
+
+    /// Upsert a brokered `StackLease` (enforcing strictly 1 open lease per project) and emit [`ProjectEvent::LeaseUpdated`].
+    pub async fn upsert_lease(&self, lease: StackLease) -> Result<()> {
+        self.store.upsert_lease(&lease).await?;
+        let _ = self.events.send(ProjectEvent::LeaseUpdated { lease });
+        Ok(())
+    }
+
+    /// Fetch the current open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
+    pub async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
+        self.store.get_active_lease(project_id).await
+    }
+
+    /// List recent `StackLease` records for a project (newest first).
+    pub async fn list_leases(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+    ) -> Result<Vec<StackLease>> {
+        self.store.list_leases(project_id, limit).await
+    }
+
+    /// Durably append one verbatim record emitted by a builder harness (`pi`, `codex`, `claude`, `opencode`).
+    pub async fn append_harness_event(
+        &self,
+        event: NewHarnessEvent,
+    ) -> Result<HarnessEventRecord> {
+        self.store.append_harness_event(event).await
+    }
+
+    /// Query stored verbatim harness events for a project (`seq > after_seq`, ascending).
+    pub async fn list_harness_events(
+        &self,
+        project_id: &ProjectId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<HarnessEventRecord>> {
+        self.store
+            .list_harness_events(project_id, after_seq, limit)
+            .await
+    }
+
+    /// Reconcile a work item's execution status from observed builder thread progress.
+    ///
+    /// Supports transitioning `Queued` -> `Active` (with live progress note), updating progress on
+    /// `Active`, completing an `Active` or `Queued` item (when a builder completes multiple bundled
+    /// items in one run), or marking an item `Failed` / `Cancelled`.
+    pub async fn sync_work_status(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        target_status: WorkItemStatus,
+        note: Option<String>,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        let prev = item.status;
+        let now = Utc::now();
+        item.status = target_status;
+        item.updated_at = now;
+        match target_status {
+            WorkItemStatus::Active => {
+                if let Some(ref p) = note
+                    && !p.trim().is_empty()
+                {
+                    item.progress_note = Some(p.clone());
+                }
+                self.store.update_work_item(&item).await?;
+                let _ = self.store.touch_project(project_id).await;
+                if prev != WorkItemStatus::Active {
+                    let _ = self.events.send(ProjectEvent::WorkActivated {
+                        project_id: project_id.clone(),
+                        work_item: item.clone(),
+                    });
+                }
+                if let Some(p) = note
+                    && !p.trim().is_empty()
+                {
+                    let _ = self.events.send(ProjectEvent::WorkProgressUpdated {
+                        project_id: project_id.clone(),
+                        work_item_id: item.id.clone(),
+                        progress: p,
+                    });
+                }
+            }
+            WorkItemStatus::Completed => {
+                let summary = note
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Completed by builder thread".to_string());
+                item.result_summary = Some(summary);
+                self.store.update_work_item(&item).await?;
+                let _ = self.store.touch_project(project_id).await;
+                let _ = self.events.send(ProjectEvent::WorkCompleted {
+                    project_id: project_id.clone(),
+                    work_item: item.clone(),
+                });
+            }
+            WorkItemStatus::Failed => {
+                let err = note
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Builder reported failure/blocker".to_string());
+                item.result_summary = Some(err.clone());
+                self.store.update_work_item(&item).await?;
+                let _ = self.store.touch_project(project_id).await;
+                let _ = self.events.send(ProjectEvent::WorkFailed {
+                    project_id: project_id.clone(),
+                    work_item: item.clone(),
+                    error: err,
+                });
+            }
+            WorkItemStatus::Cancelled => {
+                let reason = note
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Cancelled during stack sync".to_string());
+                item.result_summary = Some(reason.clone());
+                self.store.update_work_item(&item).await?;
+                let _ = self.store.touch_project(project_id).await;
+                let _ = self.events.send(ProjectEvent::WorkCancelled {
+                    project_id: project_id.clone(),
+                    work_item: item.clone(),
+                    reason,
+                });
+            }
+            WorkItemStatus::Queued => {
+                if let Some(ref p) = note
+                    && !p.trim().is_empty()
+                {
+                    item.progress_note = Some(p.clone());
+                }
+                self.store.update_work_item(&item).await?;
+                let _ = self.store.touch_project(project_id).await;
+                let _ = self.events.send(ProjectEvent::WorkAmended {
+                    project_id: project_id.clone(),
+                    work_item: item.clone(),
+                });
+            }
+        }
+        Ok(item)
+    }
+
+    /// Push a new `Queued` work item onto `project_id`'s job stack (allocating `wi-N`).
+    pub async fn enqueue(
+        &self,
+        project_id: &ProjectId,
+        input: NewWorkItem,
+    ) -> Result<WorkItem> {
+        if input.title.trim().is_empty() || input.prompt.trim().is_empty() {
+            return Err(ProjectError::InvalidInput(
+                "work item title and prompt must not be empty".to_string(),
+            ));
+        }
+        let item = self.store.enqueue_work(project_id, input).await?;
+        let _ = self.events.send(ProjectEvent::WorkQueued {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+        });
+        Ok(item)
+    }
+
+    /// Atomically claim the top `Queued` work item and mark it `Active` (if project is currently idle).
+    pub async fn claim_next(&self, project_id: &ProjectId) -> Result<Option<WorkItem>> {
+        let activated = self.store.activate_next_work(project_id).await?;
+        if let Some(ref item) = activated {
+            let _ = self.events.send(ProjectEvent::WorkActivated {
+                project_id: project_id.clone(),
+                work_item: item.clone(),
+            });
+        }
+        Ok(activated)
+    }
+
+    /// Record a live progress breadcrumb on an `Active` work item (called by coding agents mid-run).
+    pub async fn update_progress(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        progress: impl Into<String>,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        if item.status != WorkItemStatus::Active {
+            return Err(ProjectError::InvalidTransition(format!(
+                "cannot update progress on {} in status '{}'",
+                item.id,
+                item.status.as_str()
+            )));
+        }
+        let progress = progress.into();
+        item.progress_note = Some(progress.clone());
+        item.updated_at = Utc::now();
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkProgressUpdated {
+            project_id: project_id.clone(),
+            work_item_id: item.id.clone(),
+            progress,
+        });
+        Ok(item)
+    }
+
+    /// Attach a steering directive to an open work item (defaults to the project's top open item).
+    pub async fn steer(
+        &self,
+        project_id: &ProjectId,
+        target_id: Option<&WorkItemId>,
+        directive: impl Into<String>,
+        source_message_ids: Vec<String>,
+    ) -> Result<WorkItem> {
+        let directive = directive.into();
+        if directive.trim().is_empty() {
+            return Err(ProjectError::InvalidInput(
+                "steering directive must not be empty".to_string(),
+            ));
+        }
+
+        let mut item = match target_id {
+            Some(id) => self.require_item(project_id, id).await?,
+            None => {
+                let stack = self.project_stack(project_id).await?;
+                stack.top().cloned().ok_or_else(|| {
+                    ProjectError::InvalidTransition(format!(
+                        "project '{project_id}' has no active or queued work item to steer"
+                    ))
+                })?
+            }
+        };
+
+        if !item.status.is_open() {
+            return Err(ProjectError::InvalidTransition(format!(
+                "cannot steer terminal work item {} ('{}')",
+                item.id,
+                item.status.as_str()
+            )));
+        }
+
+        let note = SteeringNote::new(directive, source_message_ids);
+        item.steering_notes.push(note.clone());
+        item.updated_at = Utc::now();
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkSteered {
+            project_id: project_id.clone(),
+            work_item_id: item.id.clone(),
+            note,
+        });
+        Ok(item)
+    }
+
+    /// Amend a `Queued` work item's prompt (and optionally title/priority) before execution begins.
+    pub async fn amend_queued(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        updated_prompt: impl Into<String>,
+        updated_title: Option<String>,
+    ) -> Result<WorkItem> {
+        let updated_prompt = updated_prompt.into();
+        if updated_prompt.trim().is_empty() {
+            return Err(ProjectError::InvalidInput(
+                "amended prompt must not be empty".to_string(),
+            ));
+        }
+        let mut item = self.require_item(project_id, id).await?;
+        if item.status != WorkItemStatus::Queued {
+            return Err(ProjectError::InvalidTransition(format!(
+                "can only amend queued work items; {} is '{}'",
+                item.id,
+                item.status.as_str()
+            )));
+        }
+        item.prompt = updated_prompt;
+        if let Some(title) = updated_title
+            && !title.trim().is_empty()
+        {
+            item.title = title;
+        }
+        item.updated_at = Utc::now();
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkAmended {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+        });
+        Ok(item)
+    }
+
+    /// Reorganize a `Queued` work item's priority (and optionally title/prompt) on the stack.
+    pub async fn reprioritize_queued(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        priority: i32,
+        updated_title: Option<String>,
+        updated_prompt: Option<String>,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        if item.status != WorkItemStatus::Queued {
+            return Err(ProjectError::InvalidTransition(format!(
+                "can only reprioritize queued work items; {} is '{}'",
+                item.id,
+                item.status.as_str()
+            )));
+        }
+        item.priority = priority;
+        if let Some(title) = updated_title
+            && !title.trim().is_empty()
+        {
+            item.title = title;
+        }
+        if let Some(prompt) = updated_prompt
+            && !prompt.trim().is_empty()
+        {
+            item.prompt = prompt;
+        }
+        item.updated_at = Utc::now();
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkAmended {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+        });
+        Ok(item)
+    }
+
+    /// Mark an `Active` work item `Completed`, optionally updating the project's global rolling summary.
+    pub async fn complete(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        result_summary: impl Into<String>,
+        updated_project_summary: Option<String>,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        if item.status != WorkItemStatus::Active {
+            return Err(ProjectError::InvalidTransition(format!(
+                "can only complete active work items; {} is '{}'",
+                item.id,
+                item.status.as_str()
+            )));
+        }
+        item.status = WorkItemStatus::Completed;
+        item.result_summary = Some(result_summary.into());
+        item.updated_at = Utc::now();
+        self.store.update_work_item(&item).await?;
+
+        if let Some(summary) = updated_project_summary {
+            self.update_summary(project_id, summary).await?;
+        } else {
+            let _ = self.store.touch_project(project_id).await;
+        }
+
+        let _ = self.events.send(ProjectEvent::WorkCompleted {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+        });
+        Ok(item)
+    }
+
+    /// Cancel an `Active` or `Queued` work item (defaults to the project's top open item).
+    pub async fn cancel(
+        &self,
+        project_id: &ProjectId,
+        target_id: Option<&WorkItemId>,
+        reason: impl Into<String>,
+    ) -> Result<WorkItem> {
+        let reason = reason.into();
+        let mut item = match target_id {
+            Some(id) => self.require_item(project_id, id).await?,
+            None => {
+                let stack = self.project_stack(project_id).await?;
+                stack.top().cloned().ok_or_else(|| {
+                    ProjectError::InvalidTransition(format!(
+                        "project '{project_id}' has no active or queued work item to cancel"
+                    ))
+                })?
+            }
+        };
+        if !item.status.is_open() {
+            return Err(ProjectError::InvalidTransition(format!(
+                "cannot cancel terminal work item {} ('{}')",
+                item.id,
+                item.status.as_str()
+            )));
+        }
+
+        item.status = WorkItemStatus::Cancelled;
+        item.result_summary = Some(format!("Cancelled: {reason}"));
+        item.updated_at = Utc::now();
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkCancelled {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+            reason,
+        });
+        Ok(item)
+    }
+
+    /// Mark an `Active` work item `Failed` with an error summary.
+    pub async fn fail(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        error: impl Into<String>,
+    ) -> Result<WorkItem> {
+        let error = error.into();
+        let mut item = self.require_item(project_id, id).await?;
+        if item.status != WorkItemStatus::Active {
+            return Err(ProjectError::InvalidTransition(format!(
+                "can only fail active work items; {} is '{}'",
+                item.id,
+                item.status.as_str()
+            )));
+        }
+        item.status = WorkItemStatus::Failed;
+        item.result_summary = Some(error.clone());
+        item.updated_at = Utc::now();
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkFailed {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+            error,
+        });
+        Ok(item)
+    }
+
+    /// Create or update a local Markdown KB document for `project_id` and broadcast [`ProjectEvent::KbUpdated`].
+    pub async fn write_kb(
+        &self,
+        project_id: &ProjectId,
+        slug: &str,
+        title: &str,
+        content: &str,
+    ) -> Result<KbDoc> {
+        if self.store.get_project(project_id).await?.is_none() {
+            return Err(ProjectError::ProjectNotFound(project_id.to_string()));
+        }
+        let doc = self.kb.write_doc(project_id, slug, title, content).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::KbUpdated {
+            project_id: project_id.clone(),
+            slug: doc.slug.clone(),
+        });
+        Ok(doc)
+    }
+
+    async fn require_item(&self, project_id: &ProjectId, id: &WorkItemId) -> Result<WorkItem> {
+        self.store
+            .get_work_item(project_id, id)
+            .await?
+            .ok_or_else(|| ProjectError::WorkItemNotFound {
+                project_id: project_id.to_string(),
+                work_item_id: id.to_string(),
+            })
+    }
+}
+
+/// Capability-scoped handle passed to a coding agent executing on ONE project's floor.
+///
+/// Prevents cross-project mutation or leakage: every read/write is permanently bound to `project_id`.
+#[derive(Clone)]
+pub struct AgentProjectHandle {
+    registry: ProjectRegistry,
+    project_id: ProjectId,
+}
+
+impl AgentProjectHandle {
+    pub fn project_id(&self) -> &ProjectId {
+        &self.project_id
+    }
+
+    pub async fn snapshot(&self) -> Result<ProjectSnapshot> {
+        self.registry
+            .project_snapshot(&self.project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(self.project_id.to_string()))
+    }
+
+    pub async fn plinth(
+        &self,
+        kb_max_chars: usize,
+        git_commits: usize,
+    ) -> Result<ProjectPlinthContext> {
+        self.registry
+            .project_plinth(&self.project_id, kb_max_chars, git_commits)
+            .await
+    }
+
+    pub async fn claim_next(&self) -> Result<Option<WorkItem>> {
+        self.registry.claim_next(&self.project_id).await
+    }
+
+    pub async fn update_progress(
+        &self,
+        work_item_id: &WorkItemId,
+        progress: impl Into<String>,
+    ) -> Result<WorkItem> {
+        self.registry
+            .update_progress(&self.project_id, work_item_id, progress)
+            .await
+    }
+
+    pub async fn complete(
+        &self,
+        work_item_id: &WorkItemId,
+        result_summary: impl Into<String>,
+        updated_project_summary: Option<String>,
+    ) -> Result<WorkItem> {
+        self.registry
+            .complete(
+                &self.project_id,
+                work_item_id,
+                result_summary,
+                updated_project_summary,
+            )
+            .await
+    }
+
+    pub async fn fail(
+        &self,
+        work_item_id: &WorkItemId,
+        error: impl Into<String>,
+    ) -> Result<WorkItem> {
+        self.registry
+            .fail(&self.project_id, work_item_id, error)
+            .await
+    }
+
+    /// Queue a follow-up work item discovered by the coding agent onto this project's own stack.
+    pub async fn queue_followup(&self, input: NewWorkItem) -> Result<WorkItem> {
+        self.registry.enqueue(&self.project_id, input).await
+    }
+
+    pub async fn update_summary(&self, summary: impl Into<String>) -> Result<()> {
+        self.registry.update_summary(&self.project_id, summary).await
+    }
+
+    pub async fn list_kb(&self) -> Result<Vec<KbDoc>> {
+        self.registry.kb().list_docs(&self.project_id).await
+    }
+
+    pub async fn read_kb(&self, slug: &str) -> Result<Option<KbDoc>> {
+        self.registry.kb().read_doc(&self.project_id, slug).await
+    }
+
+    pub async fn search_kb(&self, query: &str) -> Result<Vec<KbDoc>> {
+        self.registry.kb().search_docs(&self.project_id, query).await
+    }
+
+    pub async fn write_kb(&self, slug: &str, title: &str, content: &str) -> Result<KbDoc> {
+        self.registry
+            .write_kb(&self.project_id, slug, title, content)
+            .await
+    }
+}

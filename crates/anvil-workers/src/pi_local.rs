@@ -1,0 +1,1130 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anvil_projects::{
+    DEFAULT_BUILDER_MODEL, HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId,
+    WorkspaceBinding,
+};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
+use tracing::{debug, warn};
+
+use crate::error::{Result, WorkerError};
+use crate::pi_sessions::{
+    default_pi_sessions_root, discover_pi_external_sessions, extract_message_text, truncate_line,
+};
+use crate::ports::WorkerHarnessAdapter;
+use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::types::{
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence,
+};
+use crate::workspace::{
+    init_local_git_workspace, inspect_local_workspace_diff, resolve_cli_binary,
+    verify_local_workspace,
+};
+
+/// Zero-tool prompt-only `pi` extension that injects `stack-contract.md` into a named
+/// `systemPromptOptions.sections.anvil_project_stack` slot on every `before_agent_start`,
+/// preserving the LLM provider KV-cache prefix across turns while keeping the builder harness
+/// cognitively clean (zero extra tools).
+const ANVIL_STACK_EXTENSION_TS: &str = r#"import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CONTRACT_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "stack-contract.md");
+
+export default function anvilProjectStack(pi: any) {
+  pi.on("before_agent_start", (event: any) => {
+    try {
+      const content = fs.readFileSync(CONTRACT_PATH, "utf8").trim();
+      if (content) {
+        event.systemPromptOptions.sections.anvil_project_stack = content;
+      } else {
+        delete event.systemPromptOptions.sections.anvil_project_stack;
+      }
+    } catch {
+      delete event.systemPromptOptions.sections.anvil_project_stack;
+    }
+  });
+}
+"#;
+
+struct ManagedPiProcess {
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    reader_task: tokio::task::JoinHandle<()>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    req_seq: AtomicU64,
+}
+
+impl ManagedPiProcess {
+    async fn send_rpc(&self, mut cmd: Value) -> Result<Value> {
+        let req_id = format!("anvil-rpc-{}", self.req_seq.fetch_add(1, Ordering::SeqCst) + 1);
+        let command_name = cmd
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        if let Some(obj) = cmd.as_object_mut() {
+            obj.insert("id".to_string(), Value::String(req_id.clone()));
+        }
+
+        let (tx, rx) = oneshot::channel();
+        {
+            self.pending_rpc.lock().await.insert(req_id.clone(), tx);
+        }
+
+        let mut payload = serde_json::to_string(&cmd)?;
+        payload.push('\n');
+        {
+            let mut stdin = self.stdin.lock().await;
+            if let Err(e) = stdin.write_all(payload.as_bytes()).await {
+                self.pending_rpc.lock().await.remove(&req_id);
+                return Err(WorkerError::Process(format!("write stdin failed: {e}")));
+            }
+            if let Err(e) = stdin.flush().await {
+                self.pending_rpc.lock().await.remove(&req_id);
+                return Err(WorkerError::Process(format!("flush stdin failed: {e}")));
+            }
+        }
+
+        let resp = tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| {
+                WorkerError::Process(format!("timed out waiting for pi RPC `{command_name}`"))
+            })?
+            .map_err(|_| {
+                WorkerError::Process(format!(
+                    "pi RPC channel closed while waiting for `{command_name}`"
+                ))
+            })?;
+
+        if resp.get("success").and_then(|v| v.as_bool()) == Some(false) {
+            let err = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown RPC error")
+                .to_string();
+            return Err(WorkerError::RpcFailed {
+                command: command_name,
+                error: err,
+            });
+        }
+        Ok(resp)
+    }
+
+    async fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown(&self) {
+        self.reader_task.abort();
+        if let Some(t) = &self.stderr_task {
+            t.abort();
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+    }
+}
+
+/// Real local `pi.dev` (`pi --mode rpc`) builder harness adapter for `worker_id = "local"`.
+///
+/// Runs one long-lived `pi --mode rpc` subprocess per active project inside its bound workspace
+/// using an Anvil-owned `--session-dir` so user terminal sessions are never hijacked, while
+/// reading `~/.pi/agent/sessions/--<encoded-cwd>--/*.jsonl` read-only for external awareness.
+pub struct PiLocalAdapter {
+    worker_id: WorkerId,
+    pi_binary: PathBuf,
+    managed_sessions_root: PathBuf,
+    external_sessions_root: Option<PathBuf>,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    processes: RwLock<HashMap<ProjectId, Arc<ManagedPiProcess>>>,
+}
+
+impl PiLocalAdapter {
+    pub fn new(managed_sessions_root: PathBuf) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        let (raw_events_tx, _) = broadcast::channel(1024);
+        Self {
+            worker_id: WorkerId::local(),
+            pi_binary: resolve_cli_binary("ANVIL_PI_BIN", "pi"),
+            managed_sessions_root,
+            external_sessions_root: default_pi_sessions_root(),
+            events_tx,
+            raw_events_tx,
+            processes: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_pi_binary(mut self, path: impl Into<PathBuf>) -> Self {
+        self.pi_binary = path.into();
+        self
+    }
+
+    pub fn with_external_sessions_root(mut self, path: PathBuf) -> Self {
+        self.external_sessions_root = Some(path);
+        self
+    }
+
+    pub fn pi_binary(&self) -> &Path {
+        &self.pi_binary
+    }
+
+    fn project_session_dir(&self, project_id: &ProjectId) -> PathBuf {
+        self.managed_sessions_root.join(project_id.as_str())
+    }
+
+    /// Ensure the prompt-only `anvil-stack-section.ts` extension exists inside the project's
+    /// Anvil-owned session directory and return its path.
+    async fn ensure_stack_extension_file(&self, project_id: &ProjectId) -> Result<PathBuf> {
+        let session_dir = self.project_session_dir(project_id);
+        tokio::fs::create_dir_all(&session_dir).await?;
+        let ext_path = session_dir.join("anvil-stack-section.ts");
+        let needs_write = match tokio::fs::read_to_string(&ext_path).await {
+            Ok(existing) => existing != ANVIL_STACK_EXTENSION_TS,
+            Err(_) => true,
+        };
+        if needs_write {
+            tokio::fs::write(&ext_path, ANVIL_STACK_EXTENSION_TS).await?;
+        }
+        Ok(ext_path)
+    }
+}
+
+#[async_trait]
+impl WorkerHarnessAdapter for PiLocalAdapter {
+    fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    fn harness_kind(&self) -> HarnessKind {
+        HarnessKind::Pi
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            harness_kind: HarnessKind::Pi,
+            transport: "pi-rpc-jsonl".to_string(),
+            contract_injection: "before_agent_start_section".to_string(),
+            native_follow_up_queue: true,
+            supports_mid_turn_steer: true,
+            native_plan_stream: false,
+            side_thread_strategy: "pi --mode json --no-session --tools read,grep,find,ls".to_string(),
+            default_model: DEFAULT_BUILDER_MODEL.to_string(),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+        self.raw_events_tx.subscribe()
+    }
+
+    async fn verify_workspace(&self, path: &str) -> Result<WorkspaceCheckResult> {
+        verify_local_workspace(path).await
+    }
+
+    async fn inspect_workspace_diff(&self, path: &str) -> Result<WorkspaceEvidence> {
+        inspect_local_workspace_diff(path).await
+    }
+
+    async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding> {
+        init_local_git_workspace(&self.worker_id, path).await
+    }
+
+    async fn sync_stack_contract(
+        &self,
+        project_id: &ProjectId,
+        contract_markdown: &str,
+    ) -> Result<()> {
+        let _ext_path = self.ensure_stack_extension_file(project_id).await?;
+        let session_dir = self.project_session_dir(project_id);
+        let contract_path = session_dir.join("stack-contract.md");
+        let tmp_path = session_dir.join(format!("stack-contract.{}.tmp", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp_path, contract_markdown).await?;
+        tokio::fs::rename(&tmp_path, &contract_path).await?;
+        Ok(())
+    }
+
+    async fn consult_side_thread(
+        &self,
+        binding: &WorkspaceBinding,
+        model: &str,
+        question: &str,
+    ) -> Result<String> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let desired_model = if model.trim().is_empty() {
+            DEFAULT_BUILDER_MODEL
+        } else {
+            model.trim()
+        };
+        let (provider_opt, model_id) = split_provider_model(desired_model);
+
+        let mut cmd = Command::new(&self.pi_binary);
+        cmd.arg("--mode")
+            .arg("json")
+            .arg("--no-session")
+            .arg("--tools")
+            .arg("read,grep,find,ls");
+        if let Some(provider) = provider_opt {
+            cmd.arg("--provider").arg(provider);
+        }
+        cmd.arg("--model")
+            .arg(model_id)
+            .arg(question)
+            .current_dir(&ws_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process("read-only side consultation timed out after 45s".into())
+            })?
+            .map_err(|e| WorkerError::Process(format!("failed to spawn side consultation: {e}")))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut last_assistant: Option<String> = None;
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            match val.get("type").and_then(|v| v.as_str()) {
+                Some("message_end") => {
+                    if let Some(msg) = val.get("message")
+                        && msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                    {
+                        let text = extract_message_text(msg);
+                        if !text.is_empty() {
+                            last_assistant = Some(text);
+                        }
+                    }
+                }
+                Some("agent_end") => {
+                    if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
+                        for msg in msgs.iter().rev() {
+                            if msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                                let text = extract_message_text(msg);
+                                if !text.is_empty() {
+                                    last_assistant = Some(text);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(answer) = last_assistant {
+            return Ok(answer);
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "read-only side consultation failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok("(side consultation completed with no assistant text)".to_string())
+    }
+
+    async fn discover_external_sessions(
+        &self,
+        _project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        max_sessions: usize,
+    ) -> Result<Vec<ExternalSessionSummary>> {
+        let Some(root) = self.external_sessions_root.clone() else {
+            return Ok(Vec::new());
+        };
+        let worker_id = self.worker_id.clone();
+        let path = binding.path.clone();
+        tokio::task::spawn_blocking(move || {
+            discover_pi_external_sessions(&root, &worker_id, &path, max_sessions)
+        })
+        .await
+        .map_err(|e| WorkerError::Process(format!("external session discovery join error: {e}")))?
+    }
+
+    async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        model: &str,
+    ) -> Result<TrackedThread> {
+        let desired_model = if model.trim().is_empty() {
+            DEFAULT_BUILDER_MODEL
+        } else {
+            model.trim()
+        };
+
+        // Reuse existing live subprocess if pointing at the same workspace path.
+        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            if same_ws && existing.is_alive().await {
+                let st = existing.state.read().await;
+                let mut t = TrackedThread::new_managed(
+                    st.thread_id.clone(),
+                    project_id.clone(),
+                    self.worker_id.clone(),
+                    HarnessKind::Pi,
+                    st.session_ref.clone(),
+                    st.model.clone(),
+                );
+                t.status = if st.is_busy {
+                    ThreadStatus::Busy
+                } else {
+                    ThreadStatus::Idle
+                };
+                t.active_tool = st.active_tool.clone();
+                t.rolling_summary = st.rolling_summary();
+                t.updated_at = st.updated_at;
+                return Ok(t);
+            }
+            existing.shutdown().await;
+            self.processes.write().await.remove(project_id);
+        }
+
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+
+        let session_dir = self.project_session_dir(project_id);
+        let ext_path = self.ensure_stack_extension_file(project_id).await?;
+
+        let (provider_opt, model_id) = split_provider_model(desired_model);
+
+        let mut cmd = Command::new(&self.pi_binary);
+        cmd.arg("--mode")
+            .arg("rpc")
+            .arg("--session-dir")
+            .arg(&session_dir)
+            .arg("--extension")
+            .arg(&ext_path)
+            .arg("--name")
+            .arg(format!("anvil-{project_id}"));
+        if let Some(provider) = provider_opt {
+            cmd.arg("--provider").arg(provider);
+        }
+        cmd.arg("--model").arg(model_id);
+        cmd.current_dir(&ws_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn `{}` in `{}`: {e}",
+                self.pi_binary.display(),
+                ws_path.display()
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerError::Process("pi rpc stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Process("pi rpc stdout unavailable".into()))?;
+        let stderr = child.stderr.take();
+
+        let pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let thread_id = format!("pi-{project_id}");
+        let state = Arc::new(RwLock::new(ManagedRuntimeState::new(
+            HarnessKind::Pi,
+            thread_id,
+            session_dir.to_string_lossy().into_owned(),
+            desired_model.to_string(),
+            binding.path.clone(),
+        )));
+
+        let reader_task = spawn_pi_stdout_reader(
+            project_id.clone(),
+            self.worker_id.clone(),
+            stdout,
+            Arc::clone(&pending_rpc),
+            Arc::clone(&state),
+            self.events_tx.clone(),
+            self.raw_events_tx.clone(),
+        );
+
+        let stderr_task = stderr.map(|err_pipe| {
+            let pid_str = project_id.to_string();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err_pipe);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        debug!(project = %pid_str, "pi stderr: {trimmed}");
+                    }
+                    buf.clear();
+                }
+            })
+        });
+
+        let proc_handle = Arc::new(ManagedPiProcess {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            pending_rpc,
+            state: Arc::clone(&state),
+            reader_task,
+            stderr_task,
+            req_seq: AtomicU64::new(0),
+        });
+
+        // Query initial RPC state (`get_state`) to obtain authoritative `sessionId`, `sessionFile`, and resolved model!
+        match proc_handle.send_rpc(json!({"type": "get_state"})).await {
+            Ok(resp) => {
+                if let Some(data) = resp.get("data") {
+                    let mut st = state.write().await;
+                    if let Some(sid) = data.get("sessionId").and_then(|v| v.as_str())
+                        && !sid.trim().is_empty()
+                    {
+                        st.thread_id = sid.to_string();
+                    }
+                    if let Some(sfile) = data.get("sessionFile").and_then(|v| v.as_str())
+                        && !sfile.trim().is_empty()
+                    {
+                        st.session_ref = sfile.to_string();
+                    }
+                    if let Some(m) = data.get("model") {
+                        let prov = m.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                        let mid = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !mid.is_empty() {
+                            st.model = if prov.is_empty() {
+                                mid.to_string()
+                            } else {
+                                format!("{prov}/{mid}")
+                            };
+                        }
+                    }
+                    st.is_busy = data
+                        .get("isStreaming")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                }
+            }
+            Err(err) => {
+                warn!(project = %project_id, "pi RPC get_state failed on startup: {err}");
+                proc_handle.shutdown().await;
+                return Err(err);
+            }
+        }
+
+        self.processes
+            .write()
+            .await
+            .insert(project_id.clone(), Arc::clone(&proc_handle));
+
+        let st = state.read().await;
+        let _ = self.events_tx.send(CanonicalThreadEvent::ThreadStarted {
+            project_id: project_id.clone(),
+            thread_id: st.thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Pi,
+            model: st.model.clone(),
+            session_ref: st.session_ref.clone(),
+        });
+
+        let mut tracked = TrackedThread::new_managed(
+            st.thread_id.clone(),
+            project_id.clone(),
+            self.worker_id.clone(),
+            HarnessKind::Pi,
+            st.session_ref.clone(),
+            st.model.clone(),
+        );
+        tracked.status = if st.is_busy {
+            ThreadStatus::Busy
+        } else {
+            ThreadStatus::Idle
+        };
+        tracked.rolling_summary = st.rolling_summary();
+        Ok(tracked)
+    }
+
+    async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        mode: DispatchMode,
+        message: &str,
+    ) -> Result<String> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let is_busy = proc_handle.state.read().await.is_busy;
+        let rpc_cmd = match mode {
+            DispatchMode::Prompt => {
+                if is_busy {
+                    // Never crash a busy pi thread: fall back safely to undisturbed `follow_up`.
+                    json!({
+                        "type": "prompt",
+                        "message": message,
+                        "streamingBehavior": "followUp"
+                    })
+                } else {
+                    json!({
+                        "type": "prompt",
+                        "message": message
+                    })
+                }
+            }
+            DispatchMode::FollowUp => {
+                if is_busy {
+                    json!({
+                        "type": "follow_up",
+                        "message": message
+                    })
+                } else {
+                    json!({
+                        "type": "prompt",
+                        "message": message
+                    })
+                }
+            }
+            DispatchMode::Steer => {
+                if is_busy {
+                    json!({
+                        "type": "steer",
+                        "message": message
+                    })
+                } else {
+                    json!({
+                        "type": "prompt",
+                        "message": message
+                    })
+                }
+            }
+        };
+
+        let thread_id = {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(format!(
+                "dispatched ({}): {}",
+                mode.as_str(),
+                truncate_line(message, 140)
+            ));
+            if matches!(mode, DispatchMode::Prompt) || !is_busy {
+                st.is_busy = true;
+            }
+            st.thread_id.clone()
+        };
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id,
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Pi,
+            event_type: "anvil_dispatch".to_string(),
+            summary: format!("dispatch({}): {}", mode.as_str(), truncate_line(message, 140)),
+            raw_json: json!({
+                "type": "anvil_dispatch",
+                "mode": mode.as_str(),
+                "message": message,
+            })
+            .to_string(),
+        });
+
+        let resp = proc_handle.send_rpc(rpc_cmd).await?;
+        let disposition = resp
+            .get("data")
+            .and_then(|d| d.get("disposition"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("accepted")
+            .to_string();
+        Ok(disposition)
+    }
+
+    async fn abort(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+        let _ = proc_handle.send_rpc(json!({"type": "abort"})).await?;
+        let thread_id = {
+            let mut st = proc_handle.state.write().await;
+            st.is_busy = false;
+            st.active_tool = None;
+            st.push_note("aborted by operator/feeder".to_string());
+            st.thread_id.clone()
+        };
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id,
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Pi,
+            event_type: "anvil_abort".to_string(),
+            summary: "aborted active builder run".to_string(),
+            raw_json: json!({"type": "anvil_abort"}).to_string(),
+        });
+        Ok(())
+    }
+
+    async fn clear_queue(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+        let _ = proc_handle.send_rpc(json!({"type": "clear_queue"})).await?;
+        let mut st = proc_handle.state.write().await;
+        st.pending_steering = 0;
+        st.pending_follow_up = 0;
+        Ok(())
+    }
+
+    async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let st = proc_handle.state.read().await;
+        Ok(Some(st.snapshot(project_id, &self.worker_id)))
+    }
+
+    async fn take_delta_since_last_check(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<(String, ThreadSnapshot)>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let mut st = proc_handle.state.write().await;
+        let delta = st.drain_delta();
+        let snap = st.snapshot(project_id, &self.worker_id);
+        Ok(Some((delta, snap)))
+    }
+
+    async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
+        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+            proc_handle.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+/// Pure JSONL parser mapping one `pi --mode rpc` stdout line into a canonical event (or `None` for responses/deltas).
+pub fn parse_pi_rpc_event(
+    project_id: &ProjectId,
+    thread_id: &str,
+    val: &Value,
+) -> Option<CanonicalThreadEvent> {
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    match ev_type {
+        "agent_start" | "turn_start" => Some(CanonicalThreadEvent::TurnStarted {
+            project_id: project_id.clone(),
+            thread_id: thread_id.to_string(),
+        }),
+        "tool_execution_start" => {
+            let tool_call_id = val
+                .get("toolCallId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tc")
+                .to_string();
+            let tool_name = val
+                .get("toolName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let args_summary = summarize_tool_args(val.get("args"));
+            Some(CanonicalThreadEvent::ToolStarted {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                tool_call_id,
+                tool_name,
+                args_summary,
+            })
+        }
+        "tool_execution_end" => {
+            let tool_call_id = val
+                .get("toolCallId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tc")
+                .to_string();
+            let tool_name = val
+                .get("toolName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let is_error = val.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+            let result_summary = val
+                .get("result")
+                .map(extract_message_text)
+                .map(|t| truncate_line(&t, 160))
+                .unwrap_or_default();
+            Some(CanonicalThreadEvent::ToolFinished {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                tool_call_id,
+                tool_name,
+                is_error,
+                result_summary,
+            })
+        }
+        "message_end" => {
+            let msg = val.get("message")?;
+            if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+                return None;
+            }
+            let text = extract_message_text(msg);
+            if text.is_empty() {
+                return None;
+            }
+            Some(CanonicalThreadEvent::AssistantMessage {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                text,
+            })
+        }
+        "queue_update" => {
+            let steering_count = val
+                .get("steering")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let follow_up_count = val
+                .get("followUp")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Some(CanonicalThreadEvent::QueueUpdated {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                steering_count,
+                follow_up_count,
+            })
+        }
+        "agent_settled" => {
+            let aborted = val
+                .get("aborted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Some(CanonicalThreadEvent::AgentSettled {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                aborted,
+                last_assistant_text: None,
+            })
+        }
+        "auto_retry_end" if val.get("success").and_then(|v| v.as_bool()) == Some(false) => {
+            let msg = val
+                .get("finalError")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pi auto-retry failed")
+                .to_string();
+            Some(CanonicalThreadEvent::Error {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                message: msg,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Summarize any substantive `pi --mode rpc` JSONL line for verbatim durable storage.
+///
+/// Returns `None` only for char-by-char streaming token/chunk deltas (`message_update`,
+/// `tool_execution_update`) and successful `response` acks, so 100% of complete messages,
+/// tool inputs/outputs, turns, queues, compactions, retries, errors, and settle boundaries
+/// are stored verbatim without flooding storage with 1-char delta fragments.
+pub fn summarize_pi_raw_event(val: &Value) -> Option<(String, String)> {
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    match ev_type {
+        "message_update" | "tool_execution_update" => None,
+        "response" => {
+            if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                let cmd = val.get("command").and_then(|v| v.as_str()).unwrap_or("rpc");
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                Some((
+                    "rpc_error".to_string(),
+                    format!("rpc `{cmd}` error: {}", truncate_line(err, 160)),
+                ))
+            } else {
+                None
+            }
+        }
+        "tool_execution_start" => {
+            let name = val.get("toolName").and_then(|v| v.as_str()).unwrap_or("tool");
+            let args = summarize_tool_args(val.get("args"));
+            Some((ev_type.to_string(), format!("tool {name}({args})")))
+        }
+        "tool_execution_end" => {
+            let name = val.get("toolName").and_then(|v| v.as_str()).unwrap_or("tool");
+            let is_err = val.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res = val
+                .get("result")
+                .map(extract_message_text)
+                .map(|t| truncate_line(&t, 160))
+                .unwrap_or_default();
+            let prefix = if is_err { "ERROR" } else { "ok" };
+            Some((ev_type.to_string(), format!("tool {name} {prefix}: {res}")))
+        }
+        "message_start" => {
+            let role = val
+                .get("message")
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("message");
+            Some((ev_type.to_string(), format!("{role} message started")))
+        }
+        "message_end" => {
+            let msg = val.get("message");
+            let role = msg
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("message");
+            let text = msg
+                .map(extract_message_text)
+                .map(|t| truncate_line(&t, 180))
+                .unwrap_or_default();
+            Some((
+                ev_type.to_string(),
+                if text.is_empty() {
+                    format!("{role} message completed")
+                } else {
+                    format!("{role}: {text}")
+                },
+            ))
+        }
+        "queue_update" => {
+            let s = val
+                .get("steering")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let f = val
+                .get("followUp")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Some((
+                ev_type.to_string(),
+                format!("queue steering={s} follow_up={f}"),
+            ))
+        }
+        "agent_settled" => {
+            let aborted = val.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
+            Some((
+                ev_type.to_string(),
+                if aborted {
+                    "agent settled (aborted)".to_string()
+                } else {
+                    "agent settled (idle)".to_string()
+                },
+            ))
+        }
+        other => Some((other.to_string(), other.replace('_', " "))),
+    }
+}
+
+fn spawn_pi_stdout_reader(
+    project_id: ProjectId,
+    worker_id: WorkerId,
+    stdout: tokio::process::ChildStdout,
+    pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        // Split strictly on LF (`\n`), stripping optional `\r` (never splitting on U+2028/U+2029).
+        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            if n == 0 {
+                break;
+            }
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let raw_json = String::from_utf8_lossy(&buf).into_owned();
+            let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
+                buf.clear();
+                continue;
+            };
+            buf.clear();
+
+            let thread_id = state.read().await.thread_id.clone();
+
+            if let Some((event_type, summary)) = summarize_pi_raw_event(&val) {
+                let _ = raw_events_tx.send(RawHarnessEmit {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    worker_id: worker_id.clone(),
+                    harness_kind: HarnessKind::Pi,
+                    event_type,
+                    summary,
+                    raw_json,
+                });
+            }
+
+            if val.get("type").and_then(|v| v.as_str()) == Some("response") {
+                if let Some(id) = val.get("id").and_then(|v| v.as_str())
+                    && let Some(tx) = pending_rpc.lock().await.remove(id)
+                {
+                    let _ = tx.send(val);
+                }
+                continue;
+            }
+
+            let Some(mut canonical) = parse_pi_rpc_event(&project_id, &thread_id, &val) else {
+                continue;
+            };
+
+            {
+                let mut st = state.write().await;
+                match &mut canonical {
+                    CanonicalThreadEvent::TurnStarted { .. } => {
+                        st.is_busy = true;
+                        st.updated_at = Utc::now();
+                    }
+                    CanonicalThreadEvent::ToolStarted {
+                        tool_name,
+                        args_summary,
+                        ..
+                    } => {
+                        st.is_busy = true;
+                        st.active_tool = Some(tool_name.clone());
+                        st.tool_calls_since_start += 1;
+                        st.push_note(format!("tool {tool_name}({args_summary})"));
+                    }
+                    CanonicalThreadEvent::ToolFinished {
+                        tool_name,
+                        is_error,
+                        result_summary,
+                        ..
+                    } => {
+                        st.active_tool = None;
+                        if *is_error {
+                            st.push_note(format!("tool {tool_name} ERROR: {result_summary}"));
+                        } else if !result_summary.is_empty() {
+                            st.push_note(format!("tool {tool_name} ok: {result_summary}"));
+                        }
+                    }
+                    CanonicalThreadEvent::AssistantMessage { text, .. } => {
+                        st.last_assistant_text = Some(text.clone());
+                        st.push_note(format!("pi: {}", truncate_line(text, 200)));
+                    }
+                    CanonicalThreadEvent::QueueUpdated {
+                        steering_count,
+                        follow_up_count,
+                        ..
+                    } => {
+                        st.pending_steering = *steering_count;
+                        st.pending_follow_up = *follow_up_count;
+                        st.updated_at = Utc::now();
+                    }
+                    CanonicalThreadEvent::AgentSettled {
+                        aborted,
+                        last_assistant_text,
+                        ..
+                    } => {
+                        st.is_busy = false;
+                        st.active_tool = None;
+                        *last_assistant_text = st.last_assistant_text.clone();
+                        st.push_note(if *aborted {
+                            "pi settled (aborted)".to_string()
+                        } else {
+                            "pi settled (idle)".to_string()
+                        });
+                    }
+                    CanonicalThreadEvent::Error { message, .. } => {
+                        st.is_busy = false;
+                        st.active_tool = None;
+                        st.push_note(format!("pi error: {message}"));
+                    }
+                    _ => {}
+                }
+            }
+
+            let _ = events_tx.send(canonical);
+        }
+
+        // Process exited: mark not busy and clear any dangling RPC waiters.
+        {
+            let mut st = state.write().await;
+            st.is_busy = false;
+            st.active_tool = None;
+        }
+        pending_rpc.lock().await.clear();
+    })
+}
+
+fn summarize_tool_args(args: Option<&Value>) -> String {
+    let Some(v) = args else {
+        return String::new();
+    };
+    if let Some(obj) = v.as_object() {
+        for key in ["command", "path", "file", "pattern", "query"] {
+            if let Some(s) = obj.get(key).and_then(|x| x.as_str()) {
+                return truncate_line(s, 90);
+            }
+        }
+        return truncate_line(&v.to_string(), 90);
+    }
+    truncate_line(&v.to_string(), 90)
+}
+
+pub fn split_provider_model(raw: &str) -> (Option<&str>, &str) {
+    let trimmed = raw.trim();
+    if let Some((prov, id)) = trimmed.split_once('/')
+        && !prov.is_empty()
+        && !id.is_empty()
+    {
+        return (Some(prov), id);
+    }
+    (None, trimmed)
+}

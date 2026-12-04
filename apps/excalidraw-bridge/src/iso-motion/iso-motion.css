@@ -1,0 +1,409 @@
+/* iso-motion: descriptive animation layer for the anvil-iso engine. All classes are `im-`. */
+
+.im-layer {
+  --im-accent: #2563eb;
+  --im-ink: #0f172a;
+  --im-mono: "JetBrains Mono", "Ubuntu Sans Mono", "DejaVu Sans Mono", ui-monospace, monospace;
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  pointer-events: none;
+  font-family: "Inter", "Ubuntu Sans", ui-sans-serif, system-ui, sans-serif;
+}
+
+.im-svg,
+.im-spotlight {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+
+/* ---- Headline caption ---------------------------------------------------------------------- */
+
+.im-headline {
+  position: absolute;
+  max-width: 660px;
+  padding: 14px 20px 16px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(203, 213, 225, 0.9);
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.1);
+  backdrop-filter: blur(8px);
+}
+
+.im-kicker {
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--im-accent);
+  margin-bottom: 6px;
+}
+
+.im-headline-text {
+  font-size: 27px;
+  line-height: 1.22;
+  font-weight: 700;
+  letter-spacing: -0.012em;
+  color: var(--im-ink);
+}
+
+.im-headline-text span,
+.im-subtitle-text span {
+  display: inline-block;
+  white-space: pre;
+}
+
+/* ---- Subtitles ------------------------------------------------------------------------------ */
+
+.im-subtitle {
+  position: absolute;
+  max-width: min(860px, 78vw);
+  padding: 12px 22px 14px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.86);
+  box-shadow: 0 16px 36px rgba(15, 23, 42, 0.22);
+  text-align: center;
+}
+
+.im-subtitle-kicker {
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #93c5fd;
+  margin-bottom: 6px;
+}
+
+.im-subtitle-text {
+  font-size: 25px;
+  line-height: 1.28;
+  font-weight: 650;
+  letter-spacing: -0.008em;
+  color: #f8fafc;
+  text-wrap: balance;
+}
+
+/* ---- Callout card --------------------------------------------------------------------------- */
+
+.im-callout {
+  position: absolute;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  box-shadow:
+    0 24px 48px rgba(15, 23, 42, 0.28),
+    0 0 0 1px rgba(37, 99, 235, 0.25);
+}
+
+.im-callout-head {
+  padding: 14px 18px 12px;
+  background: linear-gradient(180deg, #13203b 0%, #0f172a 100%);
+  border-bottom: 1px solid #1e293b;
+}
+
+.im-callout-kicker {
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #93c5fd;
+}
+
+.im-callout-title {
+  margin-top: 4px;
+  font-size: 23px;
+  line-height: 1.2;
+  font-weight: 750;
+  letter-spacing: -0.012em;
+  color: #f8fafc;
+}
+
+.im-sec + .im-sec {
+  border-top: 1px solid #1e293b;
+}
+
+.im-sec-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 18px 2px;
+}
+
+.im-sec-label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #fb923c;
+}
+
+.im-sec-file {
+  font-family: var(--im-mono);
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.im-sec-body {
+  padding: 4px 0 10px;
+}
+
+.im-sec-window .im-sec-body {
+  padding: 10px 0;
+}
+
+.im-window-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  background: #111c33;
+  border-bottom: 1px solid #1e293b;
+}
+
+.im-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+.im-dot.r { background: #f87171; }
+.im-dot.y { background: #fbbf24; }
+.im-dot.g { background: #34d399; }
+
+.im-window-file {
+  margin-left: 8px;
+  font-family: var(--im-mono);
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.im-window-tag {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #fb923c;
+  border: 1px solid rgba(251, 146, 60, 0.45);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.im-line {
+  display: flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 18px;
+  white-space: pre;
+  font-family: var(--im-mono);
+  font-size: 13.5px;
+  color: #e2e8f0;
+}
+
+.im-sec-window .im-line {
+  padding: 0 14px;
+}
+
+.im-line.linked {
+  background: linear-gradient(90deg, rgba(37, 99, 235, 0) 0%, rgba(37, 99, 235, 0.22) 100%);
+  box-shadow: inset -3px 0 0 #3b82f6;
+}
+
+.im-line code {
+  font-family: inherit;
+}
+
+.im-mac { color: #c084fc; font-weight: 600; }
+.im-kw { color: #f472b6; }
+.im-type { color: #7dd3fc; }
+.im-id { color: #e2e8f0; }
+.im-str { color: #86efac; }
+.im-punct { color: #94a3b8; }
+.im-comment { color: #8b9bb4; font-style: italic; }
+
+/* ---- Part labels ---------------------------------------------------------------------------- */
+
+.im-part-label {
+  position: absolute;
+  white-space: nowrap;
+  padding: 6px 12px 7px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 2px solid var(--im-accent);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.18);
+  font-size: 16px;
+  font-weight: 750;
+  letter-spacing: -0.005em;
+  color: var(--im-ink);
+}
+
+/* ---- Pointer -------------------------------------------------------------------------------- */
+
+.im-pointer {
+  position: absolute;
+  transform-origin: 3px 2px;
+  filter: drop-shadow(0 3px 5px rgba(15, 23, 42, 0.35));
+}
+
+/* ---- Title card ----------------------------------------------------------------------------- */
+
+.im-title {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(ellipse at center, rgba(250, 250, 249, 0.94) 0%, rgba(250, 250, 249, 0.88) 60%, rgba(241, 245, 249, 0.92) 100%);
+  backdrop-filter: blur(3px);
+}
+
+.im-title-inner {
+  text-align: center;
+  max-width: 1240px;
+  padding: 0 40px;
+}
+
+.im-title-kicker {
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--im-accent);
+  margin-bottom: 18px;
+}
+
+.im-title h1 {
+  margin: 0;
+  font-size: 64px;
+  line-height: 1.05;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: var(--im-ink);
+  text-wrap: balance;
+}
+
+.im-title-sub {
+  margin: 22px auto 0;
+  max-width: 900px;
+  font-size: 24px;
+  line-height: 1.35;
+  color: #334155;
+  text-wrap: balance;
+}
+
+.im-title-steps {
+  margin-top: 34px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.im-title-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--im-ink);
+}
+
+.im-title-step b {
+  font-family: var(--im-mono);
+  font-size: 13px;
+  color: var(--im-accent);
+}
+
+.im-title-steps.flow {
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.im-title-steps.flow .im-title-step {
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 14px 9px;
+  border-radius: 14px;
+  min-width: 112px;
+}
+
+.im-title-steps.flow .im-title-step-name {
+  font-size: 16.5px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.im-title-step-verb {
+  font-family: var(--im-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--im-accent);
+}
+
+.im-title-arrow {
+  font-size: 20px;
+  color: #94a3b8;
+}
+
+.im-title-foot {
+  margin-top: 40px;
+  font-family: var(--im-mono);
+  font-size: 14px;
+  color: #64748b;
+}
+
+/* ---- Flow labels ---------------------------------------------------------------------------- */
+
+.im-flow-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  padding: 4px 11px 5px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 2px solid currentColor;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.18);
+  font-size: 14.5px;
+  font-weight: 800;
+  letter-spacing: -0.005em;
+}
+
+/* ---- Stage rail ----------------------------------------------------------------------------- */
+
+.im-rail {
+  position: absolute;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(203, 213, 225, 0.9);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.12);
+  white-space: nowrap;
+}
+
+.im-rail-step {
+  display: inline-block;
+  padding: 4px 10px 5px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.005em;
+}
+
+.im-rail-arrow {
+  font-size: 13px;
+  color: #94a3b8;
+}

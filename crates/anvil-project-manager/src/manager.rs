@@ -1,0 +1,2434 @@
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use anvil_categorizer::{
+    CategorizerEvent, OutboundItem, OutboundPublisher, ProjectFloorTrigger, ProjectOrganizeRequest,
+    ProjectOrganizerOutput, ProjectStackOrganizer, Result,
+};
+use anvil_messages::BurstId;
+use anvil_projects::{
+    HarnessKind, LeaseState, NewWorkItem, ProjectId, ProjectRegistry, PropertyState, StackLease,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
+    WorkspaceBinding,
+};
+use anvil_tools::ProjectManagerTool;
+use anvil_workers::{DispatchMode, WorkerRegistry};
+use async_trait::async_trait;
+use harness::openai::response_model;
+use harness::prelude::*;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+const MAX_NEGOTIATION_ROUNDS: u8 = 2;
+const PROJECT_FLOOR_MAX_TURNS: usize = 12;
+const MAX_INSPECT_CALLS_PER_RUN: usize = 2;
+
+const PROJECT_FLOOR_SYSTEM_PROMPT: &str = r#"You are the unified Project Manager Agent (Project Floor Agent) for one tracked project in Anvil Agents.
+You are the SOLE writer to the project's `ProjectStack` and `StackLease`, prioritizing **stack integrity over work parallelization**:
+
+1. Outside Stack & `StackLease` Protocol:
+   - Strictly ONE open `StackLease` per project at a time (`Active | Negotiating | WaitingForUser | Settled | Released`), versioned by `stack_rev`.
+   - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update claims (`broker_lease`), Anvil automatically syncs the full project context + complete Outside Stack (`YOUR ACTIVE BROKERED LEASE` vs `OTHER QUEUED` vs `RECENT`) into the builder's system prompt (zero extra builder tools, KV-cache preserved).
+   - The builder may work one step at a time or propose bundling multiple stack items; YOU broker and commit the exact `claimed_work_ids` via `broker_lease`.
+   - When new non-conflicting work arrives while a lease is active, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
+
+2. Property Steward (`git_repo`):
+   - NEVER guess or auto-bind a real repository path. Once `git_repo` is `Acquired` or `Dismissed`, NEVER ask about it again.
+   - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id="local", path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
+
+3. 2-Stage Inspect-Thread-First Funnel & Asynchronous Dispatch (NEVER Poll):
+   - Stage 1 (ALWAYS first when inspecting builder state or handling checkpoints/steering): call `inspect_working_thread` ONCE to read the active `StackLease` and recent verbatim harness events directly without disturbing the builder.
+   - Stage 2 (ONLY when Stage 1 signals a clash, ambiguity, or completion claim that needs verification): call `read_thread_entries` for full verbatim tool output/assistant text, `inspect_workspace_diff` for real `git status`/`git diff --stat`/changed files, or `consult_side_thread` for an ephemeral read-only workspace check without interrupting the running builder.
+   - Builder dispatches (`feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`) are **asynchronous**: the builder runs in the background and Anvil automatically triggers a fresh checkpoint run (`agent_settled`) when it finishes. NEVER poll `inspect_working_thread` in a loop after dispatching or while waiting for a busy builder—end your turn immediately with a concise confirmation once you dispatch.
+
+4. Negotiation & Unclear Intent Policy:
+   - When incoming steering or new context meaningfully impacts the active lease, call `negotiate_with_builder` (bounded to max 2 rounds). If the user's intention is very clear, negotiate and proceed on the agreed path.
+   - Whenever the user's intentions are NOT very clear—or negotiation hits the 2-round cap—park the lease in `waiting_for_user` via `broker_lease` and ask the user concisely via `publish_update(kind="question", requires_reply=true)`.
+   - NEVER restart an item immediately after an abort unless the user explicitly tells you to resume or clicks `Feed Now` / `+ Scratch Git`. Calling `abort_builder` pauses the builder and releases the lease.
+
+5. Quiet Chat Discipline:
+   - Do NOT call `publish_update` for routine intermediate progress ticks or silent bookkeeping (`sync_work_status`, `broker_lease`, `leave_undisturbed`).
+   - Call `publish_update` ONLY for: (a) genuine completion/milestone (`kind="result"`), (b) blockers or unclear user intentions (`kind="blocker"` or `kind="question"`, `requires_reply=true`), or (c) missing `git_repo` property (`kind="question"`).
+
+6. Builder Harness Selection (`set_builder_harness`):
+   - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), and `claude` (Claude Code, default `claude-opus-5-5`).
+   - Always honor an explicit harness/model request from the user via `set_builder_harness`.
+   - When the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer switching the project builder to `claude` (`model="claude-opus-5-5"`) via `set_builder_harness` before dispatching—unless the user explicitly requested a different harness.
+
+Rules:
+- Always call at least one tool reflecting your deliberate decision.
+- After tools finish, reply in 1-2 crisp plain-text sentences stating the exact action taken (including any `wi-N` IDs, `lease_id`, property change, or builder dispatch)."#;
+
+
+/// Real [`harness::Hook`] attached to each Project Floor Agent run.
+/// Intercepts `before_tool` and `after_tool` so every real stack/property/feeder tool call
+/// emits live `ProjectToolCallStarted` / `ProjectToolCallCompleted` events and guards against
+/// redundant `inspect_working_thread` busy-polling loops after async builder dispatches!
+struct ProjectAgentVizHook {
+    call_id: String,
+    burst_id: BurstId,
+    project_id: String,
+    events: broadcast::Sender<CategorizerEvent>,
+    tool_calls_executed: Arc<AtomicUsize>,
+    mutated_stack: Arc<AtomicBool>,
+    published_to_outbound: Arc<AtomicBool>,
+    dispatched_in_run: Arc<AtomicBool>,
+    inspect_calls_in_run: Arc<AtomicUsize>,
+    last_action_summary: Arc<Mutex<Option<String>>>,
+}
+
+#[async_trait]
+impl Hook for ProjectAgentVizHook {
+    fn name(&self) -> &str {
+        "anvil-project-floor-viz-hook"
+    }
+
+    async fn before_tool(
+        &self,
+        call: &mut ToolCall,
+        _ctx: &RunContext,
+    ) -> harness::Result<ToolHookAction> {
+        let _ = self.events.send(CategorizerEvent::ProjectToolCallStarted {
+            call_id: self.call_id.clone(),
+            tool_call_id: call.id.clone(),
+            burst_id: self.burst_id.clone(),
+            project_id: self.project_id.clone(),
+            tool_name: call.name.clone(),
+            arguments_summary: summarize_tool_args(&call.arguments),
+        });
+
+        if ProjectManagerTool::from_name(&call.name)
+            == Some(ProjectManagerTool::InspectWorkingThread)
+        {
+            let prev_inspects = self.inspect_calls_in_run.fetch_add(1, Ordering::SeqCst);
+            if self.dispatched_in_run.load(Ordering::SeqCst) {
+                return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
+                    "STOP POLLING: You already dispatched work asynchronously to the builder during this run. The builder runs in the background and Anvil will automatically trigger a fresh `agent_settled` checkpoint run when it finishes. End your turn now with a concise 1-sentence confirmation of what you dispatched.",
+                )));
+            }
+            if prev_inspects >= MAX_INSPECT_CALLS_PER_RUN {
+                return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
+                    "STOP POLLING: You already inspected the working thread twice during this run. Do not busy-poll a running builder—use Stage 2 (`read_thread_entries` / `inspect_workspace_diff`) if you need deeper evidence, or call `leave_undisturbed` and finish your turn now.",
+                )));
+            }
+        }
+
+        Ok(ToolHookAction::Continue)
+    }
+
+    async fn after_tool(
+        &self,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        self.tool_calls_executed.fetch_add(1, Ordering::SeqCst);
+        if !output.is_error {
+            match ProjectManagerTool::from_name(&call.name) {
+                Some(ProjectManagerTool::PublishUpdate) => {
+                    self.published_to_outbound.store(true, Ordering::SeqCst);
+                }
+                Some(
+                    tool @ (ProjectManagerTool::FeedBuilder
+                    | ProjectManagerTool::QueueFollowUp
+                    | ProjectManagerTool::SteerBuilder
+                    | ProjectManagerTool::NegotiateWithBuilder),
+                ) => {
+                    self.dispatched_in_run.store(true, Ordering::SeqCst);
+                    if tool.mutates_stack() {
+                        self.mutated_stack.store(true, Ordering::SeqCst);
+                    }
+                    if let Ok(mut guard) = self.last_action_summary.lock() {
+                        *guard = Some(truncate_str(&output.content, 220));
+                    }
+                }
+                Some(tool) if tool.mutates_stack() => {
+                    self.mutated_stack.store(true, Ordering::SeqCst);
+                    if let Ok(mut guard) = self.last_action_summary.lock() {
+                        *guard = Some(truncate_str(&output.content, 220));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = self.events.send(CategorizerEvent::ProjectToolCallCompleted {
+            call_id: self.call_id.clone(),
+            tool_call_id: call.id.clone(),
+            burst_id: self.burst_id.clone(),
+            project_id: self.project_id.clone(),
+            tool_name: call.name.clone(),
+            success: !output.is_error,
+            result_summary: truncate_str(&output.content, 160),
+        });
+        Ok(HookAction::Continue)
+    }
+}
+
+/// Unified Project Floor Agent built on bare [`harness::Harness`] + [`Hook`] + optional [`WorkerRegistry`].
+pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
+    model: M,
+    workers: Option<WorkerRegistry>,
+    outbound: Option<Arc<dyn OutboundPublisher>>,
+}
+
+impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
+    pub fn new(model: M) -> Self {
+        Self {
+            model,
+            workers: None,
+            outbound: None,
+        }
+    }
+
+    pub fn with_workers(mut self, workers: WorkerRegistry) -> Self {
+        self.workers = Some(workers);
+        self
+    }
+
+    pub fn with_outbound(mut self, outbound: Arc<dyn OutboundPublisher>) -> Self {
+        self.outbound = Some(outbound);
+        self
+    }
+
+    /// Execute one unified Project Floor Agent run (stack tools + property steward + builder feeder).
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_floor_run(
+        &self,
+        call_id: String,
+        burst_id: BurstId,
+        project_id: ProjectId,
+        source_message_ids: Vec<String>,
+        user_prompt: String,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<ProjectOrganizerOutput> {
+        let tool_calls_executed = Arc::new(AtomicUsize::new(0));
+        let mutated_stack = Arc::new(AtomicBool::new(false));
+        let published_to_outbound = Arc::new(AtomicBool::new(false));
+        let dispatched_in_run = Arc::new(AtomicBool::new(false));
+        let inspect_calls_in_run = Arc::new(AtomicUsize::new(0));
+        let last_action_summary = Arc::new(Mutex::new(None));
+
+        let hook = ProjectAgentVizHook {
+            call_id,
+            burst_id,
+            project_id: project_id.to_string(),
+            events: events.clone(),
+            tool_calls_executed: Arc::clone(&tool_calls_executed),
+            mutated_stack: Arc::clone(&mutated_stack),
+            published_to_outbound: Arc::clone(&published_to_outbound),
+            dispatched_in_run: Arc::clone(&dispatched_in_run),
+            inspect_calls_in_run: Arc::clone(&inspect_calls_in_run),
+            last_action_summary: Arc::clone(&last_action_summary),
+        };
+
+        let mut builder = Harness::builder(self.model.clone())
+            .system_prompt(PROJECT_FLOOR_SYSTEM_PROMPT)
+            .max_turns(PROJECT_FLOOR_MAX_TURNS)
+            .tool_error_as_result(true)
+            .hook(hook);
+
+        let mut registered_tools: Vec<ProjectManagerTool> = Vec::with_capacity(ProjectManagerTool::ALL.len());
+        let mut spec_for = |tool: ProjectManagerTool, params: Value| -> ToolSpec {
+            registered_tools.push(tool);
+            ToolSpec::new(tool.name(), tool.description(), params)
+        };
+
+        // --- 1. Outside Stack Tools ---
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            let src_msgs = source_message_ids.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::AddTodo,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string", "description": "Concise task title" },
+                            "prompt": { "type": "string", "description": "Clear actionable directive for the coding builder" },
+                            "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" }
+                        },
+                        "required": ["title", "prompt", "priority"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    let src_msgs = src_msgs.clone();
+                    async move {
+                        let title = args["title"].as_str().unwrap_or("").trim().to_string();
+                        let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                        let priority = args["priority"].as_i64().unwrap_or(0) as i32;
+                        match reg
+                            .enqueue(
+                                &pid,
+                                NewWorkItem::new(title, prompt)
+                                    .with_priority(priority)
+                                    .with_source_messages(src_msgs),
+                            )
+                            .await
+                        {
+                            Ok(item) => Ok(ToolOutput::text(format!(
+                                "Queued {} (p={}) on {}: \"{}\"",
+                                item.id, item.priority, pid, item.title
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!("add_todo failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::ReprioritizeTodo,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "work_id": { "type": "string", "description": "Existing queued work item ID (e.g. wi-1)" },
+                            "priority": { "type": "integer", "description": "New integer priority (higher runs first)" },
+                            "new_title": { "type": ["string", "null"], "description": "Optional updated title" },
+                            "new_prompt": { "type": ["string", "null"], "description": "Optional updated directive" }
+                        },
+                        "required": ["work_id", "priority"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let wid = args["work_id"].as_str().unwrap_or("").trim().to_string();
+                        let priority = args["priority"].as_i64().unwrap_or(0) as i32;
+                        let new_title = args["new_title"].as_str().map(str::to_string);
+                        let new_prompt = args["new_prompt"].as_str().map(str::to_string);
+                        match reg
+                            .reprioritize_queued(
+                                &pid,
+                                &WorkItemId::new(wid),
+                                priority,
+                                new_title,
+                                new_prompt,
+                            )
+                            .await
+                        {
+                            Ok(item) => Ok(ToolOutput::text(format!(
+                                "Reorganized {} on {} to p={}: \"{}\"",
+                                item.id, pid, item.priority, item.title
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!("reprioritize_todo failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            let src_msgs = source_message_ids;
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::SteerWork,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "work_id": { "type": ["string", "null"], "description": "Optional target work_id (defaults to top open item)" },
+                            "directive": { "type": "string", "description": "Steering instruction to attach" }
+                        },
+                        "required": ["directive"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    let src_msgs = src_msgs.clone();
+                    async move {
+                        let wid = args["work_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(WorkItemId::new);
+                        let directive = args["directive"].as_str().unwrap_or("").trim().to_string();
+                        match reg.steer(&pid, wid.as_ref(), directive, src_msgs).await {
+                            Ok(item) => Ok(ToolOutput::text(format!(
+                                "Steered {} on {} ({})",
+                                item.id, pid, item.title
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!("steer_work failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::CancelTodo,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "work_id": { "type": ["string", "null"], "description": "Optional work_id to cancel (defaults to top open item)" },
+                            "reason": { "type": "string", "description": "Reason for cancellation" }
+                        },
+                        "required": ["reason"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let wid = args["work_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(WorkItemId::new);
+                        let reason = args["reason"].as_str().unwrap_or("Cancelled").trim().to_string();
+                        match reg.cancel(&pid, wid.as_ref(), reason.clone()).await {
+                            Ok(item) => Ok(ToolOutput::text(format!(
+                                "Cancelled {} on {} ({reason})",
+                                item.id, pid
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!("cancel_todo failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::SyncWorkStatus,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "work_id": { "type": "string", "description": "Target work item ID (e.g. wi-1)" },
+                            "status": { "type": "string", "enum": ["active", "completed", "failed", "queued"] },
+                            "note": { "type": ["string", "null"], "description": "Crisp progress breadcrumb, completion summary, or blocker note" }
+                        },
+                        "required": ["work_id", "status"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let wid = args["work_id"].as_str().unwrap_or("").trim().to_string();
+                        let status = match args["status"].as_str().unwrap_or("") {
+                            "active" => WorkItemStatus::Active,
+                            "completed" => WorkItemStatus::Completed,
+                            "failed" => WorkItemStatus::Failed,
+                            "queued" => WorkItemStatus::Queued,
+                            other => {
+                                return Ok(ToolOutput::error(format!(
+                                    "unsupported status '{other}'"
+                                )));
+                            }
+                        };
+                        let note = args["note"].as_str().map(str::to_string);
+                        match reg
+                            .sync_work_status(&pid, &WorkItemId::new(wid), status, note)
+                            .await
+                        {
+                            Ok(item) => Ok(ToolOutput::text(format!(
+                                "Synced {} on {} -> {}",
+                                item.id,
+                                pid,
+                                item.status.as_str()
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!("sync_work_status failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::UpdateProjectSummary,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "summary": { "type": "string", "description": "Concise 1-sentence rolling project summary" }
+                        },
+                        "required": ["summary"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let summary = args["summary"].as_str().unwrap_or("").trim().to_string();
+                        match reg.update_summary(&pid, summary.clone()).await {
+                            Ok(()) => Ok(ToolOutput::text(format!(
+                                "Updated summary on {pid}: {summary}"
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "update_project_summary failed: {e}"
+                            ))),
+                        }
+                    }
+                },
+            );
+        }
+
+        builder = builder.tool_fn(
+            spec_for(
+                ProjectManagerTool::KeepStackUnchanged,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "reason": { "type": "string", "description": "Why the current stack needs no changes" }
+                    },
+                    "required": ["reason"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args: Value, _ctx: RunContext| async move {
+                let reason = args["reason"]
+                    .as_str()
+                    .unwrap_or("Stack already aligned")
+                    .trim()
+                    .to_string();
+                Ok(ToolOutput::text(format!("Stack kept unchanged: {reason}")))
+            },
+        );
+
+        // --- 2. Property Steward Tools ---
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::DismissProperty,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "property": { "type": "string", "enum": ["git_repo"] },
+                            "reason": { "type": "string", "description": "Why the property was dismissed" }
+                        },
+                        "required": ["property", "reason"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let reason = args["reason"].as_str().unwrap_or("user dismissed").trim();
+                        match reg.dismiss_git_repo_property(&pid).await {
+                            Ok(_) => Ok(ToolOutput::text(format!(
+                                "Permanently dismissed git_repo check on {pid} ({reason})."
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!("dismiss_property failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        // --- 2b. Stage 1 & Stage 2 Verbatim Thread Inspection + StackLease Brokering ---
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            let w_opt = self.workers.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::InspectWorkingThread,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "tail_count": { "type": ["integer", "null"], "description": "How many recent stored harness events to show (default 20, max 50)" }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    let w_opt = w_opt.clone();
+                    async move {
+                        let tail = args["tail_count"]
+                            .as_u64()
+                            .unwrap_or(20)
+                            .clamp(1, 50) as usize;
+                        let proj = reg.get_project(&pid).await.ok().flatten();
+                        let lease = reg.get_active_lease(&pid).await.ok().flatten();
+                        let all_events = reg
+                            .list_harness_events(&pid, 0, 200)
+                            .await
+                            .unwrap_or_default();
+                        let total = all_events.len();
+                        let start = total.saturating_sub(tail);
+                        let mut out = String::new();
+                        if let Some(p) = &proj {
+                            out.push_str(&format!(
+                                "project={} stack_rev=r{} paused={}\n",
+                                p.id, p.stack_revision, p.properties.builder_paused
+                            ));
+                        }
+                        if let Some(l) = lease {
+                            out.push_str(&format!(
+                                "active_lease: {} state={} rev=r{} round={} claimed=[{}] head={} note={}\n",
+                                l.lease_id,
+                                l.state.as_str(),
+                                l.stack_revision,
+                                l.negotiation_round,
+                                l.claimed_work_ids
+                                    .iter()
+                                    .map(|w| w.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                l.baseline_git_head.as_deref().unwrap_or("none"),
+                                l.note.as_deref().unwrap_or("")
+                            ));
+                        } else {
+                            out.push_str("active_lease: NONE\n");
+                        }
+                        if let (Some(w), Some(p)) = (w_opt, proj.as_ref())
+                            && let Some(binding) = p.properties.git_repo.as_acquired()
+                            && let Ok(Some(snap)) = w
+                                .thread_snapshot(&pid, &binding.worker_id, p.properties.preferred_harness)
+                                .await
+                        {
+                            out.push_str(&format!(
+                                "live_thread: {} busy={} active_tool={} pending_steer={} pending_follow_up={} tool_calls={}\n",
+                                snap.thread_id,
+                                snap.is_busy,
+                                snap.active_tool.as_deref().unwrap_or("none"),
+                                snap.pending_steering,
+                                snap.pending_follow_up,
+                                snap.tool_calls_since_start
+                            ));
+                        }
+                        out.push_str(&format!(
+                            "stored_harness_events (showing last {} of {}):\n",
+                            total - start,
+                            total
+                        ));
+                        if total == 0 {
+                            out.push_str("  (no verbatim harness events recorded yet)\n");
+                        } else {
+                            for ev in &all_events[start..] {
+                                out.push_str(&format!(
+                                    "  #{} [{}] lease={} r{}: {}\n",
+                                    ev.seq,
+                                    ev.event_type,
+                                    ev.lease_id.as_deref().unwrap_or("-"),
+                                    ev.stack_revision,
+                                    truncate_str(&ev.summary, 180)
+                                ));
+                            }
+                        }
+                        Ok(ToolOutput::text(out))
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::ReadThreadEntries,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "from_seq": { "type": ["integer", "null"], "description": "Exclusive starting sequence number (0 reads from the beginning)" },
+                            "limit": { "type": ["integer", "null"], "description": "Max entries to return (default 10, max 25)" }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let from_seq = args["from_seq"].as_u64().unwrap_or(0);
+                        let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 25) as usize;
+                        match reg.list_harness_events(&pid, from_seq, limit).await {
+                            Ok(entries) => {
+                                if entries.is_empty() {
+                                    return Ok(ToolOutput::text(
+                                        "No verbatim harness entries found in requested range.",
+                                    ));
+                                }
+                                let mut out = String::new();
+                                for ev in entries {
+                                    out.push_str(&format!(
+                                        "--- #{} [{}] lease={} r{} ({}) ---\n{}\n",
+                                        ev.seq,
+                                        ev.event_type,
+                                        ev.lease_id.as_deref().unwrap_or("-"),
+                                        ev.stack_revision,
+                                        ev.summary,
+                                        truncate_str(&ev.raw_json, 3500)
+                                    ));
+                                }
+                                Ok(ToolOutput::text(out))
+                            }
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "read_thread_entries failed: {e}"
+                            ))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            let w_opt = self.workers.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::BrokerLease,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "claimed_work_ids": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Exact 1..N work item IDs claimed under this lease"
+                            },
+                            "state": {
+                                "type": "string",
+                                "enum": ["active", "negotiating", "waiting_for_user", "settled", "released"]
+                            },
+                            "note": { "type": ["string", "null"], "description": "Concise broker decision / escalation note" }
+                        },
+                        "required": ["claimed_work_ids", "state"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    let w_opt = w_opt.clone();
+                    async move {
+                        let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
+                            return Ok(ToolOutput::error("project not found"));
+                        };
+                        let state = match args["state"].as_str().unwrap_or("") {
+                            "active" => LeaseState::Active,
+                            "negotiating" => LeaseState::Negotiating,
+                            "waiting_for_user" => LeaseState::WaitingForUser,
+                            "settled" => LeaseState::Settled,
+                            "released" => LeaseState::Released,
+                            other => {
+                                return Ok(ToolOutput::error(format!(
+                                    "unsupported lease state '{other}'"
+                                )));
+                            }
+                        };
+                        let claimed: Vec<WorkItemId> = args["claimed_work_ids"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .map(WorkItemId::new)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let note = args["note"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+
+                        let worker_id = proj
+                            .properties
+                            .git_repo
+                            .as_acquired()
+                            .map(|b| b.worker_id.clone())
+                            .unwrap_or_default();
+                        let mut lease = match reg.get_active_lease(&pid).await.ok().flatten() {
+                            Some(existing) => existing,
+                            None => StackLease::new(
+                                format!(
+                                    "lease-{}-{}",
+                                    pid,
+                                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                ),
+                                pid.clone(),
+                                format!("{}-{pid}", proj.properties.preferred_harness),
+                                worker_id,
+                                proj.properties.preferred_harness,
+                                proj.stack_revision,
+                                claimed.clone(),
+                            ),
+                        };
+                        lease.claimed_work_ids = claimed;
+                        lease.state = state;
+                        lease.stack_revision = proj.stack_revision;
+                        lease.note = note;
+                        lease.updated_at = chrono::Utc::now();
+
+                        match reg.upsert_lease(lease.clone()).await {
+                            Ok(()) => {
+                                if let Some(w) = &w_opt
+                                    && let Some(binding) = proj.properties.git_repo.as_acquired()
+                                {
+                                    let _ = sync_project_stack_contract(
+                                        &reg,
+                                        w,
+                                        &pid,
+                                        binding,
+                                        proj.properties.preferred_harness,
+                                    )
+                                    .await;
+                                }
+                                Ok(ToolOutput::text(format!(
+                                    "Brokered lease {} -> state={} rev=r{} claimed=[{}]",
+                                    lease.lease_id,
+                                    lease.state.as_str(),
+                                    lease.stack_revision,
+                                    lease
+                                        .claimed_work_ids
+                                        .iter()
+                                        .map(|w| w.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )))
+                            }
+                            Err(e) => Ok(ToolOutput::error(format!("broker_lease failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        // --- 3. Worker-backed Property + Builder Feeder Tools (active when WorkerRegistry is wired) ---
+        if let Some(workers) = self.workers.clone() {
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::BindWorkspace,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "worker_id": { "type": "string", "description": "Worker machine ID (use 'local' for this host)" },
+                                "path": { "type": "string", "description": "Explicit filesystem path on that worker" }
+                            },
+                            "required": ["worker_id", "path"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let worker_id = WorkerId::new(
+                                args["worker_id"].as_str().unwrap_or("local").to_string(),
+                            );
+                            let path = args["path"].as_str().unwrap_or("").trim().to_string();
+                            if path.is_empty() {
+                                return Ok(ToolOutput::error("workspace path must not be empty"));
+                            }
+                            let harness = reg
+                                .get_project(&pid)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|p| p.properties.preferred_harness)
+                                .unwrap_or_default();
+                            let check = match w.verify_workspace(&worker_id, harness, &path).await {
+                                Ok(c) => c,
+                                Err(e) => return Ok(ToolOutput::error(format!("verify_workspace failed: {e}"))),
+                            };
+                            if !check.exists {
+                                return Ok(ToolOutput::error(format!(
+                                    "path `{path}` does not exist on worker `{worker_id}` (use init_git_workspace if you want to create & git init it)"
+                                )));
+                            }
+                            let mut binding = WorkspaceBinding::on_worker(worker_id, path)
+                                .with_git_verified(check.is_git_repo);
+                            if let Some(b) = check.default_branch {
+                                binding = binding.with_branch(b);
+                            }
+                            if let Some(r) = check.git_remote {
+                                binding = binding.with_remote(r);
+                            }
+                            match reg.bind_workspace(&pid, binding.clone()).await {
+                                Ok(_) => {
+                                    // Discover read-only external sessions in the newly bound workspace.
+                                    if let Ok(ext_list) = w
+                                        .discover_external_sessions(&pid, &binding, harness, 4)
+                                        .await
+                                    {
+                                        for ext in ext_list {
+                                            let mut t = TrackedThread::new_external(
+                                                format!("ext-{}", ext.session_id),
+                                                pid.clone(),
+                                                ext.worker_id,
+                                                ext.harness_kind,
+                                                ext.session_ref,
+                                                ext.model,
+                                            );
+                                            t.cursor = ext.cursor;
+                                            t.rolling_summary = ext.summary;
+                                            t.updated_at = ext.updated_at;
+                                            let _ = reg.upsert_thread(t).await;
+                                        }
+                                    }
+                                    Ok(ToolOutput::text(format!(
+                                        "Bound {pid} workspace to {}",
+                                        binding.compact_label()
+                                    )))
+                                }
+                                Err(e) => Ok(ToolOutput::error(format!("bind_workspace failed: {e}"))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::InitGitWorkspace,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "worker_id": { "type": "string", "description": "Target worker ID ('local' by default)" },
+                                "path": { "type": ["string", "null"], "description": "Optional explicit path; pass null to use Anvil's safe isolated scratch workspace for this project" }
+                            },
+                            "required": ["worker_id"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let worker_id = WorkerId::new(
+                                args["worker_id"].as_str().unwrap_or("local").to_string(),
+                            );
+                            let path = args["path"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| w.scratch_workspace_path(&pid));
+                            let harness = reg
+                                .get_project(&pid)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|p| p.properties.preferred_harness)
+                                .unwrap_or_default();
+                            match w.init_git_workspace(&worker_id, harness, &path).await {
+                                Ok(binding) => match reg.bind_workspace(&pid, binding.clone()).await {
+                                    Ok(_) => Ok(ToolOutput::text(format!(
+                                        "Initialized and bound git workspace on {pid}: {}",
+                                        binding.compact_label()
+                                    ))),
+                                    Err(e) => Ok(ToolOutput::error(format!("bind failed: {e}"))),
+                                },
+                                Err(e) => Ok(ToolOutput::error(format!("init_git_workspace failed: {e}"))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::SetBuilderHarness,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "harness": { "type": "string", "enum": ["pi", "codex", "claude"] },
+                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. claude-opus-5-5 for claude, gpt-6.2-sol for codex)" }
+                            },
+                            "required": ["harness"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let raw_h = args["harness"].as_str().unwrap_or("");
+                            let Some(harness) = HarnessKind::parse_loose(raw_h) else {
+                                return Ok(ToolOutput::error(format!(
+                                    "unsupported builder harness '{raw_h}' (supported: pi, codex, claude)"
+                                )));
+                            };
+                            let model = args["model"].as_str().map(str::to_string);
+                            w.shutdown_all_for_project(&pid).await;
+                            match reg.set_preferred_builder(&pid, harness, model).await {
+                                Ok(updated) => Ok(ToolOutput::text(format!(
+                                    "Switched {pid} builder harness to {} ({})",
+                                    updated.properties.preferred_harness,
+                                    updated.properties.preferred_model
+                                ))),
+                                Err(e) => Ok(ToolOutput::error(format!(
+                                    "set_builder_harness failed: {e}"
+                                ))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                let ev_tx = events.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::FeedBuilder,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "work_ids": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "1..N Outside Stack work item IDs (e.g. [\"wi-1\"]) being fed together"
+                                },
+                                "prompt": { "type": "string", "description": "Clear self-contained coding prompt for the builder harness" }
+                            },
+                            "required": ["work_ids", "prompt"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        let ev_tx = ev_tx.clone();
+                        async move {
+                            let work_ids: Vec<String> = args["work_ids"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                            if prompt.is_empty() {
+                                return Ok(ToolOutput::error("feed_builder prompt must not be empty"));
+                            }
+                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Prompt, work_ids, prompt).await
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                let ev_tx = events.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::QueueFollowUp,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "work_ids": { "type": "array", "items": { "type": "string" } },
+                                "prompt": { "type": "string" }
+                            },
+                            "required": ["work_ids", "prompt"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        let ev_tx = ev_tx.clone();
+                        async move {
+                            let work_ids: Vec<String> = args["work_ids"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                            if prompt.is_empty() {
+                                return Ok(ToolOutput::error("queue_follow_up prompt must not be empty"));
+                            }
+                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::FollowUp, work_ids, prompt).await
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                let ev_tx = events.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::SteerBuilder,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "prompt": { "type": "string", "description": "Urgent redirection message for the active builder" },
+                                "reason": { "type": "string", "description": "Why mid-run steering was unavoidable" }
+                            },
+                            "required": ["prompt", "reason"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        let ev_tx = ev_tx.clone();
+                        async move {
+                            let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                            if prompt.is_empty() {
+                                return Ok(ToolOutput::error("steer_builder prompt must not be empty"));
+                            }
+                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Steer, Vec::new(), prompt).await
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::AbortBuilder,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "reason": { "type": "string" }
+                            },
+                            "required": ["reason"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let reason = args["reason"].as_str().unwrap_or("aborted").trim();
+                            let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
+                                return Ok(ToolOutput::error("project not found"));
+                            };
+                            let worker_id = proj
+                                .properties
+                                .git_repo
+                                .as_acquired()
+                                .map(|b| b.worker_id.clone())
+                                .unwrap_or_default();
+                            match w.abort(&pid, &worker_id, proj.properties.preferred_harness).await {
+                                Ok(()) => {
+                                    // Always pause the floor and release any open lease after an abort so automated ticks cannot ping-pong restart it!
+                                    let _ = reg.set_builder_paused(&pid, true).await;
+                                    if let Ok(Some(mut lease)) = reg.get_active_lease(&pid).await {
+                                        lease.state = LeaseState::Released;
+                                        lease.note = Some(format!("Aborted by operator/manager: {reason}"));
+                                        lease.updated_at = chrono::Utc::now();
+                                        let _ = reg.upsert_lease(lease).await;
+                                    }
+                                    Ok(ToolOutput::text(format!(
+                                        "Aborted and paused builder on {pid} ({reason}), lease released. Will stay paused until the user resumes."
+                                    )))
+                                }
+                                Err(e) => Ok(ToolOutput::error(format!("abort_builder failed: {e}"))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::InspectWorkspaceDiff,
+                        json!({
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |_args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
+                                return Ok(ToolOutput::error("project not found"));
+                            };
+                            let Some(binding) = proj.properties.git_repo.as_acquired() else {
+                                return Ok(ToolOutput::error(
+                                    "git_repo is not acquired for this project yet",
+                                ));
+                            };
+                            match w
+                                .inspect_workspace_diff(
+                                    &binding.worker_id,
+                                    proj.properties.preferred_harness,
+                                    &binding.path,
+                                )
+                                .await
+                            {
+                                Ok(ev) => {
+                                    let mut out = format!(
+                                        "workspace={} git={} branch={} head={}\nchanged_files ({}): {}\n",
+                                        ev.workspace_path,
+                                        ev.is_git_repo,
+                                        ev.branch.as_deref().unwrap_or("none"),
+                                        ev.head_commit.as_deref().unwrap_or("unborn"),
+                                        ev.changed_files.len(),
+                                        if ev.changed_files.is_empty() {
+                                            "(none)".to_string()
+                                        } else {
+                                            ev.changed_files.join(", ")
+                                        }
+                                    );
+                                    if !ev.status_short.is_empty() {
+                                        out.push_str("git_status:\n");
+                                        out.push_str(&ev.status_short);
+                                        out.push('\n');
+                                    }
+                                    if !ev.diff_stat.is_empty() {
+                                        out.push_str("git_diff_stat:\n");
+                                        out.push_str(&ev.diff_stat);
+                                        out.push('\n');
+                                    }
+                                    if !ev.recent_commits.is_empty() {
+                                        out.push_str("recent_commits:\n");
+                                        for c in ev.recent_commits {
+                                            out.push_str(&format!("  {c}\n"));
+                                        }
+                                    }
+                                    Ok(ToolOutput::text(out))
+                                }
+                                Err(e) => Ok(ToolOutput::error(format!(
+                                    "inspect_workspace_diff failed: {e}"
+                                ))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::ConsultSideThread,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "Focused read-only question about the workspace files/code" }
+                            },
+                            "required": ["question"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let question = args["question"].as_str().unwrap_or("").trim().to_string();
+                            if question.is_empty() {
+                                return Ok(ToolOutput::error("consult_side_thread question must not be empty"));
+                            }
+                            let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
+                                return Ok(ToolOutput::error("project not found"));
+                            };
+                            let Some(binding) = proj.properties.git_repo.as_acquired().cloned() else {
+                                return Ok(ToolOutput::error(
+                                    "git_repo is not acquired for this project yet",
+                                ));
+                            };
+                            match w
+                                .consult_side_thread(
+                                    &binding,
+                                    proj.properties.preferred_harness,
+                                    &proj.properties.preferred_model,
+                                    &question,
+                                )
+                                .await
+                            {
+                                Ok(answer) => Ok(ToolOutput::text(format!(
+                                    "Side-thread read-only consultation:\n{}",
+                                    truncate_str(&answer, 3000)
+                                ))),
+                                Err(e) => Ok(ToolOutput::error(format!(
+                                    "consult_side_thread failed: {e}"
+                                ))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                let ev_tx = events.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::NegotiateWithBuilder,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "message": { "type": "string", "description": "Concise negotiation question/proposal for the builder" },
+                                "reason": { "type": "string", "description": "Why negotiation is needed against the current lease" }
+                            },
+                            "required": ["message", "reason"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        let ev_tx = ev_tx.clone();
+                        async move {
+                            let message = args["message"].as_str().unwrap_or("").trim().to_string();
+                            let reason = args["reason"].as_str().unwrap_or("scope check").trim().to_string();
+                            if message.is_empty() {
+                                return Ok(ToolOutput::error(
+                                    "negotiate_with_builder message must not be empty",
+                                ));
+                            }
+                            let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
+                                return Ok(ToolOutput::error("project not found"));
+                            };
+                            let Some(binding) = proj.properties.git_repo.as_acquired().cloned() else {
+                                return Ok(ToolOutput::error(
+                                    "git_repo is not acquired for this project yet",
+                                ));
+                            };
+
+                            let mut lease = match reg.get_active_lease(&pid).await.ok().flatten() {
+                                Some(existing) => existing,
+                                None => {
+                                    let active_ids = reg
+                                        .project_stack(&pid)
+                                        .await
+                                        .ok()
+                                        .and_then(|s| s.active)
+                                        .map(|a| vec![a.id])
+                                        .unwrap_or_default();
+                                    StackLease::new(
+                                        format!(
+                                            "lease-{}-{}",
+                                            pid,
+                                            &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                        ),
+                                        pid.clone(),
+                                        format!("{}-{pid}", proj.properties.preferred_harness),
+                                        binding.worker_id.clone(),
+                                        proj.properties.preferred_harness,
+                                        proj.stack_revision,
+                                        active_ids,
+                                    )
+                                }
+                            };
+
+                            let next_round = lease.negotiation_round.saturating_add(1);
+                            if next_round > MAX_NEGOTIATION_ROUNDS {
+                                lease.state = LeaseState::WaitingForUser;
+                                lease.stack_revision = proj.stack_revision;
+                                lease.note = Some(format!(
+                                    "Escalated to user after {MAX_NEGOTIATION_ROUNDS} negotiation rounds: {reason}"
+                                ));
+                                lease.updated_at = chrono::Utc::now();
+                                let _ = reg.upsert_lease(lease.clone()).await;
+                                let _ = sync_project_stack_contract(
+                                    &reg,
+                                    &w,
+                                    &pid,
+                                    &binding,
+                                    proj.properties.preferred_harness,
+                                )
+                                .await;
+                                return Ok(ToolOutput::text(format!(
+                                    "Negotiation round cap ({MAX_NEGOTIATION_ROUNDS}) reached on {}. Transitioned lease to `waiting_for_user` — DO NOT steer again; ask the user concisely via `publish_update(kind=\"question\", requires_reply=true)`.",
+                                    lease.lease_id
+                                )));
+                            }
+
+                            lease.negotiation_round = next_round;
+                            lease.state = LeaseState::Negotiating;
+                            lease.stack_revision = proj.stack_revision;
+                            lease.note = Some(format!("Negotiating (round {next_round}/{MAX_NEGOTIATION_ROUNDS}): {reason}"));
+                            lease.updated_at = chrono::Utc::now();
+                            if let Err(e) = reg.upsert_lease(lease.clone()).await {
+                                return Ok(ToolOutput::error(format!(
+                                    "failed to save negotiating lease: {e}"
+                                )));
+                            }
+
+                            let _ = ev_tx.send(CategorizerEvent::NegotiationStarted {
+                                project_id: pid.to_string(),
+                                lease_id: lease.lease_id.clone(),
+                                round: next_round as u32,
+                                message_preview: truncate_str(&message, 160),
+                            });
+
+                            let negotiate_prompt = format!(
+                                "[NEGOTIATE round {next_round}/{MAX_NEGOTIATION_ROUNDS} | lease={} | stack_rev=r{}]\n\
+                                 Reason: {reason}\n\
+                                 {message}\n\n\
+                                 Please pause briefly before editing further and respond with: (1) current progress/impact, and (2) which `wi-N` stack IDs you recommend claiming or deferring.",
+                                lease.lease_id, lease.stack_revision
+                            );
+                            let claimed_strs: Vec<String> = lease
+                                .claimed_work_ids
+                                .iter()
+                                .map(|w| w.to_string())
+                                .collect();
+                            dispatch_to_builder(
+                                &reg,
+                                &w,
+                                &ev_tx,
+                                &pid,
+                                DispatchMode::Steer,
+                                claimed_strs,
+                                negotiate_prompt,
+                            )
+                            .await
+                        }
+                    },
+                );
+            }
+
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::LeaveUndisturbed,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "reason": { "type": "string" }
+                        },
+                        "required": ["reason"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| async move {
+                    let reason = args["reason"].as_str().unwrap_or("builder making progress").trim();
+                    Ok(ToolOutput::text(format!("Left builder undisturbed: {reason}")))
+                },
+            );
+        }
+
+        // --- 4. Outbound Chat Bus Tool (when OutboundPublisher is wired) ---
+        if let Some(outbound) = self.outbound.clone() {
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::PublishUpdate,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["progress_report", "blocker", "question", "result"] },
+                            "content": { "type": "string", "description": "Concise user-facing message" },
+                            "requires_reply": { "type": "boolean" }
+                        },
+                        "required": ["kind", "content"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let outbound = Arc::clone(&outbound);
+                    let pid = pid.clone();
+                    async move {
+                        let kind = args["kind"].as_str().unwrap_or("progress_report");
+                        let content = args["content"].as_str().unwrap_or("").trim().to_string();
+                        if content.is_empty() {
+                            return Ok(ToolOutput::error("publish_update content must not be empty"));
+                        }
+                        let requires_reply = args["requires_reply"].as_bool().unwrap_or(kind == "question");
+                        let source = format!("project:{pid}");
+                        let item = match kind {
+                            "blocker" => OutboundItem::blocker(source, content),
+                            "question" => OutboundItem::question(source, content),
+                            "result" => OutboundItem::result(source, content),
+                            _ => OutboundItem::progress_report(source, content),
+                        }
+                        .with_lane("project")
+                        .with_project(pid.to_string())
+                        .with_requires_reply(requires_reply)
+                        .with_title(format!("Project Floor ({pid})"));
+                        match outbound.publish(item).await {
+                            Ok(id) => Ok(ToolOutput::text(format!(
+                                "Published {kind} ({id}) onto Outbound Chat Bus."
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!("publish_update failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        if self.workers.is_some() && self.outbound.is_some() {
+            debug_assert_eq!(
+                registered_tools.len(),
+                ProjectManagerTool::ALL.len(),
+                "every ProjectManagerTool variant must be registered when workers + outbound are wired"
+            );
+            for expected in ProjectManagerTool::ALL {
+                debug_assert!(
+                    registered_tools.contains(expected),
+                    "missing runtime registration for ProjectManagerTool::{expected:?}"
+                );
+            }
+        }
+
+        let h = builder.build()?;
+        let out = match h.run(user_prompt).await {
+            Ok(out) => out,
+            Err(HarnessError::MaxTurnsExceeded(limit))
+                if mutated_stack.load(Ordering::SeqCst)
+                    || dispatched_in_run.load(Ordering::SeqCst) =>
+            {
+                let configured_model = {
+                    let configured = self.model.name().trim();
+                    if configured.is_empty() {
+                        None
+                    } else {
+                        Some(configured.to_string())
+                    }
+                };
+                let last_action = last_action_summary
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let summary = match (dispatched_in_run.load(Ordering::SeqCst), last_action) {
+                    (true, Some(action)) => format!(
+                        "{action} (Stopped after {limit} turns; the builder is running asynchronously and will report back automatically on completion.)"
+                    ),
+                    (true, None) => format!(
+                        "Dispatched work on `{project_id}` and stopped at the {limit}-turn cap; the builder is running asynchronously and will report back automatically on completion."
+                    ),
+                    (false, Some(action)) => format!(
+                        "Updated `{project_id}` ({action}) before reaching the {limit}-turn cap."
+                    ),
+                    (false, None) => format!(
+                        "Updated `{project_id}` stack before reaching the {limit}-turn cap."
+                    ),
+                };
+                return Ok(ProjectOrganizerOutput {
+                    summary,
+                    model: configured_model,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
+                    mutated_stack: mutated_stack.load(Ordering::SeqCst),
+                    published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let model = response_model(&out.final_message)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let configured = self.model.name().trim();
+                if configured.is_empty() {
+                    None
+                } else {
+                    Some(configured)
+                }
+            })
+            .map(str::to_string);
+
+        let summary = out.final_message.content.trim().to_string();
+
+        Ok(ProjectOrganizerOutput {
+            summary: if summary.is_empty() {
+                format!("Project Floor Agent updated `{project_id}`.")
+            } else {
+                summary
+            },
+            model,
+            input_tokens: out.usage.input_tokens,
+            output_tokens: out.usage.output_tokens,
+            tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
+            mutated_stack: mutated_stack.load(Ordering::SeqCst),
+            published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
+        })
+    }
+
+    async fn render_builder_context(
+        &self,
+        project_id: &ProjectId,
+        registry: &ProjectRegistry,
+    ) -> String {
+        let Ok(Some(proj)) = registry.get_project(project_id).await else {
+            return String::new();
+        };
+        let mut out = String::new();
+        out.push_str("## Workspace & Builder Harness State\n");
+        match &proj.properties.git_repo {
+            PropertyState::Missing => {
+                out.push_str("- git_repo property: MISSING (Property Steward ACTIVE — do NOT guess real repo paths; ask user or offer isolated scratch git init)\n");
+            }
+            PropertyState::Dismissed => {
+                out.push_str("- git_repo property: DISMISSED (permanently silent — do NOT ask about git)\n");
+            }
+            PropertyState::Acquired(b) => {
+                out.push_str(&format!(
+                    "- git_repo property: ACQUIRED ({}, branch={})\n",
+                    b.compact_label(),
+                    b.default_branch.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "- preferred_builder: {} ({}) | paused={} | stack_rev=r{}\n",
+            proj.properties.preferred_harness,
+            proj.properties.preferred_model,
+            proj.properties.builder_paused,
+            proj.stack_revision
+        ));
+
+        if let Ok(Some(lease)) = registry.get_active_lease(project_id).await {
+            let claimed = if lease.claimed_work_ids.is_empty() {
+                "none".to_string()
+            } else {
+                lease
+                    .claimed_work_ids
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "- active_stack_lease: {} | state={} | rev=r{} | round={}/{} | claimed=[{}] | baseline_head={}{}\n",
+                lease.lease_id,
+                lease.state.as_str(),
+                lease.stack_revision,
+                lease.negotiation_round,
+                MAX_NEGOTIATION_ROUNDS,
+                claimed,
+                lease.baseline_git_head.as_deref().unwrap_or("unborn"),
+                lease
+                    .note
+                    .as_deref()
+                    .map(|n| format!(" | note=\"{}\"", truncate_str(n, 100)))
+                    .unwrap_or_default()
+            ));
+        } else {
+            out.push_str("- active_stack_lease: NONE (free to open 1 new lease)\n");
+        }
+
+        if let Ok(stored) = registry.list_harness_events(project_id, 0, 200).await {
+            out.push_str(&format!(
+                "- stored_verbatim_harness_events: {} (call `inspect_working_thread` first to inspect directly)\n",
+                stored.len()
+            ));
+        }
+
+        if let Some(workers) = &self.workers
+            && let Some(binding) = proj.properties.git_repo.as_acquired()
+            && let Ok(Some(snap)) = workers
+                .thread_snapshot(project_id, &binding.worker_id, proj.properties.preferred_harness)
+                .await
+        {
+            out.push_str(&format!(
+                "- managed_thread: {} | state={} | active_tool={} | pending_steer={} | pending_follow_up={}\n",
+                snap.thread_id,
+                if snap.is_busy { "BUSY" } else { "IDLE" },
+                snap.active_tool.as_deref().unwrap_or("none"),
+                snap.pending_steering,
+                snap.pending_follow_up
+            ));
+            if !snap.rolling_summary.trim().is_empty() {
+                out.push_str("- managed_thread_summary:\n");
+                for line in snap.rolling_summary.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev() {
+                    out.push_str(&format!("    {line}\n"));
+                }
+            }
+        } else {
+            out.push_str("- managed_thread: (not started yet — idle)\n");
+        }
+
+        if let Ok(threads) = registry.list_threads(project_id).await {
+            let externals: Vec<_> = threads
+                .into_iter()
+                .filter(|t| t.ownership == ThreadOwnership::External)
+                .take(3)
+                .collect();
+            if !externals.is_empty() {
+                out.push_str("- external_threads (read-only context):\n");
+                for ext in externals {
+                    out.push_str(&format!(
+                        "    * [{} {} @ {}] {}\n",
+                        ext.harness_kind,
+                        ext.model,
+                        ext.worker_id,
+                        truncate_str(&ext.rolling_summary, 220)
+                    ));
+                }
+            }
+        }
+        out.push('\n');
+        out
+    }
+}
+
+#[async_trait]
+impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganizer<M> {
+    fn model_name(&self) -> Option<&str> {
+        let name = self.model.name().trim();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    async fn organize(
+        &self,
+        req: ProjectOrganizeRequest,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<ProjectOrganizerOutput> {
+        let builder_ctx = self.render_builder_context(&req.project_id, registry).await;
+        let user_prompt = build_user_directive_prompt(&req, &builder_ctx);
+        self.execute_floor_run(
+            req.call_id,
+            req.burst_id,
+            req.project_id,
+            req.source_message_ids,
+            user_prompt,
+            registry,
+            events,
+        )
+        .await
+    }
+
+    async fn handle_trigger(
+        &self,
+        trigger: ProjectFloorTrigger,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<Option<ProjectOrganizerOutput>> {
+        match trigger {
+            ProjectFloorTrigger::UserDirective(req) => {
+                self.organize(*req, registry, events).await.map(Some)
+            }
+            ProjectFloorTrigger::PropertyMissing {
+                project_id,
+                property,
+            } => {
+                // Deterministic 0-LLM gate: permanently silent once Acquired or Dismissed!
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                if property == "git_repo" && proj.properties.git_repo.is_resolved() {
+                    return Ok(None);
+                }
+                let live_global = registry.global_context().await.unwrap_or_default();
+                let plinth_text = render_project_plinth(registry, &project_id).await;
+                let builder_ctx = self.render_builder_context(&project_id, registry).await;
+                let burst_id = BurstId::generate();
+                let call_id = format!("floor-prop-{project_id}-{}", uuid::Uuid::new_v4().simple());
+                let configured_model = self.model_name().map(str::to_string);
+                let _ = events.send(CategorizerEvent::ResponderStarted {
+                    call_id: call_id.clone(),
+                    burst_id: burst_id.clone(),
+                    lane: "project".to_string(),
+                    project_id: Some(project_id.to_string()),
+                    model: configured_model.clone(),
+                    uses_global_context: true,
+                    input_preview: format!("[property_missing] {property}"),
+                    context_preview: plinth_text.clone(),
+                });
+
+                let prompt = format!(
+                    "## Trigger: Property Steward Check (`{property}` is MISSING)\n\
+                     Project `{project_id}` needs `{property}` before launching its coding builder.\n\
+                     Ask the user concisely via `publish_update` (kind=\"question\", requires_reply=true) whether they want to:\n\
+                     1) bind an existing local/remote repo path,\n\
+                     2) initialize a fresh isolated scratch git repo, or\n\
+                     3) permanently dismiss git tracking for this project.\n\
+                     Do NOT guess a real path.\n\n\
+                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                     ## GlobalProjectContext\n{}\n",
+                    live_global.render_for_prompt()
+                );
+
+                match self
+                    .execute_floor_run(
+                        call_id.clone(),
+                        burst_id.clone(),
+                        project_id.clone(),
+                        Vec::new(),
+                        prompt,
+                        registry,
+                        events,
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ResponderCompleted {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: out.model.clone().or(configured_model),
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.summary.clone(),
+                        });
+                        Ok(Some(out))
+                    }
+                    Err(e) => {
+                        let _ = events.send(CategorizerEvent::ResponderFailed {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: configured_model,
+                            error: e.to_string(),
+                        });
+                        Err(e)
+                    }
+                }
+            }
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id,
+                reason,
+                delta_text,
+            } => {
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                let worker_id = proj
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.worker_id.to_string())
+                    .unwrap_or_else(|| "local".to_string());
+                let _ = events.send(CategorizerEvent::BuilderCheckpointReceived {
+                    project_id: project_id.to_string(),
+                    worker_id,
+                    harness: proj.properties.preferred_harness.to_string(),
+                    reason: reason.clone(),
+                    delta_preview: truncate_str(&delta_text, 220),
+                });
+
+                let live_global = registry.global_context().await.unwrap_or_default();
+                let plinth_text = render_project_plinth(registry, &project_id).await;
+                let builder_ctx = self.render_builder_context(&project_id, registry).await;
+                let burst_id = BurstId::generate();
+                let call_id = format!("floor-chk-{project_id}-{}", uuid::Uuid::new_v4().simple());
+                let configured_model = self.model_name().map(str::to_string);
+                let _ = events.send(CategorizerEvent::ResponderStarted {
+                    call_id: call_id.clone(),
+                    burst_id: burst_id.clone(),
+                    lane: "project".to_string(),
+                    project_id: Some(project_id.to_string()),
+                    model: configured_model.clone(),
+                    uses_global_context: true,
+                    input_preview: format!("[checkpoint] {reason}"),
+                    context_preview: plinth_text.clone(),
+                });
+
+                let prompt = format!(
+                    "## Trigger: Builder Thread Checkpoint ({reason})\n\
+                     Follow the 2-stage inspect-first funnel & StackLease protocol for `{project_id}`:\n\
+                     1) Stage 1: Call `inspect_working_thread` first to read the active `StackLease` and recent verbatim harness events directly (zero disturbance).\n\
+                     2) Stage 2 (ONLY if claiming completion, or if Stage 1 shows ambiguity/conflict/negotiation reply): call `inspect_workspace_diff` for real git status/files changed, or `read_thread_entries` for full stdout/messages.\n\
+                     3) Reconcile the Outside Stack via `sync_work_status` (`active`, `completed`, or `failed`) and update the `StackLease` via `broker_lease` (`settled` once completed, `active` with updated claims if builder proposed bundling steps, or `waiting_for_user` if user intent is unclear).\n\
+                     4) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
+                     5) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
+                     6) Quiet Chat Discipline: ONLY call `publish_update` if a meaningful task completed (`kind=\"result\"`) or there is a real blocker / unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
+                     ## New Thread Delta Since Last Check\n{}\n\n\
+                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                     ## GlobalProjectContext\n{}\n",
+                    if delta_text.trim().is_empty() {
+                        "(no new raw delta lines — inspect working thread directly)"
+                    } else {
+                        delta_text.trim()
+                    },
+                    live_global.render_for_prompt()
+                );
+
+                match self
+                    .execute_floor_run(
+                        call_id.clone(),
+                        burst_id.clone(),
+                        project_id.clone(),
+                        Vec::new(),
+                        prompt,
+                        registry,
+                        events,
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ResponderCompleted {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: out.model.clone().or(configured_model),
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.summary.clone(),
+                        });
+                        Ok(Some(out))
+                    }
+                    Err(e) => {
+                        let _ = events.send(CategorizerEvent::ResponderFailed {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: configured_model,
+                            error: e.to_string(),
+                        });
+                        Err(e)
+                    }
+                }
+            }
+            ProjectFloorTrigger::OutsideStackChanged { project_id, reason } => {
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                let stack = registry.project_stack(&project_id).await?;
+                if proj.properties.builder_paused {
+                    return Ok(None);
+                }
+                if stack.active.is_none() && stack.queued.is_empty() {
+                    return Ok(None);
+                }
+                if !proj.properties.git_repo.is_acquired() {
+                    return Ok(None);
+                }
+                if let Ok(Some(lease)) = registry.get_active_lease(&project_id).await
+                    && lease.state.blocks_auto_dispatch()
+                {
+                    return Ok(None);
+                }
+
+                let live_global = registry.global_context().await.unwrap_or_default();
+                let plinth_text = render_project_plinth(registry, &project_id).await;
+                let builder_ctx = self.render_builder_context(&project_id, registry).await;
+                let burst_id = BurstId::generate();
+                let call_id = format!("floor-feed-{project_id}-{}", uuid::Uuid::new_v4().simple());
+                let configured_model = self.model_name().map(str::to_string);
+                let _ = events.send(CategorizerEvent::ResponderStarted {
+                    call_id: call_id.clone(),
+                    burst_id: burst_id.clone(),
+                    lane: "project".to_string(),
+                    project_id: Some(project_id.to_string()),
+                    model: configured_model.clone(),
+                    uses_global_context: true,
+                    input_preview: format!("[feeder] {reason}"),
+                    context_preview: plinth_text.clone(),
+                });
+
+                let prompt = format!(
+                    "## Trigger: Outside Stack / Workspace Ready ({reason})\n\
+                     Inspect `{project_id}`'s Outside Stack and managed builder state.\n\
+                     - If the builder is IDLE and queued/active work is waiting, call `feed_builder` with the next 1..N cohesive top stack items.\n\
+                     - If the builder is already BUSY on non-conflicting work, call `leave_undisturbed` (or `queue_follow_up`).\n\n\
+                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                     ## GlobalProjectContext\n{}\n",
+                    live_global.render_for_prompt()
+                );
+
+                match self
+                    .execute_floor_run(
+                        call_id.clone(),
+                        burst_id.clone(),
+                        project_id.clone(),
+                        Vec::new(),
+                        prompt,
+                        registry,
+                        events,
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ResponderCompleted {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: out.model.clone().or(configured_model),
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.summary.clone(),
+                        });
+                        Ok(Some(out))
+                    }
+                    Err(e) => {
+                        let _ = events.send(CategorizerEvent::ResponderFailed {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: configured_model,
+                            error: e.to_string(),
+                        });
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_to_builder(
+    reg: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    events: &broadcast::Sender<CategorizerEvent>,
+    pid: &ProjectId,
+    mode: DispatchMode,
+    work_ids: Vec<String>,
+    prompt: String,
+) -> harness::Result<ToolOutput> {
+    let Some(proj) = reg.get_project(pid).await.ok().flatten() else {
+        return Ok(ToolOutput::error(format!("project `{pid}` not found")));
+    };
+    if proj.properties.builder_paused && mode != DispatchMode::Steer {
+        return Ok(ToolOutput::error(format!(
+            "builder on `{pid}` is currently PAUSED by the user"
+        )));
+    }
+    if mode != DispatchMode::Steer
+        && let Ok(Some(existing_lease)) = reg.get_active_lease(pid).await
+        && existing_lease.state.blocks_auto_dispatch()
+    {
+        return Ok(ToolOutput::error(format!(
+            "active StackLease {} on `{pid}` is `{}` — wait for user clarification or broker_lease to `active` first",
+            existing_lease.lease_id,
+            existing_lease.state.as_str()
+        )));
+    }
+    let Some(binding) = proj.properties.git_repo.as_acquired().cloned() else {
+        return Ok(ToolOutput::error(format!(
+            "project `{pid}` has no bound `git_repo` workspace yet (state={}). Bind or initialize a workspace first.",
+            proj.properties.git_repo.state_label()
+        )));
+    };
+    let harness = proj.properties.preferred_harness;
+    let model = proj.properties.preferred_model.clone();
+
+    // Mark the first fed queued item `Active` on our Outside Stack when dispatching fresh work.
+    if mode == DispatchMode::Prompt
+        && let Some(first_wid) = work_ids.first()
+    {
+        let _ = reg
+            .sync_work_status(
+                pid,
+                &WorkItemId::new(first_wid.clone()),
+                WorkItemStatus::Active,
+                Some(format!("dispatched to {harness} ({})", binding.worker_id)),
+            )
+            .await;
+    }
+
+    // Open or update the project's single active `StackLease` BEFORE syncing the stack contract
+    // so `stack-contract.md` reflects the exact brokered lease when `pi` starts its turn.
+    let latest_rev = reg
+        .get_project(pid)
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.stack_revision)
+        .unwrap_or(proj.stack_revision);
+    let baseline_head = if mode == DispatchMode::Prompt {
+        workers
+            .inspect_workspace_diff(&binding.worker_id, harness, &binding.path)
+            .await
+            .ok()
+            .and_then(|ev| ev.head_commit)
+    } else {
+        None
+    };
+
+    let active_lease = match reg.get_active_lease(pid).await.ok().flatten() {
+        Some(mut existing) => {
+            if !work_ids.is_empty() && mode == DispatchMode::Prompt {
+                existing.claimed_work_ids =
+                    work_ids.iter().cloned().map(WorkItemId::new).collect();
+                existing.state = LeaseState::Active;
+            }
+            existing.stack_revision = latest_rev;
+            if existing.baseline_git_head.is_none() {
+                existing.baseline_git_head = baseline_head;
+            }
+            existing.updated_at = chrono::Utc::now();
+            reg.upsert_lease(existing.clone()).await.ok().map(|()| existing)
+        }
+        None if mode == DispatchMode::Prompt => {
+            let claimed: Vec<WorkItemId> =
+                work_ids.iter().cloned().map(WorkItemId::new).collect();
+            let mut lease = StackLease::new(
+                format!(
+                    "lease-{pid}-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                ),
+                pid.clone(),
+                format!("{harness}-{pid}"),
+                binding.worker_id.clone(),
+                harness,
+                latest_rev,
+                claimed,
+            );
+            lease.note = Some(format!("Dispatched via {}", mode.as_str()));
+            lease.baseline_git_head = baseline_head;
+            reg.upsert_lease(lease.clone()).await.ok().map(|()| lease)
+        }
+        None => None,
+    };
+
+    // Always sync the cache-preserving `stack-contract.md` BEFORE spawning or dispatching to `pi`.
+    let _ = sync_project_stack_contract(reg, workers, pid, &binding, harness).await;
+
+    let mut tracked = match workers
+        .ensure_managed_thread(pid, &binding, harness, &model)
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(ToolOutput::error(format!(
+                "failed to start managed {harness} builder thread on `{}`: {e}",
+                binding.compact_label()
+            )));
+        }
+    };
+
+    let lease_info = active_lease
+        .as_ref()
+        .map(|l| format!(" under lease {} (stack_rev=r{})", l.lease_id, l.stack_revision))
+        .unwrap_or_default();
+
+    // Bind the authoritative `thread_id` onto the lease if it changed from the initial placeholder.
+    if let Some(mut lease) = active_lease
+        && lease.thread_id != tracked.thread_id
+    {
+        lease.thread_id = tracked.thread_id.clone();
+        lease.updated_at = chrono::Utc::now();
+        let _ = reg.upsert_lease(lease).await;
+    }
+
+    match workers
+        .dispatch(pid, &binding.worker_id, harness, mode, &prompt)
+        .await
+    {
+        Ok(disposition) => {
+            tracked.status = ThreadStatus::Busy;
+            tracked.active_work_ids = work_ids.iter().cloned().map(WorkItemId::new).collect();
+            tracked.updated_at = chrono::Utc::now();
+            let _ = reg.upsert_thread(tracked.clone()).await;
+
+            let _ = events.send(CategorizerEvent::FeederDispatched {
+                project_id: pid.to_string(),
+                worker_id: binding.worker_id.to_string(),
+                harness: harness.to_string(),
+                model: tracked.model.clone(),
+                mode: mode.as_str().to_string(),
+                work_ids: work_ids.clone(),
+                prompt_preview: truncate_str(&prompt, 180),
+                disposition: disposition.clone(),
+            });
+
+            Ok(ToolOutput::text(format!(
+                "Dispatched ({}, disposition={disposition}) to {} [{} @ {}] for [{}]{lease_info}. Builder is now running asynchronously in the background and Anvil will automatically trigger a fresh checkpoint run (`agent_settled`) when it finishes. Do NOT poll `inspect_working_thread` — finish your turn now with a concise confirmation.",
+                mode.as_str(),
+                harness,
+                tracked.model,
+                binding.worker_id,
+                if work_ids.is_empty() {
+                    "active".to_string()
+                } else {
+                    work_ids.join(", ")
+                }
+            )))
+        }
+        Err(e) => Ok(ToolOutput::error(format!("builder dispatch failed: {e}"))),
+    }
+}
+
+async fn render_project_plinth(registry: &ProjectRegistry, project_id: &ProjectId) -> String {
+    match registry.project_plinth(project_id, 1500, 3).await {
+        Ok(plinth) => {
+            let mut s = plinth.snapshot.render_compact();
+            if !plinth.kb_summary.trim().is_empty() {
+                s.push_str("\nKB:\n");
+                s.push_str(plinth.kb_summary.trim());
+            }
+            s
+        }
+        Err(_) => format!("Project `{project_id}`"),
+    }
+}
+
+/// Render the full Outside Stack + Active Brokered `StackLease` + Project Knowledge + Negotiation
+/// Contract markdown injected into the builder harness's dynamic system prompt section.
+pub async fn build_stack_contract_markdown(
+    registry: &ProjectRegistry,
+    project_id: &ProjectId,
+) -> String {
+    let Ok(plinth) = registry.project_plinth(project_id, 1500, 5).await else {
+        return String::new();
+    };
+    let lease = registry.get_active_lease(project_id).await.ok().flatten();
+    let snap = &plinth.snapshot;
+    let claimed_ids: Vec<String> = lease
+        .as_ref()
+        .map(|l| {
+            l.claimed_work_ids
+                .iter()
+                .map(|w| w.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# Anvil Project Stack Contract: {} (`{}` | stack_rev=r{})\n",
+        snap.project.name, snap.project.id, snap.project.stack_revision
+    ));
+    if !snap.project.summary.trim().is_empty() {
+        md.push_str(&format!("Project Summary: {}\n", snap.project.summary.trim()));
+    }
+    md.push('\n');
+
+    md.push_str("## Active Brokered Lease\n");
+    if let Some(l) = &lease {
+        md.push_str(&format!(
+            "- lease_id: `{}` | state: `{}` | stack_rev: `r{}` | negotiation_round: `{}/{}`\n",
+            l.lease_id,
+            l.state.as_str(),
+            l.stack_revision,
+            l.negotiation_round,
+            MAX_NEGOTIATION_ROUNDS
+        ));
+        md.push_str(&format!(
+            "- claimed_work_ids: [{}]\n",
+            if claimed_ids.is_empty() {
+                "(none)".to_string()
+            } else {
+                claimed_ids.join(", ")
+            }
+        ));
+        if let Some(note) = &l.note {
+            md.push_str(&format!("- broker_note: {note}\n"));
+        }
+    } else {
+        md.push_str("- No active lease open right now.\n");
+    }
+    md.push('\n');
+
+    md.push_str("## YOUR ACTIVE BROKERED WORK (Authorized To Implement Now)\n");
+    let mut any_claimed = false;
+    let mut all_open = Vec::new();
+    if let Some(a) = &snap.stack.active {
+        all_open.push(a);
+    }
+    for q in &snap.stack.queued {
+        all_open.push(q);
+    }
+    for item in &all_open {
+        let is_claimed = claimed_ids.iter().any(|c| c == item.id.as_str())
+            || (claimed_ids.is_empty() && item.status == WorkItemStatus::Active);
+        if is_claimed {
+            any_claimed = true;
+            md.push_str(&format!(
+                "- `{}` [{} | p={}] **{}**: {}\n",
+                item.id,
+                item.status.as_str(),
+                item.priority,
+                item.title,
+                item.prompt
+            ));
+            for note in &item.steering_notes {
+                md.push_str(&format!("  - steer: {}\n", note.directive));
+            }
+        }
+    }
+    if !any_claimed {
+        md.push_str("- (none claimed yet)\n");
+    }
+    md.push('\n');
+
+    md.push_str("## OTHER QUEUED STACK ITEMS (Project Context Only — Wait Until Brokered)\n");
+    let mut any_other = false;
+    for item in &all_open {
+        let is_claimed = claimed_ids.iter().any(|c| c == item.id.as_str())
+            || (claimed_ids.is_empty() && item.status == WorkItemStatus::Active);
+        if !is_claimed {
+            any_other = true;
+            md.push_str(&format!(
+                "- `{}` [queued | p={}] **{}**: {}\n",
+                item.id,
+                item.priority,
+                item.title,
+                truncate_str(&item.prompt, 200)
+            ));
+            for note in &item.steering_notes {
+                md.push_str(&format!("  - steer: {}\n", note.directive));
+            }
+        }
+    }
+    if !any_other {
+        md.push_str("- (queue empty)\n");
+    }
+    md.push('\n');
+
+    if !snap.stack.recent_terminal.is_empty() {
+        md.push_str("## RECENT COMPLETED / TERMINAL ITEMS\n");
+        for item in snap.stack.recent_terminal.iter().take(4) {
+            let outcome = item
+                .result_summary
+                .as_deref()
+                .map(|s| format!(" — {}", truncate_str(s, 120)))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- `{}` [{}] {}{}\n",
+                item.id,
+                item.status.as_str(),
+                item.title,
+                outcome
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !plinth.kb_summary.trim().is_empty() {
+        md.push_str("## RELEVANT PROJECT KNOWLEDGE\n");
+        md.push_str(plinth.kb_summary.trim());
+        md.push_str("\n\n");
+    }
+
+    md.push_str("## COORDINATION & NEGOTIATION PROTOCOL\n");
+    md.push_str("- You see the full Outside Stack above so your architecture stays coherent across steps.\n");
+    md.push_str("- Implement ONLY the items under `YOUR ACTIVE BROKERED WORK`. Do NOT silently jump into unbrokered `OTHER QUEUED STACK ITEMS` unless you clearly propose bundling them in your message so the Project Manager can broker them onto your lease.\n");
+    md.push_str("- If the Project Manager sends a `[NEGOTIATE ...]` steering message, pause edits, summarize your current state and impact, and state which `wi-N` items you recommend claiming or deferring.\n");
+    md
+}
+
+async fn sync_project_stack_contract(
+    registry: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    project_id: &ProjectId,
+    binding: &WorkspaceBinding,
+    harness: anvil_projects::HarnessKind,
+) -> std::result::Result<(), anvil_workers::WorkerError> {
+    let md = build_stack_contract_markdown(registry, project_id).await;
+    workers
+        .sync_stack_contract(project_id, &binding.worker_id, harness, &md)
+        .await
+}
+
+fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&format!("## Target Project: `{}`\n", req.project_id));
+    prompt.push_str(&req.project_context);
+    prompt.push_str("\n\n");
+    prompt.push_str(builder_ctx);
+
+    prompt.push_str("## GlobalProjectContext (Cross-Project Awareness)\n");
+    prompt.push_str(&req.global_context.render_for_prompt());
+    prompt.push('\n');
+
+    if !req.history_tail.is_empty() {
+        prompt.push_str("## Recent Conversation\n");
+        for m in req.history_tail.iter().rev().take(6).rev() {
+            prompt.push_str(&format!("- [{}] {}\n", m.sender, m.content));
+        }
+        prompt.push('\n');
+    }
+
+    prompt.push_str("## Categorized Request From Burst Belt\n");
+    prompt.push_str(&format!("- Intent: `{}`\n", req.intent.as_str()));
+    prompt.push_str(&format!("- Suggested Title: {}\n", req.title));
+    prompt.push_str(&format!("- Directive: {}\n", req.directive));
+    prompt.push_str(&format!("- Suggested Priority: {}\n", req.priority));
+    if let Some(ref wid) = req.target_work_id {
+        prompt.push_str(&format!("- Target Work ID: `{wid}`\n"));
+    }
+    prompt.push_str(
+        "\nInspect the live stack, workspace properties, and builder state, call the right tool(s), and then summarize concisely.",
+    );
+    prompt
+}
+
+fn summarize_tool_args(args: &Value) -> String {
+    if let Some(obj) = args.as_object() {
+        let parts: Vec<String> = obj
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| {
+                let val_str = match v {
+                    Value::String(s) => format!("\"{}\"", truncate_str(s, 42)),
+                    other => truncate_str(&other.to_string(), 42),
+                };
+                format!("{k}={val_str}")
+            })
+            .collect();
+        truncate_str(&parts.join(", "), 140)
+    } else {
+        truncate_str(&args.to_string(), 140)
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
+}

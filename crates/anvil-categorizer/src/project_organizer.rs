@@ -1,0 +1,117 @@
+use anvil_messages::{BurstId, StoredMessage};
+use anvil_projects::{GlobalProjectContext, ProjectId, ProjectRegistry};
+use async_trait::async_trait;
+use tokio::sync::broadcast;
+
+use crate::error::Result;
+use crate::types::{CategorizerEvent, ClauseIntent};
+
+/// Request passed to a project's unified Floor Agent after the Burst Belt categorizes a clause.
+#[derive(Debug, Clone)]
+pub struct ProjectOrganizeRequest {
+    pub call_id: String,
+    pub burst_id: BurstId,
+    pub project_id: ProjectId,
+    pub intent: ClauseIntent,
+    pub title: String,
+    pub directive: String,
+    pub priority: i32,
+    pub source_message_ids: Vec<String>,
+    pub target_work_id: Option<String>,
+    pub history_tail: Vec<StoredMessage>,
+    pub global_context: GlobalProjectContext,
+    pub project_context: String,
+}
+
+/// Typed wake triggers accepted by the unified Project Floor Agent.
+///
+/// Coalesced per project in the runtime loop so overlapping user bursts, `agent_settled` events,
+/// periodic ticks (future Cronjob Floor), and property checks never double-run.
+#[derive(Debug, Clone)]
+pub enum ProjectFloorTrigger {
+    /// Incoming user clause routed from the Burst Belt.
+    UserDirective(Box<ProjectOrganizeRequest>),
+    /// Builder harness thread emitted `agent_settled`, a hook, or a scheduled progress tick.
+    ThreadCheckpoint {
+        project_id: ProjectId,
+        reason: String,
+        delta_text: String,
+    },
+    /// Outside Stack or workspace binding changed outside a user burst (e.g. Studio UI action).
+    OutsideStackChanged {
+        project_id: ProjectId,
+        reason: String,
+    },
+    /// Property Steward check (deterministic pre-check guarantees 0 LLM calls once `Acquired` or `Dismissed`).
+    PropertyMissing {
+        project_id: ProjectId,
+        property: String,
+    },
+}
+
+impl ProjectFloorTrigger {
+    pub fn project_id(&self) -> &ProjectId {
+        match self {
+            Self::UserDirective(req) => &req.project_id,
+            Self::ThreadCheckpoint { project_id, .. }
+            | Self::OutsideStackChanged { project_id, .. }
+            | Self::PropertyMissing { project_id, .. } => project_id,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::UserDirective(req) => {
+                format!("[{}] {}: {}", req.intent.as_str(), req.title, req.directive)
+            }
+            Self::ThreadCheckpoint { reason, .. } => format!("[checkpoint] {reason}"),
+            Self::OutsideStackChanged { reason, .. } => format!("[stack_changed] {reason}"),
+            Self::PropertyMissing { property, .. } => format!("[property_missing] {property}"),
+        }
+    }
+}
+
+/// Real LLM + tool execution result from a Project Floor Agent run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectOrganizerOutput {
+    pub summary: String,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub tool_calls_executed: usize,
+    pub mutated_stack: bool,
+    pub published_to_outbound: bool,
+}
+
+/// Pluggable Project Floor Agent port that organizes the Outside Stack, checks properties, and
+/// coordinates the builder thread while emitting real lifecycle hooks.
+///
+/// Implemented outside `anvil-categorizer` by `anvil-project-manager::HarnessProjectOrganizer`
+/// so `BurstPipeline` stays decoupled from worker harnesses and tool catalogs.
+#[async_trait]
+pub trait ProjectStackOrganizer: Send + Sync {
+    fn model_name(&self) -> Option<&str> {
+        None
+    }
+
+    async fn organize(
+        &self,
+        req: ProjectOrganizeRequest,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<ProjectOrganizerOutput>;
+
+    async fn handle_trigger(
+        &self,
+        trigger: ProjectFloorTrigger,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<Option<ProjectOrganizerOutput>> {
+        match trigger {
+            ProjectFloorTrigger::UserDirective(req) => {
+                self.organize(*req, registry, events).await.map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+}

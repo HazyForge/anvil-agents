@@ -1,0 +1,132 @@
+use std::path::Path;
+
+use async_trait::async_trait;
+
+use crate::error::Result;
+use crate::types::{
+    GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, KbDoc, NewHarnessEvent, NewWorkItem,
+    Project, ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack, StackLease,
+    TrackedThread, WorkItem, WorkItemId,
+};
+
+/// Swappable database adapter for projects and per-project job stacks.
+#[async_trait]
+pub trait ProjectStore: Send + Sync {
+    /// Insert or update a tracked project.
+    async fn upsert_project(&self, project: &Project) -> Result<()>;
+
+    /// Fetch a single project by canonical ID.
+    async fn get_project(&self, project_id: &ProjectId) -> Result<Option<Project>>;
+
+    /// List all tracked projects ordered most-recently-active first (`last_active_at DESC`).
+    async fn list_projects(&self) -> Result<Vec<Project>>;
+
+    /// Bump a project's `last_active_at` timestamp to now.
+    async fn touch_project(&self, project_id: &ProjectId) -> Result<()>;
+
+    /// Update a project's rolling high-level summary (and `updated_at` / `last_active_at`).
+    async fn update_project_summary(&self, project_id: &ProjectId, summary: &str) -> Result<()>;
+
+    /// Persist updated dedicated project properties (e.g. `git_repo`, preferred harness/model, pause state).
+    async fn update_project_properties(
+        &self,
+        project_id: &ProjectId,
+        properties: &ProjectProperties,
+    ) -> Result<Project>;
+
+    /// Upsert a tracked builder thread (managed or external read-only) for a project.
+    async fn upsert_thread(&self, thread: &TrackedThread) -> Result<()>;
+
+    /// List all tracked builder threads for a project (managed first, then newest updated).
+    async fn list_threads(&self, project_id: &ProjectId) -> Result<Vec<TrackedThread>>;
+
+    /// Upsert a `StackLease` record (at most one open lease per project).
+    async fn upsert_lease(&self, lease: &StackLease) -> Result<()>;
+
+    /// Fetch the most recent open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
+    async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>>;
+
+    /// List `StackLease` history for a project (newest first).
+    async fn list_leases(&self, project_id: &ProjectId, limit: usize) -> Result<Vec<StackLease>>;
+
+    /// Durably append one verbatim event record emitted by a builder harness.
+    async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord>;
+
+    /// Query stored verbatim harness events for a project (`seq > after_seq`, ascending, capped at `limit`).
+    async fn list_harness_events(
+        &self,
+        project_id: &ProjectId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<HarnessEventRecord>>;
+
+    /// Atomically allocate the next monotonic `wi-N` ID and enqueue a new `Queued` work item.
+    async fn enqueue_work(
+        &self,
+        project_id: &ProjectId,
+        input: NewWorkItem,
+    ) -> Result<WorkItem>;
+
+    /// Atomically claim the top `Queued` work item (by `priority DESC, created_at ASC`) and
+    /// transition it to `Active` ONLY if no `Active` work item currently exists on this project.
+    ///
+    /// Returns `Ok(None)` if an item is already `Active` or the queue is empty.
+    async fn activate_next_work(&self, project_id: &ProjectId) -> Result<Option<WorkItem>>;
+
+    /// Fetch a specific work item.
+    async fn get_work_item(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+    ) -> Result<Option<WorkItem>>;
+
+    /// Persist changes to an existing work item (status, steering notes, progress, prompt, result).
+    async fn update_work_item(&self, item: &WorkItem) -> Result<()>;
+
+    /// List all work items for a project ordered: Active -> Queued (priority DESC, created_at ASC) -> Terminal (updated_at DESC).
+    async fn list_work_items(&self, project_id: &ProjectId) -> Result<Vec<WorkItem>>;
+
+    /// Assemble the current [`ProjectStack`] for a project.
+    async fn project_stack(
+        &self,
+        project_id: &ProjectId,
+        recent_terminal_limit: usize,
+    ) -> Result<ProjectStack>;
+
+    /// Assemble one [`ProjectSnapshot`] (`project + stack`).
+    async fn project_snapshot(
+        &self,
+        project_id: &ProjectId,
+        recent_terminal_limit: usize,
+    ) -> Result<Option<ProjectSnapshot>>;
+
+    /// Assemble the global [`GlobalProjectContext`] across all tracked projects (most recently active first).
+    async fn global_context(&self, recent_terminal_limit: usize) -> Result<GlobalProjectContext>;
+}
+
+/// Swappable adapter for per-project knowledge base documents (local `.md` files first).
+#[async_trait]
+pub trait KnowledgeBase: Send + Sync {
+    async fn ensure_project_kb(&self, project: &Project) -> Result<()>;
+    async fn list_docs(&self, project_id: &ProjectId) -> Result<Vec<KbDoc>>;
+    async fn read_doc(&self, project_id: &ProjectId, slug: &str) -> Result<Option<KbDoc>>;
+    async fn write_doc(
+        &self,
+        project_id: &ProjectId,
+        slug: &str,
+        title: &str,
+        content: &str,
+    ) -> Result<KbDoc>;
+    async fn search_docs(&self, project_id: &ProjectId, query: &str) -> Result<Vec<KbDoc>>;
+    async fn summarize_kb(&self, project_id: &ProjectId, max_chars: usize) -> Result<String>;
+}
+
+/// Swappable adapter for reading a project's local Git log plinth.
+#[async_trait]
+pub trait GitLogReader: Send + Sync {
+    async fn read_repo_snapshot(
+        &self,
+        repo_path: &Path,
+        max_commits: usize,
+    ) -> Result<GitRepoSnapshot>;
+}

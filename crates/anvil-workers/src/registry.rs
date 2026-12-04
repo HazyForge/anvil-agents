@@ -1,0 +1,288 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
+use tokio::sync::{RwLock, broadcast};
+
+use crate::claude_local::ClaudeLocalAdapter;
+use crate::codex_local::CodexLocalAdapter;
+use crate::error::{Result, WorkerError};
+use crate::pi_local::PiLocalAdapter;
+use crate::ports::WorkerHarnessAdapter;
+use crate::runtime::HarnessCapabilities;
+use crate::types::{
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence,
+};
+
+type AdapterKey = (WorkerId, HarnessKind);
+type AdapterMap = HashMap<AdapterKey, Arc<dyn WorkerHarnessAdapter>>;
+
+/// Multi-worker, multi-harness router (`(WorkerId, HarnessKind) -> WorkerHarnessAdapter`).
+///
+/// Today registers `("local", HarnessKind::Pi)` (`PiLocalAdapter`); future remote workers
+/// and `Codex` / `Claude` / `OpenCode` adapters register here without changing callers.
+#[derive(Clone)]
+pub struct WorkerRegistry {
+    adapters: Arc<RwLock<AdapterMap>>,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    scratch_workspaces_root: PathBuf,
+}
+
+impl WorkerRegistry {
+    pub fn new(scratch_workspaces_root: PathBuf) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        let (raw_events_tx, _) = broadcast::channel(1024);
+        Self {
+            adapters: Arc::new(RwLock::new(HashMap::new())),
+            events_tx,
+            raw_events_tx,
+            scratch_workspaces_root,
+        }
+    }
+
+    /// Build a default local registry pre-wired with [`PiLocalAdapter`] on `worker_id = "local"`.
+    pub async fn with_local_pi(base_runtime_dir: PathBuf) -> Self {
+        let scratch = base_runtime_dir.join("workspaces");
+        let sessions = base_runtime_dir.join("pi-sessions");
+        let reg = Self::new(scratch);
+        let pi = Arc::new(PiLocalAdapter::new(sessions));
+        reg.register(pi).await;
+        reg
+    }
+
+    /// Build a default local registry pre-wired with [`PiLocalAdapter`] (`pi`),
+    /// [`CodexLocalAdapter`] (`codex`), AND [`ClaudeLocalAdapter`] (`claude`, default `claude-opus-5-5`)
+    /// on `worker_id = "local"`, so projects can run or switch seamlessly across coding harnesses
+    /// behind the identical [`WorkerHarnessAdapter`] contract.
+    pub async fn with_local_defaults(base_runtime_dir: PathBuf) -> Self {
+        let scratch = base_runtime_dir.join("workspaces");
+        let pi_sessions = base_runtime_dir.join("pi-sessions");
+        let codex_contracts = base_runtime_dir.join("codex-sessions");
+        let claude_contracts = base_runtime_dir.join("claude-sessions");
+        let reg = Self::new(scratch);
+        reg.register(Arc::new(PiLocalAdapter::new(pi_sessions))).await;
+        reg.register(Arc::new(CodexLocalAdapter::new(codex_contracts)))
+            .await;
+        reg.register(Arc::new(ClaudeLocalAdapter::new(claude_contracts)))
+            .await;
+        reg
+    }
+
+    /// List declared capabilities for all registered harness adapters on `worker_id`.
+    pub async fn list_capabilities(&self, worker_id: &WorkerId) -> Vec<HarnessCapabilities> {
+        let mut caps: Vec<HarnessCapabilities> = self
+            .adapters
+            .read()
+            .await
+            .iter()
+            .filter(|((wid, _), _)| wid == worker_id)
+            .map(|(_, adapter)| adapter.capabilities())
+            .collect();
+        caps.sort_by(|a, b| a.harness_kind.as_str().cmp(b.harness_kind.as_str()));
+        caps
+    }
+
+    pub fn scratch_workspaces_root(&self) -> &PathBuf {
+        &self.scratch_workspaces_root
+    }
+
+    /// Suggested safe isolated scratch repo path for a brand-new or test project (never touches existing user repos).
+    pub fn scratch_workspace_path(&self, project_id: &ProjectId) -> String {
+        self.scratch_workspaces_root
+            .join(project_id.as_str())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub async fn register(&self, adapter: Arc<dyn WorkerHarnessAdapter>) {
+        let key = (adapter.worker_id().clone(), adapter.harness_kind());
+        let mut rx = adapter.subscribe();
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                let _ = tx.send(ev);
+            }
+        });
+        let mut raw_rx = adapter.subscribe_raw();
+        let raw_tx = self.raw_events_tx.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = raw_rx.recv().await {
+                let _ = raw_tx.send(ev);
+            }
+        });
+        self.adapters.write().await.insert(key, adapter);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+        self.raw_events_tx.subscribe()
+    }
+
+    pub async fn adapter_for(
+        &self,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+    ) -> Result<Arc<dyn WorkerHarnessAdapter>> {
+        self.adapters
+            .read()
+            .await
+            .get(&(worker_id.clone(), harness))
+            .cloned()
+            .ok_or_else(|| WorkerError::AdapterNotFound {
+                worker_id: worker_id.to_string(),
+                harness: harness.to_string(),
+            })
+    }
+
+    pub async fn verify_workspace(
+        &self,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        path: &str,
+    ) -> Result<WorkspaceCheckResult> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .verify_workspace(path)
+            .await
+    }
+
+    pub async fn inspect_workspace_diff(
+        &self,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        path: &str,
+    ) -> Result<WorkspaceEvidence> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .inspect_workspace_diff(path)
+            .await
+    }
+
+    pub async fn init_git_workspace(
+        &self,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        path: &str,
+    ) -> Result<WorkspaceBinding> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .init_git_workspace(path)
+            .await
+    }
+
+    pub async fn sync_stack_contract(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        contract_markdown: &str,
+    ) -> Result<()> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .sync_stack_contract(project_id, contract_markdown)
+            .await
+    }
+
+    pub async fn consult_side_thread(
+        &self,
+        binding: &WorkspaceBinding,
+        harness: HarnessKind,
+        model: &str,
+        question: &str,
+    ) -> Result<String> {
+        self.adapter_for(&binding.worker_id, harness)
+            .await?
+            .consult_side_thread(binding, model, question)
+            .await
+    }
+
+    pub async fn discover_external_sessions(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        harness: HarnessKind,
+        max_sessions: usize,
+    ) -> Result<Vec<ExternalSessionSummary>> {
+        self.adapter_for(&binding.worker_id, harness)
+            .await?
+            .discover_external_sessions(project_id, binding, max_sessions)
+            .await
+    }
+
+    pub async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        harness: HarnessKind,
+        model: &str,
+    ) -> Result<TrackedThread> {
+        self.adapter_for(&binding.worker_id, harness)
+            .await?
+            .ensure_managed_thread(project_id, binding, model)
+            .await
+    }
+
+    pub async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        mode: DispatchMode,
+        message: &str,
+    ) -> Result<String> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .dispatch(project_id, mode, message)
+            .await
+    }
+
+    pub async fn abort(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+    ) -> Result<()> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .abort(project_id)
+            .await
+    }
+
+    pub async fn thread_snapshot(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+    ) -> Result<Option<ThreadSnapshot>> {
+        let Ok(adapter) = self.adapter_for(worker_id, harness).await else {
+            return Ok(None);
+        };
+        adapter.thread_snapshot(project_id).await
+    }
+
+    pub async fn take_delta_since_last_check(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+    ) -> Result<Option<(String, ThreadSnapshot)>> {
+        let Ok(adapter) = self.adapter_for(worker_id, harness).await else {
+            return Ok(None);
+        };
+        adapter.take_delta_since_last_check(project_id).await
+    }
+
+    pub async fn shutdown_all_for_project(&self, project_id: &ProjectId) {
+        let list: Vec<Arc<dyn WorkerHarnessAdapter>> =
+            self.adapters.read().await.values().cloned().collect();
+        for adapter in list {
+            let _ = adapter.shutdown_project(project_id).await;
+        }
+    }
+}

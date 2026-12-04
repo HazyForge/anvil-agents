@@ -1,0 +1,1227 @@
+use std::sync::Arc;
+
+use anvil_messages::{HistoryStore, InboundMessage, MessageBurst, Sender, StoredMessage};
+use anvil_projects::{GlobalProjectContext, NewWorkItem, Project, ProjectRegistry, WorkItemId};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
+use crate::error::Result;
+use crate::outbound::{OutboundChatBus, OutboundItem};
+use crate::ports::{BurstCategorizer, ResponseSpeaker, WorkspaceAdopter};
+use crate::project_organizer::{ProjectOrganizeRequest, ProjectStackOrganizer};
+use crate::types::{
+    AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutClause,
+    ProcessedBurst, RouteAction, is_placeholder_project_name,
+};
+
+/// End-to-end deterministic Router & ProjectStack Builder wrapping a real [`BurstCategorizer`].
+///
+/// Connects `anvil-messages` (`MessageBurst` + `HistoryStore`) directly to `anvil-projects`
+/// (`ProjectRegistry` / `ProjectStack`), building each project's todo list and queued tasks
+/// from real LLM-categorized clauses while keeping `Q`, `?`, and Fluff cleanly separated.
+#[derive(Clone)]
+pub struct BurstPipeline {
+    categorizer: Arc<dyn BurstCategorizer>,
+    responder: Option<Arc<dyn ResponseSpeaker>>,
+    project_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
+    workspace_adopter: Option<Arc<dyn WorkspaceAdopter>>,
+    project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
+    outbound_bus: Option<OutboundChatBus>,
+    history: Arc<dyn HistoryStore>,
+    registry: ProjectRegistry,
+    events: broadcast::Sender<CategorizerEvent>,
+    history_tail_limit: usize,
+}
+
+impl BurstPipeline {
+    pub fn new(
+        categorizer: Arc<dyn BurstCategorizer>,
+        history: Arc<dyn HistoryStore>,
+        registry: ProjectRegistry,
+    ) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            categorizer,
+            responder: None,
+            project_organizer: None,
+            workspace_adopter: None,
+            project_discoverer: None,
+            outbound_bus: None,
+            history,
+            registry,
+            events,
+            history_tail_limit: 12,
+        }
+    }
+
+    /// Attach a real LLM [`ResponseSpeaker`] so `Q`, project questions, and `?` clarifications
+    /// generate real assistant replies persisted to `HistoryStore` for multi-turn follow-ups.
+    pub fn with_responder(mut self, responder: Arc<dyn ResponseSpeaker>) -> Self {
+        self.responder = Some(responder);
+        self
+    }
+
+    /// Attach a real tool-calling [`ProjectStackOrganizer`] so categorized project clauses route
+    /// to the project's AI Agent building, which calls stack tools via `harness::Hook` to
+    /// purposefully reorganize or leave the project stack unchanged.
+    pub fn with_project_organizer(mut self, organizer: Arc<dyn ProjectStackOrganizer>) -> Self {
+        self.project_organizer = Some(organizer);
+        self
+    }
+
+    /// Attach a local [`WorkspaceAdopter`] so `new_project` clauses carrying an existing local `repo_path`
+    /// verify the folder/git repo read-only, register the project, and immediately bind its workspace!
+    pub fn with_workspace_adopter(mut self, adopter: Arc<dyn WorkspaceAdopter>) -> Self {
+        self.workspace_adopter = Some(adopter);
+        self
+    }
+
+    /// Attach a dedicated read-only [`ProjectDiscoverer`] invoked ONLY when the Categorizer
+    /// explicitly emits a [`ClauseSubject::DiscoverProject`] clause. Never auto-adopts projects.
+    pub fn with_project_discoverer(mut self, discoverer: Arc<dyn ProjectDiscoverer>) -> Self {
+        self.project_discoverer = Some(discoverer);
+        self
+    }
+
+    /// Route all pipeline outbound messages through the shared [`OutboundChatBus`] so they share
+    /// the bounded batching window, single-item passthrough, and multi-item composer with
+    /// background components.
+    pub fn with_outbound_bus(mut self, bus: OutboundChatBus) -> Self {
+        self.outbound_bus = Some(bus);
+        self
+    }
+
+    pub fn with_history_tail_limit(mut self, limit: usize) -> Self {
+        self.history_tail_limit = limit;
+        self
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CategorizerEvent> {
+        self.events.subscribe()
+    }
+
+    /// Spawn a background worker continuously draining `burst_rx` from `MessageIngress::spawn`.
+    pub fn spawn_consumer(
+        &self,
+        mut burst_rx: mpsc::UnboundedReceiver<MessageBurst>,
+    ) -> JoinHandle<()> {
+        let pipeline = self.clone();
+        tokio::spawn(async move {
+            while let Some(burst) = burst_rx.recv().await {
+                let _ = pipeline.process_burst(&burst).await;
+            }
+        })
+    }
+
+    /// Run one [`MessageBurst`] through the real LLM Categorizer, then deterministically route
+    /// every extracted clause onto `ProjectRegistry` (building project stacks / todo queues).
+    pub async fn process_burst(&self, burst: &MessageBurst) -> Result<ProcessedBurst> {
+        let categorizer_model = self.categorizer.model_name().map(str::to_string);
+        let _ = self.events.send(CategorizerEvent::CategorizationStarted {
+            burst_id: burst.id.clone(),
+            model: categorizer_model.clone(),
+            message_count: burst.len(),
+            preview: burst.coalesced_text(),
+        });
+
+        let history_tail = self.history.recent(self.history_tail_limit).await?;
+        let global_context = self.registry.global_context().await?;
+
+        let cut_burst = match self
+            .categorizer
+            .categorize_with_events(burst, &history_tail, &global_context, Some(&self.events))
+            .await
+        {
+            Ok(cb) => cb,
+            Err(err) => {
+                let _ = self.events.send(CategorizerEvent::CategorizationFailed {
+                    burst_id: burst.id.clone(),
+                    model: categorizer_model,
+                    error: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
+
+        let _ = self.events.send(CategorizerEvent::BurstCategorized {
+            cut_burst: cut_burst.clone(),
+        });
+
+        let mut actions = Vec::with_capacity(cut_burst.clauses.len());
+        for clause in &cut_burst.clauses {
+            let clause_actions = self.route_clause(&burst.id, clause).await?;
+            for action in clause_actions {
+                let _ = self.events.send(CategorizerEvent::ClauseRouted {
+                    burst_id: burst.id.clone(),
+                    clause: Box::new(clause.clone()),
+                    action: Box::new(action.clone()),
+                });
+                actions.push(action);
+            }
+        }
+
+        let global_context_mid = self.registry.global_context().await?;
+
+        // Build real outbound assistant replies / invoke tool-calling Project Organizer Agents,
+        // and publish onto OutboundChatBus (or persist verbatim to `HistoryStore`).
+        let replies = self
+            .emit_outbound_replies(
+                &burst.id,
+                &actions,
+                &history_tail,
+                &global_context_mid,
+            )
+            .await?;
+
+        let global_context_after = self.registry.global_context().await?;
+
+        Ok(ProcessedBurst {
+            cut_burst,
+            actions,
+            replies,
+            global_context_after,
+        })
+    }
+
+    async fn emit_outbound_replies(
+        &self,
+        burst_id: &anvil_messages::BurstId,
+        actions: &[RouteAction],
+        history_tail: &[StoredMessage],
+        global_context: &GlobalProjectContext,
+    ) -> Result<Vec<AssistantReply>> {
+        let mut outbound_items: Vec<OutboundItem> = Vec::new();
+
+        for (action_idx, action) in actions.iter().enumerate() {
+            let call_id = format!("call-{burst_id}-{action_idx}");
+            match action {
+                RouteAction::RegisteredProject {
+                    project_id,
+                    name,
+                    summary,
+                    adopted_repo_path,
+                    verified_git,
+                    branch,
+                } => {
+                    let clean_summary = summary.trim().trim_end_matches('.');
+                    let brief = if clean_summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {clean_summary}")
+                    };
+                    let content = if let Some(path) = adopted_repo_path {
+                        let git_note = if *verified_git {
+                            match branch.as_deref() {
+                                Some(b) if !b.is_empty() => format!(" (git repo · branch `{b}`)"),
+                                _ => " (verified git repo)".to_string(),
+                            }
+                        } else {
+                            " (local folder, no `.git` yet)".to_string()
+                        };
+                        format!(
+                            "Adopted existing local repo at `{path}`{git_note} as project \"{name}\" ({project_id}){brief}."
+                        )
+                    } else {
+                        format!("Created project \"{name}\" ({project_id}){brief}.")
+                    };
+                    outbound_items.push(
+                        OutboundItem::result(format!("project:{project_id}"), content)
+                            .with_lane("new_project")
+                            .with_project(project_id.to_string())
+                            .with_burst(burst_id.to_string())
+                            .with_title(if adopted_repo_path.is_some() {
+                                format!("Adopted local repo {project_id}")
+                            } else {
+                                format!("Registered project {project_id}")
+                            }),
+                    );
+                }
+                RouteAction::DiscoveredProjectCandidates {
+                    query,
+                    source,
+                    candidates,
+                    summary,
+                } => {
+                    let content = format_discovery_confirmation_message(
+                        query, source, candidates, summary,
+                    );
+                    outbound_items.push(
+                        OutboundItem::question("discovery_ai", content)
+                            .with_lane("discovery")
+                            .with_burst(burst_id.to_string())
+                            .with_requires_reply(true)
+                            .with_title(format!("Project discovery: {query}")),
+                    );
+                }
+                RouteAction::DelegatedToProjectAgent {
+                    project_id,
+                    intent,
+                    title,
+                    directive,
+                    priority,
+                    source_message_ids,
+                    target_work_id,
+                } => {
+                    let live_global = self
+                        .registry
+                        .global_context()
+                        .await
+                        .unwrap_or_else(|_| global_context.clone());
+                    let project_context = match self.registry.project_plinth(project_id, 1500, 3).await {
+                        Ok(plinth) => {
+                            let mut s = plinth.snapshot.render_compact();
+                            if !plinth.kb_summary.trim().is_empty() {
+                                s.push_str("\nKB:\n");
+                                s.push_str(plinth.kb_summary.trim());
+                            }
+                            s
+                        }
+                        Err(_) => format!("Project `{project_id}`"),
+                    };
+
+                    let mut already_published = false;
+                    let summary_text = if let Some(organizer) = &self.project_organizer {
+                        let configured_model = organizer.model_name().map(str::to_string);
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: format!("[{}] {title}: {directive}", intent.as_str()),
+                            context_preview: project_context.clone(),
+                        });
+
+                        let req = ProjectOrganizeRequest {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            project_id: project_id.clone(),
+                            intent: *intent,
+                            title: title.clone(),
+                            directive: directive.clone(),
+                            priority: *priority,
+                            source_message_ids: source_message_ids.clone(),
+                            target_work_id: target_work_id.clone(),
+                            history_tail: history_tail.to_vec(),
+                            global_context: live_global,
+                            project_context,
+                        };
+
+                        match organizer.organize(req, &self.registry, &self.events).await {
+                            Ok(out) => {
+                                already_published = out.published_to_outbound;
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "project".to_string(),
+                                    project_id: Some(project_id.to_string()),
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.summary.clone(),
+                                });
+                                out.summary
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "project".to_string(),
+                                    project_id: Some(project_id.to_string()),
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                });
+                                format!("Project agent for `{project_id}` failed to update stack: {e}")
+                            }
+                        }
+                    } else {
+                        format!("Delegated {title} to `{project_id}` agent.")
+                    };
+
+                    if !already_published {
+                        outbound_items.push(
+                            OutboundItem::progress_report(
+                                format!("project:{project_id}"),
+                                summary_text,
+                            )
+                            .with_lane("project")
+                            .with_project(project_id.to_string())
+                            .with_burst(burst_id.to_string())
+                            .with_title(format!("Project Agent ({project_id})")),
+                        );
+                    }
+                }
+                RouteAction::QueuedWork {
+                    project_id,
+                    work_item,
+                } => {
+                    let prio = if work_item.priority > 0 {
+                        format!(" (p={})", work_item.priority)
+                    } else {
+                        String::new()
+                    };
+                    outbound_items.push(
+                        OutboundItem::progress_report(
+                            format!("project:{project_id}"),
+                            format!(
+                                "Queued {}{prio} on {project_id}: {}",
+                                work_item.id, work_item.title
+                            ),
+                        )
+                        .with_lane("project")
+                        .with_project(project_id.to_string())
+                        .with_work(work_item.id.to_string())
+                        .with_burst(burst_id.to_string())
+                        .with_title(format!("Queued {}", work_item.id)),
+                    );
+                }
+                RouteAction::SteeredWork {
+                    project_id,
+                    work_item,
+                    directive,
+                } => {
+                    outbound_items.push(
+                        OutboundItem::progress_report(
+                            format!("project:{project_id}"),
+                            format!(
+                                "Steered {} on {project_id}: {directive}",
+                                work_item.id
+                            ),
+                        )
+                        .with_lane("project")
+                        .with_project(project_id.to_string())
+                        .with_work(work_item.id.to_string())
+                        .with_burst(burst_id.to_string())
+                        .with_title(format!("Steered {}", work_item.id)),
+                    );
+                }
+                RouteAction::AmendedWork {
+                    project_id,
+                    work_item,
+                } => {
+                    outbound_items.push(
+                        OutboundItem::progress_report(
+                            format!("project:{project_id}"),
+                            format!(
+                                "Updated queued {} on {project_id}: {}",
+                                work_item.id, work_item.title
+                            ),
+                        )
+                        .with_lane("project")
+                        .with_project(project_id.to_string())
+                        .with_work(work_item.id.to_string())
+                        .with_burst(burst_id.to_string())
+                        .with_title(format!("Updated {}", work_item.id)),
+                    );
+                }
+                RouteAction::CancelledWork {
+                    project_id,
+                    work_item,
+                    reason,
+                } => {
+                    outbound_items.push(
+                        OutboundItem::result(
+                            format!("project:{project_id}"),
+                            format!(
+                                "Cancelled {} on {project_id} ({reason}).",
+                                work_item.id
+                            ),
+                        )
+                        .with_lane("project")
+                        .with_project(project_id.to_string())
+                        .with_work(work_item.id.to_string())
+                        .with_burst(burst_id.to_string())
+                        .with_title(format!("Cancelled {}", work_item.id)),
+                    );
+                }
+                RouteAction::StatusAnswered {
+                    project_id,
+                    summary,
+                } => {
+                    outbound_items.push(
+                        OutboundItem::result(
+                            format!("project:{project_id}"),
+                            format!("Live status for {project_id}:\n{}", summary.trim()),
+                        )
+                        .with_lane("project")
+                        .with_project(project_id.to_string())
+                        .with_burst(burst_id.to_string())
+                        .with_title(format!("Status for {project_id}")),
+                    );
+                }
+                RouteAction::RoutedProjectQuestion {
+                    project_id,
+                    question,
+                } => {
+                    let answer = if let Some(speaker) = &self.responder {
+                        let plinth_text = match self.registry.project_plinth(project_id, 1500, 3).await {
+                            Ok(plinth) => {
+                                let mut s = plinth.snapshot.render_compact();
+                                if !plinth.kb_summary.trim().is_empty() {
+                                    s.push_str("\nKB:\n");
+                                    s.push_str(plinth.kb_summary.trim());
+                                }
+                                s
+                            }
+                            Err(_) => format!("Project `{project_id}` (no KB loaded)"),
+                        };
+                        let configured_model = speaker.model_name().map(str::to_string);
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: configured_model.clone(),
+                            uses_global_context: false,
+                            input_preview: question.clone(),
+                            context_preview: plinth_text.clone(),
+                        });
+                        match speaker
+                            .answer_project_question(
+                                project_id.as_str(),
+                                &plinth_text,
+                                question,
+                                history_tail,
+                            )
+                            .await
+                        {
+                            Ok(out) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "project".to_string(),
+                                    project_id: Some(project_id.to_string()),
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content.clone(),
+                                });
+                                out.content
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "project".to_string(),
+                                    project_id: Some(project_id.to_string()),
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                });
+                                format!("Couldn't answer question for `{project_id}`: {e}")
+                            }
+                        }
+                    } else {
+                        format!(
+                            "Received project question for `{project_id}`: {question}"
+                        )
+                    };
+                    outbound_items.push(
+                        OutboundItem::result(format!("project:{project_id}"), answer)
+                            .with_lane("project")
+                            .with_project(project_id.to_string())
+                            .with_burst(burst_id.to_string())
+                            .with_title(format!("Project Q&A ({project_id})")),
+                    );
+                }
+                RouteAction::RoutedGeneral { question } => {
+                    let ctx_dump = global_context.render_for_prompt();
+                    let answer = if let Some(speaker) = &self.responder {
+                        let configured_model = speaker.model_name().map(str::to_string);
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "general".to_string(),
+                            project_id: None,
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: question.clone(),
+                            context_preview: ctx_dump,
+                        });
+                        match speaker
+                            .answer_general_with_events(
+                                question,
+                                global_context,
+                                history_tail,
+                                &call_id,
+                                Some(&self.events),
+                            )
+                            .await
+                        {
+                            Ok(out) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "general".to_string(),
+                                    project_id: None,
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content.clone(),
+                                });
+                                out.content
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "general".to_string(),
+                                    project_id: None,
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                });
+                                format!("Couldn't answer general question: {e}")
+                            }
+                        }
+                    } else {
+                        format!("General question routed to Q lane: {question}")
+                    };
+                    outbound_items.push(
+                        OutboundItem::result("general_q", answer)
+                            .with_lane("general")
+                            .with_burst(burst_id.to_string())
+                            .with_title("General Q Answer"),
+                    );
+                }
+                RouteAction::RoutedUnsure {
+                    reason,
+                    directive,
+                    clarification_question,
+                } => {
+                    let categorizer_draft = clarification_question
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let prompt_msg = if let Some(speaker) = &self.responder {
+                        let configured_model = speaker.model_name().map(str::to_string);
+                        let enriched_reason = match categorizer_draft {
+                            Some(draft) => format!("{reason} (categorizer draft hint: {draft})"),
+                            None => reason.clone(),
+                        };
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "unsure".to_string(),
+                            project_id: None,
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: directive.clone(),
+                            context_preview: global_context.render_for_prompt(),
+                        });
+                        match speaker
+                            .draft_clarification_with_events(
+                                &enriched_reason,
+                                directive,
+                                global_context,
+                                history_tail,
+                                &call_id,
+                                Some(&self.events),
+                            )
+                            .await
+                        {
+                            Ok(out) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "unsure".to_string(),
+                                    project_id: None,
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content.clone(),
+                                });
+                                out.content
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "unsure".to_string(),
+                                    project_id: None,
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                });
+                                categorizer_draft
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        format!("Could you clarify before I make changes? ({reason})")
+                                    })
+                            }
+                        }
+                    } else {
+                        categorizer_draft
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                format!("Could you clarify before I proceed? ({reason})")
+                            })
+                    };
+                    outbound_items.push(
+                        OutboundItem::question("lookback_ai", prompt_msg)
+                            .with_lane("unsure")
+                            .with_burst(burst_id.to_string())
+                            .with_requires_reply(true)
+                            .with_title("Clarification Question"),
+                    );
+                }
+                RouteAction::DroppedFluff { .. } => {
+                    // Pure conversational filler stays quiet rather than spamming the chat.
+                }
+            }
+        }
+
+        if outbound_items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Preferred path: publish each typed item onto the shared OutboundChatBus!
+        // Single items pass straight through without an extra LLM call; multiple compatible
+        // items (including concurrent background updates) group into one composed update.
+        if let Some(bus) = &self.outbound_bus {
+            for item in outbound_items {
+                bus.publish(item).await?;
+            }
+            return Ok(Vec::new());
+        }
+
+        // Legacy synchronous fallback (when a direct unit test constructs BurstPipeline without a bus).
+        let primary_lane = outbound_items
+            .iter()
+            .find(|i| i.lane == "unsure" || i.lane == "discovery")
+            .or_else(|| outbound_items.first())
+            .map(|i| i.lane.clone())
+            .unwrap_or_else(|| "general".to_string());
+        let primary_project = outbound_items
+            .iter()
+            .find_map(|i| i.project_id.clone());
+        let combined = outbound_items
+            .into_iter()
+            .map(|i| i.content)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let stored = self
+            .history
+            .append(InboundMessage::new(Sender::Assistant, combined))
+            .await?;
+
+        let reply = AssistantReply {
+            message_id: stored.id.to_string(),
+            seq: stored.seq,
+            lane: primary_lane.clone(),
+            project_id: primary_project.clone(),
+            content: stored.content.clone(),
+        };
+
+        let _ = self.events.send(CategorizerEvent::AssistantReplied {
+            burst_id: burst_id.clone(),
+            message_id: reply.message_id.clone(),
+            seq: reply.seq,
+            lane: primary_lane,
+            project_id: primary_project,
+            content: reply.content.clone(),
+        });
+
+        Ok(vec![reply])
+    }
+
+    async fn route_clause(
+        &self,
+        burst_id: &anvil_messages::BurstId,
+        clause: &CutClause,
+    ) -> Result<Vec<RouteAction>> {
+        // 1. Ambiguous clauses NEVER guess or mutate a project stack — send straight to `?`
+        //    and ask a clarifying question in chat!
+        if clause.confidence == ClauseConfidence::Ambiguous {
+            return Ok(vec![RouteAction::RoutedUnsure {
+                reason: if clause.reasoning.is_empty() {
+                    "ambiguous target".to_string()
+                } else {
+                    clause.reasoning.clone()
+                },
+                directive: clause.directive.clone(),
+                clarification_question: clause.clarification_question.clone(),
+            }]);
+        }
+
+        // 2. Pure fluff drops cleanly into the fluff bin.
+        if clause.intent == ClauseIntent::Fluff {
+            return Ok(vec![RouteAction::DroppedFluff {
+                text: clause.directive.clone(),
+            }]);
+        }
+
+        match &clause.subject {
+            ClauseSubject::General => Ok(vec![RouteAction::RoutedGeneral {
+                question: clause.directive.clone(),
+            }]),
+
+            ClauseSubject::Unsure { reason } => Ok(vec![RouteAction::RoutedUnsure {
+                reason: reason.clone(),
+                directive: clause.directive.clone(),
+                clarification_question: clause.clarification_question.clone(),
+            }]),
+
+            ClauseSubject::DiscoverProject { query } => {
+                // STRICT INVARIANT: Discovery is 100% read-only and NEVER auto-adopts or mutates
+                // `ProjectRegistry`. It only delegates to `ProjectDiscoverer` and returns minimal
+                // candidate metadata for explicit user confirmation.
+                let Some(discoverer) = self.project_discoverer.as_ref() else {
+                    return Ok(vec![RouteAction::RoutedUnsure {
+                        reason: format!(
+                            "No read-only ProjectDiscoverer is configured to search for '{query}'."
+                        ),
+                        directive: clause.directive.clone(),
+                        clarification_question: Some(format!(
+                            "I don't have local project discovery enabled on this runtime — could you share the exact local folder path for `{query}` so I can adopt it?"
+                        )),
+                    }]);
+                };
+
+                let (tracked_project_ids, tracked_repo_paths) = match self.registry.list_projects().await {
+                    Ok(projects) => {
+                        let ids = projects.iter().map(|p| p.id.to_string()).collect();
+                        let paths = projects
+                            .iter()
+                            .filter_map(|p| {
+                                p.properties
+                                    .git_repo
+                                    .as_acquired()
+                                    .map(|b| b.path.clone())
+                                    .or_else(|| {
+                                        p.repo_path
+                                            .as_ref()
+                                            .map(|rp| rp.to_string_lossy().to_string())
+                                    })
+                            })
+                            .collect();
+                        (ids, paths)
+                    }
+                    Err(_) => (Vec::new(), Vec::new()),
+                };
+
+                let req = ProjectDiscoveryRequest {
+                    query: query.clone(),
+                    directive: clause.directive.clone(),
+                    tracked_project_ids,
+                    tracked_repo_paths,
+                };
+                let call_id = format!("disc-{burst_id}-{}", clause.index);
+                let configured_model = discoverer.model_name().map(str::to_string);
+                let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                    call_id: call_id.clone(),
+                    burst_id: burst_id.clone(),
+                    lane: "discovery".to_string(),
+                    project_id: None,
+                    model: configured_model.clone(),
+                    uses_global_context: false,
+                    input_preview: format!("discover '{query}'"),
+                    context_preview: clause.directive.clone(),
+                });
+
+                match discoverer.discover(&req, Some(&self.events)).await {
+                    Ok(result) => {
+                        let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                            call_id,
+                            burst_id: burst_id.clone(),
+                            lane: "discovery".to_string(),
+                            project_id: None,
+                            model: result.model.clone().or(configured_model),
+                            input_tokens: result.input_tokens,
+                            output_tokens: result.output_tokens,
+                            output_preview: format!(
+                                "Found {} candidate(s) for '{}' in {}",
+                                result.candidates.len(),
+                                result.query,
+                                result.source
+                            ),
+                        });
+                        Ok(vec![RouteAction::DiscoveredProjectCandidates {
+                            query: result.query,
+                            source: result.source,
+                            candidates: result.candidates,
+                            summary: result.summary,
+                        }])
+                    }
+                    Err(err) => {
+                        let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                            call_id,
+                            burst_id: burst_id.clone(),
+                            lane: "discovery".to_string(),
+                            project_id: None,
+                            model: configured_model,
+                            error: err.to_string(),
+                        });
+                        Ok(vec![RouteAction::RoutedUnsure {
+                            reason: format!("Project discovery failed for '{query}': {err}"),
+                            directive: clause.directive.clone(),
+                            clarification_question: Some(format!(
+                                "I couldn't complete read-only discovery for `{query}` ({err}). Could you share the exact local folder path you'd like to adopt?"
+                            )),
+                        }])
+                    }
+                }
+            }
+
+            ClauseSubject::NewProject {
+                suggested_name,
+                summary,
+                repo_path,
+            } => {
+                // Hard safety guard: never blindly register placeholder project names!
+                if is_placeholder_project_name(suggested_name) {
+                    return Ok(vec![RouteAction::RoutedUnsure {
+                        reason: "User asked to create a new project without providing a name."
+                            .to_string(),
+                        directive: clause.directive.clone(),
+                        clarification_question: clause.clarification_question.clone().or_else(
+                            || {
+                                Some(
+                                    "Sure — what would you like to name the new project, and what will it be about?"
+                                        .to_string(),
+                                )
+                            },
+                        ),
+                    }]);
+                }
+
+                // If an existing local repo/folder path was provided on the Burst Belt, verify & adopt it read-only!
+                if let Some(raw_repo) = repo_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let Some(adopter) = self.workspace_adopter.as_ref() else {
+                        return Ok(vec![RouteAction::RoutedUnsure {
+                            reason: format!(
+                                "No local WorkspaceAdopter is configured to verify '{raw_repo}'."
+                            ),
+                            directive: clause.directive.clone(),
+                            clarification_question: Some(format!(
+                                "I see you want to adopt `{raw_repo}`, but local filesystem adoption isn't enabled on this runtime yet."
+                            )),
+                        }]);
+                    };
+
+                    let report = match adopter.adopt_existing_repo(raw_repo).await {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Ok(vec![RouteAction::RoutedUnsure {
+                                reason: format!("Failed to adopt local folder '{raw_repo}': {err}"),
+                                directive: clause.directive.clone(),
+                                clarification_question: Some(format!(
+                                    "I couldn't adopt `{raw_repo}` ({err}). Could you double-check the folder path?"
+                                )),
+                            }]);
+                        }
+                    };
+
+                    // Enrich summary with detected stack / README blurb if the user didn't give a rich description
+                    let mut final_summary = summary.trim().to_string();
+                    if final_summary.is_empty()
+                        || final_summary.to_ascii_lowercase().starts_with("adopt ")
+                        || final_summary.to_ascii_lowercase().starts_with("track ")
+                    {
+                        let parts: Vec<String> = [
+                            report.detected_stack.clone(),
+                            report.readme_summary.clone(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        if !parts.is_empty() {
+                            final_summary = parts.join(" · ");
+                        }
+                    }
+
+                    let mut proj = Project::new(suggested_name.as_str(), suggested_name.as_str())
+                        .with_summary(final_summary.as_str())
+                        .with_repo_path(report.canonical_path.clone());
+                    // Add the folder basename as an alias when the user picked a custom alias name
+                    if let Some(base) = crate::types::schema::derive_project_name_from_path(&report.canonical_path)
+                        && !base.eq_ignore_ascii_case(suggested_name)
+                    {
+                        proj = proj.with_aliases([base]);
+                    }
+                    let registered = self.registry.register_project(proj).await?;
+                    self.registry
+                        .bind_workspace(&registered.id, report.binding)
+                        .await?;
+                    return Ok(vec![RouteAction::RegisteredProject {
+                        project_id: registered.id,
+                        name: registered.name,
+                        summary: registered.summary,
+                        adopted_repo_path: Some(report.canonical_path),
+                        verified_git: report.verified_git,
+                        branch: report.branch,
+                    }]);
+                }
+
+                let proj = Project::new(suggested_name.as_str(), suggested_name.as_str())
+                    .with_summary(summary.as_str());
+                let registered = self.registry.register_project(proj).await?;
+                Ok(vec![RouteAction::RegisteredProject {
+                    project_id: registered.id,
+                    name: registered.name,
+                    summary: registered.summary,
+                    adopted_repo_path: None,
+                    verified_git: false,
+                    branch: None,
+                }])
+            }
+
+            ClauseSubject::Project { label } => {
+                let Some(project) = self.registry.resolve_by_label(label).await? else {
+                    return Ok(vec![RouteAction::RoutedUnsure {
+                        reason: format!(
+                            "categorizer referenced unknown project '{label}' not present in ProjectRegistry"
+                        ),
+                        directive: clause.directive.clone(),
+                        clarification_question: clause.clarification_question.clone().or_else(
+                            || {
+                                Some(format!(
+                                    "I don't see a tracked project named `{label}` yet — should I create it as a new project, or did you mean an existing one?"
+                                ))
+                            },
+                        ),
+                    }]);
+                };
+
+                let target_id = clause.target_work_id.as_deref().map(WorkItemId::new);
+
+                if self.project_organizer.is_some()
+                    && matches!(
+                        clause.intent,
+                        ClauseIntent::NewWork
+                            | ClauseIntent::Steer
+                            | ClauseIntent::Amend
+                            | ClauseIntent::Cancel
+                    )
+                {
+                    return Ok(vec![RouteAction::DelegatedToProjectAgent {
+                        project_id: project.id,
+                        intent: clause.intent,
+                        title: clause.title.clone(),
+                        directive: clause.directive.clone(),
+                        priority: clause.priority,
+                        source_message_ids: clause.source_message_ids.clone(),
+                        target_work_id: clause.target_work_id.clone(),
+                    }]);
+                }
+
+                match clause.intent {
+                    ClauseIntent::NewWork => {
+                        let item = self
+                            .registry
+                            .enqueue(
+                                &project.id,
+                                NewWorkItem::new(&clause.title, &clause.directive)
+                                    .with_priority(clause.priority)
+                                    .with_source_messages(clause.source_message_ids.clone()),
+                            )
+                            .await?;
+                        Ok(vec![RouteAction::QueuedWork {
+                            project_id: project.id,
+                            work_item: item,
+                        }])
+                    }
+
+                    ClauseIntent::Steer => {
+                        let stack = self.registry.project_stack(&project.id).await?;
+                        if stack.is_idle() {
+                            // No open work to steer yet -> queue as a new work item so direction is preserved!
+                            let item = self
+                                .registry
+                                .enqueue(
+                                    &project.id,
+                                    NewWorkItem::new(&clause.title, &clause.directive)
+                                        .with_priority(clause.priority)
+                                        .with_source_messages(clause.source_message_ids.clone()),
+                                )
+                                .await?;
+                            Ok(vec![RouteAction::QueuedWork {
+                                project_id: project.id,
+                                work_item: item,
+                            }])
+                        } else {
+                            let steered = self
+                                .registry
+                                .steer(
+                                    &project.id,
+                                    target_id.as_ref(),
+                                    &clause.directive,
+                                    clause.source_message_ids.clone(),
+                                )
+                                .await?;
+                            Ok(vec![RouteAction::SteeredWork {
+                                project_id: project.id,
+                                work_item: steered,
+                                directive: clause.directive.clone(),
+                            }])
+                        }
+                    }
+
+                    ClauseIntent::Amend => {
+                        let stack = self.registry.project_stack(&project.id).await?;
+                        let queued_target = target_id
+                            .filter(|tid| stack.queued.iter().any(|w| &w.id == tid))
+                            .or_else(|| stack.queued.first().map(|w| w.id.clone()));
+
+                        if let Some(qid) = queued_target {
+                            let amended = self
+                                .registry
+                                .amend_queued(
+                                    &project.id,
+                                    &qid,
+                                    &clause.directive,
+                                    Some(clause.title.clone()),
+                                )
+                                .await?;
+                            Ok(vec![RouteAction::AmendedWork {
+                                project_id: project.id,
+                                work_item: amended,
+                            }])
+                        } else if stack.active.is_some() {
+                            let steered = self
+                                .registry
+                                .steer(
+                                    &project.id,
+                                    None,
+                                    &clause.directive,
+                                    clause.source_message_ids.clone(),
+                                )
+                                .await?;
+                            Ok(vec![RouteAction::SteeredWork {
+                                project_id: project.id,
+                                work_item: steered,
+                                directive: clause.directive.clone(),
+                            }])
+                        } else {
+                            let item = self
+                                .registry
+                                .enqueue(
+                                    &project.id,
+                                    NewWorkItem::new(&clause.title, &clause.directive)
+                                        .with_priority(clause.priority)
+                                        .with_source_messages(clause.source_message_ids.clone()),
+                                )
+                                .await?;
+                            Ok(vec![RouteAction::QueuedWork {
+                                project_id: project.id,
+                                work_item: item,
+                            }])
+                        }
+                    }
+
+                    ClauseIntent::Cancel => {
+                        let stack = self.registry.project_stack(&project.id).await?;
+                        if stack.is_idle() {
+                            Ok(vec![RouteAction::RoutedUnsure {
+                                reason: format!(
+                                    "project '{}' has no active or queued work item to cancel",
+                                    project.id
+                                ),
+                                directive: clause.directive.clone(),
+                                clarification_question: Some(format!(
+                                    "`{}` currently has no active or queued tasks to cancel — did you mean a different project?",
+                                    project.id
+                                )),
+                            }])
+                        } else {
+                            let cancelled = self
+                                .registry
+                                .cancel(&project.id, target_id.as_ref(), &clause.directive)
+                                .await?;
+                            Ok(vec![RouteAction::CancelledWork {
+                                project_id: project.id,
+                                work_item: cancelled,
+                                reason: clause.directive.clone(),
+                            }])
+                        }
+                    }
+
+                    ClauseIntent::StatusCheck => {
+                        let snap = self.registry.project_snapshot(&project.id).await?;
+                        let summary = snap
+                            .map(|s| s.render_compact())
+                            .unwrap_or_else(|| format!("project '{}' idle", project.id));
+                        Ok(vec![RouteAction::StatusAnswered {
+                            project_id: project.id,
+                            summary,
+                        }])
+                    }
+
+                    ClauseIntent::Question => Ok(vec![RouteAction::RoutedProjectQuestion {
+                        project_id: project.id,
+                        question: clause.directive.clone(),
+                    }]),
+
+                    ClauseIntent::Fluff => Ok(vec![RouteAction::DroppedFluff {
+                        text: clause.directive.clone(),
+                    }]),
+                }
+            }
+        }
+    }
+}
+
+fn format_discovery_confirmation_message(
+    query: &str,
+    source: &str,
+    candidates: &[ProjectDiscoveryCandidate],
+    summary: &str,
+) -> String {
+    if candidates.is_empty() {
+        let note = summary.trim();
+        if note.is_empty() {
+            return format!(
+                "Searched `{source}` for `{query}` and found no matching project folders. Nothing was adopted automatically — share an exact local path if you'd like to adopt one."
+            );
+        }
+        return format!(
+            "Searched `{source}` for `{query}`: {note}\n\nNothing was adopted automatically — share an exact local path if you'd like to adopt one."
+        );
+    }
+
+    let mut lines = Vec::with_capacity(candidates.len() + 3);
+    if candidates.len() == 1 {
+        lines.push(format!(
+            "Found 1 project candidate for `{query}` (source: `{source}`):"
+        ));
+    } else {
+        lines.push(format!(
+            "Found {} matching project candidates for `{query}` (source: `{source}`):",
+            candidates.len()
+        ));
+    }
+    for (idx, c) in candidates.iter().enumerate() {
+        let git_tag = if c.is_git_repo {
+            match c.branch.as_deref() {
+                Some(b) if !b.is_empty() => format!("git:{b}"),
+                _ => "git".to_string(),
+            }
+        } else {
+            "folder".to_string()
+        };
+        let stack_tag = c
+            .stack_hint
+            .as_deref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{}. `{}` — `{}` ({git_tag}{stack_tag})",
+            idx + 1,
+            c.name,
+            c.path
+        ));
+    }
+    if candidates.len() == 1 {
+        lines.push(
+            "Nothing was adopted automatically — confirm if you want me to adopt this folder."
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "Nothing was adopted automatically — reply with which candidate (if any) you want me to adopt."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}

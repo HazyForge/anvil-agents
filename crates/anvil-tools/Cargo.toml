@@ -1,0 +1,10 @@
+[package]
+name = "anvil-tools"
+description = "Single-source-of-truth Anvil agent tool catalog derived via AnvilToolCatalog (shared across Rust runtime and WASM visualizers)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-tool-macros = { path = "../anvil-tool-macros" }
+serde.workspace = true

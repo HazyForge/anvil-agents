@@ -1,0 +1,1479 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anvil_projects::{
+    HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
+use tracing::{debug, warn};
+
+use crate::codex_sessions::{default_codex_sessions_root, discover_codex_external_sessions};
+use crate::error::{Result, WorkerError};
+use crate::pi_sessions::truncate_line;
+use crate::ports::WorkerHarnessAdapter;
+use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::types::{
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence,
+};
+use crate::workspace::{
+    init_local_git_workspace, inspect_local_workspace_diff, resolve_cli_binary,
+    verify_local_workspace,
+};
+
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
+
+struct ManagedCodexProcess {
+    child: Mutex<Child>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    reader_task: tokio::task::JoinHandle<()>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    req_seq: Arc<AtomicU64>,
+}
+
+impl ManagedCodexProcess {
+    async fn send_rpc(&self, method: &str, params: Value) -> Result<Value> {
+        send_codex_jsonrpc(
+            &self.stdin,
+            &self.pending_rpc,
+            &self.req_seq,
+            method,
+            params,
+        )
+        .await
+    }
+
+    async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<()> {
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        if let Some(p) = params
+            && let Some(obj) = msg.as_object_mut()
+        {
+            obj.insert("params".to_string(), p);
+        }
+        let mut payload = serde_json::to_string(&msg)?;
+        payload.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| WorkerError::Process(format!("codex write notification failed: {e}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| WorkerError::Process(format!("codex flush notification failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown(&self) {
+        self.reader_task.abort();
+        if let Some(t) = &self.stderr_task {
+            t.abort();
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+    }
+}
+
+async fn send_codex_jsonrpc(
+    stdin_lock: &Arc<Mutex<ChildStdin>>,
+    pending_rpc: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    req_seq: &Arc<AtomicU64>,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let req_id = req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": method,
+        "params": params,
+    });
+
+    let (tx, rx) = oneshot::channel();
+    {
+        pending_rpc.lock().await.insert(req_id, tx);
+    }
+
+    let mut payload = serde_json::to_string(&msg)?;
+    payload.push('\n');
+    {
+        let mut stdin = stdin_lock.lock().await;
+        if let Err(e) = stdin.write_all(payload.as_bytes()).await {
+            pending_rpc.lock().await.remove(&req_id);
+            return Err(WorkerError::Process(format!("codex write stdin failed: {e}")));
+        }
+        if let Err(e) = stdin.flush().await {
+            pending_rpc.lock().await.remove(&req_id);
+            return Err(WorkerError::Process(format!("codex flush stdin failed: {e}")));
+        }
+    }
+
+    let resp = tokio::time::timeout(Duration::from_secs(25), rx)
+        .await
+        .map_err(|_| {
+            WorkerError::Process(format!("timed out waiting for codex RPC `{method}`"))
+        })?
+        .map_err(|_| {
+            WorkerError::Process(format!(
+                "codex RPC channel closed while waiting for `{method}`"
+            ))
+        })?;
+
+    if let Some(err_obj) = resp.get("error") {
+        let err_msg = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| err_obj.to_string());
+        return Err(WorkerError::RpcFailed {
+            command: method.to_string(),
+            error: err_msg,
+        });
+    }
+    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Real local `codex` (`codex app-server --stdio`) builder harness adapter for `worker_id = "local"`.
+///
+/// Mirrors `PiLocalAdapter` cleanly behind [`WorkerHarnessAdapter`]:
+/// - Speaks JSON-RPC 2.0 (`initialize`, `thread/start`, `thread/inject_items`, `turn/start`, `turn/steer`, `turn/interrupt`).
+/// - Injects `stack-contract.md` via `developerInstructions` on thread start and KV-cache-preserving
+///   mid-thread `thread/inject_items` developer messages whenever the lease/stack changes (zero extra tools).
+/// - Emulates follow-up queuing inside Layer 2 (`ManagedRuntimeState::queued_follow_ups`), automatically
+///   draining queued follow-ups on `turn/completed` before emitting `AgentSettled`.
+/// - Captures 100% of substantive notifications verbatim via `subscribe_raw()`, plus native `PlanUpdated`.
+/// - Uses `codex exec --json --ephemeral --sandbox read-only` for zero-disturbance side consultation.
+pub struct CodexLocalAdapter {
+    worker_id: WorkerId,
+    codex_binary: PathBuf,
+    managed_contracts_root: PathBuf,
+    external_sessions_root: Option<PathBuf>,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    processes: RwLock<HashMap<ProjectId, Arc<ManagedCodexProcess>>>,
+}
+
+impl CodexLocalAdapter {
+    pub fn new(managed_contracts_root: PathBuf) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        let (raw_events_tx, _) = broadcast::channel(1024);
+        Self {
+            worker_id: WorkerId::local(),
+            codex_binary: resolve_cli_binary("ANVIL_CODEX_BIN", "codex"),
+            managed_contracts_root,
+            external_sessions_root: default_codex_sessions_root(),
+            events_tx,
+            raw_events_tx,
+            processes: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_codex_binary(mut self, path: impl Into<PathBuf>) -> Self {
+        self.codex_binary = path.into();
+        self
+    }
+
+    pub fn with_external_sessions_root(mut self, path: PathBuf) -> Self {
+        self.external_sessions_root = Some(path);
+        self
+    }
+
+    pub fn codex_binary(&self) -> &Path {
+        &self.codex_binary
+    }
+
+    fn project_contract_path(&self, project_id: &ProjectId) -> PathBuf {
+        self.managed_contracts_root
+            .join(project_id.as_str())
+            .join("stack-contract.md")
+    }
+
+    async fn read_contract_if_present(&self, project_id: &ProjectId) -> Option<String> {
+        let path = self.project_contract_path(project_id);
+        tokio::fs::read_to_string(&path)
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+#[async_trait]
+impl WorkerHarnessAdapter for CodexLocalAdapter {
+    fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    fn harness_kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            harness_kind: HarnessKind::Codex,
+            transport: "codex-app-server-jsonrpc2".to_string(),
+            contract_injection: "developer_instructions_and_inject_items".to_string(),
+            native_follow_up_queue: false,
+            supports_mid_turn_steer: true,
+            native_plan_stream: true,
+            side_thread_strategy: "codex exec --json --ephemeral --sandbox read-only".to_string(),
+            default_model: DEFAULT_CODEX_MODEL.to_string(),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+        self.raw_events_tx.subscribe()
+    }
+
+    async fn verify_workspace(&self, path: &str) -> Result<WorkspaceCheckResult> {
+        verify_local_workspace(path).await
+    }
+
+    async fn inspect_workspace_diff(&self, path: &str) -> Result<WorkspaceEvidence> {
+        inspect_local_workspace_diff(path).await
+    }
+
+    async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding> {
+        init_local_git_workspace(&self.worker_id, path).await
+    }
+
+    async fn sync_stack_contract(
+        &self,
+        project_id: &ProjectId,
+        contract_markdown: &str,
+    ) -> Result<()> {
+        let dir = self.managed_contracts_root.join(project_id.as_str());
+        tokio::fs::create_dir_all(&dir).await?;
+        let contract_path = dir.join("stack-contract.md");
+        let tmp_path = dir.join(format!("stack-contract.{}.tmp", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp_path, contract_markdown).await?;
+        tokio::fs::rename(&tmp_path, &contract_path).await?;
+
+        let trimmed = contract_markdown.trim().to_string();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+
+        // If a live Codex thread is already running and the contract changed, append a KV-cache-
+        // preserving developer message via `thread/inject_items` (zero extra tools!).
+        if let Some(proc_handle) = self.processes.read().await.get(project_id).cloned()
+            && proc_handle.is_alive().await
+        {
+            let (needs_inject, thread_id) = {
+                let st = proc_handle.state.read().await;
+                (
+                    st.last_injected_contract.as_deref() != Some(trimmed.as_str()),
+                    st.thread_id.clone(),
+                )
+            };
+            if needs_inject {
+                let res = proc_handle
+                    .send_rpc(
+                        "thread/inject_items",
+                        json!({
+                            "threadId": thread_id,
+                            "items": [{
+                                "type": "message",
+                                "role": "developer",
+                                "content": [{
+                                    "type": "input_text",
+                                    "text": trimmed,
+                                }]
+                            }]
+                        }),
+                    )
+                    .await;
+                match res {
+                    Ok(_) => {
+                        let mut st = proc_handle.state.write().await;
+                        st.last_injected_contract = Some(trimmed.clone());
+                        let _ = self.raw_events_tx.send(RawHarnessEmit {
+                            project_id: project_id.clone(),
+                            thread_id: st.thread_id.clone(),
+                            worker_id: self.worker_id.clone(),
+                            harness_kind: HarnessKind::Codex,
+                            event_type: "anvil_contract_injected".to_string(),
+                            summary: format!(
+                                "injected developer stack contract ({} chars)",
+                                trimmed.len()
+                            ),
+                            raw_json: json!({
+                                "type": "anvil_contract_injected",
+                                "method": "thread/inject_items",
+                                "contract": trimmed,
+                            })
+                            .to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(project = %project_id, "codex thread/inject_items failed: {err}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn consult_side_thread(
+        &self,
+        binding: &WorkspaceBinding,
+        model: &str,
+        question: &str,
+    ) -> Result<String> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let codex_model = normalize_codex_model(model);
+        let mut cmd = Command::new(&self.codex_binary);
+        cmd.arg("exec")
+            .arg("--json")
+            .arg("--ephemeral")
+            .arg("--sandbox")
+            .arg("read-only")
+            .arg("--skip-git-repo-check")
+            .arg("-C")
+            .arg(&ws_path)
+            .arg("-m")
+            .arg(codex_model)
+            .arg(question)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process("codex read-only side consultation timed out after 45s".into())
+            })?
+            .map_err(|e| {
+                WorkerError::Process(format!("failed to spawn codex side consultation: {e}"))
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(answer) = parse_codex_exec_last_agent_message(&stdout) {
+            return Ok(answer);
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "codex side consultation failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok("(codex side consultation completed with no assistant text)".to_string())
+    }
+
+    async fn discover_external_sessions(
+        &self,
+        _project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        max_sessions: usize,
+    ) -> Result<Vec<ExternalSessionSummary>> {
+        let Some(root) = self.external_sessions_root.clone() else {
+            return Ok(Vec::new());
+        };
+        let worker_id = self.worker_id.clone();
+        let path = binding.path.clone();
+        tokio::task::spawn_blocking(move || {
+            discover_codex_external_sessions(&root, &worker_id, &path, max_sessions)
+        })
+        .await
+        .map_err(|e| WorkerError::Process(format!("codex external discovery join error: {e}")))?
+    }
+
+    async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        model: &str,
+    ) -> Result<TrackedThread> {
+        let codex_model = normalize_codex_model(model);
+
+        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            if same_ws && existing.is_alive().await {
+                let st = existing.state.read().await;
+                let mut t = TrackedThread::new_managed(
+                    st.thread_id.clone(),
+                    project_id.clone(),
+                    self.worker_id.clone(),
+                    HarnessKind::Codex,
+                    st.session_ref.clone(),
+                    st.model.clone(),
+                );
+                t.status = if st.is_busy {
+                    ThreadStatus::Busy
+                } else {
+                    ThreadStatus::Idle
+                };
+                t.active_tool = st.active_tool.clone();
+                t.rolling_summary = st.rolling_summary();
+                t.updated_at = st.updated_at;
+                return Ok(t);
+            }
+            existing.shutdown().await;
+            self.processes.write().await.remove(project_id);
+        }
+
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+
+        let mut cmd = Command::new(&self.codex_binary);
+        cmd.arg("app-server")
+            .arg("--stdio")
+            .current_dir(&ws_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn `{}` in `{}`: {e}",
+                self.codex_binary.display(),
+                ws_path.display()
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerError::Process("codex app-server stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Process("codex app-server stdout unavailable".into()))?;
+        let stderr = child.stderr.take();
+
+        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let req_seq = Arc::new(AtomicU64::new(0));
+        let initial_contract = self.read_contract_if_present(project_id).await;
+
+        let state = Arc::new(RwLock::new(ManagedRuntimeState::new(
+            HarnessKind::Codex,
+            format!("codex-{project_id}"),
+            binding.path.clone(),
+            codex_model.clone(),
+            binding.path.clone(),
+        )));
+
+        let reader_task = spawn_codex_stdout_reader(CodexReaderCtx {
+            project_id: project_id.clone(),
+            worker_id: self.worker_id.clone(),
+            stdin: Arc::clone(&stdin_arc),
+            pending_rpc: Arc::clone(&pending_rpc),
+            req_seq: Arc::clone(&req_seq),
+            state: Arc::clone(&state),
+            events_tx: self.events_tx.clone(),
+            raw_events_tx: self.raw_events_tx.clone(),
+        }, stdout);
+
+        let stderr_task = stderr.map(|err_pipe| {
+            let pid_str = project_id.to_string();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err_pipe);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        debug!(project = %pid_str, "codex stderr: {trimmed}");
+                    }
+                    buf.clear();
+                }
+            })
+        });
+
+        let proc_handle = Arc::new(ManagedCodexProcess {
+            child: Mutex::new(child),
+            stdin: stdin_arc,
+            pending_rpc,
+            state: Arc::clone(&state),
+            reader_task,
+            stderr_task,
+            req_seq,
+        });
+
+        // 1. JSON-RPC 2.0 Handshake: `initialize` -> `initialized`
+        if let Err(err) = proc_handle
+            .send_rpc(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "anvil-agents",
+                        "title": "Anvil Agents Project Floor",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+            .await
+        {
+            proc_handle.shutdown().await;
+            return Err(err);
+        }
+        if let Err(err) = proc_handle.send_notification("initialized", None).await {
+            proc_handle.shutdown().await;
+            return Err(err);
+        }
+
+        // 2. Start dedicated managed Codex thread with initial `developerInstructions` stack contract.
+        let mut start_params = json!({
+            "cwd": binding.path,
+            "model": codex_model,
+            "approvalPolicy": "never",
+            "sandbox": "workspace-write",
+            "ephemeral": false,
+        });
+        if let Some(ref contract) = initial_contract
+            && let Some(obj) = start_params.as_object_mut()
+        {
+            obj.insert(
+                "developerInstructions".to_string(),
+                Value::String(contract.clone()),
+            );
+        }
+
+        match proc_handle.send_rpc("thread/start", start_params).await {
+            Ok(result) => {
+                let mut st = state.write().await;
+                if let Some(tid) = result
+                    .get("thread")
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                    && !tid.trim().is_empty()
+                {
+                    st.thread_id = tid.to_string();
+                }
+                if let Some(path) = result
+                    .get("thread")
+                    .and_then(|t| t.get("path"))
+                    .and_then(|v| v.as_str())
+                    && !path.trim().is_empty()
+                {
+                    st.session_ref = path.to_string();
+                } else {
+                    st.session_ref = st.thread_id.clone();
+                }
+                if let Some(m) = result.get("model").and_then(|v| v.as_str())
+                    && !m.trim().is_empty()
+                {
+                    st.model = m.to_string();
+                }
+                st.last_injected_contract = initial_contract;
+            }
+            Err(err) => {
+                warn!(project = %project_id, "codex thread/start failed: {err}");
+                proc_handle.shutdown().await;
+                return Err(err);
+            }
+        }
+
+        self.processes
+            .write()
+            .await
+            .insert(project_id.clone(), Arc::clone(&proc_handle));
+
+        let st = state.read().await;
+        let _ = self.events_tx.send(CanonicalThreadEvent::ThreadStarted {
+            project_id: project_id.clone(),
+            thread_id: st.thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Codex,
+            model: st.model.clone(),
+            session_ref: st.session_ref.clone(),
+        });
+
+        let mut tracked = TrackedThread::new_managed(
+            st.thread_id.clone(),
+            project_id.clone(),
+            self.worker_id.clone(),
+            HarnessKind::Codex,
+            st.session_ref.clone(),
+            st.model.clone(),
+        );
+        tracked.status = ThreadStatus::Idle;
+        tracked.rolling_summary = st.rolling_summary();
+        Ok(tracked)
+    }
+
+    async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        mode: DispatchMode,
+        message: &str,
+    ) -> Result<String> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let (thread_id, is_busy, active_turn_id) = {
+            let st = proc_handle.state.read().await;
+            (st.thread_id.clone(), st.is_busy, st.active_turn_id.clone())
+        };
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Codex,
+            event_type: "anvil_dispatch".to_string(),
+            summary: format!("dispatch({}): {}", mode.as_str(), truncate_line(message, 140)),
+            raw_json: json!({
+                "type": "anvil_dispatch",
+                "harness": "codex",
+                "mode": mode.as_str(),
+                "message": message,
+            })
+            .to_string(),
+        });
+
+        match mode {
+            DispatchMode::FollowUp | DispatchMode::Prompt if is_busy => {
+                // Adapter-emulated follow-up queue (Layer 2): never disturb an active Codex turn!
+                let pending = {
+                    let mut st = proc_handle.state.write().await;
+                    st.queued_follow_ups.push_back(message.to_string());
+                    let count = st.queued_follow_ups.len();
+                    st.pending_follow_up = count;
+                    st.push_note(format!(
+                        "queued follow_up ({count}): {}",
+                        truncate_line(message, 120)
+                    ));
+                    count
+                };
+                let _ = self.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                    project_id: project_id.clone(),
+                    thread_id,
+                    steering_count: 0,
+                    follow_up_count: pending,
+                });
+                Ok("queued_follow_up".to_string())
+            }
+            DispatchMode::Steer if is_busy => {
+                if let Some(turn_id) = active_turn_id {
+                    let _ = proc_handle
+                        .send_rpc(
+                            "turn/steer",
+                            json!({
+                                "threadId": thread_id,
+                                "expectedTurnId": turn_id,
+                                "input": [{ "type": "text", "text": message }],
+                            }),
+                        )
+                        .await?;
+                    let mut st = proc_handle.state.write().await;
+                    st.push_note(format!("steered: {}", truncate_line(message, 140)));
+                    Ok("steered".to_string())
+                } else {
+                    // Turn is starting/settling without turn_id yet: queue safely as follow-up.
+                    let mut st = proc_handle.state.write().await;
+                    st.queued_follow_ups.push_back(message.to_string());
+                    st.pending_follow_up = st.queued_follow_ups.len();
+                    Ok("queued_follow_up".to_string())
+                }
+            }
+            _ => {
+                // Idle: launch turn immediately via `turn/start`.
+                {
+                    let mut st = proc_handle.state.write().await;
+                    st.is_busy = true;
+                    st.push_note(format!(
+                        "dispatched ({}): {}",
+                        mode.as_str(),
+                        truncate_line(message, 140)
+                    ));
+                }
+                let result = proc_handle
+                    .send_rpc(
+                        "turn/start",
+                        json!({
+                            "threadId": thread_id,
+                            "input": [{ "type": "text", "text": message }],
+                        }),
+                    )
+                    .await;
+                match result {
+                    Ok(val) => {
+                        if let Some(tid) = val
+                            .get("turn")
+                            .and_then(|t| t.get("id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            proc_handle.state.write().await.active_turn_id = Some(tid.to_string());
+                        }
+                        Ok("started".to_string())
+                    }
+                    Err(e) => {
+                        proc_handle.state.write().await.is_busy = false;
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn abort(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let (thread_id, active_turn_id) = {
+            let mut st = proc_handle.state.write().await;
+            st.queued_follow_ups.clear();
+            st.pending_follow_up = 0;
+            (st.thread_id.clone(), st.active_turn_id.clone())
+        };
+
+        if let Some(turn_id) = active_turn_id {
+            let _ = proc_handle
+                .send_rpc(
+                    "turn/interrupt",
+                    json!({
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                    }),
+                )
+                .await;
+        }
+
+        {
+            let mut st = proc_handle.state.write().await;
+            st.is_busy = false;
+            st.active_turn_id = None;
+            st.active_tool = None;
+            st.push_note("aborted by operator/feeder".to_string());
+        }
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id,
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Codex,
+            event_type: "anvil_abort".to_string(),
+            summary: "aborted active codex turn".to_string(),
+            raw_json: json!({"type": "anvil_abort", "harness": "codex"}).to_string(),
+        });
+        Ok(())
+    }
+
+    async fn clear_queue(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+        let mut st = proc_handle.state.write().await;
+        st.queued_follow_ups.clear();
+        st.pending_steering = 0;
+        st.pending_follow_up = 0;
+        Ok(())
+    }
+
+    async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let st = proc_handle.state.read().await;
+        Ok(Some(st.snapshot(project_id, &self.worker_id)))
+    }
+
+    async fn take_delta_since_last_check(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<(String, ThreadSnapshot)>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let mut st = proc_handle.state.write().await;
+        let delta = st.drain_delta();
+        let snap = st.snapshot(project_id, &self.worker_id);
+        Ok(Some((delta, snap)))
+    }
+
+    async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
+        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+            proc_handle.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+/// Normalize a provider-qualified model string (`openai-codex/gpt-6.2-sol`) into a bare Codex CLI model ID (`gpt-6.2-sol`).
+pub fn normalize_codex_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_CODEX_MODEL.to_string();
+    }
+    if let Some((_, id)) = trimmed.split_once('/')
+        && !id.trim().is_empty()
+    {
+        return id.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Extract the final assistant message from `codex exec --json` JSONL stdout.
+pub fn parse_codex_exec_last_agent_message(stdout: &str) -> Option<String> {
+    let mut last: Option<String> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) == Some("item.completed")
+            && let Some(item) = val.get("item")
+            && item.get("type").and_then(|v| v.as_str()) == Some("agent_message")
+            && let Some(text) = item.get("text").and_then(|v| v.as_str())
+            && !text.trim().is_empty()
+        {
+            last = Some(text.trim().to_string());
+        }
+    }
+    last
+}
+
+/// Pure parser mapping one `codex app-server` JSON-RPC 2.0 notification into a [`CanonicalThreadEvent`].
+pub fn parse_codex_notification(
+    project_id: &ProjectId,
+    thread_id: &str,
+    val: &Value,
+) -> Option<CanonicalThreadEvent> {
+    let method = val.get("method").and_then(|v| v.as_str())?;
+    let params = val.get("params")?;
+
+    match method {
+        "turn/started" => Some(CanonicalThreadEvent::TurnStarted {
+            project_id: project_id.clone(),
+            thread_id: thread_id.to_string(),
+        }),
+        "item/started" => {
+            let item = params.get("item")?;
+            let item_type = item.get("type").and_then(|v| v.as_str())?;
+            let item_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("item")
+                .to_string();
+            match item_type {
+                "commandExecution" => {
+                    let cmd = item
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    Some(CanonicalThreadEvent::ToolStarted {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        tool_call_id: item_id,
+                        tool_name: "bash".to_string(),
+                        args_summary: truncate_line(cmd, 110),
+                    })
+                }
+                "fileChange" => Some(CanonicalThreadEvent::ToolStarted {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    tool_call_id: item_id,
+                    tool_name: "file_change".to_string(),
+                    args_summary: summarize_codex_file_changes(item.get("changes")),
+                }),
+                "mcpToolCall" | "dynamicToolCall" => {
+                    let tool = item
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(item_type)
+                        .to_string();
+                    let args = item
+                        .get("arguments")
+                        .map(|v| truncate_line(&v.to_string(), 100))
+                        .unwrap_or_default();
+                    Some(CanonicalThreadEvent::ToolStarted {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        tool_call_id: item_id,
+                        tool_name: tool,
+                        args_summary: args,
+                    })
+                }
+                "webSearch" => {
+                    let q = item.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    Some(CanonicalThreadEvent::ToolStarted {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        tool_call_id: item_id,
+                        tool_name: "web_search".to_string(),
+                        args_summary: truncate_line(q, 100),
+                    })
+                }
+                _ => None,
+            }
+        }
+        "item/completed" => {
+            let item = params.get("item")?;
+            let item_type = item.get("type").and_then(|v| v.as_str())?;
+            let item_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("item")
+                .to_string();
+            match item_type {
+                "agentMessage" => {
+                    let text = item.get("text").and_then(|v| v.as_str())?.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    Some(CanonicalThreadEvent::AssistantMessage {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        text: text.to_string(),
+                    })
+                }
+                "commandExecution" => {
+                    let exit_code = item.get("exitCode").and_then(|v| v.as_i64());
+                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_error = exit_code.is_some_and(|c| c != 0) || status == "failed";
+                    let out = item
+                        .get("aggregatedOutput")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let summary = if !out.trim().is_empty() {
+                        truncate_line(out, 160)
+                    } else if let Some(code) = exit_code {
+                        format!("exit={code}")
+                    } else {
+                        status.to_string()
+                    };
+                    Some(CanonicalThreadEvent::ToolFinished {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        tool_call_id: item_id,
+                        tool_name: "bash".to_string(),
+                        is_error,
+                        result_summary: summary,
+                    })
+                }
+                "fileChange" => {
+                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_error = status == "failed" || status == "declined";
+                    let summary = summarize_codex_file_changes(item.get("changes"));
+                    Some(CanonicalThreadEvent::ToolFinished {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        tool_call_id: item_id,
+                        tool_name: "file_change".to_string(),
+                        is_error,
+                        result_summary: if summary.is_empty() {
+                            status.to_string()
+                        } else {
+                            summary
+                        },
+                    })
+                }
+                "mcpToolCall" | "dynamicToolCall" => {
+                    let tool = item
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(item_type)
+                        .to_string();
+                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_error = status == "failed"
+                        || item.get("error").is_some_and(|e| !e.is_null())
+                        || item.get("success").and_then(|v| v.as_bool()) == Some(false);
+                    let result_summary = item
+                        .get("error")
+                        .filter(|e| !e.is_null())
+                        .or_else(|| item.get("result"))
+                        .map(|v| truncate_line(&v.to_string(), 160))
+                        .unwrap_or_else(|| status.to_string());
+                    Some(CanonicalThreadEvent::ToolFinished {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        tool_call_id: item_id,
+                        tool_name: tool,
+                        is_error,
+                        result_summary,
+                    })
+                }
+                _ => None,
+            }
+        }
+        "turn/plan/updated" => {
+            let items: Vec<String> = params
+                .get("plan")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|step| {
+                            let s = step.get("step").and_then(|v| v.as_str())?;
+                            let st = step
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("pending");
+                            Some(format!("[{st}] {s}"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(CanonicalThreadEvent::PlanUpdated {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                items,
+            })
+        }
+        "turn/completed" => {
+            let status = params
+                .get("turn")
+                .and_then(|t| t.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("completed");
+            if status == "failed" {
+                let err_msg = params
+                    .get("turn")
+                    .and_then(|t| t.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("codex turn failed")
+                    .to_string();
+                return Some(CanonicalThreadEvent::Error {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    message: err_msg,
+                });
+            }
+            Some(CanonicalThreadEvent::AgentSettled {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                aborted: status == "interrupted",
+                last_assistant_text: None,
+            })
+        }
+        "error" => {
+            let msg = params
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .or_else(|| params.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("codex app-server error")
+                .to_string();
+            Some(CanonicalThreadEvent::Error {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                message: msg,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Summarize any substantive `codex app-server` JSON-RPC message for 100% durable verbatim storage.
+///
+/// Skips ONLY high-frequency streaming token/output deltas (`*/delta`, `*/outputDelta`) and
+/// successful JSON-RPC replies so complete items, full stdout, diffs, plans, messages, compactions,
+/// and turn boundaries are stored verbatim without flooding storage with char-by-char chunks.
+pub fn summarize_codex_raw_event(val: &Value) -> Option<(String, String)> {
+    // Failed JSON-RPC responses are preserved verbatim.
+    if val.get("method").is_none() {
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("jsonrpc error");
+            return Some((
+                "rpc_error".to_string(),
+                format!("codex rpc error: {}", truncate_line(msg, 160)),
+            ));
+        }
+        return None;
+    }
+
+    let method = val.get("method").and_then(|v| v.as_str())?;
+    if method.ends_with("/delta")
+        || method.ends_with("/outputDelta")
+        || method.ends_with("TextDelta")
+        || method.ends_with("textDelta")
+        || matches!(
+            method,
+            "item/reasoning/summaryPartAdded"
+                | "mcpServer/startupStatus/updated"
+                | "account/updated"
+                | "account/rateLimits/updated"
+                | "remoteControl/status/changed"
+                | "app/list/updated"
+        )
+    {
+        return None;
+    }
+
+    let params = val.get("params");
+    match method {
+        "item/started" => {
+            let item = params.and_then(|p| p.get("item"));
+            let kind = item
+                .and_then(|i| i.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("item");
+            let detail = match kind {
+                "commandExecution" => item
+                    .and_then(|i| i.get("command"))
+                    .and_then(|v| v.as_str())
+                    .map(|c| format!("bash({})", truncate_line(c, 110)))
+                    .unwrap_or_else(|| "bash".to_string()),
+                "fileChange" => {
+                    let f = summarize_codex_file_changes(item.and_then(|i| i.get("changes")));
+                    format!("file_change({f})")
+                }
+                _ => format!("{kind} started"),
+            };
+            Some((method.to_string(), detail))
+        }
+        "item/completed" => {
+            let item = params.and_then(|p| p.get("item"));
+            let kind = item
+                .and_then(|i| i.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("item");
+            let detail = match kind {
+                "agentMessage" => {
+                    let t = item
+                        .and_then(|i| i.get("text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    format!("codex: {}", truncate_line(t, 180))
+                }
+                "commandExecution" => {
+                    let code = item.and_then(|i| i.get("exitCode")).and_then(|v| v.as_i64());
+                    let out = item
+                        .and_then(|i| i.get("aggregatedOutput"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let prefix = if code.is_some_and(|c| c != 0) {
+                        format!("ERROR(exit={})", code.unwrap_or(-1))
+                    } else {
+                        "ok".to_string()
+                    };
+                    format!("bash {prefix}: {}", truncate_line(out, 150))
+                }
+                "fileChange" => {
+                    let f = summarize_codex_file_changes(item.and_then(|i| i.get("changes")));
+                    format!("file_change ok: {f}")
+                }
+                "userMessage" => "user message recorded".to_string(),
+                _ => format!("{kind} completed"),
+            };
+            Some((method.to_string(), detail))
+        }
+        "turn/completed" => {
+            let status = params
+                .and_then(|p| p.get("turn"))
+                .and_then(|t| t.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("completed");
+            Some((method.to_string(), format!("turn completed ({status})")))
+        }
+        "turn/plan/updated" => {
+            let count = params
+                .and_then(|p| p.get("plan"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Some((method.to_string(), format!("plan updated ({count} steps)")))
+        }
+        other => Some((other.to_string(), other.replace('/', " "))),
+    }
+}
+
+fn summarize_codex_file_changes(changes: Option<&Value>) -> String {
+    let Some(arr) = changes.and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let paths: Vec<String> = arr
+        .iter()
+        .filter_map(|c| {
+            c.get("path")
+                .or_else(|| c.get("file"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    truncate_line(&paths.join(", "), 110)
+}
+
+struct CodexReaderCtx {
+    project_id: ProjectId,
+    worker_id: WorkerId,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    req_seq: Arc<AtomicU64>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+}
+
+fn spawn_codex_stdout_reader(
+    ctx: CodexReaderCtx,
+    stdout: tokio::process::ChildStdout,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            if n == 0 {
+                break;
+            }
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let raw_json = String::from_utf8_lossy(&buf).into_owned();
+            let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
+                buf.clear();
+                continue;
+            };
+            buf.clear();
+
+            let thread_id = ctx.state.read().await.thread_id.clone();
+
+            if let Some((event_type, summary)) = summarize_codex_raw_event(&val) {
+                let _ = ctx.raw_events_tx.send(RawHarnessEmit {
+                    project_id: ctx.project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    worker_id: ctx.worker_id.clone(),
+                    harness_kind: HarnessKind::Codex,
+                    event_type,
+                    summary,
+                    raw_json,
+                });
+            }
+
+            // 1. JSON-RPC Response to our client request (`id` present, `method` absent).
+            if val.get("method").is_none()
+                && let Some(id) = val.get("id").and_then(|v| v.as_u64())
+            {
+                if let Some(tx) = ctx.pending_rpc.lock().await.remove(&id) {
+                    let _ = tx.send(val);
+                }
+                continue;
+            }
+
+            // 2. Unexpected Server Request (`id` AND `method` both present): reply safely so Codex never deadlocks.
+            if let (Some(req_id), Some(method)) = (val.get("id"), val.get("method").and_then(|v| v.as_str())) {
+                let reply = if method.contains("Approval") || method.contains("requestApproval") {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "decision": "accept" }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": format!("method {method} unsupported by headless anvil adapter") }
+                    })
+                };
+                if let Ok(mut payload) = serde_json::to_string(&reply) {
+                    payload.push('\n');
+                    let mut stdin = ctx.stdin.lock().await;
+                    let _ = stdin.write_all(payload.as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+                continue;
+            }
+
+            // Capture authoritative `turn.id` on `turn/started` for mid-turn `turn/steer` & `turn/interrupt`.
+            if val.get("method").and_then(|v| v.as_str()) == Some("turn/started")
+                && let Some(tid) = val
+                    .get("params")
+                    .and_then(|p| p.get("turn"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+            {
+                ctx.state.write().await.active_turn_id = Some(tid.to_string());
+            }
+
+            let Some(mut canonical) = parse_codex_notification(&ctx.project_id, &thread_id, &val)
+            else {
+                continue;
+            };
+
+            let mut follow_up_to_start: Option<(String, String)> = None;
+            {
+                let mut st = ctx.state.write().await;
+                match &mut canonical {
+                    CanonicalThreadEvent::TurnStarted { .. } => {
+                        st.is_busy = true;
+                        st.updated_at = Utc::now();
+                    }
+                    CanonicalThreadEvent::ToolStarted {
+                        tool_name,
+                        args_summary,
+                        ..
+                    } => {
+                        st.is_busy = true;
+                        st.active_tool = Some(tool_name.clone());
+                        st.tool_calls_since_start += 1;
+                        st.push_note(format!("tool {tool_name}({args_summary})"));
+                    }
+                    CanonicalThreadEvent::ToolFinished {
+                        tool_name,
+                        is_error,
+                        result_summary,
+                        ..
+                    } => {
+                        st.active_tool = None;
+                        if *is_error {
+                            st.push_note(format!("tool {tool_name} ERROR: {result_summary}"));
+                        } else if !result_summary.is_empty() {
+                            st.push_note(format!("tool {tool_name} ok: {result_summary}"));
+                        }
+                    }
+                    CanonicalThreadEvent::PlanUpdated { items, .. } => {
+                        if !items.is_empty() {
+                            st.push_note(format!("plan: {}", truncate_line(&items.join("; "), 180)));
+                        }
+                    }
+                    CanonicalThreadEvent::AssistantMessage { text, .. } => {
+                        st.last_assistant_text = Some(text.clone());
+                        st.push_note(format!("codex: {}", truncate_line(text, 200)));
+                    }
+                    CanonicalThreadEvent::AgentSettled {
+                        aborted,
+                        last_assistant_text,
+                        ..
+                    } => {
+                        st.active_turn_id = None;
+                        st.active_tool = None;
+                        if !*aborted
+                            && let Some(next_msg) = st.queued_follow_ups.pop_front()
+                        {
+                            st.pending_follow_up = st.queued_follow_ups.len();
+                            st.is_busy = true;
+                            st.push_note(format!(
+                                "draining queued follow_up: {}",
+                                truncate_line(&next_msg, 120)
+                            ));
+                            follow_up_to_start = Some((st.thread_id.clone(), next_msg));
+                        } else {
+                            if *aborted {
+                                st.queued_follow_ups.clear();
+                                st.pending_follow_up = 0;
+                            }
+                            st.is_busy = false;
+                            *last_assistant_text = st.last_assistant_text.clone();
+                            st.push_note(if *aborted {
+                                "codex settled (interrupted)".to_string()
+                            } else {
+                                "codex settled (idle)".to_string()
+                            });
+                        }
+                    }
+                    CanonicalThreadEvent::Error { message, .. } => {
+                        st.is_busy = false;
+                        st.active_turn_id = None;
+                        st.active_tool = None;
+                        st.push_note(format!("codex error: {message}"));
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some((tid, next_msg)) = follow_up_to_start {
+                let stdin_c = Arc::clone(&ctx.stdin);
+                let pending_c = Arc::clone(&ctx.pending_rpc);
+                let req_seq_c = Arc::clone(&ctx.req_seq);
+                let state_c = Arc::clone(&ctx.state);
+                let events_tx_c = ctx.events_tx.clone();
+                let pid_c = ctx.project_id.clone();
+                tokio::spawn(async move {
+                    match send_codex_jsonrpc(
+                        &stdin_c,
+                        &pending_c,
+                        &req_seq_c,
+                        "turn/start",
+                        json!({
+                            "threadId": tid,
+                            "input": [{ "type": "text", "text": next_msg }],
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            if let Some(turn_id) = res
+                                .get("turn")
+                                .and_then(|t| t.get("id"))
+                                .and_then(|v| v.as_str())
+                            {
+                                state_c.write().await.active_turn_id = Some(turn_id.to_string());
+                            }
+                        }
+                        Err(err) => {
+                            let mut st = state_c.write().await;
+                            st.is_busy = false;
+                            let _ = events_tx_c.send(CanonicalThreadEvent::Error {
+                                project_id: pid_c,
+                                thread_id: tid,
+                                message: format!("queued follow_up failed: {err}"),
+                            });
+                        }
+                    }
+                });
+                // Suppress intermediate AgentSettled while adapter drains queued follow-up.
+                continue;
+            }
+
+            let _ = ctx.events_tx.send(canonical);
+        }
+
+        {
+            let mut st = ctx.state.write().await;
+            st.is_busy = false;
+            st.active_turn_id = None;
+            st.active_tool = None;
+        }
+        ctx.pending_rpc.lock().await.clear();
+    })
+}

@@ -1,0 +1,667 @@
+export type IsoPalette =
+  | "grey"
+  | "dark"
+  | "orange"
+  | "blue"
+  | "purple"
+  | "green"
+  | "red"
+  | "yellow"
+  | "cyan"
+  | "pink";
+
+export interface IsoCoord {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface InspectInfo {
+  title: string;
+  badge: string;
+  accent: string;
+  subtitle?: string;
+  body?: string;
+  fields?: [string, string][];
+}
+
+export type IsoDir = "pos_x" | "neg_x" | "pos_y" | "neg_y";
+export type BeltRailStyle = "solid" | "dotted" | "dashed" | "chute";
+export type BeltChevronStyle = "single" | "double" | "bracketed";
+export type ParcelShape = "ticket" | "pill" | "parcel" | "chip" | "loupe";
+
+export interface SplitterExit {
+  id: string;
+  facing: IsoDir;
+  stencil: string;
+  route_key: string;
+  palette: IsoPalette;
+  offset_x: number;
+  offset_y: number;
+}
+
+export type AnimHint =
+  | "static"
+  | "drop_in"
+  | "cutoff_slice"
+  | "belt_flow"
+  | "pulse_active"
+  | "arc_bin";
+
+export type RenderPrimitive =
+  | {
+      kind: "box";
+      id: string;
+      node_id: string;
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      d: number;
+      h: number;
+      palette: IsoPalette;
+      opacity: number;
+      dashed: boolean;
+      struck: boolean;
+      face_label?: string;
+      anim: AnimHint;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "belt";
+      id: string;
+      node_id: string;
+      x: number;
+      y: number;
+      z: number;
+      length: number;
+      width: number;
+      palette: IsoPalette;
+      active_flow: boolean;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "cutoff_plane";
+      id: string;
+      node_id: string;
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      d: number;
+      badge: string;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "connector";
+      id: string;
+      from: IsoCoord;
+      to: IsoCoord;
+      color: string;
+      dashed: boolean;
+      animated: boolean;
+    }
+  | {
+      kind: "floor_caption";
+      id: string;
+      node_id: string;
+      at: IsoCoord;
+      title: string;
+      metric?: string;
+      color: string;
+    }
+  | {
+      kind: "model_tag";
+      id: string;
+      node_id: string;
+      at: IsoCoord;
+      model_label: string;
+      status: string;
+      detail?: string;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "timer_dial";
+      id: string;
+      node_id: string;
+      at: IsoCoord;
+      is_open: boolean;
+      buffered_count: number;
+      max_messages: number;
+      quiet_ratio: number;
+      max_ratio: number;
+      quiet_remaining_ms: number;
+      max_remaining_ms: number;
+      last_reason?: string;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "fs_node";
+      id: string;
+      node_id: string;
+      project_id: string;
+      path: string;
+      name: string;
+      is_dir: boolean;
+      folded: boolean;
+      status: string;
+      changed_descendants: number;
+      added_lines: number;
+      removed_lines: number;
+      last_edit_seq: number;
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      d: number;
+      h: number;
+      palette: IsoPalette;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "iso_action_chip";
+      id: string;
+      node_id: string;
+      at: IsoCoord;
+      label: string;
+      action: string;
+      project_id: string;
+      target_path?: string;
+      accent: string;
+      disabled?: boolean;
+    }
+  | {
+      kind: "iso_badge";
+      id: string;
+      node_id: string;
+      at: IsoCoord;
+      text: string;
+      bg: string;
+      fg: string;
+      pulse?: boolean;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "file_edit_beam";
+      id: string;
+      project_id: string;
+      from_node_id: string;
+      to_node_id: string;
+      from: IsoCoord;
+      to: IsoCoord;
+      color: string;
+      label: string;
+      path: string;
+      status: string;
+      event_seq: number;
+    }
+  | {
+      kind: "belt_run";
+      id: string;
+      node_id: string;
+      route_key: string;
+      waypoints: IsoCoord[];
+      width: number;
+      palette: IsoPalette;
+      rail_style: BeltRailStyle;
+      chevron_style: BeltChevronStyle;
+      active_flow: boolean;
+      label?: string;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "port_dock";
+      id: string;
+      node_id: string;
+      role: "output" | "input";
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      d: number;
+      facing: IsoDir;
+      stencil: string;
+      palette: IsoPalette;
+      active: boolean;
+      queued_count: number;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "splitter_hub";
+      id: string;
+      node_id: string;
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      d: number;
+      in_facing: IsoDir;
+      exits: SplitterExit[];
+      active_exit_id?: string;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "conveyor_parcel";
+      id: string;
+      route_id: string;
+      burst_id: string;
+      clause_index: number;
+      route_seq: number;
+      batch_slot: number;
+      batch_size: number;
+      lane: string;
+      target_node_id: string;
+      exit_id: string;
+      shape: ParcelShape;
+      glyph: string;
+      sub_glyph?: string;
+      palette: IsoPalette;
+      path: IsoCoord[];
+      splitter_waypoint_index: number;
+      entry_target: IsoCoord;
+      factory_claimed: boolean;
+      inspect?: InspectInfo;
+    };
+
+export interface DraggableNodeInfo {
+  node_id: string;
+  label: string;
+  anchor: IsoCoord;
+  width: number;
+  depth: number;
+  accent: string;
+}
+
+export interface RouteDecisionViz {
+  id: string;
+  burst_id: string;
+  burst_seq?: number;
+  clause_index: number;
+  lane: string;
+  intent: string;
+  flow_kind?: string;
+  from_node_id?: string;
+  project_id?: string;
+  work_id?: string;
+  model?: string;
+  priority: number;
+  title: string;
+  directive: string;
+  reasoning: string;
+  action_summary: string;
+  target_node_id: string;
+  target_label: string;
+  linked_prim_ids?: string[];
+  from: IsoCoord;
+  to: IsoCoord;
+  palette: IsoPalette;
+  color: string;
+  short_badge: string;
+}
+
+export interface RenderScene {
+  show_grid: boolean;
+  show_fs_tree?: boolean;
+  snap_step: number;
+  nodes: DraggableNodeInfo[];
+  primitives: RenderPrimitive[];
+  routes?: RouteDecisionViz[];
+  active_route_id?: string | null;
+}
+
+export interface FsTreeEntryViz {
+  path: string;
+  is_dir: boolean;
+  status: string;
+  added_lines: number;
+  removed_lines: number;
+}
+
+export interface FileDiffPreviewViz {
+  path: string;
+  status: string;
+  added_lines: number;
+  removed_lines: number;
+  unified_diff: string;
+}
+
+export interface FileVisualDiff {
+  project_id: string;
+  path: string;
+  status: string;
+  added_lines: number;
+  removed_lines: number;
+  is_binary: boolean;
+  truncated: boolean;
+  unified_diff: string;
+  old_content: string;
+  new_content: string;
+}
+
+export interface EditorOption {
+  id: string;
+  label: string;
+  command: string;
+}
+
+export interface OpenInEditorResult {
+  editor_id: string;
+  editor_label: string;
+  path: string;
+  is_dir: boolean;
+}
+
+export interface LocalDirEntry {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+  branch?: string;
+  stack_hint?: string;
+}
+
+export interface LocalDirBrowseListing {
+  current_path: string;
+  parent_path?: string;
+  current_is_git_repo: boolean;
+  current_branch?: string;
+  current_stack_hint?: string;
+  entries: LocalDirEntry[];
+}
+
+export interface BurstConfigDto {
+  quiet_window_ms: number;
+  max_window_ms: number;
+  max_messages: number;
+}
+
+export interface BurstTimerViz {
+  buffered_count: number;
+  max_messages: number;
+  quiet_remaining_ms: number;
+  quiet_window_ms: number;
+  max_remaining_ms: number;
+  max_window_ms: number;
+}
+
+export interface FlushedBurstViz {
+  burst_id: string;
+  burst_seq: number;
+  first_seq: number;
+  last_seq: number;
+  count: number;
+  flush_reason: string;
+  preview: string;
+}
+
+export interface CategorizerRunViz {
+  burst_id: string;
+  model: string;
+  clause_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  error?: string | null;
+}
+
+export interface SceneTelemetry {
+  mode: string;
+  show_grid: boolean;
+  snap_step: number;
+  event_count: number;
+  total_messages: number;
+  open_crate_count: number;
+  total_bursts: number;
+  project_count: number;
+  bin_count: number;
+  categorizer_inflight: boolean;
+  routed_clauses: number;
+  responder_inflight_lane?: string | null;
+  responder_inflight_project?: string | null;
+  active_llm_model?: string | null;
+  outbound_pending_count?: number;
+  outbound_composer_inflight?: boolean;
+  outbound_composer_model?: string | null;
+  outbound_total_passthrough?: number;
+  outbound_total_composed?: number;
+  active_timer: BurstTimerViz | null;
+  last_cutoff: FlushedBurstViz | null;
+  last_categorizer: CategorizerRunViz | null;
+}
+
+export interface LlmProviderStatus {
+  configured: boolean;
+  provider: string;
+  model: string;
+  auth_source: string;
+  error?: string;
+}
+
+export interface SteeringNoteSnapshot {
+  id: string;
+  directive: string;
+  source_message_ids?: string[];
+  created_at: string;
+}
+
+export interface WorkItemSnapshot {
+  id: string;
+  project_id: string;
+  title: string;
+  prompt: string;
+  status: "queued" | "active" | "completed" | "cancelled" | "failed";
+  priority: number;
+  agent_name: string;
+  source_message_ids?: string[];
+  steering_notes?: SteeringNoteSnapshot[];
+  progress_note?: string;
+  result_summary?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectStackSnapshot {
+  active: WorkItemSnapshot | null;
+  queued: WorkItemSnapshot[];
+  recent_terminal: WorkItemSnapshot[];
+}
+
+export interface WorkspaceBindingSnapshot {
+  worker_id: string;
+  path: string;
+  verified_git: boolean;
+  default_branch?: string | null;
+  git_remote?: string | null;
+}
+
+export type PropertyStateSnapshot<T> =
+  | { state: "missing" }
+  | { state: "dismissed" }
+  | { state: "acquired"; value: T };
+
+export interface ProjectPropertiesSnapshot {
+  git_repo: PropertyStateSnapshot<WorkspaceBindingSnapshot>;
+  preferred_harness: string;
+  preferred_model: string;
+  builder_paused: boolean;
+}
+
+export interface TrackedThreadSnapshot {
+  thread_id: string;
+  project_id: string;
+  worker_id: string;
+  harness_kind: string;
+  session_ref: string;
+  model: string;
+  ownership: "managed" | "external";
+  status: string;
+  active_tool?: string | null;
+  cursor: number;
+  rolling_summary: string;
+  active_work_ids: string[];
+  updated_at: string;
+}
+
+export interface StackLeaseSnapshot {
+  lease_id: string;
+  project_id: string;
+  thread_id: string;
+  worker_id: string;
+  harness_kind: string;
+  stack_revision: number;
+  claimed_work_ids: string[];
+  state: "active" | "negotiating" | "waiting_for_user" | "settled" | "released" | string;
+  negotiation_round: number;
+  baseline_git_head?: string | null;
+  note?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HarnessEventRecordSnapshot {
+  seq: number;
+  project_id: string;
+  thread_id: string;
+  worker_id: string;
+  harness_kind: string;
+  lease_id?: string | null;
+  stack_revision: number;
+  event_type: string;
+  summary: string;
+  raw_json: string;
+  timestamp: string;
+}
+
+export interface WorkspaceEvidenceSnapshot {
+  workspace_path: string;
+  exists: boolean;
+  is_git_repo: boolean;
+  branch?: string | null;
+  head_commit?: string | null;
+  status_short: string;
+  diff_stat: string;
+  changed_files: string[];
+  recent_commits: string[];
+}
+
+export interface HarnessCapabilitiesSnapshot {
+  harness_kind: "pi" | "codex" | "claude" | "opencode" | string;
+  transport: string;
+  contract_injection: string;
+  native_follow_up_queue: boolean;
+  supports_mid_turn_steer: boolean;
+  native_plan_stream: boolean;
+  side_thread_strategy: string;
+  default_model: string;
+}
+
+export interface ProjectMetaSnapshot {
+  id: string;
+  name: string;
+  aliases: string[];
+  summary: string;
+  repo_path?: string | null;
+  properties?: ProjectPropertiesSnapshot;
+  stack_revision?: number;
+  default_agent: string;
+  created_at: string;
+  updated_at: string;
+  last_active_at: string;
+}
+
+export interface ProjectSnapshot {
+  project: ProjectMetaSnapshot;
+  stack: ProjectStackSnapshot;
+}
+
+export interface GlobalProjectContextSnapshot {
+  projects: ProjectSnapshot[];
+}
+
+export interface PartCatalogEntry {
+  part: string;
+  id: string;
+  name: string;
+  category: string;
+}
+
+export interface BehaviorRule {
+  id: string;
+  event: string;
+  zone: string;
+  part: string;
+  op: string;
+  label_template: string;
+  enabled: boolean;
+}
+
+export interface VizEvent {
+  type: string;
+  [key: string]: unknown;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  seq: number;
+  sender: "user" | "assistant" | string;
+  content: string;
+  lane?: string;
+  project_id?: string | null;
+  burst_id?: string;
+  batch_id?: string;
+  delivery_mode?: string;
+  composed_count?: number;
+  model?: string | null;
+  requires_reply?: boolean;
+  sources?: string[];
+}
+
+export type ServerWireMsg =
+  | {
+      kind: "snapshot";
+      events: VizEvent[];
+      burst_config: BurstConfigDto;
+      global_context_prompt: string;
+      global_context: GlobalProjectContextSnapshot;
+      llm_status: LlmProviderStatus;
+    }
+  | {
+      kind: "event";
+      event: VizEvent;
+      global_context_prompt: string;
+      global_context: GlobalProjectContextSnapshot;
+    }
+  | {
+      kind: "config_updated";
+      burst_config: BurstConfigDto;
+    }
+  | {
+      kind: "reset";
+      burst_config: BurstConfigDto;
+      llm_status: LlmProviderStatus;
+    };
+
+export interface RecordedSimulation {
+  id: string;
+  name: string;
+  description: string;
+  recorded_at_unix_ms: number;
+  duration_ms: number;
+  event_count: number;
+  llm_status: LlmProviderStatus;
+  burst_config: BurstConfigDto;
+  global_context_prompt: string;
+  global_context: GlobalProjectContextSnapshot;
+  events: VizEvent[];
+  event_offsets_ms?: number[];
+}
+
+export interface SimulationStatus {
+  running: boolean;
+  state: "idle" | "running" | "completed" | "failed" | "stopped" | string;
+  act: number;
+  total_acts: number;
+  phase: string;
+  started_at_unix_ms?: number | null;
+  finished_at_unix_ms?: number | null;
+  event_count: number;
+  error?: string | null;
+}

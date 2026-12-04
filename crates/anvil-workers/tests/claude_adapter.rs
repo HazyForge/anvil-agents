@@ -1,0 +1,477 @@
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use anvil_projects::{HarnessKind, ProjectId, WorkerId, WorkspaceBinding};
+use anvil_workers::{
+    CanonicalThreadEvent, ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, DispatchMode,
+    WorkerHarnessAdapter, WorkerRegistry, discover_claude_external_sessions,
+    encode_claude_project_dir_name, normalize_claude_model, normalize_claude_tool_name,
+    parse_claude_stream_events, parse_claude_stream_last_result, summarize_claude_raw_event,
+};
+use serde_json::json;
+
+#[test]
+fn claude_model_normalization_defaults_to_claude_opus_5_5() {
+    assert_eq!(DEFAULT_CLAUDE_MODEL, "claude-opus-5-5");
+    assert_eq!(HarnessKind::Claude.default_model(), "claude-opus-5-5");
+    assert_eq!(HarnessKind::parse_loose("claude"), Some(HarnessKind::Claude));
+    assert_eq!(
+        HarnessKind::parse_loose("claude-code"),
+        Some(HarnessKind::Claude)
+    );
+    assert_eq!(
+        HarnessKind::parse_loose("claude-opus"),
+        Some(HarnessKind::Claude)
+    );
+    assert_eq!(HarnessKind::parse_loose("opus"), Some(HarnessKind::Claude));
+
+    assert_eq!(normalize_claude_model(""), "claude-opus-5-5");
+    assert_eq!(normalize_claude_model("opus"), "claude-opus-5-5");
+    assert_eq!(normalize_claude_model("opus 5.5"), "claude-opus-5-5");
+    assert_eq!(normalize_claude_model("claude opus 5.5"), "claude-opus-5-5");
+    assert_eq!(normalize_claude_model("claude-opus-5.5"), "claude-opus-5-5");
+    assert_eq!(
+        normalize_claude_model("anthropic/claude-opus-5-5"),
+        "claude-opus-5-5"
+    );
+    assert_eq!(
+        normalize_claude_model("anthropic/claude-sonnet-4-5"),
+        "claude-sonnet-4-5"
+    );
+}
+
+#[test]
+fn claude_stream_json_parser_maps_tools_todos_text_and_results() {
+    let pid = ProjectId::new("studio-ui");
+    let mut tool_names = HashMap::new();
+
+    assert_eq!(normalize_claude_tool_name("Edit"), "edit");
+    assert_eq!(normalize_claude_tool_name("MultiEdit"), "edit");
+    assert_eq!(normalize_claude_tool_name("Write"), "write");
+    assert_eq!(normalize_claude_tool_name("Bash"), "bash");
+    assert_eq!(normalize_claude_tool_name("Glob"), "find");
+    assert_eq!(normalize_claude_tool_name("TodoWrite"), "todo_write");
+
+    let init_val = json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-s1"
+    });
+    assert_eq!(
+        summarize_claude_raw_event(&init_val),
+        Some((
+            "system.init".to_string(),
+            "session claude-s1 initialized".to_string()
+        ))
+    );
+
+    let assistant_tools = json!({
+        "type": "assistant",
+        "message": {
+            "model": "claude-opus-5-5",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_todo",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            { "content": "Refine hero typography", "status": "in_progress" },
+                            { "content": "Adjust video cut transitions", "status": "pending" }
+                        ]
+                    }
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_edit",
+                    "name": "Edit",
+                    "input": { "file_path": "src/Hero.tsx" }
+                }
+            ]
+        }
+    });
+    let evs = parse_claude_stream_events(&pid, "claude-s1", &assistant_tools, &mut tool_names);
+    assert_eq!(evs.len(), 3);
+    assert!(matches!(
+        &evs[0],
+        CanonicalThreadEvent::PlanUpdated { items, .. }
+            if items == &vec![
+                "[in_progress] Refine hero typography".to_string(),
+                "[pending] Adjust video cut transitions".to_string()
+            ]
+    ));
+    assert!(matches!(
+        &evs[1],
+        CanonicalThreadEvent::ToolStarted { tool_name, .. } if tool_name == "todo_write"
+    ));
+    assert!(matches!(
+        &evs[2],
+        CanonicalThreadEvent::ToolStarted { tool_name, args_summary, .. }
+            if tool_name == "edit" && args_summary == "src/Hero.tsx"
+    ));
+
+    let tool_res = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_edit",
+                    "is_error": false,
+                    "content": "Updated src/Hero.tsx"
+                }
+            ]
+        }
+    });
+    let res_evs = parse_claude_stream_events(&pid, "claude-s1", &tool_res, &mut tool_names);
+    assert_eq!(res_evs.len(), 1);
+    assert!(matches!(
+        &res_evs[0],
+        CanonicalThreadEvent::ToolFinished { tool_name, is_error, result_summary, .. }
+            if tool_name == "edit" && !is_error && result_summary == "Updated src/Hero.tsx"
+    ));
+
+    let assistant_text = json!({
+        "type": "assistant",
+        "message": {
+            "model": "claude-opus-5-5",
+            "content": [{ "type": "text", "text": "Hero spacing and color balance updated." }]
+        }
+    });
+    let txt_evs = parse_claude_stream_events(&pid, "claude-s1", &assistant_text, &mut tool_names);
+    assert!(matches!(
+        txt_evs.as_slice(),
+        [CanonicalThreadEvent::AssistantMessage { text, .. }]
+            if text == "Hero spacing and color balance updated."
+    ));
+
+    let result_ok = json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": "Hero spacing and color balance updated."
+    });
+    let done_evs = parse_claude_stream_events(&pid, "claude-s1", &result_ok, &mut tool_names);
+    assert!(matches!(
+        done_evs.as_slice(),
+        [CanonicalThreadEvent::AgentSettled { aborted: false, last_assistant_text: Some(t), .. }]
+            if t == "Hero spacing and color balance updated."
+    ));
+
+    let result_err = json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "result": "Command interrupted"
+    });
+    let err_evs = parse_claude_stream_events(&pid, "claude-s1", &result_err, &mut tool_names);
+    assert_eq!(err_evs.len(), 2);
+    assert!(matches!(&err_evs[0], CanonicalThreadEvent::Error { .. }));
+    assert!(matches!(
+        &err_evs[1],
+        CanonicalThreadEvent::AgentSettled { aborted: true, .. }
+    ));
+
+    let ndjson = format!("{init_val}\n{assistant_text}\n{result_ok}\n");
+    assert_eq!(
+        parse_claude_stream_last_result(&ndjson).as_deref(),
+        Some("Hero spacing and color balance updated.")
+    );
+}
+
+#[test]
+fn claude_external_session_discovery_matches_encoded_workspace_dir() {
+    assert_eq!(
+        encode_claude_project_dir_name("/home/demo/CodingFiles/app.v2/"),
+        "-home-demo-CodingFiles-app-v2"
+    );
+
+    let tmp = std::env::temp_dir().join(format!("anvil-claude-ext-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("my-video-app");
+    let projects_root = tmp.join("claude-projects");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_canon = std::fs::canonicalize(&ws).unwrap();
+    let encoded = encode_claude_project_dir_name(&ws_canon.to_string_lossy());
+    let project_dir = projects_root.join(encoded);
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let session_file = project_dir.join("sess-ui-1.jsonl");
+    let line1 = json!({
+        "type": "user",
+        "sessionId": "sess-ui-1",
+        "cwd": ws_canon.to_string_lossy(),
+        "timestamp": "2026-12-04T07:00:00Z",
+        "message": { "role": "user", "content": "Make the timeline scrub bar look sharper" }
+    });
+    let line2 = json!({
+        "type": "assistant",
+        "sessionId": "sess-ui-1",
+        "cwd": ws_canon.to_string_lossy(),
+        "timestamp": "2026-12-04T07:01:00Z",
+        "message": {
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{ "type": "text", "text": "Refined scrub bar contrast and keyframes." }]
+        }
+    });
+    std::fs::write(&session_file, format!("{line1}\n{line2}\n")).unwrap();
+
+    let found = discover_claude_external_sessions(
+        &projects_root,
+        &WorkerId::local(),
+        &ws_canon.to_string_lossy(),
+        5,
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].session_id, "sess-ui-1");
+    assert_eq!(found[0].harness_kind, HarnessKind::Claude);
+    assert_eq!(found[0].model, "claude-opus-5-5");
+    assert!(found[0].summary.contains("Refined scrub bar contrast"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn claude_local_adapter_end_to_end_with_mock_cli() {
+    let tmp = std::env::temp_dir().join(format!("anvil-claude-e2e-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("claude-sessions");
+    let argv_log = tmp.join("argv.log");
+    let stdin_log = tmp.join("stdin.log");
+    let mock_bin = tmp.join("mock-claude.py");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+
+argv_path = {argv_path:?}
+stdin_path = {stdin_path:?}
+
+with open(argv_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+
+args = sys.argv[1:]
+if "--no-session-persistence" in args:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "side-1"}}), flush=True)
+    print(json.dumps({{
+        "type": "assistant",
+        "session_id": "side-1",
+        "message": {{"model": "claude-opus-5-5", "content": [{{"type": "text", "text": "Hero uses 2-column grid."}}]}}
+    }}), flush=True)
+    print(json.dumps({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "session_id": "side-1",
+        "result": "Hero uses 2-column grid."
+    }}), flush=True)
+    sys.exit(0)
+
+turn = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(stdin_path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    if msg.get("type") == "control_request":
+        continue
+    if msg.get("type") != "user":
+        continue
+    turn += 1
+    content = msg.get("message", {{}}).get("content", "")
+    if turn == 1:
+        print(json.dumps({{"type": "system", "subtype": "init", "session_id": "claude-mock-sess-1"}}), flush=True)
+        print(json.dumps({{
+            "type": "assistant",
+            "session_id": "claude-mock-sess-1",
+            "message": {{
+                "model": "claude-opus-5-5",
+                "content": [
+                    {{"type": "tool_use", "id": "t1", "name": "Edit", "input": {{"file_path": "src/App.css"}}}}
+                ]
+            }}
+        }}), flush=True)
+        time.sleep(0.18)
+        print(json.dumps({{
+            "type": "user",
+            "session_id": "claude-mock-sess-1",
+            "message": {{
+                "role": "user",
+                "content": [{{"type": "tool_result", "tool_use_id": "t1", "is_error": False, "content": "edited"}}]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "assistant",
+            "session_id": "claude-mock-sess-1",
+            "message": {{
+                "model": "claude-opus-5-5",
+                "content": [{{"type": "text", "text": "Turn 1 UI polish complete."}}]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": "claude-mock-sess-1",
+            "result": "Turn 1 UI polish complete."
+        }}), flush=True)
+    else:
+        has_delta = "[ANVIL STACK CONTRACT UPDATE]" in content
+        reply = f"Turn {{turn}} done (contract_delta={{has_delta}})."
+        print(json.dumps({{
+            "type": "assistant",
+            "session_id": "claude-mock-sess-1",
+            "message": {{
+                "model": "claude-opus-5-5",
+                "content": [{{"type": "text", "text": reply}}]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": "claude-mock-sess-1",
+            "result": reply
+        }}), flush=True)
+"#,
+        argv_path = argv_log.to_string_lossy(),
+        stdin_path = stdin_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = ClaudeLocalAdapter::new(contracts).with_claude_binary(&mock_bin);
+    let mut rx = adapter.subscribe();
+    let pid = ProjectId::new("ui-demo");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    adapter
+        .sync_stack_contract(&pid, "# Active Lease r1\n- wi-1 Polish hero")
+        .await
+        .unwrap();
+
+    let thread = adapter
+        .ensure_managed_thread(&pid, &binding, "claude-opus-5-5")
+        .await
+        .unwrap();
+    assert_eq!(thread.harness_kind, HarnessKind::Claude);
+    assert_eq!(thread.model, "claude-opus-5-5");
+
+    let status1 = adapter
+        .dispatch(&pid, DispatchMode::Prompt, "Polish hero layout")
+        .await
+        .unwrap();
+    assert_eq!(status1, "started");
+
+    // Wait for ToolStarted("edit") while turn 1 is still active, then update contract & queue a follow-up.
+    let mut saw_edit_start = false;
+    let mut saw_edit_done = false;
+    let mut saw_queue_updated = false;
+    let mut settled_text: Option<String> = None;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(CanonicalThreadEvent::ToolStarted { tool_name, .. })) if tool_name == "edit" => {
+                saw_edit_start = true;
+                adapter
+                    .sync_stack_contract(&pid, "# Active Lease r2\n- wi-2 Add fade animation")
+                    .await
+                    .unwrap();
+                let status2 = adapter
+                    .dispatch(&pid, DispatchMode::FollowUp, "Add subtle fade-in transition")
+                    .await
+                    .unwrap();
+                assert_eq!(status2, "queued_follow_up");
+            }
+            Ok(Ok(CanonicalThreadEvent::ToolFinished { tool_name, .. }))
+                if tool_name == "edit" =>
+            {
+                saw_edit_done = true;
+            }
+            Ok(Ok(CanonicalThreadEvent::QueueUpdated {
+                follow_up_count: 1,
+                ..
+            })) => {
+                saw_queue_updated = true;
+            }
+            Ok(Ok(CanonicalThreadEvent::AgentSettled {
+                aborted,
+                last_assistant_text,
+                ..
+            })) => {
+                assert!(!aborted);
+                settled_text = last_assistant_text;
+                break;
+            }
+            Ok(Ok(_)) => {}
+            _ => {}
+        }
+    }
+
+    assert!(saw_edit_start, "expected ToolStarted(edit)");
+    assert!(saw_edit_done, "expected ToolFinished(edit)");
+    assert!(saw_queue_updated, "expected QueueUpdated(1)");
+    assert_eq!(
+        settled_text.as_deref(),
+        Some("Turn 2 done (contract_delta=True)."),
+        "follow-up should auto-drain with contract delta before AgentSettled"
+    );
+
+    let snap = adapter.thread_snapshot(&pid).await.unwrap().unwrap();
+    assert_eq!(snap.thread_id, "claude-mock-sess-1");
+    assert_eq!(snap.model, "claude-opus-5-5");
+    assert_eq!(snap.harness_kind, HarnessKind::Claude);
+
+    // Side-thread read-only consultation works without disturbing managed session.
+    let side_answer = adapter
+        .consult_side_thread(&binding, "opus 5.5", "What layout does Hero use?")
+        .await
+        .unwrap();
+    assert_eq!(side_answer, "Hero uses 2-column grid.");
+
+    // Verify CLI arguments logged on managed spawn & side consultation.
+    let argv_raw = std::fs::read_to_string(&argv_log).unwrap();
+    let argv_lines: Vec<Vec<String>> = argv_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(argv_lines.len(), 2);
+    assert!(argv_lines[0].contains(&"claude-opus-5-5".to_string()));
+    assert!(argv_lines[0].contains(&"--append-system-prompt".to_string()));
+    assert!(argv_lines[1].contains(&"--permission-mode".to_string()));
+    assert!(argv_lines[1].contains(&"plan".to_string()));
+    assert!(argv_lines[1].contains(&"--no-session-persistence".to_string()));
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn worker_registry_defaults_include_claude_opus_5_5() {
+    let tmp = std::env::temp_dir().join(format!("anvil-claude-reg-{}", uuid::Uuid::new_v4()));
+    let reg = WorkerRegistry::with_local_defaults(tmp.clone()).await;
+
+    let caps = reg.list_capabilities(&WorkerId::local()).await;
+    let claude = caps
+        .iter()
+        .find(|c| c.harness_kind == HarnessKind::Claude)
+        .expect("claude adapter must be registered in local defaults");
+    assert_eq!(claude.default_model, "claude-opus-5-5");
+    assert_eq!(claude.transport, "claude-stream-json");
+    assert_eq!(
+        claude.contract_injection,
+        "append_system_prompt_and_turn_delta"
+    );
+    assert!(!claude.native_follow_up_queue);
+    assert!(claude.supports_mid_turn_steer);
+    assert!(claude.native_plan_stream);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

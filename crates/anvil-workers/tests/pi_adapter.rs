@@ -1,0 +1,244 @@
+use std::path::PathBuf;
+
+use anvil_projects::{HarnessKind, ProjectId, WorkerId, WorkspaceBinding};
+use anvil_workers::{
+    CanonicalThreadEvent, PiLocalAdapter, WorkerHarnessAdapter, WorkerRegistry,
+    discover_pi_external_sessions, encode_pi_session_dir_name, parse_git_status_changed_files,
+    parse_pi_rpc_event, split_provider_model, summarize_pi_raw_event,
+};
+use serde_json::json;
+
+#[test]
+fn pi_session_dir_encoding_and_model_splitting_match_pi_spec() {
+    assert_eq!(
+        encode_pi_session_dir_name("/home/palehazy/CodingFiles/HAZYFORGE/hazy-trade"),
+        "--home-palehazy-CodingFiles-HAZYFORGE-hazy-trade--"
+    );
+    assert_eq!(
+        split_provider_model("openai-codex/gpt-6.2-sol"),
+        (Some("openai-codex"), "gpt-6.2-sol")
+    );
+    assert_eq!(split_provider_model("gpt-6.2-sol"), (None, "gpt-6.2-sol"));
+}
+
+#[test]
+fn parse_pi_rpc_events_covers_tools_messages_queues_and_settled() {
+    let pid = ProjectId::new("hazy-trade");
+    let tid = "sess-123";
+
+    let ev_start = parse_pi_rpc_event(
+        &pid,
+        tid,
+        &json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call_1",
+            "toolName": "edit",
+            "args": {"path": "src/candles.rs"}
+        }),
+    )
+    .expect("tool start parsed");
+    assert!(matches!(
+        ev_start,
+        CanonicalThreadEvent::ToolStarted { ref tool_name, ref args_summary, .. }
+            if tool_name == "edit" && args_summary.contains("src/candles.rs")
+    ));
+
+    let ev_end = parse_pi_rpc_event(
+        &pid,
+        tid,
+        &json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_1",
+            "toolName": "edit",
+            "isError": false,
+            "result": {"content": [{"type": "text", "text": "Updated 12 lines"}]}
+        }),
+    )
+    .expect("tool end parsed");
+    assert!(matches!(
+        ev_end,
+        CanonicalThreadEvent::ToolFinished { is_error: false, ref result_summary, .. }
+            if result_summary.contains("Updated 12 lines")
+    ));
+
+    let ev_msg = parse_pi_rpc_event(
+        &pid,
+        tid,
+        &json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Candlestick series wired and tested."}]
+            }
+        }),
+    )
+    .expect("assistant msg parsed");
+    assert!(matches!(
+        ev_msg,
+        CanonicalThreadEvent::AssistantMessage { ref text, .. }
+            if text.contains("Candlestick series")
+    ));
+
+    let ev_settled = parse_pi_rpc_event(
+        &pid,
+        tid,
+        &json!({"type": "agent_settled", "aborted": false}),
+    )
+    .expect("settled parsed");
+    assert!(matches!(
+        ev_settled,
+        CanonicalThreadEvent::AgentSettled { aborted: false, .. }
+    ));
+}
+
+#[test]
+fn discovers_and_compacts_external_pi_sessions_read_only() {
+    let tmp = std::env::temp_dir().join(format!("anvil-pi-ext-{}", uuid::Uuid::new_v4()));
+    let ws = "/tmp/demo-project";
+    let encoded = encode_pi_session_dir_name(ws);
+    let session_dir = tmp.join(&encoded);
+    std::fs::create_dir_all(&session_dir).unwrap();
+
+    let session_file = session_dir.join("2026-12-03_abc123.jsonl");
+    let lines = [
+        json!({"type":"session","version":3,"id":"abc123","timestamp":"2026-12-03T10:00:00Z","cwd":ws}),
+        json!({"type":"model_change","provider":"openai-codex","modelId":"gpt-6.2-sol"}),
+        json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-03T10:00:01Z","message":{"role":"user","content":"Check cargo tests"}}),
+        json!({"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-03T10:00:05Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash"},{"type":"text","text":"All 14 cargo tests pass."}]}}),
+    ];
+    let body = lines
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&session_file, body).unwrap();
+
+    let found = discover_pi_external_sessions(&tmp, &WorkerId::local(), ws, 5).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].session_id, "abc123");
+    assert_eq!(found[0].model, "openai-codex/gpt-6.2-sol");
+    assert!(found[0].summary.contains("All 14 cargo tests pass."));
+    assert!(found[0].summary.contains("bash"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn local_adapter_verifies_and_initializes_git_workspace_safely() {
+    let tmp = std::env::temp_dir().join(format!("anvil-pi-git-{}", uuid::Uuid::new_v4()));
+    let sessions_dir = tmp.join("sessions");
+    let ws_dir = tmp.join("scratch-trade");
+
+    let adapter = PiLocalAdapter::new(sessions_dir);
+    let before = adapter
+        .verify_workspace(&ws_dir.to_string_lossy())
+        .await
+        .unwrap();
+    assert!(!before.exists);
+    assert!(!before.is_git_repo);
+
+    let binding: WorkspaceBinding = adapter
+        .init_git_workspace(&ws_dir.to_string_lossy())
+        .await
+        .unwrap();
+    assert!(binding.verified_git);
+    assert!(binding.worker_id.is_local());
+
+    let after = adapter.verify_workspace(&binding.path).await.unwrap();
+    assert!(after.exists);
+    assert!(after.is_git_repo);
+
+    // WorkerRegistry resolves ("local", Pi) cleanly.
+    let reg = WorkerRegistry::with_local_pi(PathBuf::from(&tmp)).await;
+    let check = reg
+        .verify_workspace(&WorkerId::local(), HarnessKind::Pi, &binding.path)
+        .await
+        .unwrap();
+    assert!(check.is_git_repo);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn raw_event_summarizer_and_git_status_parser_work_accurately() {
+    // Streaming char deltas and successful RPC acks are skipped.
+    assert!(summarize_pi_raw_event(&json!({"type": "message_update"})).is_none());
+    assert!(summarize_pi_raw_event(&json!({"type": "tool_execution_update"})).is_none());
+    assert!(summarize_pi_raw_event(&json!({"type": "response", "success": true})).is_none());
+
+    // Failed RPC response is preserved.
+    let (ev_t, summary) = summarize_pi_raw_event(&json!({
+        "type": "response",
+        "command": "prompt",
+        "success": false,
+        "error": "busy"
+    }))
+    .expect("failed rpc captured");
+    assert_eq!(ev_t, "rpc_error");
+    assert!(summary.contains("busy"));
+
+    // Tool executions and full assistant messages are preserved.
+    let (ev_t, summary) = summarize_pi_raw_event(&json!({
+        "type": "tool_execution_end",
+        "toolName": "bash",
+        "isError": false,
+        "result": {"content": [{"type": "text", "text": "test result: ok. 12 passed"}]}
+    }))
+    .expect("tool end captured");
+    assert_eq!(ev_t, "tool_execution_end");
+    assert!(summary.contains("12 passed"));
+
+    let files = parse_git_status_changed_files(
+        "?? README.md\n M src/main.rs\nR  old.rs -> src/new.rs\n?? \"docs/slime guide.md\"\n",
+    );
+    assert_eq!(
+        files,
+        vec![
+            "README.md".to_string(),
+            "src/main.rs".to_string(),
+            "src/new.rs".to_string(),
+            "docs/slime guide.md".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn inspect_workspace_diff_and_sync_stack_contract_work_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("anvil-pi-diff-{}", uuid::Uuid::new_v4()));
+    let sessions_dir = tmp.join("sessions");
+    let ws_dir = tmp.join("slime-repo");
+    let pid = ProjectId::new("slime-hq");
+
+    let adapter = PiLocalAdapter::new(sessions_dir.clone());
+    let binding = adapter
+        .init_git_workspace(&ws_dir.to_string_lossy())
+        .await
+        .unwrap();
+
+    // Write an untracked file and confirm real git evidence picks it up even with 0 commits.
+    std::fs::write(ws_dir.join("index.html"), "<h1>Slime HQ</h1>\n").unwrap();
+    let ev = adapter
+        .inspect_workspace_diff(&binding.path)
+        .await
+        .unwrap();
+    assert!(ev.exists);
+    assert!(ev.is_git_repo);
+    assert_eq!(ev.changed_files, vec!["index.html".to_string()]);
+    assert!(ev.status_short.contains("index.html"));
+
+    // Sync the cache-preserving stack contract and confirm both extension & contract exist.
+    adapter
+        .sync_stack_contract(&pid, "# Active Lease\n- wi-1: Build Slime Website")
+        .await
+        .unwrap();
+    let ext_file = sessions_dir.join("slime-hq").join("anvil-stack-section.ts");
+    let contract_file = sessions_dir.join("slime-hq").join("stack-contract.md");
+    assert!(ext_file.is_file());
+    assert!(contract_file.is_file());
+    let ext_src = std::fs::read_to_string(&ext_file).unwrap();
+    assert!(ext_src.contains("systemPromptOptions.sections.anvil_project_stack"));
+    let contract_src = std::fs::read_to_string(&contract_file).unwrap();
+    assert!(contract_src.contains("wi-1: Build Slime Website"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

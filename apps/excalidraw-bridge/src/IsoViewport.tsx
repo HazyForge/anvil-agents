@@ -1,0 +1,3244 @@
+import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import type {
+  DraggableNodeInfo,
+  EditorOption,
+  InspectInfo,
+  IsoPalette,
+  RenderPrimitive,
+  RenderScene,
+  RouteDecisionViz,
+} from "./types";
+import {
+  drawConveyorParcel,
+  drawIsoBeltRun,
+  drawPortDock,
+  drawSplitterHub,
+  evaluateParcelMotion,
+  type ConveyorMotionMode,
+  type EvaluatedParcel,
+  type ShowcaseConveyorState,
+} from "./conveyorRender";
+
+const CELL_X_DX = 10.4;
+const CELL_X_DY = 6.0;
+const CELL_Y_DX = -10.4;
+const CELL_Y_DY = 6.0;
+const CELL_Z_DY = -12.0;
+
+interface PaletteStyle {
+  stroke: string;
+  top: string;
+  left: string;
+  right: string;
+  text: string;
+  glow: string;
+}
+
+const PALETTES: Record<IsoPalette, PaletteStyle> = {
+  grey: {
+    stroke: "#475569",
+    top: "#f8fafc",
+    left: "#cbd5e1",
+    right: "#e2e8f0",
+    text: "#334155",
+    glow: "rgba(71, 85, 105, 0.22)",
+  },
+  dark: {
+    stroke: "#1e293b",
+    top: "#475569",
+    left: "#1e293b",
+    right: "#334155",
+    text: "#f8fafc",
+    glow: "rgba(30, 41, 59, 0.25)",
+  },
+  orange: {
+    stroke: "#c2410c",
+    top: "#fff7ed",
+    left: "#fb923c",
+    right: "#fed7aa",
+    text: "#9a3412",
+    glow: "rgba(234, 88, 12, 0.35)",
+  },
+  blue: {
+    stroke: "#1d4ed8",
+    top: "#eff6ff",
+    left: "#60a5fa",
+    right: "#bfdbfe",
+    text: "#1e40af",
+    glow: "rgba(37, 99, 235, 0.3)",
+  },
+  purple: {
+    stroke: "#7e22ce",
+    top: "#faf5ff",
+    left: "#c084fc",
+    right: "#e9d5ff",
+    text: "#6b21a8",
+    glow: "rgba(147, 51, 234, 0.28)",
+  },
+  green: {
+    stroke: "#15803d",
+    top: "#f0fdf4",
+    left: "#4ade80",
+    right: "#bbf7d0",
+    text: "#166534",
+    glow: "rgba(22, 163, 74, 0.3)",
+  },
+  red: {
+    stroke: "#b91c1c",
+    top: "#fef2f2",
+    left: "#f87171",
+    right: "#fecaca",
+    text: "#991b1b",
+    glow: "rgba(220, 38, 38, 0.35)",
+  },
+  yellow: {
+    stroke: "#b45309",
+    top: "#fffbeb",
+    left: "#fbbf24",
+    right: "#fde68a",
+    text: "#92400e",
+    glow: "rgba(217, 119, 6, 0.3)",
+  },
+  cyan: {
+    stroke: "#0e7490",
+    top: "#ecfeff",
+    left: "#22d3ee",
+    right: "#a5f3fc",
+    text: "#155e75",
+    glow: "rgba(8, 145, 178, 0.3)",
+  },
+  pink: {
+    stroke: "#a21caf",
+    top: "#fdf4ff",
+    left: "#e879f9",
+    right: "#f5d0fe",
+    text: "#86198f",
+    glow: "rgba(192, 38, 211, 0.3)",
+  },
+};
+
+function isoToWorld(x: number, y: number, z: number): { x: number; y: number } {
+  return {
+    x: x * CELL_X_DX + y * CELL_Y_DX,
+    y: x * CELL_X_DY + y * CELL_Y_DY + z * CELL_Z_DY,
+  };
+}
+
+function worldDeltaToIso(dx: number, dy: number): { x: number; y: number } {
+  const diff = dx / CELL_X_DX;
+  const sum = dy / CELL_X_DY;
+  return {
+    x: 0.5 * (sum + diff),
+    y: 0.5 * (sum - diff),
+  };
+}
+
+interface Pt {
+  x: number;
+  y: number;
+}
+
+interface HitRegion {
+  id: string;
+  nodeId: string;
+  polygon: Pt[];
+  inspect?: InspectInfo;
+  accent: string;
+  routeId?: string;
+  isoAction?: {
+    action: string;
+    projectId: string;
+    path?: string;
+    disabled?: boolean;
+    noDrag?: boolean;
+  };
+  fsMeta?: {
+    projectId: string;
+    path: string;
+    isDir: boolean;
+    folded: boolean;
+  };
+}
+
+interface DragState {
+  mode: "pan" | "node";
+  startClientX: number;
+  startClientY: number;
+  startPanX: number;
+  startPanY: number;
+  nodeId?: string;
+  nodeInfo?: DraggableNodeInfo;
+  worldDx: number;
+  worldDy: number;
+  moved: boolean;
+}
+
+/** Canvas camera: pan in CSS px, zoom as a world-to-screen multiplier. */
+export interface IsoCamera {
+  panX: number;
+  panY: number;
+  zoom: number;
+}
+
+export interface IsoScreenRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface IsoViewportHandle {
+  fitView: () => void;
+  zoomBy: (factor: number) => void;
+  focusNode: (nodeId: string) => void;
+  getCamera: () => IsoCamera;
+  /** Apply a camera immediately (scripted showcase camera moves tween through this). */
+  setCamera: (cam: IsoCamera) => void;
+  /** Camera that frames every node, without applying it. */
+  computeFitCamera: () => IsoCamera | null;
+  /** Camera centring `nodeId` at viewport fraction (fx, fy) at `zoom`, without applying it. */
+  computeNodeCamera: (nodeId: string, zoom: number, fx?: number, fy?: number) => IsoCamera | null;
+  /** Screen rect of a node's footprint under the current camera, relative to the viewport. */
+  getNodeScreenRect: (nodeId: string) => IsoScreenRect | null;
+  /** Screen point (top-face centre) of one file/folder block in a project's FS island. */
+  getFsNodeScreenPoint: (projectId: string, path: string) => { x: number; y: number } | null;
+  /** Ids of every node in the current scene (authoring aid for showcase targets). */
+  listNodeIds: () => string[];
+  /** Drive deterministic Showcase conveyor/parcel playback from iso-motion script clock `t` (`null` returns to Live clock). */
+  setShowcaseConveyor: (state: ShowcaseConveyorState | null) => void;
+}
+
+interface IsoViewportProps {
+  scene: RenderScene | null;
+  onSnapNode: (nodeId: string, worldDx: number, worldDy: number) => void;
+  selectedRouteId?: string | null;
+  previewRouteId?: string | null;
+  replayNonce?: number;
+  conveyorMotion?: ConveyorMotionMode;
+  onSelectRoute?: (routeId: string | null) => void;
+  onIsoAction?: (action: { action: string; projectId: string; path?: string; editor?: string }) => void;
+  editors?: EditorOption[];
+  preferredEditor?: string;
+  onChangePreferredEditor?: (editorId: string) => void;
+}
+
+function pointInPoly(px: number, py: number, poly: Pt[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect =
+      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+const textWidthCache = new Map<string, number>();
+
+function measureTextCached(ctx: CanvasRenderingContext2D, font: string, text: string): number {
+  const key = `${font}\0${text}`;
+  const hit = textWidthCache.get(key);
+  if (hit !== undefined) return hit;
+  ctx.font = font;
+  const width = ctx.measureText(text).width;
+  if (textWidthCache.size > 1500) {
+    textWidthCache.clear();
+  }
+  textWidthCache.set(key, width);
+  return width;
+}
+
+function easeOutBack(t: number): number {
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+}
+
+export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>(
+  function IsoViewport(
+    {
+      scene,
+      onSnapNode,
+      selectedRouteId = null,
+      previewRouteId = null,
+      replayNonce = 0,
+      conveyorMotion = "on",
+      onSelectRoute,
+      onIsoAction,
+      editors = [],
+      preferredEditor = "auto",
+      onChangePreferredEditor,
+    },
+    ref
+  ) {
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const viewportSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+    const requestRenderRef = useRef<() => void>(() => {});
+
+    type SceneRenderCache = {
+      scene: RenderScene;
+      connectors: Extract<RenderPrimitive, { kind: "connector" }>[];
+      beltRuns: Extract<RenderPrimitive, { kind: "belt_run" }>[];
+      conveyorParcels: Extract<RenderPrimitive, { kind: "conveyor_parcel" }>[];
+      captions: Extract<RenderPrimitive, { kind: "floor_caption" }>[];
+      modelTags: Extract<RenderPrimitive, { kind: "model_tag" }>[];
+      actionChips: Extract<RenderPrimitive, { kind: "iso_action_chip" }>[];
+      badges: Extract<RenderPrimitive, { kind: "iso_badge" }>[];
+      fileEditBeams: Extract<RenderPrimitive, { kind: "file_edit_beam" }>[];
+      byNode: Map<string, RenderPrimitive[]>;
+      nodeMap: Map<string, DraggableNodeInfo>;
+      sortedNodes: DraggableNodeInfo[];
+      hasAnimatedPrimitives: boolean;
+    };
+    const sceneCacheRef = useRef<SceneRenderCache | null>(null);
+    type StaticLayerCache = {
+      canvas: HTMLCanvasElement;
+      scene: RenderScene;
+      targetW: number;
+      targetH: number;
+      dpr: number;
+      panX: number;
+      panY: number;
+      zoom: number;
+      hoveredId: string | null;
+      activeRouteId: string | null;
+      hitRegions: HitRegion[];
+    };
+    const staticLayerRef = useRef<StaticLayerCache | null>(null);
+    const beamLaunchAtRef = useRef<Map<string, number>>(new Map());
+    const fsEditPulseAtRef = useRef<Map<string, { seq: number; at: number }>>(new Map());
+    const conveyorMotionRef = useRef<ConveyorMotionMode>(conveyorMotion);
+    conveyorMotionRef.current = conveyorMotion;
+    const showcaseConveyorRef = useRef<ShowcaseConveyorState | null>(null);
+    const parcelLaunchAtRef = useRef<Map<string, number>>(new Map());
+    const initialParcelHydratedRef = useRef(false);
+
+    const sceneRef = useRef<RenderScene | null>(scene);
+    sceneRef.current = scene;
+
+    const selectedRouteIdRef = useRef<string | null>(selectedRouteId);
+    selectedRouteIdRef.current = selectedRouteId;
+
+    const previewRouteIdRef = useRef<string | null>(previewRouteId);
+    previewRouteIdRef.current = previewRouteId;
+
+    const hoveredRouteIdRef = useRef<string | null>(null);
+    const routeLaunchAtRef = useRef<Map<string, number>>(new Map());
+    const lastReplayRef = useRef<number>(replayNonce);
+
+    useEffect(() => {
+      if (replayNonce !== lastReplayRef.current) {
+        lastReplayRef.current = replayNonce;
+        if (selectedRouteId) {
+          const nowTs = performance.now();
+          routeLaunchAtRef.current.set(selectedRouteId, nowTs);
+          const scNow = sceneRef.current;
+          if (scNow) {
+            for (const prim of scNow.primitives) {
+              if (prim.kind === "conveyor_parcel" && prim.route_id === selectedRouteId) {
+                parcelLaunchAtRef.current.set(prim.id, nowTs);
+              }
+            }
+          }
+        }
+      }
+      requestRenderRef.current();
+    }, [replayNonce, selectedRouteId, previewRouteId, scene, conveyorMotion]);
+
+    useEffect(() => {
+      if (selectedRouteId) {
+        setPinned(null);
+      }
+    }, [selectedRouteId]);
+
+    const cameraRef = useRef({ panX: 0, panY: 0, zoom: 1.15 });
+    const [zoomPct, setZoomPct] = useState(115);
+
+    const hitRegionsRef = useRef<HitRegion[]>([]);
+    const firstSeenRef = useRef<Map<string, number>>(new Map());
+    const dragRef = useRef<DragState | null>(null);
+    const spaceHeldRef = useRef(false);
+    const initialFittedRef = useRef(false);
+
+    const hoveredIdRef = useRef<string | null>(null);
+    const hoverCardEnteredRef = useRef(false);
+    const hoverCloseTimerRef = useRef<number | null>(null);
+    const [hovered, setHovered] = useState<{
+      id: string;
+      info: InspectInfo;
+      clientX: number;
+      clientY: number;
+      anchorX?: number;
+      anchorY?: number;
+      fsMeta?: {
+        projectId: string;
+        path: string;
+        isDir: boolean;
+        folded: boolean;
+      };
+    } | null>(null);
+    const hoveredRef = useRef(hovered);
+    hoveredRef.current = hovered;
+    const [pinned, setPinned] = useState<InspectInfo | null>(null);
+    const [cursorStyle, setCursorStyle] = useState<string>("grab");
+
+    const cancelHoverClose = useCallback(() => {
+      if (hoverCloseTimerRef.current !== null) {
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
+    }, []);
+
+    const scheduleHoverClose = useCallback(
+      (delayMs = 260) => {
+        cancelHoverClose();
+        hoverCloseTimerRef.current = window.setTimeout(() => {
+          hoverCloseTimerRef.current = null;
+          if (!hoverCardEnteredRef.current) {
+            setHovered(null);
+          }
+        }, delayMs);
+      },
+      [cancelHoverClose]
+    );
+
+    useEffect(() => {
+      return () => cancelHoverClose();
+    }, [cancelHoverClose]);
+
+    const computeFitCamera = useCallback((): IsoCamera | null => {
+      const el = containerRef.current;
+      const sc = sceneRef.current;
+      if (!el || !sc || sc.nodes.length === 0) return null;
+
+      const rect = el.getBoundingClientRect();
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+
+      for (const n of sc.nodes) {
+        const corners = [
+          isoToWorld(n.anchor.x, n.anchor.y, 0),
+          isoToWorld(n.anchor.x + n.width, n.anchor.y, 0),
+          isoToWorld(n.anchor.x + n.width, n.anchor.y + n.depth, 0),
+          isoToWorld(n.anchor.x, n.anchor.y + n.depth, 0),
+          isoToWorld(n.anchor.x, n.anchor.y, 9),
+        ];
+        for (const c of corners) {
+          minX = Math.min(minX, c.x);
+          maxX = Math.max(maxX, c.x);
+          minY = Math.min(minY, c.y);
+          maxY = Math.max(maxY, c.y);
+        }
+      }
+
+      const pad = 64;
+      const worldW = Math.max(200, maxX - minX);
+      const worldH = Math.max(200, maxY - minY);
+      const scaleX = (rect.width - pad * 2) / worldW;
+      const scaleY = (rect.height - pad * 2 - 48) / worldH;
+      const zoom = Math.max(0.45, Math.min(1.65, Math.min(scaleX, scaleY)));
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+
+      return {
+        zoom,
+        panX: rect.width * 0.52 - cx * zoom,
+        panY: rect.height * 0.5 - cy * zoom,
+      };
+    }, []);
+
+    const setCamera = useCallback((cam: IsoCamera) => {
+      cameraRef.current = { panX: cam.panX, panY: cam.panY, zoom: cam.zoom };
+      const pct = Math.round(cam.zoom * 100);
+      setZoomPct((prev) => (prev === pct ? prev : pct));
+      requestRenderRef.current();
+    }, []);
+
+    const fitView = useCallback(() => {
+      const cam = computeFitCamera();
+      if (cam) setCamera(cam);
+    }, [computeFitCamera, setCamera]);
+
+    const computeNodeCamera = useCallback(
+      (nodeId: string, zoom: number, fx = 0.5, fy = 0.44): IsoCamera | null => {
+        const el = containerRef.current;
+        const sc = sceneRef.current;
+        if (!el || !sc) return null;
+        const target = sc.nodes.find((n) => n.node_id === nodeId);
+        if (!target) return null;
+        const rect = el.getBoundingClientRect();
+        const center = isoToWorld(
+          target.anchor.x + target.width * 0.5,
+          target.anchor.y + target.depth * 0.5,
+          1.5
+        );
+        return {
+          zoom,
+          panX: rect.width * fx - center.x * zoom,
+          panY: rect.height * fy - center.y * zoom,
+        };
+      },
+      []
+    );
+
+    const getNodeScreenRect = useCallback((nodeId: string): IsoScreenRect | null => {
+      const sc = sceneRef.current;
+      if (!sc) return null;
+      const n = sc.nodes.find((node) => node.node_id === nodeId);
+      if (!n) return null;
+      const cam = cameraRef.current;
+      const corners = [
+        isoToWorld(n.anchor.x, n.anchor.y, 0),
+        isoToWorld(n.anchor.x + n.width, n.anchor.y, 0),
+        isoToWorld(n.anchor.x + n.width, n.anchor.y + n.depth, 0),
+        isoToWorld(n.anchor.x, n.anchor.y + n.depth, 0),
+        isoToWorld(n.anchor.x + n.width * 0.5, n.anchor.y + n.depth * 0.5, 4),
+      ];
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const c of corners) {
+        const sx = c.x * cam.zoom + cam.panX;
+        const sy = c.y * cam.zoom + cam.panY;
+        minX = Math.min(minX, sx);
+        maxX = Math.max(maxX, sx);
+        minY = Math.min(minY, sy);
+        maxY = Math.max(maxY, sy);
+      }
+      return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+    }, []);
+
+    const getFsNodeScreenPoint = useCallback((projectId: string, path: string) => {
+      const sc = sceneRef.current;
+      if (!sc) return null;
+      const prim = sc.primitives.find(
+        (p) => p.kind === "fs_node" && p.project_id === projectId && p.path === path
+      );
+      if (!prim || prim.kind !== "fs_node") return null;
+      const cam = cameraRef.current;
+      const top = isoToWorld(prim.x + prim.w * 0.5, prim.y + prim.d * 0.5, prim.z + prim.h);
+      return { x: top.x * cam.zoom + cam.panX, y: top.y * cam.zoom + cam.panY };
+    }, []);
+
+    const zoomBy = useCallback((factor: number) => {
+      const el = containerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const cx = rect.width * 0.5;
+      const cy = rect.height * 0.5;
+      const cam = cameraRef.current;
+      const nextZoom = Math.max(0.35, Math.min(2.4, cam.zoom * factor));
+      const worldX = (cx - cam.panX) / cam.zoom;
+      const worldY = (cy - cam.panY) / cam.zoom;
+      cameraRef.current = {
+        zoom: nextZoom,
+        panX: cx - worldX * nextZoom,
+        panY: cy - worldY * nextZoom,
+      };
+      setZoomPct(Math.round(nextZoom * 100));
+      requestRenderRef.current();
+    }, []);
+
+    const focusNode = useCallback((nodeId: string) => {
+      const el = containerRef.current;
+      const sc = sceneRef.current;
+      if (!el || !sc) return;
+      const target = sc.nodes.find((n) => n.node_id === nodeId);
+      if (!target) return;
+      const rect = el.getBoundingClientRect();
+      const center = isoToWorld(
+        target.anchor.x + target.width * 0.5,
+        target.anchor.y + target.depth * 0.5,
+        1.5
+      );
+      const nextZoom = Math.max(cameraRef.current.zoom, 0.92);
+      cameraRef.current = {
+        zoom: nextZoom,
+        panX: rect.width * 0.5 - center.x * nextZoom,
+        panY: rect.height * 0.44 - center.y * nextZoom,
+      };
+      setZoomPct(Math.round(nextZoom * 100));
+      requestRenderRef.current();
+    }, []);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        fitView,
+        zoomBy,
+        focusNode,
+        getCamera: () => ({ ...cameraRef.current }),
+        setCamera,
+        computeFitCamera,
+        computeNodeCamera,
+        getNodeScreenRect,
+        getFsNodeScreenPoint,
+        listNodeIds: () => sceneRef.current?.nodes.map((n) => n.node_id) ?? [],
+        setShowcaseConveyor: (state: ShowcaseConveyorState | null) => {
+          showcaseConveyorRef.current = state;
+          requestRenderRef.current();
+        },
+      }),
+      [
+        fitView,
+        zoomBy,
+        focusNode,
+        setCamera,
+        computeFitCamera,
+        computeNodeCamera,
+        getNodeScreenRect,
+        getFsNodeScreenPoint,
+      ]
+    );
+
+    // Auto-fit once initial scene arrives
+    useEffect(() => {
+      if (scene && scene.nodes.length > 0 && !initialFittedRef.current) {
+        initialFittedRef.current = true;
+        window.requestAnimationFrame(() => fitView());
+      }
+    }, [scene, fitView]);
+
+    // Track Spacebar for pan override & Escape to unpin inspector
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.code === "Space" && document.activeElement?.tagName !== "INPUT") {
+          spaceHeldRef.current = true;
+        }
+        if (e.code === "Escape") {
+          setPinned(null);
+        }
+      };
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.code === "Space") spaceHeldRef.current = false;
+      };
+      window.addEventListener("keydown", onKeyDown);
+      window.addEventListener("keyup", onKeyUp);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("keyup", onKeyUp);
+      };
+    }, []);
+
+    // Demand-driven HiDPI Canvas2D render loop:
+    // - Caches container size via ResizeObserver (zero per-frame layout reflow!)
+    // - Pre-buckets & sorts scene primitives once per scene change
+    // - Runs smoothly at 60fps during drag/pan/zoom, ~30fps during live pulses/arcs, and 0% CPU when idle!
+    useEffect(() => {
+      let rafId = 0;
+      let lastDrawAt = 0;
+      let forceImmediate = true;
+
+      const scheduleDraw = (immediate = false) => {
+        if (immediate) forceImmediate = true;
+        if (rafId !== 0) return;
+        rafId = window.requestAnimationFrame(draw);
+      };
+
+      requestRenderRef.current = () => scheduleDraw(true);
+
+      const containerEl = containerRef.current;
+      let ro: ResizeObserver | null = null;
+      if (containerEl) {
+        const initialRect = containerEl.getBoundingClientRect();
+        viewportSizeRef.current = { width: initialRect.width, height: initialRect.height };
+        ro = new ResizeObserver((entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          viewportSizeRef.current = {
+            width: entry.contentRect.width,
+            height: entry.contentRect.height,
+          };
+          scheduleDraw(true);
+        });
+        ro.observe(containerEl);
+      }
+
+      let lastThrottleMs = 32;
+
+      const draw = (now: number) => {
+        rafId = 0;
+
+        // Throttle ambient idle animations when not dragging or explicitly invalidated
+        const isDraggingNow = dragRef.current !== null;
+        if (!forceImmediate && !isDraggingNow && now - lastDrawAt < lastThrottleMs) {
+          scheduleDraw(false);
+          return;
+        }
+        forceImmediate = false;
+        lastDrawAt = now;
+
+        const canvas = canvasRef.current;
+        const container = containerRef.current;
+        if (!canvas || !container) return;
+
+        let W = viewportSizeRef.current.width;
+        let H = viewportSizeRef.current.height;
+        if (W <= 0 || H <= 0) {
+          const rect = container.getBoundingClientRect();
+          W = rect.width;
+          H = rect.height;
+          viewportSizeRef.current = { width: W, height: H };
+        }
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const targetW = Math.max(1, Math.floor(W * dpr));
+        const targetH = Math.max(1, Math.floor(H * dpr));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+
+        const sc = sceneRef.current;
+        if (!sc) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.fillStyle = "#fafaf9";
+          ctx.fillRect(0, 0, W, H);
+          return;
+        }
+
+        const cam = cameraRef.current;
+        const toScreen = (ix: number, iy: number, iz: number): Pt => {
+          const w = isoToWorld(ix, iy, iz);
+          return {
+            x: w.x * cam.zoom + cam.panX,
+            y: w.y * cam.zoom + cam.panY,
+          };
+        };
+
+        // Pre-bucket & sort scene primitives once whenever `sc` reference changes (zero per-frame Map churn!)
+        let cache = sceneCacheRef.current;
+        if (!cache || cache.scene !== sc) {
+          const connectors: Extract<RenderPrimitive, { kind: "connector" }>[] = [];
+          const beltRuns: Extract<RenderPrimitive, { kind: "belt_run" }>[] = [];
+          const conveyorParcels: Extract<RenderPrimitive, { kind: "conveyor_parcel" }>[] = [];
+          const captions: Extract<RenderPrimitive, { kind: "floor_caption" }>[] = [];
+          const modelTags: Extract<RenderPrimitive, { kind: "model_tag" }>[] = [];
+          const actionChips: Extract<RenderPrimitive, { kind: "iso_action_chip" }>[] = [];
+          const badges: Extract<RenderPrimitive, { kind: "iso_badge" }>[] = [];
+          const fileEditBeams: Extract<RenderPrimitive, { kind: "file_edit_beam" }>[] = [];
+          const byNode = new Map<string, RenderPrimitive[]>();
+          let hasAnimatedPrimitives = false;
+
+          for (const prim of sc.primitives) {
+            if (prim.kind === "connector") {
+              if (prim.animated) hasAnimatedPrimitives = true;
+              connectors.push(prim);
+            } else if (prim.kind === "belt_run") {
+              if (prim.active_flow) hasAnimatedPrimitives = true;
+              beltRuns.push(prim);
+            } else if (prim.kind === "conveyor_parcel") {
+              conveyorParcels.push(prim);
+            } else if (prim.kind === "floor_caption") {
+              captions.push(prim);
+            } else if (prim.kind === "model_tag") {
+              if (prim.status === "calling") hasAnimatedPrimitives = true;
+              modelTags.push(prim);
+            } else if (prim.kind === "iso_action_chip") {
+              actionChips.push(prim);
+            } else if (prim.kind === "iso_badge") {
+              if (prim.pulse) hasAnimatedPrimitives = true;
+              badges.push(prim);
+            } else if (prim.kind === "file_edit_beam") {
+              fileEditBeams.push(prim);
+            } else {
+              if (
+                (prim.kind === "box" && prim.anim === "pulse_active") ||
+                (prim.kind === "belt" && prim.active_flow) ||
+                (prim.kind === "timer_dial" && prim.is_open)
+              ) {
+                hasAnimatedPrimitives = true;
+              }
+              const list = byNode.get(prim.node_id) ?? [];
+              list.push(prim);
+              byNode.set(prim.node_id, list);
+            }
+          }
+          const nodeMap = new Map<string, DraggableNodeInfo>();
+          for (const n of sc.nodes) {
+            nodeMap.set(n.node_id, n);
+          }
+          const sortedNodes = [...sc.nodes].sort(
+            (a, b) => a.anchor.x + a.anchor.y - (b.anchor.x + b.anchor.y)
+          );
+          cache = {
+            scene: sc,
+            connectors,
+            beltRuns,
+            conveyorParcels,
+            captions,
+            modelTags,
+            actionChips,
+            badges,
+            fileEditBeams,
+            byNode,
+            nodeMap,
+            sortedNodes,
+            hasAnimatedPrimitives,
+          };
+          sceneCacheRef.current = cache;
+        }
+
+        const routes: RouteDecisionViz[] = sc.routes ?? [];
+        const visibleRoutes = routes.slice(-12);
+        const primToRoute = new Map<string, string>();
+        let anyRouteTraveling = false;
+        for (const r of visibleRoutes) {
+          if (!routeLaunchAtRef.current.has(r.id)) {
+            routeLaunchAtRef.current.set(r.id, now);
+          }
+          if (now - (routeLaunchAtRef.current.get(r.id) ?? now) < 1500) {
+            anyRouteTraveling = true;
+          }
+          for (const pid of r.linked_prim_ids ?? []) {
+            primToRoute.set(pid, r.id);
+          }
+        }
+        const activeRouteId =
+          previewRouteIdRef.current ??
+          hoveredRouteIdRef.current ??
+          selectedRouteIdRef.current;
+        const activeRoute = activeRouteId
+          ? visibleRoutes.find((r) => r.id === activeRouteId) ?? null
+          : null;
+
+        const {
+          connectors,
+          beltRuns,
+          conveyorParcels,
+          captions,
+          modelTags,
+          actionChips,
+          badges,
+          fileEditBeams,
+          byNode,
+          nodeMap,
+        } = cache;
+
+        // Evaluate physical conveyor parcels (pure Showcase script time OR snappy non-blocking Live clock)
+        const showcaseState = showcaseConveyorRef.current;
+        const motionMode = conveyorMotionRef.current;
+        const phaseClockMs = showcaseState ? showcaseState.t * 1000 : now;
+
+        const currentParcelIds = new Set<string>();
+        for (const p of conveyorParcels) currentParcelIds.add(p.id);
+        if (conveyorParcels.length === 0) {
+          parcelLaunchAtRef.current.clear();
+          initialParcelHydratedRef.current = false;
+        } else {
+          for (const id of Array.from(parcelLaunchAtRef.current.keys())) {
+            if (!currentParcelIds.has(id)) {
+              parcelLaunchAtRef.current.delete(id);
+            }
+          }
+        }
+
+        const isBulkHistoricalSnapshot =
+          !showcaseState &&
+          !initialParcelHydratedRef.current &&
+          conveyorParcels.length > 6 &&
+          conveyorParcels.every((p) => p.factory_claimed);
+
+        if (conveyorParcels.length > 0) {
+          initialParcelHydratedRef.current = true;
+        }
+
+        const evaluatedParcels: EvaluatedParcel[] = [];
+        const activeBranchKeys = new Set<string>();
+        const arrivingDockNodes = new Set<string>();
+        const inTransitReceiptIds = new Set<string>();
+        let anyParcelMoving = false;
+        let trunkActiveByParcel = false;
+        let activeSplitterExitId: string | null = null;
+        let bestSplitterDist = Infinity;
+
+        for (const parcel of conveyorParcels) {
+          let launchMs = parcelLaunchAtRef.current.get(parcel.id);
+          if (launchMs === undefined) {
+            if (isBulkHistoricalSnapshot || motionMode === "off") {
+              launchMs = -1e9;
+            } else {
+              const staggerMs = parcel.batch_slot * (motionMode === "fast" ? 55 : 220);
+              launchMs = now + staggerMs;
+            }
+            parcelLaunchAtRef.current.set(parcel.id, launchMs);
+          }
+
+          const ev = evaluateParcelMotion(parcel, {
+            mode: motionMode,
+            nowMs: now,
+            liveLaunchMs: launchMs,
+            showcase: showcaseState,
+          });
+          evaluatedParcels.push(ev);
+
+          if (ev.phase !== "entered") {
+            anyParcelMoving = true;
+          }
+          if (ev.onTrunk) {
+            trunkActiveByParcel = true;
+          }
+          if (ev.onBranch) {
+            if (parcel.lane === "general") activeBranchKeys.add("general");
+            else if (parcel.lane === "unsure") activeBranchKeys.add("unsure");
+            else if (parcel.lane === "fluff") activeBranchKeys.add("fluff");
+            else {
+              activeBranchKeys.add("project");
+              activeBranchKeys.add(parcel.target_node_id);
+            }
+          }
+          if (ev.atSplitter && ev.splitterDist < bestSplitterDist) {
+            bestSplitterDist = ev.splitterDist;
+            activeSplitterExitId = parcel.exit_id;
+          }
+          if (ev.atDock) {
+            arrivingDockNodes.add(parcel.target_node_id);
+          }
+          if (ev.phase === "waiting" || ev.phase === "belt") {
+            if (parcel.lane === "general") {
+              inTransitReceiptIds.add(`lane_q_item_${parcel.burst_id}_${parcel.clause_index}`);
+            } else if (parcel.lane === "unsure") {
+              inTransitReceiptIds.add(`lane_unsure_item_${parcel.burst_id}_${parcel.clause_index}`);
+            }
+          }
+        }
+
+        const visibleParcels = evaluatedParcels
+          .filter((ev) => ev.phase !== "entered" && ev.opacity > 0.02)
+          .sort((a, b) => a.pos.x + a.pos.y - (b.pos.x + b.pos.y));
+
+        const activeDrag = dragRef.current?.mode === "node" ? dragRef.current : null;
+        const dragIsoDelta = activeDrag
+          ? worldDeltaToIso(activeDrag.worldDx, activeDrag.worldDy)
+          : { x: 0, y: 0 };
+
+        // Track primitive spawn ages & fresh FS edit pulses before deciding static-layer caching
+        const seenMap = firstSeenRef.current;
+        const currentIds = new Set<string>();
+        let anySpringActive = false;
+        for (const node of cache.sortedNodes) {
+          const prims = byNode.get(node.node_id);
+          if (!prims) continue;
+          for (const prim of prims) {
+            currentIds.add(prim.id);
+            let firstSeen = seenMap.get(prim.id);
+            if (firstSeen === undefined) {
+              firstSeen = now;
+              seenMap.set(prim.id, now);
+            }
+            const age = now - firstSeen;
+            if (
+              (prim.kind === "box" &&
+                (prim.anim === "drop_in" || prim.anim === "arc_bin") &&
+                age < 550) ||
+              (prim.kind === "cutoff_plane" && age < 620)
+            ) {
+              anySpringActive = true;
+            }
+            if (prim.kind === "fs_node" && prim.last_edit_seq > 0) {
+              const pulseKey = `${prim.project_id}:${prim.path}`;
+              const prevPulse = fsEditPulseAtRef.current.get(pulseKey);
+              if (!prevPulse || prevPulse.seq !== prim.last_edit_seq) {
+                fsEditPulseAtRef.current.set(pulseKey, { seq: prim.last_edit_seq, at: now });
+                anySpringActive = true;
+              } else if (now - prevPulse.at < 2000) {
+                anySpringActive = true;
+              }
+            }
+          }
+        }
+        for (const id of seenMap.keys()) {
+          if (!currentIds.has(id)) {
+            seenMap.delete(id);
+          }
+        }
+
+        const isDynamicNodePrim = (prim: RenderPrimitive): boolean =>
+          (prim.kind === "box" && prim.anim === "pulse_active") ||
+          (prim.kind === "belt" && prim.active_flow) ||
+          (prim.kind === "timer_dial" && prim.is_open);
+
+        const paintBatchedGrid = (gctx: CanvasRenderingContext2D) => {
+          if (!sc.show_grid) return;
+          const minX = -14;
+          const maxX = 96;
+          const minY = -28;
+          const maxY = 68;
+          const step = Math.max(1, Math.round(sc.snap_step * 2));
+
+          gctx.save();
+          // 1 batched path for all minor lines + 1 batched path for all major lines (80 strokes -> 2!)
+          gctx.beginPath();
+          for (let gx = minX; gx <= maxX; gx += step) {
+            if (gx % (step * 4) === 0) continue;
+            const a = toScreen(gx, minY, 0);
+            const b = toScreen(gx, maxY, 0);
+            gctx.moveTo(a.x, a.y);
+            gctx.lineTo(b.x, b.y);
+          }
+          for (let gy = minY; gy <= maxY; gy += step) {
+            if (gy % (step * 4) === 0) continue;
+            const a = toScreen(minX, gy, 0);
+            const b = toScreen(maxX, gy, 0);
+            gctx.moveTo(a.x, a.y);
+            gctx.lineTo(b.x, b.y);
+          }
+          gctx.strokeStyle = "#eef1f5";
+          gctx.lineWidth = 0.75;
+          gctx.stroke();
+
+          gctx.beginPath();
+          for (let gx = minX; gx <= maxX; gx += step) {
+            if (gx % (step * 4) !== 0) continue;
+            const a = toScreen(gx, minY, 0);
+            const b = toScreen(gx, maxY, 0);
+            gctx.moveTo(a.x, a.y);
+            gctx.lineTo(b.x, b.y);
+          }
+          for (let gy = minY; gy <= maxY; gy += step) {
+            if (gy % (step * 4) !== 0) continue;
+            const a = toScreen(minX, gy, 0);
+            const b = toScreen(maxX, gy, 0);
+            gctx.moveTo(a.x, a.y);
+            gctx.lineTo(b.x, b.y);
+          }
+          gctx.strokeStyle = "#dde3ea";
+          gctx.lineWidth = 1.1;
+          gctx.stroke();
+          gctx.restore();
+        };
+
+        const renderNodePrimitive = (
+          pctx: CanvasRenderingContext2D,
+          prim: RenderPrimitive,
+          ox: number,
+          oy: number,
+          isDragged: boolean,
+          outHits: HitRegion[]
+        ) => {
+          const age = now - (seenMap.get(prim.id) ?? now);
+          const isHovered = hoveredIdRef.current === prim.id;
+
+          if (prim.kind === "box") {
+            if (inTransitReceiptIds.has(prim.id)) return;
+            let animZ = 0;
+            if (prim.anim === "drop_in" || prim.anim === "arc_bin") {
+              const t = Math.min(1, age / 340);
+              animZ = (1 - easeOutBack(t)) * (prim.anim === "arc_bin" ? 3.2 : 2.2);
+            } else if (prim.anim === "pulse_active") {
+              animZ = Math.sin(now * 0.004) * 0.16;
+            }
+            const bx = prim.x + ox;
+            const by = prim.y + oy;
+            const bz = prim.z + animZ + (isDragged ? 0.5 : 0);
+
+            const linkedRoute = primToRoute.get(prim.id);
+            const isLinkedSelected = linkedRoute !== undefined && linkedRoute === activeRouteId;
+            const poly = drawIsoBox(
+              pctx,
+              toScreen,
+              bx,
+              by,
+              bz,
+              prim.w,
+              prim.d,
+              prim.h,
+              PALETTES[prim.palette],
+              prim.opacity,
+              prim.dashed,
+              prim.struck,
+              prim.face_label,
+              isHovered || isLinkedSelected,
+              cam.zoom
+            );
+            if (prim.palette === "green" && prim.anim === "pulse_active") {
+              const topCenter = toScreen(bx + prim.w * 0.5, by + prim.d * 0.5, bz + prim.h);
+              const ringP = (now * 0.0014) % 1;
+              pctx.save();
+              pctx.beginPath();
+              pctx.ellipse(
+                topCenter.x,
+                topCenter.y,
+                (12 + ringP * 22) * cam.zoom,
+                (7 + ringP * 13) * cam.zoom,
+                0,
+                0,
+                Math.PI * 2
+              );
+              pctx.strokeStyle = "#15803d";
+              pctx.globalAlpha = (1 - ringP) * 0.72;
+              pctx.lineWidth = 2.4;
+              pctx.stroke();
+              pctx.restore();
+            }
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: PALETTES[prim.palette].stroke,
+              routeId: linkedRoute,
+            });
+          } else if (prim.kind === "belt") {
+            const bx = prim.x + ox;
+            const by = prim.y + oy;
+            const bz = prim.z + (isDragged ? 0.5 : 0);
+            const poly = drawIsoBelt(
+              pctx,
+              toScreen,
+              bx,
+              by,
+              bz,
+              prim.length,
+              prim.width,
+              PALETTES[prim.palette],
+              prim.active_flow,
+              now,
+              isHovered
+            );
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: PALETTES[prim.palette].stroke,
+            });
+          } else if (prim.kind === "port_dock") {
+            const arriving =
+              (prim.role === "input" && arrivingDockNodes.has(prim.node_id)) ||
+              (prim.role === "output" && trunkActiveByParcel);
+            const poly = drawPortDock(
+              pctx,
+              toScreen,
+              prim,
+              PALETTES[prim.palette],
+              ox,
+              oy,
+              isDragged ? 0.5 : 0,
+              phaseClockMs,
+              cam.zoom,
+              isHovered,
+              arriving
+            );
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: PALETTES[prim.palette].stroke,
+            });
+          } else if (prim.kind === "splitter_hub") {
+            const resolvedExit = activeSplitterExitId ?? prim.active_exit_id ?? null;
+            const poly = drawSplitterHub(
+              pctx,
+              toScreen,
+              prim,
+              PALETTES,
+              resolvedExit,
+              ox,
+              oy,
+              isDragged ? 0.5 : 0,
+              cam.zoom,
+              isHovered
+            );
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: "#334155",
+            });
+          } else if (prim.kind === "cutoff_plane") {
+            const t = Math.min(1, age / 380);
+            const scale = 0.72 + 0.28 * easeOutBack(t);
+            const cx = prim.x + ox + prim.w * 0.5;
+            const cy = prim.y + oy + prim.d * 0.5;
+            const hw = prim.w * 0.5 * scale;
+            const hd = prim.d * 0.5 * scale;
+            const pz = prim.z + (isDragged ? 0.5 : 0);
+
+            const p0 = toScreen(cx - hw, cy - hd, pz);
+            const p1 = toScreen(cx + hw, cy - hd, pz);
+            const p2 = toScreen(cx + hw, cy + hd, pz);
+            const p3 = toScreen(cx - hw, cy + hd, pz);
+
+            pctx.save();
+            pctx.beginPath();
+            pctx.moveTo(p0.x, p0.y);
+            pctx.lineTo(p1.x, p1.y);
+            pctx.lineTo(p2.x, p2.y);
+            pctx.lineTo(p3.x, p3.y);
+            pctx.closePath();
+            const pulse = age < 600 ? 0.22 * (1 - age / 600) : 0;
+            pctx.fillStyle = `rgba(239, 68, 68, ${0.18 + pulse + (isHovered ? 0.14 : 0)})`;
+            pctx.fill();
+            pctx.setLineDash([5, 3]);
+            pctx.strokeStyle = isHovered ? "#991b1b" : "#dc2626";
+            pctx.lineWidth = isHovered ? 2.4 : 1.7;
+            pctx.stroke();
+
+            pctx.setLineDash([]);
+            const badgeFont = Math.max(9, Math.min(12, 10 * cam.zoom));
+            const fontStr = `700 ${badgeFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+            const bw = measureTextCached(pctx, fontStr, prim.badge) + 10;
+            const bh = badgeFont + 7;
+            pctx.fillStyle = "#dc2626";
+            roundRect(pctx, p1.x + 4, p1.y - bh * 0.5, bw, bh, 5);
+            pctx.fill();
+            pctx.font = fontStr;
+            pctx.fillStyle = "#ffffff";
+            pctx.fillText(prim.badge, p1.x + 9, p1.y + badgeFont * 0.34);
+            pctx.restore();
+
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: [p0, p1, p2, p3],
+              inspect: prim.inspect,
+              accent: "#dc2626",
+            });
+          } else if (prim.kind === "timer_dial") {
+            const c = toScreen(prim.at.x + ox, prim.at.y + oy, prim.at.z + (isDragged ? 0.5 : 0));
+            const r = Math.max(18, Math.min(30, 22 * cam.zoom));
+            drawTimerDial(pctx, c, r, prim, isHovered);
+
+            const poly: Pt[] = [];
+            for (let k = 0; k < 8; k++) {
+              const ang = (k / 8) * Math.PI * 2;
+              poly.push({ x: c.x + Math.cos(ang) * (r + 4), y: c.y + Math.sin(ang) * (r + 4) });
+            }
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: prim.is_open ? "#e8590c" : "#15803d",
+            });
+          } else if (prim.kind === "fs_node") {
+            const pulseKey = `${prim.project_id}:${prim.path}`;
+            const prevPulse = fsEditPulseAtRef.current.get(pulseKey);
+            const editAge =
+              prim.last_edit_seq > 0 && prevPulse ? now - prevPulse.at : Infinity;
+            const poly = drawFsNode(
+              pctx,
+              toScreen,
+              prim,
+              ox,
+              oy,
+              isDragged ? 0.5 : 0,
+              isHovered,
+              now,
+              editAge,
+              cam.zoom
+            );
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: PALETTES[prim.palette].stroke,
+              isoAction: {
+                action: prim.is_dir ? "fs_toggle_folder" : "fs_open_diff",
+                projectId: prim.project_id,
+                path: prim.path,
+              },
+              fsMeta: {
+                projectId: prim.project_id,
+                path: prim.path,
+                isDir: prim.is_dir,
+                folded: prim.folded,
+              },
+            });
+          }
+        };
+
+        const renderFloorCaptions = (cctx: CanvasRenderingContext2D) => {
+          for (const cap of captions) {
+            const node = nodeMap.get(cap.node_id);
+            if (!node) continue;
+            const isDragged = activeDrag?.nodeId === cap.node_id;
+            const ox = isDragged ? dragIsoDelta.x : 0;
+            const oy = isDragged ? dragIsoDelta.y : 0;
+            const bottomCorner = toScreen(
+              node.anchor.x + ox + node.width,
+              node.anchor.y + oy + node.depth,
+              isDragged ? 0.5 : 0
+            );
+            const cy = bottomCorner.y + 15;
+            const fs = Math.max(9, Math.min(11, 9.5 * cam.zoom));
+            const titleFont = `800 ${fs}px ui-sans-serif, system-ui, sans-serif`;
+            const metricFont = `600 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+            const titleW = measureTextCached(cctx, titleFont, cap.title);
+            const metricStr = cap.metric ? ` · ${cap.metric}` : "";
+            const metricW = metricStr ? measureTextCached(cctx, metricFont, metricStr) : 0;
+            const padX = 8;
+            const pillW = titleW + metricW + padX * 2;
+            const pillH = fs + 8;
+            const left = bottomCorner.x - pillW * 0.5;
+            const top = cy - pillH * 0.5;
+
+            cctx.save();
+            cctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+            cctx.strokeStyle = "#cbd5e1";
+            cctx.lineWidth = 1;
+            roundRect(cctx, left, top, pillW, pillH, 99);
+            cctx.fill();
+            cctx.stroke();
+
+            cctx.textBaseline = "middle";
+            cctx.font = titleFont;
+            cctx.fillStyle = cap.color;
+            cctx.fillText(cap.title, left + padX, cy + 0.5);
+            if (metricStr) {
+              cctx.font = metricFont;
+              cctx.fillStyle = "#475569";
+              cctx.fillText(metricStr, left + padX + titleW, cy + 0.5);
+            }
+            cctx.restore();
+          }
+        };
+
+        const renderOneRoute = (
+          rctx: CanvasRenderingContext2D,
+          route: RouteDecisionViz,
+          isActive: boolean,
+          outHits: HitRegion[]
+        ) => {
+          const fromNode = route.from_node_id ?? "belt";
+          const fromDx = activeDrag?.nodeId === fromNode ? dragIsoDelta.x : 0;
+          const fromDy = activeDrag?.nodeId === fromNode ? dragIsoDelta.y : 0;
+          const toDx = activeDrag?.nodeId === route.target_node_id ? dragIsoDelta.x : 0;
+          const toDy = activeDrag?.nodeId === route.target_node_id ? dragIsoDelta.y : 0;
+
+          const p0 = toScreen(route.from.x + fromDx, route.from.y + fromDy, route.from.z);
+          const p2 = toScreen(route.to.x + toDx, route.to.y + toDy, route.to.z);
+          const isAnswer = route.flow_kind === "answer" || route.flow_kind === "bus_out";
+          const isBusIn = route.flow_kind === "bus_in";
+          const isToolHook = route.flow_kind === "tool_hook";
+          const archHeight = isAnswer
+            ? isActive
+              ? 10.6
+              : 8.2
+            : isToolHook
+              ? isActive
+                ? 5.0
+                : 3.6
+              : isBusIn
+                ? isActive
+                  ? 7.4
+                  : 5.4
+                : isActive
+                  ? 7.8
+                  : 5.8;
+          const midX = (route.from.x + fromDx + route.to.x + toDx) * 0.5;
+          const midY = (route.from.y + fromDy + route.to.y + toDy) * 0.5;
+          const midZ = Math.max(route.from.z, route.to.z) + archHeight;
+          const p1 = toScreen(midX, midY, midZ);
+
+          const launchAt = routeLaunchAtRef.current.get(route.id) ?? now;
+          const pillPoly = drawRoutingArc(
+            rctx,
+            p0,
+            p1,
+            p2,
+            route,
+            isActive,
+            activeRouteId !== null,
+            now,
+            now - launchAt,
+            cam.zoom
+          );
+
+          if (pillPoly) {
+            outHits.push({
+              id: route.id,
+              nodeId: "",
+              polygon: pillPoly,
+              accent: route.color,
+              routeId: route.id,
+              inspect: {
+                title: isAnswer ? route.title : `Routing Choice: ${route.title}`,
+                badge: route.model ? `${route.lane} · ${route.model}` : `${route.lane} · ${route.intent}`,
+                accent: route.color,
+                subtitle: route.action_summary,
+                body: route.reasoning,
+                fields: [["Destination", route.target_label]],
+              },
+            });
+          }
+        };
+
+        const renderOneModelTag = (
+          mctx: CanvasRenderingContext2D,
+          mt: Extract<RenderPrimitive, { kind: "model_tag" }>,
+          outHits: HitRegion[]
+        ) => {
+          const isDragged = activeDrag?.nodeId === mt.node_id;
+          const ox = isDragged ? dragIsoDelta.x : 0;
+          const oy = isDragged ? dragIsoDelta.y : 0;
+          const anchorPt = toScreen(
+            mt.at.x + ox,
+            mt.at.y + oy,
+            mt.at.z + (isDragged ? 0.5 : 0)
+          );
+          const isHovered = hoveredIdRef.current === mt.id;
+          const pillPoly = drawModelTag(mctx, anchorPt, mt, now, cam.zoom, isHovered);
+          outHits.push({
+            id: mt.id,
+            nodeId: mt.node_id,
+            polygon: pillPoly,
+            inspect: mt.inspect,
+            accent:
+              mt.status === "failed"
+                ? "#dc2626"
+                : mt.status === "calling" || mt.status === "completed"
+                  ? "#15803d"
+                  : "#64748b",
+          });
+        };
+
+        const renderActionChips = (actx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
+          for (const chip of actionChips) {
+            const isDragged = activeDrag?.nodeId === chip.node_id;
+            const ox = isDragged ? dragIsoDelta.x : 0;
+            const oy = isDragged ? dragIsoDelta.y : 0;
+            const pt = toScreen(
+              chip.at.x + ox,
+              chip.at.y + oy,
+              chip.at.z + (isDragged ? 0.5 : 0)
+            );
+            const isHovered = hoveredIdRef.current === chip.id;
+            const poly = drawIsoActionChip(actx, pt, chip, isHovered, cam.zoom);
+            outHits.push({
+              id: chip.id,
+              nodeId: chip.node_id,
+              polygon: poly,
+              accent: chip.accent,
+              isoAction: {
+                action: chip.action,
+                projectId: chip.project_id,
+                path: chip.target_path,
+                disabled: chip.disabled,
+                noDrag: true,
+              },
+            });
+          }
+        };
+
+        const renderBeltRuns = (bctx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
+          for (const belt of beltRuns) {
+            const isHovered = hoveredIdRef.current === belt.id;
+            const liveActive =
+              (belt.route_key === "mixed_trunk" && trunkActiveByParcel) ||
+              activeBranchKeys.has(belt.route_key);
+            const activeFlow =
+              motionMode !== "off" && (liveActive || (belt.active_flow && anyParcelMoving));
+            const poly = drawIsoBeltRun(
+              bctx,
+              toScreen,
+              belt,
+              PALETTES[belt.palette],
+              activeFlow,
+              phaseClockMs,
+              cam.zoom,
+              isHovered
+            );
+            if (poly.length > 0) {
+              outHits.push({
+                id: belt.id,
+                nodeId: belt.node_id,
+                polygon: poly,
+                inspect: belt.inspect,
+                accent: PALETTES[belt.palette].stroke,
+              });
+            }
+          }
+        };
+
+        const renderConveyorParcels = (pctx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
+          for (const ev of visibleParcels) {
+            const p = ev.parcel;
+            const isHovered = hoveredIdRef.current === p.id;
+            const isSelected = p.route_id === activeRouteId;
+            const poly = drawConveyorParcel(
+              pctx,
+              toScreen,
+              p,
+              PALETTES[p.palette],
+              ev.pos,
+              ev.scale,
+              ev.opacity,
+              cam.zoom,
+              isHovered,
+              isSelected
+            );
+            if (poly.length > 0) {
+              outHits.push({
+                id: p.id,
+                nodeId: "",
+                polygon: poly,
+                inspect: p.inspect,
+                accent: PALETTES[p.palette].stroke,
+                routeId: p.route_id,
+              });
+            }
+          }
+        };
+
+        const canUseStaticLayer = !activeDrag && !anySpringActive && !anyParcelMoving;
+        const hitRegions: HitRegion[] = [];
+
+        const showActiveRouteArc =
+          activeRoute !== null &&
+          ((activeRoute.flow_kind ?? "route") !== "route" ||
+            hoveredRouteIdRef.current === activeRoute.id ||
+            previewRouteIdRef.current === activeRoute.id);
+
+        if (canUseStaticLayer) {
+          let sl = staticLayerRef.current;
+          const needsRebuild =
+            !sl ||
+            sl.scene !== sc ||
+            sl.targetW !== targetW ||
+            sl.targetH !== targetH ||
+            sl.dpr !== dpr ||
+            sl.panX !== cam.panX ||
+            sl.panY !== cam.panY ||
+            sl.zoom !== cam.zoom ||
+            sl.hoveredId !== hoveredIdRef.current ||
+            sl.activeRouteId !== activeRouteId;
+
+          if (!sl || needsRebuild) {
+            const off = sl?.canvas ?? document.createElement("canvas");
+            if (off.width !== targetW || off.height !== targetH) {
+              off.width = targetW;
+              off.height = targetH;
+            }
+            const sctx = off.getContext("2d");
+            const staticHits: HitRegion[] = [];
+            if (sctx) {
+              sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+              sctx.fillStyle = "#fafaf9";
+              sctx.fillRect(0, 0, W, H);
+              paintBatchedGrid(sctx);
+
+              // Static connectors
+              for (const conn of connectors) {
+                if (conn.animated) continue;
+                const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
+                const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
+                drawConnectorArrow(sctx, a, b, conn.color, conn.dashed, false, now);
+              }
+
+              // Always-visible floor conveyor belts (drawn under nodes & docks)
+              renderBeltRuns(sctx, staticHits);
+
+              // Static node shadows & static node primitives
+              for (const node of cache.sortedNodes) {
+                const prims = byNode.get(node.node_id);
+                if (!prims) continue;
+
+                const s0 = toScreen(node.anchor.x + 0.3, node.anchor.y + 0.3, -0.35);
+                const s1 = toScreen(node.anchor.x + node.width + 0.3, node.anchor.y + 0.3, -0.35);
+                const s2 = toScreen(
+                  node.anchor.x + node.width + 0.3,
+                  node.anchor.y + node.depth + 0.3,
+                  -0.35
+                );
+                const s3 = toScreen(node.anchor.x + 0.3, node.anchor.y + node.depth + 0.3, -0.35);
+                sctx.beginPath();
+                sctx.moveTo(s0.x, s0.y);
+                sctx.lineTo(s1.x, s1.y);
+                sctx.lineTo(s2.x, s2.y);
+                sctx.lineTo(s3.x, s3.y);
+                sctx.closePath();
+                sctx.fillStyle = "rgba(15, 23, 42, 0.07)";
+                sctx.fill();
+
+                for (const prim of prims) {
+                  if (isDynamicNodePrim(prim)) continue;
+                  renderNodePrimitive(sctx, prim, 0, 0, false, staticHits);
+                }
+              }
+
+              renderFloorCaptions(sctx);
+
+              // Inactive/grayed-out route trails (physical belts replace floating route arches unless hovered/selected)
+              for (const route of visibleRoutes) {
+                if (route.id === activeRouteId) continue;
+                if ((route.flow_kind ?? "route") === "route") continue;
+                renderOneRoute(sctx, route, false, staticHits);
+              }
+
+              // Non-calling model tags
+              for (const mt of modelTags) {
+                if (mt.status === "calling") continue;
+                renderOneModelTag(sctx, mt, staticHits);
+              }
+
+              // Non-pulsing badges
+              for (const badge of badges) {
+                if (badge.pulse) continue;
+                const pt = toScreen(badge.at.x, badge.at.y, badge.at.z);
+                drawIsoBadge(sctx, pt, badge, now, cam.zoom);
+              }
+
+              renderActionChips(sctx, staticHits);
+            }
+            sl = {
+              canvas: off,
+              scene: sc,
+              targetW,
+              targetH,
+              dpr,
+              panX: cam.panX,
+              panY: cam.panY,
+              zoom: cam.zoom,
+              hoveredId: hoveredIdRef.current,
+              activeRouteId,
+              hitRegions: staticHits,
+            };
+            staticLayerRef.current = sl;
+          }
+
+          // 1 single GPU blit for the entire static scene!
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(sl.canvas, 0, 0);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+          for (const h of sl.hitRegions) hitRegions.push(h);
+
+          // Draw ONLY the tiny dynamic overlay items on top!
+          for (const conn of connectors) {
+            if (!conn.animated) continue;
+            const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
+            const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
+            drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, true, now);
+          }
+
+          if (activeRoute) {
+            const targetNode = nodeMap.get(activeRoute.target_node_id);
+            if (targetNode) {
+              const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
+              const pad = 0.65 + pulse * 0.35;
+              const h0 = toScreen(targetNode.anchor.x - pad, targetNode.anchor.y - pad, 0.08);
+              const h1 = toScreen(
+                targetNode.anchor.x + targetNode.width + pad,
+                targetNode.anchor.y - pad,
+                0.08
+              );
+              const h2 = toScreen(
+                targetNode.anchor.x + targetNode.width + pad,
+                targetNode.anchor.y + targetNode.depth + pad,
+                0.08
+              );
+              const h3 = toScreen(
+                targetNode.anchor.x - pad,
+                targetNode.anchor.y + targetNode.depth + pad,
+                0.08
+              );
+              ctx.save();
+              ctx.beginPath();
+              ctx.moveTo(h0.x, h0.y);
+              ctx.lineTo(h1.x, h1.y);
+              ctx.lineTo(h2.x, h2.y);
+              ctx.lineTo(h3.x, h3.y);
+              ctx.closePath();
+              ctx.globalAlpha = 0.14 + pulse * 0.12;
+              ctx.fillStyle = activeRoute.color;
+              ctx.fill();
+              ctx.globalAlpha = 0.75 + pulse * 0.25;
+              ctx.strokeStyle = activeRoute.color;
+              ctx.lineWidth = 2.6;
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+
+          for (const node of cache.sortedNodes) {
+            const prims = byNode.get(node.node_id);
+            if (!prims) continue;
+            for (const prim of prims) {
+              if (!isDynamicNodePrim(prim)) continue;
+              renderNodePrimitive(ctx, prim, 0, 0, false, hitRegions);
+            }
+          }
+
+          if (activeRoute && showActiveRouteArc) {
+            renderOneRoute(ctx, activeRoute, true, hitRegions);
+          }
+
+          for (const mt of modelTags) {
+            if (mt.status !== "calling") continue;
+            renderOneModelTag(ctx, mt, hitRegions);
+          }
+        } else {
+          // Direct full-pass path during node dragging or short 550ms/1800ms drop-in/edit springs
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.fillStyle = "#fafaf9";
+          ctx.fillRect(0, 0, W, H);
+          paintBatchedGrid(ctx);
+
+          // Ghost Isometric Snap Footprint preview BEFORE mouse-up!
+          if (activeDrag?.nodeInfo) {
+            const ni = activeDrag.nodeInfo;
+            const step = sc.snap_step > 0 ? sc.snap_step : 1;
+            const sx = Math.round((ni.anchor.x + dragIsoDelta.x) / step) * step;
+            const sy = Math.round((ni.anchor.y + dragIsoDelta.y) / step) * step;
+
+            const c0 = toScreen(sx, sy, 0);
+            const c1 = toScreen(sx + ni.width, sy, 0);
+            const c2 = toScreen(sx + ni.width, sy + ni.depth, 0);
+            const c3 = toScreen(sx, sy + ni.depth, 0);
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(c0.x, c0.y);
+            ctx.lineTo(c1.x, c1.y);
+            ctx.lineTo(c2.x, c2.y);
+            ctx.lineTo(c3.x, c3.y);
+            ctx.closePath();
+            ctx.fillStyle = "rgba(37, 99, 235, 0.11)";
+            ctx.fill();
+            ctx.setLineDash([6, 4]);
+            ctx.strokeStyle = "#2563eb";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.setLineDash([]);
+            const tag = `snap (${sx}, ${sy})`;
+            const tagFont = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+            const tw = measureTextCached(ctx, tagFont, tag) + 12;
+            ctx.fillStyle = "#1d4ed8";
+            roundRect(ctx, c3.x - 4, c3.y + 6, tw, 20, 6);
+            ctx.fill();
+            ctx.font = tagFont;
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText(tag, c3.x + 2, c3.y + 19);
+            ctx.restore();
+          }
+
+          const sortedNodes = activeDrag
+            ? [...sc.nodes].sort((a, b) => {
+                const ax =
+                  a.anchor.x + (activeDrag.nodeId === a.node_id ? dragIsoDelta.x : 0);
+                const ay =
+                  a.anchor.y + (activeDrag.nodeId === a.node_id ? dragIsoDelta.y : 0);
+                const bx =
+                  b.anchor.x + (activeDrag.nodeId === b.node_id ? dragIsoDelta.x : 0);
+                const by =
+                  b.anchor.y + (activeDrag.nodeId === b.node_id ? dragIsoDelta.y : 0);
+                return ax + ay - (bx + by);
+              })
+            : cache.sortedNodes;
+
+          for (const conn of connectors) {
+            const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
+            const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
+            drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, conn.animated, now);
+          }
+
+          // Floor conveyor belts drawn underneath nodes, docks & parcels
+          renderBeltRuns(ctx, hitRegions);
+
+          for (const node of sortedNodes) {
+            const prims = byNode.get(node.node_id);
+            if (!prims) continue;
+
+            const isDragged = activeDrag?.nodeId === node.node_id;
+            const ox = isDragged ? dragIsoDelta.x : 0;
+            const oy = isDragged ? dragIsoDelta.y : 0;
+            const isRouteTarget = activeRoute?.target_node_id === node.node_id;
+
+            const s0 = toScreen(node.anchor.x + ox + 0.3, node.anchor.y + oy + 0.3, -0.35);
+            const s1 = toScreen(
+              node.anchor.x + ox + node.width + 0.3,
+              node.anchor.y + oy + 0.3,
+              -0.35
+            );
+            const s2 = toScreen(
+              node.anchor.x + ox + node.width + 0.3,
+              node.anchor.y + oy + node.depth + 0.3,
+              -0.35
+            );
+            const s3 = toScreen(
+              node.anchor.x + ox + 0.3,
+              node.anchor.y + oy + node.depth + 0.3,
+              -0.35
+            );
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(s0.x, s0.y);
+            ctx.lineTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+            ctx.lineTo(s3.x, s3.y);
+            ctx.closePath();
+            ctx.fillStyle = isDragged ? "rgba(15, 23, 42, 0.14)" : "rgba(15, 23, 42, 0.07)";
+            ctx.fill();
+
+            if (isRouteTarget && activeRoute) {
+              const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
+              const pad = 0.65 + pulse * 0.35;
+              const h0 = toScreen(node.anchor.x + ox - pad, node.anchor.y + oy - pad, 0.08);
+              const h1 = toScreen(
+                node.anchor.x + ox + node.width + pad,
+                node.anchor.y + oy - pad,
+                0.08
+              );
+              const h2 = toScreen(
+                node.anchor.x + ox + node.width + pad,
+                node.anchor.y + oy + node.depth + pad,
+                0.08
+              );
+              const h3 = toScreen(
+                node.anchor.x + ox - pad,
+                node.anchor.y + oy + node.depth + pad,
+                0.08
+              );
+              ctx.beginPath();
+              ctx.moveTo(h0.x, h0.y);
+              ctx.lineTo(h1.x, h1.y);
+              ctx.lineTo(h2.x, h2.y);
+              ctx.lineTo(h3.x, h3.y);
+              ctx.closePath();
+              ctx.globalAlpha = 0.14 + pulse * 0.12;
+              ctx.fillStyle = activeRoute.color;
+              ctx.fill();
+              ctx.globalAlpha = 0.75 + pulse * 0.25;
+              ctx.strokeStyle = activeRoute.color;
+              ctx.lineWidth = 2.6;
+              ctx.stroke();
+            }
+            ctx.restore();
+
+            for (const prim of prims) {
+              renderNodePrimitive(ctx, prim, ox, oy, isDragged, hitRegions);
+            }
+          }
+
+          // Physical routed clause blocks riding trunk -> splitter -> branch -> dock -> factory entry
+          renderConveyorParcels(ctx, hitRegions);
+
+          renderFloorCaptions(ctx);
+
+          for (const route of visibleRoutes) {
+            if (route.id === activeRouteId) continue;
+            if ((route.flow_kind ?? "route") === "route") continue;
+            renderOneRoute(ctx, route, false, hitRegions);
+          }
+          if (activeRoute && showActiveRouteArc) {
+            renderOneRoute(ctx, activeRoute, true, hitRegions);
+          }
+
+          for (const mt of modelTags) {
+            renderOneModelTag(ctx, mt, hitRegions);
+          }
+
+          for (const badge of badges) {
+            if (badge.pulse) continue;
+            const isDragged = activeDrag?.nodeId === badge.node_id;
+            const ox = isDragged ? dragIsoDelta.x : 0;
+            const oy = isDragged ? dragIsoDelta.y : 0;
+            const pt = toScreen(
+              badge.at.x + ox,
+              badge.at.y + oy,
+              badge.at.z + (isDragged ? 0.5 : 0)
+            );
+            drawIsoBadge(ctx, pt, badge, now, cam.zoom);
+          }
+
+          renderActionChips(ctx, hitRegions);
+        }
+
+        // Animated 3D File Edit Beams from Builder Cube -> modified File slab (or folded ancestor folder!)
+        let anyBeamAnimating = false;
+        const activeBeamIds = new Set<string>();
+        for (const beam of fileEditBeams) {
+          activeBeamIds.add(beam.id);
+          if (!beamLaunchAtRef.current.has(beam.id)) {
+            beamLaunchAtRef.current.set(beam.id, now);
+          }
+          const beamAge = now - (beamLaunchAtRef.current.get(beam.id) ?? now);
+          if (beamAge < 2600) {
+            anyBeamAnimating = true;
+          }
+          const fromDx = activeDrag?.nodeId === beam.from_node_id ? dragIsoDelta.x : 0;
+          const fromDy = activeDrag?.nodeId === beam.from_node_id ? dragIsoDelta.y : 0;
+          const toDx = activeDrag?.nodeId === beam.to_node_id ? dragIsoDelta.x : 0;
+          const toDy = activeDrag?.nodeId === beam.to_node_id ? dragIsoDelta.y : 0;
+          const p0 = toScreen(beam.from.x + fromDx, beam.from.y + fromDy, beam.from.z);
+          const p2 = toScreen(beam.to.x + toDx, beam.to.y + toDy, beam.to.z);
+          const midX = (beam.from.x + fromDx + beam.to.x + toDx) * 0.5;
+          const midY = (beam.from.y + fromDy + beam.to.y + toDy) * 0.5;
+          const midZ = Math.max(beam.from.z, beam.to.z) + 6.4;
+          const p1 = toScreen(midX, midY, midZ);
+          drawFileEditBeam(ctx, p0, p1, p2, beam, now, beamAge, cam.zoom);
+        }
+        for (const id of Array.from(beamLaunchAtRef.current.keys())) {
+          if (!activeBeamIds.has(id)) {
+            beamLaunchAtRef.current.delete(id);
+          }
+        }
+
+        // Pulsing notification badges on top
+        for (const badge of badges) {
+          if (!badge.pulse) continue;
+          const isDragged = activeDrag?.nodeId === badge.node_id;
+          const ox = isDragged ? dragIsoDelta.x : 0;
+          const oy = isDragged ? dragIsoDelta.y : 0;
+          const pt = toScreen(
+            badge.at.x + ox,
+            badge.at.y + oy,
+            badge.at.z + (isDragged ? 0.5 : 0)
+          );
+          drawIsoBadge(ctx, pt, badge, now, cam.zoom);
+        }
+
+        hitRegionsRef.current = hitRegions;
+
+        // Only continue rAF loop when something is actively animating or being dragged!
+        const hasBriskMotion =
+          isDraggingNow ||
+          anySpringActive ||
+          anyBeamAnimating ||
+          anyRouteTraveling ||
+          (anyParcelMoving && !showcaseState);
+        lastThrottleMs = hasBriskMotion ? 16 : 48;
+        const keepAnimating =
+          hasBriskMotion || cache.hasAnimatedPrimitives || activeRoute !== null;
+        if (keepAnimating) {
+          scheduleDraw(false);
+        }
+      };
+
+      scheduleDraw(true);
+      return () => {
+        if (rafId !== 0) window.cancelAnimationFrame(rafId);
+        ro?.disconnect();
+      };
+    }, []);
+
+    // Hit-test helper (top-most drawn region first)
+    const hitTest = useCallback((clientX: number, clientY: number): HitRegion | null => {
+      const el = containerRef.current;
+      if (!el) return null;
+      const rect = el.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      const regions = hitRegionsRef.current;
+      for (let i = regions.length - 1; i >= 0; i--) {
+        if (pointInPoly(px, py, regions[i].polygon)) {
+          return regions[i];
+        }
+      }
+      return null;
+    }, []);
+
+    const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      const sc = sceneRef.current;
+      if (!sc) return;
+
+      const hit = !spaceHeldRef.current && e.button === 0 ? hitTest(e.clientX, e.clientY) : null;
+      if (hit?.isoAction?.noDrag) {
+        if (!hit.isoAction.disabled && onIsoAction) {
+          onIsoAction({
+            action: hit.isoAction.action,
+            projectId: hit.isoAction.projectId,
+            path: hit.isoAction.path,
+          });
+        }
+        return;
+      }
+      const nodeInfo = hit ? sc.nodes.find((n) => n.node_id === hit.nodeId) : undefined;
+
+      if (hit && nodeInfo && e.button === 0 && !spaceHeldRef.current) {
+        dragRef.current = {
+          mode: "node",
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startPanX: cameraRef.current.panX,
+          startPanY: cameraRef.current.panY,
+          nodeId: nodeInfo.node_id,
+          nodeInfo,
+          worldDx: 0,
+          worldDy: 0,
+          moved: false,
+        };
+        setCursorStyle("grabbing");
+        setHovered(null);
+      } else {
+        dragRef.current = {
+          mode: "pan",
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startPanX: cameraRef.current.panX,
+          startPanY: cameraRef.current.panY,
+          worldDx: 0,
+          worldDy: 0,
+          moved: false,
+        };
+        setCursorStyle("grabbing");
+      }
+
+      (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+      requestRenderRef.current();
+    };
+
+    const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (drag) {
+        const dx = e.clientX - drag.startClientX;
+        const dy = e.clientY - drag.startClientY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+
+        if (drag.mode === "pan") {
+          cameraRef.current.panX = drag.startPanX + dx;
+          cameraRef.current.panY = drag.startPanY + dy;
+        } else {
+          drag.worldDx = dx / cameraRef.current.zoom;
+          drag.worldDy = dy / cameraRef.current.zoom;
+        }
+        requestRenderRef.current();
+        return;
+      }
+
+      // Hover hit-testing (keeps interactive FS folder/file hover cards stable so user can click Open in Editor!)
+      if (hoverCardEnteredRef.current) return;
+      const hit = hitTest(e.clientX, e.clientY);
+      const prevHoverId = hoveredIdRef.current;
+      const prevRouteId = hoveredRouteIdRef.current;
+      hoveredIdRef.current = hit?.id ?? null;
+      hoveredRouteIdRef.current = hit?.routeId ?? null;
+      if (hoveredIdRef.current !== prevHoverId || hoveredRouteIdRef.current !== prevRouteId) {
+        requestRenderRef.current();
+      }
+      if (hit?.fsMeta && hit.inspect) {
+        cancelHoverClose();
+        setCursorStyle((c) => (c === "pointer" ? c : "pointer"));
+        // Anchor steady next to the FS prism's right edge so the card never runs away from the cursor!
+        let maxX = -Infinity;
+        let minY = Infinity;
+        for (const pt of hit.polygon) {
+          if (pt.x > maxX) maxX = pt.x;
+          if (pt.y < minY) minY = pt.y;
+        }
+        const cur = hoveredRef.current;
+        if (!cur || cur.id !== hit.id) {
+          setHovered({
+            id: hit.id,
+            info: hit.inspect,
+            clientX: e.clientX,
+            clientY: e.clientY,
+            anchorX: maxX + 10,
+            anchorY: minY - 8,
+            fsMeta: hit.fsMeta,
+          });
+        }
+      } else if (hit?.isoAction && !hit.isoAction.disabled) {
+        cancelHoverClose();
+        setCursorStyle((c) => (c === "pointer" ? c : "pointer"));
+        if (hit.inspect) {
+          setHovered({
+            id: hit.id,
+            info: hit.inspect,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          });
+        } else if (hoveredRef.current?.fsMeta) {
+          scheduleHoverClose();
+        } else {
+          setHovered(null);
+        }
+      } else if (hit?.inspect) {
+        // If user is moving across the FS plinth toward the interactive hover card, give the grace period
+        if (hoveredRef.current?.fsMeta && hit.nodeId.startsWith("fs:")) {
+          setCursorStyle((c) => (c === "grab" ? c : "grab"));
+          scheduleHoverClose();
+        } else {
+          cancelHoverClose();
+          setCursorStyle((c) => (c === "pointer" ? c : "pointer"));
+          setHovered({
+            id: hit.id,
+            info: hit.inspect,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          });
+        }
+      } else if (hit) {
+        setCursorStyle((c) => (c === "grab" ? c : "grab"));
+        if (hoveredRef.current?.fsMeta) {
+          scheduleHoverClose();
+        } else {
+          setHovered(null);
+        }
+      } else {
+        setCursorStyle((c) => (c === "default" ? c : "default"));
+        if (hoveredRef.current?.fsMeta) {
+          scheduleHoverClose();
+        } else {
+          setHovered(null);
+        }
+      }
+    };
+
+    const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      dragRef.current = null;
+      setCursorStyle("default");
+      requestRenderRef.current();
+
+      if (!drag) return;
+      if (drag.mode === "node" && drag.nodeId) {
+        if (drag.moved && (Math.abs(drag.worldDx) > 2 || Math.abs(drag.worldDy) > 2)) {
+          onSnapNode(drag.nodeId, drag.worldDx, drag.worldDy);
+        } else {
+          // Click without drag -> fire isoAction (fold folder / open diff) or select route, else pin hovered item!
+          const hit = hitTest(e.clientX, e.clientY);
+          if (hit?.isoAction && !hit.isoAction.disabled && onIsoAction) {
+            onIsoAction({
+              action: hit.isoAction.action,
+              projectId: hit.isoAction.projectId,
+              path: hit.isoAction.path,
+            });
+            setPinned(null);
+          } else if (hit?.routeId && onSelectRoute) {
+            onSelectRoute(hit.routeId);
+            setPinned(null);
+          } else if (hit?.inspect) {
+            setPinned(hit.inspect);
+          }
+        }
+      } else if (!drag.moved) {
+        const hit = hitTest(e.clientX, e.clientY);
+        if (hit?.routeId && onSelectRoute) {
+          onSelectRoute(hit.routeId);
+          setPinned(null);
+        } else {
+          setPinned(null);
+        }
+      }
+    };
+
+    const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const el = containerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+
+      const cam = cameraRef.current;
+      const factor = e.deltaY < 0 ? 1.1 : 0.91;
+      const nextZoom = Math.max(0.35, Math.min(2.4, cam.zoom * factor));
+      const wx = (mx - cam.panX) / cam.zoom;
+      const wy = (my - cam.panY) / cam.zoom;
+      cameraRef.current = {
+        zoom: nextZoom,
+        panX: mx - wx * nextZoom,
+        panY: my - wy * nextZoom,
+      };
+      setZoomPct(Math.round(nextZoom * 100));
+      requestRenderRef.current();
+    };
+
+    // Position floating tooltip cleanly inside the viewport pane
+    const tooltipPos = (() => {
+      if (!hovered || !containerRef.current) return null;
+      const rect = containerRef.current.getBoundingClientRect();
+      const rx = hovered.anchorX !== undefined ? hovered.anchorX : hovered.clientX - rect.left + 16;
+      const ry = hovered.anchorY !== undefined ? hovered.anchorY : hovered.clientY - rect.top - 12;
+      const cardW = hovered.fsMeta ? 316 : 296;
+      const cardH = hovered.fsMeta ? 235 : 190;
+      const left = Math.min(Math.max(12, rx), Math.max(12, rect.width - cardW - 12));
+      const top = Math.min(Math.max(12, ry), Math.max(12, rect.height - cardH));
+      return { left, top };
+    })();
+
+    return (
+      <div
+        ref={containerRef}
+        className="iso-viewport"
+        style={{ cursor: cursorStyle }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={() => {
+          hoveredIdRef.current = null;
+          hoveredRouteIdRef.current = null;
+          hoverCardEnteredRef.current = false;
+          cancelHoverClose();
+          setHovered(null);
+          requestRenderRef.current();
+        }}
+        onWheel={handleWheel}
+      >
+        <canvas ref={canvasRef} className="iso-canvas" />
+
+        {/* Subtle bottom-left zoom & gesture bar */}
+        <div className="viewport-footer-controls">
+          <div className="zoom-pill">
+            <button onClick={() => zoomBy(0.85)} title="Zoom out">
+              −
+            </button>
+            <span>{zoomPct}%</span>
+            <button onClick={() => zoomBy(1.18)} title="Zoom in">
+              +
+            </button>
+            <button onClick={fitView} title="Fit scene">
+              Fit
+            </button>
+          </div>
+        </div>
+
+        {/* Floating Hover Inspector Tooltip (interactive when hovering an FS folder or file!) */}
+        {hovered && tooltipPos && (
+          <div
+            className={`iso-tooltip ${hovered.fsMeta ? "interactive" : ""}`}
+            style={{
+              left: tooltipPos.left,
+              top: tooltipPos.top,
+              borderTopColor: hovered.info.accent,
+            }}
+            onPointerEnter={() => {
+              if (hovered.fsMeta) {
+                hoverCardEnteredRef.current = true;
+                cancelHoverClose();
+              }
+            }}
+            onPointerLeave={() => {
+              if (hovered.fsMeta) {
+                hoverCardEnteredRef.current = false;
+                scheduleHoverClose(140);
+              }
+            }}
+            onPointerDown={(e) => {
+              if (hovered.fsMeta) e.stopPropagation();
+            }}
+            onPointerUp={(e) => {
+              if (hovered.fsMeta) e.stopPropagation();
+            }}
+            onWheel={(e) => {
+              if (hovered.fsMeta) e.stopPropagation();
+            }}
+          >
+            <div className="iso-tooltip-head">
+              <strong>{hovered.info.title}</strong>
+              <span
+                className="iso-tooltip-badge"
+                style={{ background: hovered.info.accent }}
+              >
+                {hovered.info.badge}
+              </span>
+            </div>
+            {hovered.info.subtitle && (
+              <div className="iso-tooltip-sub">{hovered.info.subtitle}</div>
+            )}
+            {hovered.info.body && (
+              <div className="iso-tooltip-body">{hovered.info.body}</div>
+            )}
+            {hovered.info.fields && hovered.info.fields.length > 0 && (
+              <div className="iso-tooltip-fields">
+                {hovered.info.fields.map(([k, v]) => (
+                  <div className="iso-tooltip-field" key={k}>
+                    <span>{k}</span>
+                    <strong>{v}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+            {hovered.fsMeta && onIsoAction && (
+              <div className="iso-tooltip-actions">
+                <button
+                  className="iso-tooltip-btn primary"
+                  onClick={() => {
+                    onIsoAction({
+                      action: "fs_open_editor",
+                      projectId: hovered.fsMeta!.projectId,
+                      path: hovered.fsMeta!.path,
+                      editor: preferredEditor,
+                    });
+                    hoverCardEnteredRef.current = false;
+                    setHovered(null);
+                  }}
+                  title={`Open ${hovered.fsMeta.path || hovered.fsMeta.projectId + "/"} in editor`}
+                >
+                  Open in Editor
+                </button>
+                {editors.length > 0 && onChangePreferredEditor && (
+                  <select
+                    className="iso-tooltip-editor-select"
+                    value={preferredEditor}
+                    onChange={(e) => onChangePreferredEditor(e.target.value)}
+                    title="Choose editor to open files & folders in"
+                    aria-label="Choose editor"
+                  >
+                    <option value="auto">Auto ({editors[0].label})</option>
+                    {editors.map((ed) => (
+                      <option key={ed.id} value={ed.id}>
+                        {ed.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {hovered.fsMeta.isDir ? (
+                  <button
+                    className="iso-tooltip-btn"
+                    onClick={() => {
+                      onIsoAction({
+                        action: "fs_toggle_folder",
+                        projectId: hovered.fsMeta!.projectId,
+                        path: hovered.fsMeta!.path,
+                      });
+                      hoverCardEnteredRef.current = false;
+                      setHovered(null);
+                    }}
+                  >
+                    {hovered.fsMeta.folded ? "Unfold" : "Fold"}
+                  </button>
+                ) : (
+                  <button
+                    className="iso-tooltip-btn"
+                    onClick={() => {
+                      onIsoAction({
+                        action: "fs_open_diff",
+                        projectId: hovered.fsMeta!.projectId,
+                        path: hovered.fsMeta!.path,
+                      });
+                      hoverCardEnteredRef.current = false;
+                      setHovered(null);
+                    }}
+                  >
+                    Visual Diff
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Click-Pinned Bottom-Left Inspector Card */}
+        {pinned && (
+          <div
+            className="pinned-inspector"
+            style={{ borderLeftColor: pinned.accent }}
+          >
+            <div className="iso-tooltip-head">
+              <strong>{pinned.title}</strong>
+              <div className="row">
+                <span
+                  className="iso-tooltip-badge"
+                  style={{ background: pinned.accent }}
+                >
+                  {pinned.badge}
+                </span>
+                <button
+                  className="pin-close"
+                  onClick={() => setPinned(null)}
+                  title="Close (Esc)"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            {pinned.subtitle && <div className="iso-tooltip-sub">{pinned.subtitle}</div>}
+            {pinned.body && <div className="iso-tooltip-body">{pinned.body}</div>}
+            {pinned.fields && pinned.fields.length > 0 && (
+              <div className="iso-tooltip-fields">
+                {pinned.fields.map(([k, v]) => (
+                  <div className="iso-tooltip-field" key={k}>
+                    <span>{k}</span>
+                    <strong>{v}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function drawFace(
+  ctx: CanvasRenderingContext2D,
+  pts: Pt[],
+  fill: string,
+  stroke: string,
+  lineWidth: number,
+  dashed: boolean
+) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (dashed) ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = lineWidth;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+  if (dashed) ctx.setLineDash([]);
+}
+
+function drawIsoBox(
+  ctx: CanvasRenderingContext2D,
+  toScreen: (x: number, y: number, z: number) => Pt,
+  x: number,
+  y: number,
+  z: number,
+  w: number,
+  d: number,
+  h: number,
+  pal: PaletteStyle,
+  opacity: number,
+  dashed: boolean,
+  struck: boolean,
+  faceLabel: string | undefined,
+  isHovered: boolean,
+  zoom: number
+): Pt[] {
+  const p100 = toScreen(x + w, y, z);
+  const p110 = toScreen(x + w, y + d, z);
+  const p010 = toScreen(x, y + d, z);
+
+  const p001 = toScreen(x, y, z + h);
+  const p101 = toScreen(x + w, y, z + h);
+  const p111 = toScreen(x + w, y + d, z + h);
+  const p011 = toScreen(x, y + d, z + h);
+
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  const lw = isHovered ? 2.1 : 1.25;
+  const stroke = isHovered ? "#0f172a" : pal.stroke;
+
+  // Front-left face
+  drawFace(ctx, [p010, p110, p111, p011], pal.left, stroke, lw, dashed);
+  // Front-right face
+  drawFace(ctx, [p100, p110, p111, p101], pal.right, stroke, lw, dashed);
+  // Top face
+  drawFace(ctx, [p001, p101, p111, p011], pal.top, stroke, lw, dashed);
+
+  // Subtle hover glow rim
+  if (isHovered) {
+    ctx.beginPath();
+    ctx.moveTo(p001.x, p001.y);
+    ctx.lineTo(p101.x, p101.y);
+    ctx.lineTo(p100.x, p100.y);
+    ctx.lineTo(p110.x, p110.y);
+    ctx.lineTo(p010.x, p010.y);
+    ctx.lineTo(p011.x, p011.y);
+    ctx.closePath();
+    ctx.strokeStyle = "#2563eb";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+  }
+
+  // Optional red X strike across top face
+  if (struck) {
+    const a1 = toScreen(x + w * 0.16, y + d * 0.16, z + h + 0.02);
+    const b1 = toScreen(x + w * 0.84, y + d * 0.84, z + h + 0.02);
+    const a2 = toScreen(x + w * 0.84, y + d * 0.16, z + h + 0.02);
+    const b2 = toScreen(x + w * 0.16, y + d * 0.84, z + h + 0.02);
+    ctx.strokeStyle = "#dc2626";
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    ctx.moveTo(a1.x, a1.y);
+    ctx.lineTo(b1.x, b1.y);
+    ctx.moveTo(a2.x, a2.y);
+    ctx.lineTo(b2.x, b2.y);
+    ctx.stroke();
+  }
+
+  // Minimalist centered micro-tag on the top diamond face
+  if (faceLabel) {
+    const center = toScreen(x + w * 0.5, y + d * 0.5, z + h + 0.04);
+    const fs = Math.max(8.5, Math.min(13, 10.5 * zoom));
+    ctx.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = pal.text;
+    ctx.fillText(faceLabel, center.x, center.y);
+  }
+
+  ctx.restore();
+
+  // Outer 6-vertex silhouette hexagon for exact 2D hit-testing
+  return [p001, p101, p100, p110, p010, p011];
+}
+
+function drawIsoBelt(
+  ctx: CanvasRenderingContext2D,
+  toScreen: (x: number, y: number, z: number) => Pt,
+  x: number,
+  y: number,
+  z: number,
+  length: number,
+  width: number,
+  pal: PaletteStyle,
+  activeFlow: boolean,
+  now: number,
+  isHovered: boolean
+): Pt[] {
+  const poly = drawIsoBox(
+    ctx,
+    toScreen,
+    x,
+    y,
+    z,
+    length,
+    width,
+    0.65,
+    pal,
+    0.98,
+    false,
+    false,
+    undefined,
+    isHovered,
+    1
+  );
+
+  // Animated conveyor chevron ribs moving along +x!
+  ctx.save();
+  const phase = activeFlow ? ((now * 0.0022) % 1.8) : 0;
+  ctx.strokeStyle = "rgba(248, 250, 252, 0.45)";
+  ctx.lineWidth = 1.6;
+  for (let cx = phase + 0.7; cx < length - 0.8; cx += 1.8) {
+    const a = toScreen(x + cx - 0.35, y + 0.55, z + 0.67);
+    const mid = toScreen(x + cx + 0.35, y + width * 0.5, z + 0.67);
+    const b = toScreen(x + cx - 0.35, y + width - 0.55, z + 0.67);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(mid.x, mid.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+  return poly;
+}
+
+function drawConnectorArrow(
+  ctx: CanvasRenderingContext2D,
+  a: Pt,
+  b: Pt,
+  color: string,
+  dashed: boolean,
+  animated: boolean,
+  now: number
+) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.8;
+  ctx.globalAlpha = 0.72;
+  if (dashed) {
+    ctx.setLineDash([6, 4]);
+    if (animated) ctx.lineDashOffset = -(now * 0.025);
+  }
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Crisp arrowhead
+  const ang = Math.atan2(b.y - a.y, b.x - a.x);
+  const head = 7;
+  ctx.beginPath();
+  ctx.moveTo(b.x, b.y);
+  ctx.lineTo(b.x - head * Math.cos(ang - 0.45), b.y - head * Math.sin(ang - 0.45));
+  ctx.lineTo(b.x - head * Math.cos(ang + 0.45), b.y - head * Math.sin(ang + 0.45));
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawTimerDial(
+  ctx: CanvasRenderingContext2D,
+  center: Pt,
+  r: number,
+  prim: Extract<RenderPrimitive, { kind: "timer_dial" }>,
+  isHovered: boolean
+) {
+  ctx.save();
+
+  // Soft elevation shadow
+  ctx.beginPath();
+  ctx.arc(center.x, center.y + 3, r, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(15, 23, 42, 0.12)";
+  ctx.fill();
+
+  // White studio dial face
+  ctx.beginPath();
+  ctx.arc(center.x, center.y, r, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.strokeStyle = isHovered ? "#2563eb" : prim.is_open ? "#ea580c" : "#cbd5e1";
+  ctx.lineWidth = isHovered ? 2.4 : 1.5;
+  ctx.stroke();
+
+  const start = -Math.PI * 0.5;
+  if (prim.is_open) {
+    // Outer ring: max_window remaining
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, r - 3.5, start, start + Math.PI * 2 * Math.max(0.03, prim.max_ratio));
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Inner fiery arc: quiet_window remaining
+    ctx.beginPath();
+    ctx.arc(
+      center.x,
+      center.y,
+      r - 7,
+      start,
+      start + Math.PI * 2 * Math.max(0.03, prim.quiet_ratio)
+    );
+    ctx.strokeStyle = "#ea580c";
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    // Center count
+    ctx.fillStyle = "#c2410c";
+    ctx.font = `800 ${Math.max(9, r * 0.44)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`${prim.buffered_count}/${prim.max_messages}`, center.x, center.y);
+  } else {
+    ctx.fillStyle = prim.last_reason ? "#15803d" : "#64748b";
+    ctx.font = `700 ${Math.max(8, r * 0.36)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(prim.last_reason ? "CUT" : "IDLE", center.x, center.y);
+  }
+
+  ctx.restore();
+}
+
+function evalQuadBezier(p0: Pt, p1: Pt, p2: Pt, t: number): Pt {
+  const u = 1 - t;
+  return {
+    x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+    y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+  };
+}
+
+function drawRoutingArc(
+  ctx: CanvasRenderingContext2D,
+  p0: Pt,
+  p1: Pt,
+  p2: Pt,
+  route: RouteDecisionViz,
+  isActive: boolean,
+  hasAnySelection: boolean,
+  now: number,
+  ageMs: number,
+  zoom: number
+): Pt[] | null {
+  ctx.save();
+
+  if (isActive) {
+    // 1. Soft outer luminous ribbon
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+    ctx.strokeStyle = route.color;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = 8.5;
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    // 2. Crisp animated marching-dash flow line
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+    ctx.globalAlpha = 0.96;
+    ctx.strokeStyle = route.color;
+    ctx.lineWidth = 2.7;
+    ctx.setLineDash([7, 5]);
+    ctx.lineDashOffset = -(now * 0.048);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 3. Arrowhead pointing cleanly into target along Bezier end tangent
+    const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+    const head = 9;
+    ctx.fillStyle = route.color;
+    ctx.beginPath();
+    ctx.moveTo(p2.x, p2.y);
+    ctx.lineTo(p2.x - head * Math.cos(ang - 0.45), p2.y - head * Math.sin(ang - 0.45));
+    ctx.lineTo(p2.x - head * Math.cos(ang + 0.45), p2.y - head * Math.sin(ang + 0.45));
+    ctx.closePath();
+    ctx.fill();
+
+    // 4. Target landing ring pulse
+    const ringPhase = (now * 0.0018) % 1;
+    ctx.beginPath();
+    ctx.arc(p2.x, p2.y, 4 + ringPhase * 12, 0, Math.PI * 2);
+    ctx.strokeStyle = route.color;
+    ctx.globalAlpha = (1 - ringPhase) * 0.65;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 5. Animated 3D traveling packet orb (initial decisive launch + gentle continuous loop)
+    const launchDur = 920;
+    const t =
+      ageMs < launchDur
+        ? 1 - Math.pow(1 - ageMs / launchDur, 3)
+        : ((now * 0.00045) % 1);
+    const orb = evalQuadBezier(p0, p1, p2, t);
+    const orbR = ageMs < launchDur ? 6.2 : 4.6;
+
+    // Soft trail behind packet
+    for (let k = 1; k <= 3; k++) {
+      const tt = Math.max(0, t - k * 0.035);
+      const tp = evalQuadBezier(p0, p1, p2, tt);
+      ctx.beginPath();
+      ctx.arc(tp.x, tp.y, orbR * (1 - k * 0.22), 0, Math.PI * 2);
+      ctx.fillStyle = route.color;
+      ctx.globalAlpha = 0.45 - k * 0.11;
+      ctx.fill();
+    }
+
+    ctx.beginPath();
+    ctx.arc(orb.x, orb.y, orbR, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.globalAlpha = 1;
+    ctx.fill();
+    ctx.strokeStyle = route.color;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+
+    // 6. Floating clickable route decision pill at apex B(0.5)
+    const apex = evalQuadBezier(p0, p1, p2, 0.5);
+    const fs = Math.max(9.5, Math.min(12, 10.5 * zoom));
+    const badgeFont = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const tw = measureTextCached(ctx, badgeFont, route.short_badge);
+    ctx.font = badgeFont;
+    const padX = 9;
+    const pw = tw + padX * 2;
+    const ph = fs + 9;
+    const left = apex.x - pw * 0.5;
+    const top = apex.y - ph * 0.5 - 10;
+
+    ctx.shadowColor = "rgba(15, 23, 42, 0.18)";
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = route.color;
+    roundRect(ctx, left, top, pw, ph, 99);
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(route.short_badge, apex.x, top + ph * 0.5 + 0.5);
+
+    ctx.restore();
+    return [
+      { x: left, y: top },
+      { x: left + pw, y: top },
+      { x: left + pw, y: top + ph },
+      { x: left, y: top + ph },
+    ];
+  } else {
+    // Quiet grayed-out trail for past/non-selected steps (still clickable via tiny dot if desired!)
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+    ctx.strokeStyle = "#94a3b8";
+    ctx.globalAlpha = hasAnySelection ? 0.16 : 0.28;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 5]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const apex = evalQuadBezier(p0, p1, p2, 0.5);
+    const r = 4.2;
+    ctx.beginPath();
+    ctx.arc(apex.x, apex.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = "#f8fafc";
+    ctx.globalAlpha = hasAnySelection ? 0.45 : 0.72;
+    ctx.fill();
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    ctx.restore();
+    return [
+      { x: apex.x - 8, y: apex.y - 8 },
+      { x: apex.x + 8, y: apex.y - 8 },
+      { x: apex.x + 8, y: apex.y + 8 },
+      { x: apex.x - 8, y: apex.y + 8 },
+    ];
+  }
+}
+
+function drawModelTag(
+  ctx: CanvasRenderingContext2D,
+  anchor: Pt,
+  tag: Extract<RenderPrimitive, { kind: "model_tag" }>,
+  now: number,
+  zoom: number,
+  isHovered: boolean
+): Pt[] {
+  const isCalling = tag.status === "calling";
+  const isCompleted = tag.status === "completed";
+  const isFailed = tag.status === "failed";
+
+  const fs = Math.max(9.5, Math.min(12, 10.5 * zoom));
+  const detailText = tag.detail ? ` · ${tag.detail}` : "";
+
+  ctx.save();
+  const modelFont = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const detailFont = `600 ${fs * 0.92}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const modelW = measureTextCached(ctx, modelFont, tag.model_label);
+  const detailW = detailText ? measureTextCached(ctx, detailFont, detailText) : 0;
+
+  const dotSpace = 13;
+  const padX = 8;
+  const pw = dotSpace + modelW + detailW + padX * 2;
+  const ph = fs + 9;
+  const stemH = Math.max(10, 13 * zoom);
+  const left = anchor.x - pw * 0.5;
+  const top = anchor.y - stemH - ph;
+
+  // Vertical anchor stem connecting tag directly onto the distinct green Model Box
+  ctx.beginPath();
+  ctx.moveTo(anchor.x, anchor.y);
+  ctx.lineTo(anchor.x, top + ph);
+  ctx.strokeStyle = isCalling
+    ? "#15803d"
+    : isFailed
+      ? "#dc2626"
+      : isCompleted
+        ? "#16a34a"
+        : "#94a3b8";
+  ctx.lineWidth = isCalling ? 2 : 1.3;
+  ctx.stroke();
+
+  // Pill body
+  if (isCalling) {
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.008);
+    ctx.shadowColor = `rgba(21, 128, 61, ${0.28 + pulse * 0.25})`;
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = "#15803d";
+    ctx.strokeStyle = "#86efac";
+    ctx.lineWidth = 1.8;
+  } else if (isFailed) {
+    ctx.shadowColor = "rgba(220, 38, 38, 0.16)";
+    ctx.shadowBlur = 6;
+    ctx.fillStyle = "#fef2f2";
+    ctx.strokeStyle = "#dc2626";
+    ctx.lineWidth = 1.6;
+  } else if (isCompleted) {
+    ctx.shadowColor = "rgba(15, 23, 42, 0.12)";
+    ctx.shadowBlur = 7;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+    ctx.strokeStyle = isHovered ? "#0f172a" : "#15803d";
+    ctx.lineWidth = isHovered ? 2 : 1.6;
+  } else {
+    ctx.shadowColor = "rgba(15, 23, 42, 0.08)";
+    ctx.shadowBlur = 4;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.strokeStyle = isHovered ? "#2563eb" : "#cbd5e1";
+    ctx.lineWidth = 1.2;
+  }
+
+  roundRect(ctx, left, top, pw, ph, 99);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.stroke();
+
+  // Live status indicator dot
+  const dotX = left + padX + 4;
+  const dotY = top + ph * 0.5;
+  ctx.beginPath();
+  ctx.arc(dotX, dotY, isCalling ? 3.5 : 3.0, 0, Math.PI * 2);
+  ctx.fillStyle = isCalling
+    ? "#bbf7d0"
+    : isFailed
+      ? "#dc2626"
+      : isCompleted
+        ? "#16a34a"
+        : "#94a3b8";
+  ctx.fill();
+
+  // Model label + detail text
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.fillStyle = isCalling ? "#ffffff" : isFailed ? "#991b1b" : "#0f172a";
+  ctx.fillText(tag.model_label, left + padX + dotSpace, dotY + 0.5);
+
+  if (detailText) {
+    ctx.font = `600 ${fs * 0.92}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.fillStyle = isCalling
+      ? "#dcfce7"
+      : isFailed
+        ? "#b91c1c"
+        : isCompleted
+          ? "#15803d"
+          : "#64748b";
+    ctx.fillText(detailText, left + padX + dotSpace + modelW, dotY + 0.5);
+  }
+
+  ctx.restore();
+  return [
+    { x: left, y: top },
+    { x: left + pw, y: top },
+    { x: left + pw, y: top + ph },
+    { x: left, y: top + ph },
+  ];
+}
+
+function drawFsNode(
+  ctx: CanvasRenderingContext2D,
+  toScreen: (x: number, y: number, z: number) => Pt,
+  prim: Extract<RenderPrimitive, { kind: "fs_node" }>,
+  ox: number,
+  oy: number,
+  dragZ: number,
+  isHovered: boolean,
+  now: number,
+  editAge: number,
+  zoom: number
+): Pt[] {
+  const pal = PALETTES[prim.palette];
+  const isFreshEdit = editAge < 1800;
+  const springLift = isFreshEdit
+    ? Math.sin(Math.min(1, editAge / 500) * Math.PI) * 0.65
+    : 0;
+  const x = prim.x + ox;
+  const y = prim.y + oy;
+  const z = prim.z + dragZ + springLift;
+
+  // Expanding isometric shockwave ripple ring right under a freshly edited file or folded ancestor folder!
+  if (isFreshEdit) {
+    const t = Math.min(1, editAge / 1500);
+    const expand = t * 0.95;
+    const alpha = Math.max(0, 1 - t) * 0.85;
+    const r0 = toScreen(x - expand, y - expand * 0.5, z + 0.04);
+    const r1 = toScreen(x + prim.w + expand, y - expand * 0.5, z + 0.04);
+    const r2 = toScreen(x + prim.w + expand, y + prim.d + expand * 0.5, z + 0.04);
+    const r3 = toScreen(x - expand, y + prim.d + expand * 0.5, z + 0.04);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(r0.x, r0.y);
+    ctx.lineTo(r1.x, r1.y);
+    ctx.lineTo(r2.x, r2.y);
+    ctx.lineTo(r3.x, r3.y);
+    ctx.closePath();
+    ctx.strokeStyle =
+      prim.status === "added"
+        ? "#16a34a"
+        : prim.status === "deleted"
+          ? "#dc2626"
+          : "#ea580c";
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  const label = prim.is_dir
+    ? `${prim.folded ? "▸" : "▾"} ${prim.name}`
+    : prim.name;
+
+  const poly = drawIsoBox(
+    ctx,
+    toScreen,
+    x,
+    y,
+    z,
+    prim.w,
+    prim.d,
+    prim.h,
+    pal,
+    prim.status === "deleted" ? 0.62 : 0.96,
+    prim.status === "deleted",
+    prim.status === "deleted",
+    label,
+    isHovered || isFreshEdit,
+    zoom
+  );
+
+  // Classic 3D isometric folder tab raised on top-left corner when `is_dir`!
+  if (prim.is_dir) {
+    drawIsoBox(
+      ctx,
+      toScreen,
+      x + 0.12,
+      y + 0.06,
+      z + prim.h,
+      Math.min(1.65, prim.w * 0.34),
+      0.34,
+      0.22,
+      pal,
+      0.98,
+      false,
+      false,
+      undefined,
+      isHovered,
+      zoom
+    );
+  } else {
+    // Sleek left status accent stripe on isometric file slabs
+    const stripeColor =
+      prim.status === "added"
+        ? "#16a34a"
+        : prim.status === "modified"
+          ? "#ea580c"
+          : prim.status === "deleted"
+            ? "#dc2626"
+            : pal.stroke;
+    const s0 = toScreen(x, y, z + prim.h + 0.01);
+    const s1 = toScreen(x + 0.34, y, z + prim.h + 0.01);
+    const s2 = toScreen(x + 0.34, y + prim.d, z + prim.h + 0.01);
+    const s3 = toScreen(x, y + prim.d, z + prim.h + 0.01);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(s0.x, s0.y);
+    ctx.lineTo(s1.x, s1.y);
+    ctx.lineTo(s2.x, s2.y);
+    ctx.lineTo(s3.x, s3.y);
+    ctx.closePath();
+    ctx.fillStyle = stripeColor;
+    ctx.globalAlpha = isFreshEdit ? 0.95 : 0.78;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Subtle luminous pulse rim on freshly edited files
+  if (isFreshEdit) {
+    const glowPulse = 0.55 + 0.45 * Math.sin(now * 0.012);
+    const t0 = toScreen(x, y, z + prim.h);
+    const t1 = toScreen(x + prim.w, y, z + prim.h);
+    const t2 = toScreen(x + prim.w, y + prim.d, z + prim.h);
+    const t3 = toScreen(x, y + prim.d, z + prim.h);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(t0.x, t0.y);
+    ctx.lineTo(t1.x, t1.y);
+    ctx.lineTo(t2.x, t2.y);
+    ctx.lineTo(t3.x, t3.y);
+    ctx.closePath();
+    ctx.strokeStyle =
+      prim.status === "added"
+        ? "#16a34a"
+        : prim.status === "deleted"
+          ? "#dc2626"
+          : "#ea580c";
+    ctx.globalAlpha = glowPulse;
+    ctx.lineWidth = 2.4;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.shadowBlur = 10;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  return poly;
+}
+
+function drawIsoActionChip(
+  ctx: CanvasRenderingContext2D,
+  anchor: Pt,
+  chip: Extract<RenderPrimitive, { kind: "iso_action_chip" }>,
+  isHovered: boolean,
+  zoom: number
+): Pt[] {
+  const fs = Math.max(8.5, Math.min(11, 9.4 * zoom));
+  ctx.save();
+  const chipFont = `700 ${fs}px ui-sans-serif, system-ui, sans-serif`;
+  const icon = chip.action === "fs_unfold_all" ? "▾ " : chip.action === "fs_fold_all" ? "▸ " : "";
+  const fullLabel = `${icon}${chip.label}`;
+  const tw = measureTextCached(ctx, chipFont, fullLabel);
+  ctx.font = chipFont;
+  const padX = 7;
+  const pw = tw + padX * 2;
+  const ph = fs + 8;
+  const left = anchor.x - pw * 0.5;
+  const top = anchor.y - ph * 0.5;
+
+  ctx.globalAlpha = chip.disabled ? 0.45 : 1;
+  ctx.fillStyle = isHovered && !chip.disabled ? chip.accent : "rgba(255, 255, 255, 0.94)";
+  ctx.strokeStyle = chip.disabled ? "#cbd5e1" : chip.accent;
+  ctx.lineWidth = isHovered && !chip.disabled ? 1.8 : 1.2;
+  ctx.shadowColor = "rgba(15, 23, 42, 0.16)";
+  ctx.shadowBlur = 6;
+  ctx.shadowOffsetY = 2;
+  roundRect(ctx, left, top, pw, ph, 99);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  ctx.stroke();
+
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillStyle = isHovered && !chip.disabled ? "#ffffff" : "#0f172a";
+  ctx.fillText(fullLabel, left + padX, top + ph * 0.5 + 0.5);
+  ctx.restore();
+
+  return [
+    { x: left, y: top },
+    { x: left + pw, y: top },
+    { x: left + pw, y: top + ph },
+    { x: left, y: top + ph },
+  ];
+}
+
+function drawIsoBadge(
+  ctx: CanvasRenderingContext2D,
+  anchor: Pt,
+  badge: Extract<RenderPrimitive, { kind: "iso_badge" }>,
+  now: number,
+  zoom: number
+) {
+  const fs = Math.max(8, Math.min(10.5, 8.8 * zoom));
+  ctx.save();
+  const badgeFont = `800 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const tw = measureTextCached(ctx, badgeFont, badge.text);
+  ctx.font = badgeFont;
+  const padX = 5.5;
+  const pw = tw + padX * 2;
+  const ph = fs + 6;
+  const left = anchor.x - pw * 0.5;
+  const top = anchor.y - ph * 0.5;
+
+  // Live pulsing halo ring for notification badges on folded folders!
+  if (badge.pulse) {
+    const p = (now % 1300) / 1300;
+    const expand = p * 8;
+    ctx.beginPath();
+    roundRect(ctx, left - expand, top - expand * 0.65, pw + expand * 2, ph + expand * 1.3, 99);
+    ctx.strokeStyle = badge.bg;
+    ctx.globalAlpha = Math.max(0, 1 - p) * 0.72;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.fillStyle = badge.bg;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+  ctx.lineWidth = 1.4;
+  ctx.shadowColor = "rgba(15, 23, 42, 0.22)";
+  ctx.shadowBlur = 5;
+  roundRect(ctx, left, top, pw, ph, 99);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.stroke();
+
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillStyle = badge.fg;
+  ctx.fillText(badge.text, left + padX, top + ph * 0.5 + 0.5);
+  ctx.restore();
+}
+
+function drawFileEditBeam(
+  ctx: CanvasRenderingContext2D,
+  p0: Pt,
+  p1: Pt,
+  p2: Pt,
+  beam: Extract<RenderPrimitive, { kind: "file_edit_beam" }>,
+  now: number,
+  ageMs: number,
+  zoom: number
+) {
+  const isFresh = ageMs < 2400;
+  ctx.save();
+
+  // Base glowing curved tether
+  ctx.beginPath();
+  ctx.moveTo(p0.x, p0.y);
+  ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+  ctx.strokeStyle = beam.color;
+  ctx.globalAlpha = isFresh ? 0.88 : 0.24;
+  ctx.lineWidth = isFresh ? 2.6 : 1.25;
+  ctx.setLineDash(isFresh ? [8, 5] : [4, 5]);
+  ctx.lineDashOffset = isFresh ? -(now * 0.06) : 0;
+  if (isFresh) {
+    ctx.shadowColor = beam.color;
+    ctx.shadowBlur = 10;
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.shadowBlur = 0;
+
+  if (isFresh) {
+    // Traveling bright energy orb + twin sparks along the Bezier curve!
+    const t = Math.min(1, ageMs / 950);
+    const evalQuad = (u: number): Pt => ({
+      x: (1 - u) * (1 - u) * p0.x + 2 * (1 - u) * u * p1.x + u * u * p2.x,
+      y: (1 - u) * (1 - u) * p0.y + 2 * (1 - u) * u * p1.y + u * u * p2.y,
+    });
+    for (const [offset, rad, a] of [
+      [0, 5.2, 1.0],
+      [-0.07, 3.4, 0.65],
+      [-0.14, 2.2, 0.35],
+    ] as const) {
+      const u = t + offset;
+      if (u < 0 || u > 1) continue;
+      const pt = evalQuad(u);
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, rad * Math.max(0.75, Math.min(1.2, zoom)), 0, Math.PI * 2);
+      ctx.fillStyle = offset === 0 ? "#ffffff" : beam.color;
+      ctx.globalAlpha = a * (ageMs > 1800 ? Math.max(0, 1 - (ageMs - 1800) / 600) : 1);
+      ctx.shadowColor = beam.color;
+      ctx.shadowBlur = 12;
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+
+    // Floating edit callout pill above the arc peak
+    const mid = evalQuad(0.54);
+    const pillFade = ageMs > 1800 ? Math.max(0, 1 - (ageMs - 1800) / 600) : 1;
+    const fs = Math.max(8.5, Math.min(10.5, 9.2 * zoom));
+    ctx.globalAlpha = pillFade;
+    ctx.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const tw = ctx.measureText(beam.label).width;
+    const pw = tw + 12;
+    const ph = fs + 7;
+    const left = mid.x - pw * 0.5;
+    const top = mid.y - ph - 6;
+    ctx.fillStyle = beam.color;
+    roundRect(ctx, left, top, pw, ph, 99);
+    ctx.fill();
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(beam.label, left + 6, top + ph * 0.5 + 0.5);
+  }
+
+  ctx.restore();
+}

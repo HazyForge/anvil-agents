@@ -1,0 +1,138 @@
+use std::collections::VecDeque;
+
+use anvil_projects::{HarnessKind, ProjectId, WorkerId};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::pi_sessions::truncate_line;
+use crate::types::ThreadSnapshot;
+
+const MAX_ROLLING_LINES: usize = 36;
+const MAX_DELTA_LINES: usize = 48;
+
+/// Declares how a specific coding harness implements each universal Anvil coordination seam.
+///
+/// Surfaces exact capability differences (`native` vs `adapter-emulated`) across `pi`, `codex`,
+/// `claude`, and `opencode` so the runtime and Studio UI stay transparent about how each layer works.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessCapabilities {
+    pub harness_kind: HarnessKind,
+    /// Wire protocol spoken with the subprocess (e.g. `"pi-rpc-jsonl"`, `"codex-app-server-jsonrpc2"`).
+    pub transport: String,
+    /// How `stack-contract.md` is injected without adding tools (`"before_agent_start_section"`, `"developer_instructions_and_inject_items"`).
+    pub contract_injection: String,
+    /// True if the harness buffers follow-up turns natively; false if `anvil-workers` drains a local follow-up queue on `turn_completed`.
+    pub native_follow_up_queue: bool,
+    /// True if the harness supports mid-turn steering (`steer` / `turn/steer`).
+    pub supports_mid_turn_steer: bool,
+    /// True if the harness emits structured native plans (`turn/plan/updated`, `TodoWrite`).
+    pub native_plan_stream: bool,
+    /// How read-only side-thread consultation runs (`"pi --mode json --no-session --tools read,grep,find,ls"`, `"codex exec --json --ephemeral --sandbox read-only"`).
+    pub side_thread_strategy: String,
+    /// Default model identifier recommended for this harness.
+    pub default_model: String,
+}
+
+/// Shared Layer 2 (Managed Thread Runtime State):
+/// Identical per-project rolling summary, checkpoint delta buffer, active turn tracking,
+/// and adapter-managed follow-up queue shared across `Pi`, `Codex`, `Claude`, and `OpenCode`.
+#[derive(Debug)]
+pub struct ManagedRuntimeState {
+    pub harness_kind: HarnessKind,
+    pub thread_id: String,
+    pub session_ref: String,
+    pub model: String,
+    pub workspace_path: String,
+    pub is_busy: bool,
+    pub active_turn_id: Option<String>,
+    pub active_tool: Option<String>,
+    pub pending_steering: usize,
+    pub pending_follow_up: usize,
+    pub queued_follow_ups: VecDeque<String>,
+    pub tool_calls_since_start: u64,
+    pub rolling_lines: VecDeque<String>,
+    pub delta_lines: VecDeque<String>,
+    pub last_assistant_text: Option<String>,
+    pub last_injected_contract: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ManagedRuntimeState {
+    pub fn new(
+        harness_kind: HarnessKind,
+        thread_id: String,
+        session_ref: String,
+        model: String,
+        workspace_path: String,
+    ) -> Self {
+        Self {
+            harness_kind,
+            thread_id,
+            session_ref,
+            model,
+            workspace_path,
+            is_busy: false,
+            active_turn_id: None,
+            active_tool: None,
+            pending_steering: 0,
+            pending_follow_up: 0,
+            queued_follow_ups: VecDeque::new(),
+            tool_calls_since_start: 0,
+            rolling_lines: VecDeque::new(),
+            delta_lines: VecDeque::new(),
+            last_assistant_text: None,
+            last_injected_contract: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    pub fn push_note(&mut self, note: String) {
+        let clean = truncate_line(&note, 220);
+        if clean.is_empty() {
+            return;
+        }
+        self.rolling_lines.push_back(clean.clone());
+        while self.rolling_lines.len() > MAX_ROLLING_LINES {
+            self.rolling_lines.pop_front();
+        }
+        self.delta_lines.push_back(clean);
+        while self.delta_lines.len() > MAX_DELTA_LINES {
+            self.delta_lines.pop_front();
+        }
+        self.updated_at = Utc::now();
+    }
+
+    pub fn rolling_summary(&self) -> String {
+        if self.rolling_lines.is_empty() {
+            return String::new();
+        }
+        self.rolling_lines
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn drain_delta(&mut self) -> String {
+        self.delta_lines.drain(..).collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn snapshot(&self, project_id: &ProjectId, worker_id: &WorkerId) -> ThreadSnapshot {
+        ThreadSnapshot {
+            project_id: project_id.clone(),
+            thread_id: self.thread_id.clone(),
+            worker_id: worker_id.clone(),
+            harness_kind: self.harness_kind,
+            model: self.model.clone(),
+            session_ref: self.session_ref.clone(),
+            is_busy: self.is_busy,
+            active_tool: self.active_tool.clone(),
+            pending_steering: self.pending_steering,
+            pending_follow_up: self.pending_follow_up.max(self.queued_follow_ups.len()),
+            tool_calls_since_start: self.tool_calls_since_start,
+            rolling_summary: self.rolling_summary(),
+            last_assistant_text: self.last_assistant_text.clone(),
+            updated_at: self.updated_at,
+        }
+    }
+}

@@ -19,9 +19,3 @@ own and do not include real credentials in the report.
 The maintainers will acknowledge a complete report as soon as practical,
 coordinate validation and remediation, and credit reporters who request it.
 Disclosure timing is coordinated after a fix or mitigation is available.
-
-## Deployment Responsibility
-
-Permission to author `AgentRun` or `AgentRunProfile` resources grants powerful
-workload execution and credential-selection capability. Read
-`docs/security.md` before exposing those APIs to another trust domain.

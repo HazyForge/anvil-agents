@@ -1,0 +1,5262 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import initWasm, { WasmIsoBridge } from "./wasm-pkg/anvil_iso";
+import { bridgeApi, SERVER_WS_URL } from "./client";
+import { IsoViewport, type IsoViewportHandle } from "./IsoViewport";
+import type { ConveyorMotionMode } from "./conveyorRender";
+import { FileDiffModal } from "./FileDiffModal";
+import { AdoptRepoModal } from "./AdoptRepoModal";
+import { ChatMarkdown } from "./ChatMarkdown";
+import { IsoMotionOverlay, useIsoMotion } from "./iso-motion";
+import { pickStoryboard } from "./showcase/storyboards";
+import { createStudioHost } from "./showcase/studioHost";
+import type {
+  BehaviorRule,
+  BurstConfigDto,
+  ChatMessageItem,
+  EditorOption,
+  FileDiffPreviewViz,
+  FileVisualDiff,
+  GlobalProjectContextSnapshot,
+  HarnessCapabilitiesSnapshot,
+  HarnessEventRecordSnapshot,
+  LlmProviderStatus,
+  PartCatalogEntry,
+  RecordedSimulation,
+  RenderScene,
+  RouteDecisionViz,
+  SceneTelemetry,
+  ServerWireMsg,
+  SimulationStatus,
+  StackLeaseSnapshot,
+  TrackedThreadSnapshot,
+  VizEvent,
+  WorkspaceEvidenceSnapshot,
+} from "./types";
+
+type StudioTab = "chat" | "stacks" | "builder" | "behaviors" | "events";
+
+type PlaybackSpeed = "step" | "slow" | "medium" | "fast" | "live";
+
+const SPEED_OPTIONS: { id: PlaybackSpeed; label: string; delayMs: number; title: string }[] = [
+  { id: "step", label: "Step", delayMs: 0, title: "Manual step-by-step (use ← / → or ▶)" },
+  { id: "slow", label: "0.5×", delayMs: 2200, title: "Slow motion (2.2s per event)" },
+  { id: "medium", label: "1×", delayMs: 1200, title: "Calm pace (1.2s per event)" },
+  { id: "fast", label: "2×", delayMs: 550, title: "Brisk playback (0.55s per event)" },
+  { id: "live", label: "Live", delayMs: 0, title: "Real-time instant (no pacing delay)" },
+];
+
+function getStepDelayMs(speed: PlaybackSpeed): number {
+  return SPEED_OPTIONS.find((s) => s.id === speed)?.delayMs ?? 1200;
+}
+
+type ScenarioFixtureMode = "clean_slate" | "seeded_workspace" | "local_repo" | "any";
+
+const SEEDED_FIXTURE_PROJECTS = ["hazy-trade", "hazy-chat", "scout"] as const;
+
+interface VerificationScenario {
+  id: string;
+  label: string;
+  tag: string;
+  fixture: ScenarioFixtureMode;
+  expectation: string;
+  preview: string;
+  realRepoNotice?: string;
+  recordingUrl?: string;
+  isServerLiveSim?: boolean;
+  run: () => Promise<void>;
+}
+
+/**
+ * Real 1-by-1 verification scenarios — every single one runs against the live Rust backend
+ * (`MessageIngress`, `ProjectRegistry`, `BurstPipeline`, `OutboundChatBus`) with zero fakes.
+ * Workspace fixture seeding (`hazy-trade`, `hazy-chat`, `scout`) lives in its own separate
+ * Workspace Seeding panel rather than inside this scenario list.
+ */
+const VERIFICATION_SCENARIOS: VerificationScenario[] = [
+  {
+    id: "real_recorded_full_lifecycle",
+    label: "Full Lifecycle · Real Recorded Simulation (Zero Skips)",
+    tag: "real recording · 4 acts · FS tree",
+    fixture: "clean_slate",
+    expectation:
+      "Starts from a 100% empty floor (0 projects, 0 history, zero seeding): unnamed CLI idea → ? Lookback Clarify → rapid 2-message self-correction burst (Python → Rust 2024) → creates pulsecheck + KB + scratch git + live 3D FS tree & visual diffs + 3-task Codex build → mid-build General Q + notes-cli + non-interrupting queue + Outbound Composer → real agent_settled checkpoints through completion.",
+    preview:
+      "Act 1: Unnamed CLI → ? Clarify · Act 2: 2-msg burst → pulsecheck + 3D FS tree + Codex · Act 3: Mid-build Q + notes-cli + Composer · Act 4: Real checkpoints → 3/3 Done",
+    recordingUrl: "/recordings/real-full-lifecycle.json",
+    isServerLiveSim: true,
+    run: async () => {
+      await bridgeApi.startFullLifecycleSim();
+    },
+  },
+  {
+    id: "live_hazy_sites_anvil_redesign",
+    label: "Live Real Repo · Adopt hazy-sites & Redesign anvil-agents (Claude Opus 5.5)",
+    tag: "real repo · claude opus 5.5 · 4 acts",
+    fixture: "local_repo",
+    realRepoNotice:
+      "Touches your REAL WSL Ubuntu repo at /home/palehazy/CodingFiles/HAZYFORGE/hazy-sites (on branch feat/anvil-agents-rust-redesign; never deletes or pushes, main stays clean).",
+    expectation:
+      "Adopts your real local WSL Ubuntu `hazy-sites` monorepo via the Burst Belt (read-only first + live 3D FS Tree) → switches `hazy-sites` builder to Claude Code (`claude-opus-5-5`) for UI/visual design → creates/checks out `feat/anvil-agents-rust-redesign` → redesigns `apps/anvil-agents` (`src/site.ts`, `HomePage.tsx`, `globals.css`) from the legacy K8s operator into the new local-first Rust Anvil Agents harness → runs mid-build Q + non-interrupting `SiteHeader`/`SiteFooter` polish pass → verifies real `pnpm --filter @hazyforge/site-anvil-agents lint && build` with live 3D visual diffs!",
+    preview:
+      "Act 1: Adopt ~/CodingFiles/HAZYFORGE/hazy-sites → Act 2: Claude Opus 5.5 redesigns apps/anvil-agents on feat/anvil-agents-rust-redesign → Act 3: Mid-build Q + Header/Footer polish queue → Act 4: Real lint/build & 3D FS diffs",
+    isServerLiveSim: true,
+    run: async () => {
+      await bridgeApi.startHazySitesRedesignSim();
+    },
+  },
+  {
+    id: "live_caveman_parallel_chats",
+    label: "Live Caveman Chats · Vague & Terse Parallel (countr ∥ logz)",
+    tag: "caveman · 5 acts · ∥ 2×",
+    fixture: "clean_slate",
+    expectation:
+      "Stress-tests real messy, underspecified caveman voice/chat bursts across two parallel projects from a clean slate: Act 1 vague unnamed burst (“yo need tiny rust thing” + “counts words n lines idk”) → ? Clarify → Act 2 terse naming (“oh call it countr” + “rust only, scratch git, codex, go”) → Act 3 rapid 3-fragment burst launching `logz` in parallel → Act 4 messy multi-intent (`Q` + queue both) + pure fluff drop (“nice thx”) + casual tweak (“oh make logz show line nums too”) → Act 5 parallel drain.",
+    preview:
+      "“yo need tiny rust thing” → ? Clarify → “oh call it countr … go” → “also start logz …” → “how both doin? add json / ignore case” → “nice thx” (fluff) → “make logz show line nums too”",
+    isServerLiveSim: true,
+    run: async () => {
+      await bridgeApi.startCavemanParallelSim();
+    },
+  },
+  {
+    id: "live_parallel_chats_two_projects",
+    label: "Live Parallel Chats · Juggling 2 Projects (cronparse ∥ csvpeek)",
+    tag: "live chat sim · 5 acts · ∥ 2×",
+    fixture: "clean_slate",
+    expectation:
+      "Simulates realistic multi-turn operator chats from a clean slate: Act 1 rapid 2-msg burst kicks off `cronparse` on Codex → Act 2 pivots mid-build to launch `csvpeek` in parallel → Act 3 sends a mid-flight multi-intent chat (General Q + queueing `--json` on `cronparse` & `--delimiter` on `csvpeek` without interrupting active builders) → Act 4 natural status check-in → Act 5 drains both stacks concurrently via real checkpoints & 3D FS trees.",
+    preview:
+      "Chat 1–2: cronparse burst → Chat 3: spin up csvpeek in parallel → Chat 4: Q + follow-up tasks on both → Chat 5: check-in → both drain",
+    isServerLiveSim: true,
+    run: async () => {
+      await bridgeApi.startParallelChatsSim();
+    },
+  },
+  {
+    id: "real_parallel_two_projects",
+    label: "Parallel · 2 Projects Building Simultaneously (slugify-cli ∥ wordcount-cli)",
+    tag: "∥ 2× parallel",
+    fixture: "clean_slate",
+    expectation:
+      "Clean-slate multi-project burst launching TWO real Rust CLI projects simultaneously (`slugify-cli` & `wordcount-cli`): both init scratch git repos, mount live 3D FS Islands, run Codex builders in parallel with concurrent FS Edit beams & visual diffs, answer a mid-run non-blocking Q check, and show overlapping parallel swimlanes on the timeline!",
+    preview:
+      "1 burst → slugify-cli ∥ wordcount-cli coding & testing simultaneously → mid-run Q status → both finish via real checkpoints",
+    recordingUrl: "/recordings/real-parallel-two.json",
+    isServerLiveSim: true,
+    run: async () => {
+      await bridgeApi.startParallelTwoSim();
+    },
+  },
+  {
+    id: "adopt_existing_local_repo",
+    label: "Burst Belt · Adopt Existing Local Git Repo (pulsecheck)",
+    tag: "adopt local repo",
+    fixture: "local_repo",
+    expectation:
+      "Sends an existing local git folder path through the Burst Belt: Categorizer emits NewProject with repo_path → LocalWorkspaceAdopter verifies the repo read-only (git branch + Rust stack + README) → registers project + binds git ws + mounts its 3D Isometric Filesystem Tree immediately without touching a single file!",
+    preview:
+      "“Adopt my existing local git repo at /tmp/anvil-agents-studio/workspaces/pulsecheck (read-only adoption, no tasks yet).”",
+    run: async () => {
+      await bridgeApi.sendMessage(
+        "Adopt my existing local git repo at /tmp/anvil-agents-studio/workspaces/pulsecheck (read-only adoption, no tasks yet)."
+      );
+      await bridgeApi.flushBurst();
+    },
+  },
+  {
+    id: "general_q_projects",
+    label: "General Q (Global Context + Bus Passthrough)",
+    tag: "Q AI → bus direct",
+    fixture: "seeded_workspace",
+    expectation:
+      "Categorizer routes to Q AI Building (green model box lights up) -> publishes 1 Result to Outbound Chat Bus -> direct passthrough (0 composer LLM calls) to Chat.",
+    preview: "“what are the projects and their todo stacks?”",
+    run: async () => {
+      await bridgeApi.sendMessage("what are the projects and their todo stacks?");
+      await bridgeApi.flushBurst();
+    },
+  },
+  {
+    id: "bus_passthrough_single",
+    label: "Outbound Bus · 1 Background Item (Passthrough)",
+    tag: "0 composer LLM",
+    fixture: "seeded_workspace",
+    expectation:
+      "Background worker publishes 1 progress report from scout -> arrives on Outbound Chat Bus -> Composer stays idle -> delivered unchanged to Chat with zero input feedback.",
+    preview: "worker:scout progress_report → unchanged in Chat",
+    run: async () => {
+      await bridgeApi.publishOutbound({
+        source_component: "worker:scout",
+        kind: "progress_report",
+        project_id: "scout",
+        work_id: "wi-1",
+        title: "Scout Runner Preflight",
+        content:
+          "Background worker update (scout/wi-1): Facebook comment runner passed preflight check and queued 14 marked leads.",
+        requires_reply: false,
+      });
+    },
+  },
+  {
+    id: "bus_compose_two",
+    label: "Outbound Bus · 2 Cross-Component Items (Compose)",
+    tag: "1 composer LLM",
+    fixture: "seeded_workspace",
+    expectation:
+      "Two different components (worker:scout progress + worker:hazy-trade blocker) arrive within the batching window -> Composer green model box lights up -> 1 combined reply preserves all facts & asks.",
+    preview: "worker:scout PROG + worker:hazy-trade BLOCK → 1 composed Chat reply",
+    run: async () => {
+      await bridgeApi.publishOutbound({
+        source_component: "worker:scout",
+        kind: "progress_report",
+        project_id: "scout",
+        work_id: "wi-1",
+        title: "Scout Comment Runner",
+        content:
+          "Scout background worker (wi-1) posted 6 of 14 verified Facebook comments with zero rate-limit warnings.",
+        requires_reply: false,
+      });
+      await new Promise((r) => window.setTimeout(r, 120));
+      await bridgeApi.publishOutbound({
+        source_component: "worker:hazy-trade",
+        kind: "blocker",
+        project_id: "hazy-trade",
+        title: "Market Feed Auth Blocker",
+        content:
+          "Hazy Trade live price-feed token expired during chart sync — should I refresh the API key or continue against cached replay ticks?",
+        requires_reply: true,
+      });
+    },
+  },
+  {
+    id: "clarify_new_project",
+    label: "Unnamed New Project (? Clarify → Follow-Up)",
+    tag: "? lookback AI",
+    fixture: "any",
+    expectation:
+      "Refuses placeholder project creation, routes to ? Lookback AI Building, and asks you what to name the project in Chat.",
+    preview: "“we should create a new project”",
+    run: async () => {
+      await bridgeApi.sendMessage("we should create a new project");
+      await bridgeApi.flushBurst();
+    },
+  },
+  {
+    id: "s2_2_style_ref",
+    label: "S2.2 · Style-Reference Trap (hazy-trade only)",
+    tag: "target isolation",
+    fixture: "seeded_workspace",
+    expectation:
+      "Mentions hazy-chat as a style reference but routes the work item strictly onto hazy-trade's todo stack without touching hazy-chat.",
+    preview: "“in the same style of hazy chat I need a hazy trade icon”",
+    run: async () => {
+      await bridgeApi.sendMessage("in the same style of hazy chat I need a hazy trade icon");
+      await bridgeApi.flushBurst();
+    },
+  },
+  {
+    id: "s2_1_multi_intent",
+    label: "S2.1 · Multi-Intent Split + Urgent Todo",
+    tag: "2 clauses → scout",
+    fixture: "seeded_workspace",
+    expectation:
+      "Splits into a non-mutating Scout question (Scout Project AI Building answers) AND an urgent todo stacked onto Scout, then composes cleanly on Outbound Bus.",
+    preview:
+      "“How can I mark leadss ? I still dont see ? can you fix what's blocking the Facebook runner and trigger a run for the leads we marked? make sure it actually posts comments”",
+    run: async () => {
+      await bridgeApi.sendMessage(
+        "How can I mark leadss ? I still dont see ? can you fix what's blocking the Facebook runner and trigger a run for the leads we marked? make sure it actually posts comments"
+      );
+      await bridgeApi.flushBurst();
+    },
+  },
+  {
+    id: "s2_3_new_project",
+    label: "S2.3 · Named New Project + Initial Task",
+    tag: "new stack",
+    fixture: "any",
+    expectation:
+      "Creates new project floor `hazy-harness` and queues the initial Model trait task on its stack.",
+    preview:
+      "“create a new project in HAZYFORGE call it hazy-harness and it will be a rust based harness, and add a task to implement the core Model trait”",
+    run: async () => {
+      await bridgeApi.sendMessage(
+        "create a new project in HAZYFORGE call it hazy-harness and it will be a rust based harness, and add a task to implement the core Model trait"
+      );
+      await bridgeApi.flushBurst();
+    },
+  },
+  {
+    id: "rapid_burst_self_correct",
+    label: "Rapid 2-Msg Burst (Quiet-Window Cutoff)",
+    tag: "coalesce → LLM",
+    fixture: "seeded_workspace",
+    expectation:
+      "Two rapid messages coalesce into one Burst Crate (`m1` + `m2`), cut off automatically by quiet_window, and the self-correction wins.",
+    preview:
+      "“make a quick python script for scout alerts”  →  “actually make it a rust skill instead, urgent”",
+    run: async () => {
+      await bridgeApi.sendMessage("make a quick python script for scout alerts");
+      await new Promise((r) => window.setTimeout(r, 450));
+      await bridgeApi.sendMessage("actually make it a rust skill instead, urgent");
+    },
+  },
+];
+
+function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; color: string } {
+  const s = (k: string) => (typeof ev[k] === "string" ? (ev[k] as string) : "");
+  const n = (k: string) => (typeof ev[k] === "number" ? (ev[k] as number) : 0);
+
+  switch (ev.type) {
+    case "project_upserted":
+      return {
+        badge: "PROJECT",
+        detail: `Registered ${s("project_id")} (${s("name") || s("project_id")})`,
+        color: "#7e22ce",
+      };
+    case "message_stored":
+      return {
+        badge: `MSG m${n("seq")}`,
+        detail: `${s("sender")}: "${s("content").slice(0, 68)}"`,
+        color: "#e8590c",
+      };
+    case "history_message_seeded":
+      return {
+        badge: `HIST m${n("seq")}`,
+        detail: `${s("sender")}: "${s("content").slice(0, 68)}"`,
+        color: "#475569",
+      };
+    case "burst_flushed":
+      return {
+        badge: `BURST B${n("burst_seq")}`,
+        detail: `Sealed m${n("first_seq")}..m${n("last_seq")} (${s("flush_reason")}) → belt`,
+        color: "#dc2626",
+      };
+    case "categorization_started":
+      return {
+        badge: "CAT CALLING",
+        detail: `Categorizer building calling ${s("model") || "unknown"}`,
+        color: "#15803d",
+      };
+    case "burst_categorized":
+      return {
+        badge: "CAT DONE",
+        detail: `${s("model") || "unknown"} extracted ${n("clause_count")} clause(s) (${n("output_tokens")} out)`,
+        color: "#15803d",
+      };
+    case "clause_routed":
+      return {
+        badge: `ROUTE ${s("lane").toUpperCase()}`,
+        detail: s("action_summary") || `${s("title")} → ${s("project_id") || s("lane")}`,
+        color: "#0284c7",
+      };
+    case "responder_started":
+      return {
+        badge: `${(s("project_id") || s("lane")).toUpperCase()} CALLING`,
+        detail: `AI building calling ${s("model") || "unknown"}`,
+        color: "#15803d",
+      };
+    case "responder_completed":
+      return {
+        badge: `${(s("project_id") || s("lane")).toUpperCase()} DONE`,
+        detail: `${s("model") || "unknown"} answered (${n("output_tokens")} out tokens)`,
+        color: "#15803d",
+      };
+    case "project_tool_call_started":
+      return {
+        badge: `AI TOOL · ${s("tool_name")}`,
+        detail: `${s("project_id")} LLM chose tool ${s("tool_name")}(${s("arguments_summary").slice(0, 52)})`,
+        color: "#ea580c",
+      };
+    case "project_tool_call_completed":
+      return {
+        badge: `AI TOOL ${ev.success ? "✓" : "!"} · ${s("tool_name")}`,
+        detail: `${s("project_id")} tool result: ${s("result_summary").slice(0, 62)}`,
+        color: ev.success ? "#15803d" : "#dc2626",
+      };
+    case "factory_capability_started": {
+      const kind = s("capability_kind").toLowerCase();
+      const tag = kind === "tool" ? "AI TOOL" : kind === "contract" ? "CTX" : "HOOK";
+      return {
+        badge: `${tag} · ${s("capability_name")}`,
+        detail: `${s("factory_id")}: ${s("arguments_summary").slice(0, 64)}`,
+        color: "#ea580c",
+      };
+    }
+    case "factory_capability_completed": {
+      const kind = s("capability_kind").toLowerCase();
+      const tag = kind === "tool" ? "AI TOOL" : kind === "contract" ? "CTX" : "HOOK";
+      return {
+        badge: `${tag} ${ev.success ? "✓" : "!"} · ${s("capability_name")}`,
+        detail: `${s("factory_id")}: ${s("result_summary").slice(0, 64)}`,
+        color: ev.success ? "#15803d" : "#dc2626",
+      };
+    }
+    case "responder_failed":
+    case "categorization_failed":
+    case "outbound_compose_failed":
+      return {
+        badge: "LLM FAILED",
+        detail: s("error").slice(0, 80) || "Call failed",
+        color: "#dc2626",
+      };
+    case "outbound_queued": {
+      const item = ev.item as { source_component?: string; kind?: string } | undefined;
+      return {
+        badge: "BUS IN",
+        detail: `${item?.source_component ?? "component"} published ${item?.kind ?? "item"} (${n("pending_count")} queued)`,
+        color: "#0f766e",
+      };
+    }
+    case "outbound_compose_started":
+      return {
+        badge: "BUS COMPOSING",
+        detail: `Outbound Composer calling ${s("model") || "unknown"}`,
+        color: "#15803d",
+      };
+    case "outbound_compose_completed":
+      return {
+        badge: "BUS COMPOSED",
+        detail: `${s("model") || "unknown"} grouped ${n("item_count")}→1 (${n("output_tokens")} out)`,
+        color: "#15803d",
+      };
+    case "outbound_delivered":
+      return {
+        badge: ev.composed ? `CHAT a${n("seq")} (COMPOSED)` : `CHAT a${n("seq")} (DIRECT)`,
+        detail: ev.composed
+          ? `Delivered grouped update on ${s("model") || "unknown"} → local Chat`
+          : `Delivered unchanged passthrough (0 composer LLM calls) → local Chat`,
+        color: ev.composed ? "#15803d" : "#0e7490",
+      };
+    case "assistant_replied":
+      return {
+        badge: `CHAT a${n("seq")}`,
+        detail: `Assistant replied on ${s("lane")}`,
+        color: "#15803d",
+      };
+    case "work_queued":
+      return {
+        badge: `TODO ${s("work_id")}`,
+        detail: `Queued on ${s("project_id")} (p=${n("priority")}): ${s("title")}`,
+        color: "#7e22ce",
+      };
+    case "work_activated":
+      return {
+        badge: `ACTIVE ${s("work_id")}`,
+        detail: `Claimed on ${s("project_id")}: ${s("title")}`,
+        color: "#ea580c",
+      };
+    case "project_properties_updated":
+      return {
+        badge: `PROP ${s("git_repo_state").toUpperCase()}`,
+        detail: `${s("project_id")} git_repo=${s("git_repo_state")}${s("workspace_path") ? ` (${s("worker_id")}:${s("workspace_path")})` : ""}${ev.builder_paused ? " [PAUSED]" : ""}`,
+        color: s("git_repo_state") === "acquired" ? "#15803d" : "#b45309",
+      };
+    case "builder_thread_updated":
+      return {
+        badge: `${s("harness").toUpperCase() || "PI"} ${s("status").toUpperCase()}`,
+        detail: `${s("project_id")} [${s("ownership")} @ ${s("worker_id")}] ${s("model") || ""}`,
+        color: s("status") === "busy" ? "#ea580c" : s("status") === "error" ? "#dc2626" : "#0e7490",
+      };
+    case "builder_tool_activity":
+      return {
+        badge: `TOOL ${s("phase") === "started" ? "▶" : ev.is_error ? "!" : "✓"} ${s("tool_name")}`,
+        detail: `${s("project_id")}: ${s("summary").slice(0, 72)}`,
+        color: s("phase") === "started" ? "#ea580c" : ev.is_error ? "#dc2626" : "#0e7490",
+      };
+    case "feeder_dispatched":
+      return {
+        badge: `FEED ${s("mode").toUpperCase()}`,
+        detail: `${s("project_id")} AI → ${s("harness")} (${s("worker_id")}): ${s("prompt_preview").slice(0, 64)}`,
+        color: s("mode") === "steer" ? "#dc2626" : "#0e7490",
+      };
+    case "builder_checkpoint_received":
+      return {
+        badge: `CHECKPOINT`,
+        detail: `${s("project_id")} ${s("harness")} (${s("reason")}) → Project Floor AI`,
+        color: "#15803d",
+      };
+    case "lease_updated": {
+      const state = s("state") || "active";
+      const claimed = Array.isArray(ev.claimed_work_ids)
+        ? (ev.claimed_work_ids as string[]).join(", ")
+        : "";
+      const note = s("note");
+      const leaseColor =
+        state === "active"
+          ? "#0e7490"
+          : state === "negotiating"
+            ? "#ea580c"
+            : state === "waiting_for_user"
+              ? "#d97706"
+              : state === "settled"
+                ? "#15803d"
+                : "#64748b";
+      return {
+        badge: `LEASE ${state.toUpperCase()}`,
+        detail: `${s("project_id")} r${n("stack_revision")} [${claimed || "none"}]${note ? ` · ${note.slice(0, 64)}` : ""}`,
+        color: leaseColor,
+      };
+    }
+    case "workspace_tree_snapshot": {
+      const count = Array.isArray(ev.entries) ? ev.entries.length : 0;
+      return {
+        badge: "FS TREE",
+        detail: `${s("project_id")} workspace synced (${count} entries)`,
+        color: "#0f766e",
+      };
+    }
+    case "workspace_file_edited": {
+      const paths = Array.isArray(ev.paths) ? (ev.paths as string[]) : [];
+      const add = n("added_lines");
+      const rem = n("removed_lines");
+      const delta = add > 0 || rem > 0 ? ` (+${add} -${rem})` : "";
+      return {
+        badge: "FS EDIT",
+        detail: `${s("project_id")} [${s("harness")}/${s("tool_name")}]: ${paths.join(", ")}${delta}`,
+        color: "#ea580c",
+      };
+    }
+    default:
+      return {
+        badge: ev.type.toUpperCase(),
+        detail: s("project_id") || s("title") || "",
+        color: "#64748b",
+      };
+  }
+}
+
+function extractChatItem(ev: VizEvent): ChatMessageItem | null {
+  if (ev.type === "message_stored") {
+    const seq = Number(ev.seq ?? 0);
+    const id = String(ev.id ?? `m-${seq}`);
+    const sender = String(ev.sender ?? "user");
+    const content = String(ev.content ?? "");
+    return { id, seq, sender, content };
+  }
+  if (ev.type === "history_message_seeded") {
+    const seq = Number(ev.seq ?? 0);
+    const id = String(ev.id ?? `hist-${seq}`);
+    const sender = String(ev.sender ?? "user");
+    const content = String(ev.content ?? "");
+    const project_id = typeof ev.project_id === "string" ? ev.project_id : null;
+    return {
+      id,
+      seq,
+      sender,
+      content,
+      lane: sender === "assistant" ? "project" : undefined,
+      project_id,
+    };
+  }
+  if (ev.type === "assistant_replied") {
+    const seq = Number(ev.seq ?? 0);
+    const id = String(ev.message_id ?? `a-${seq}`);
+    const content = String(ev.content ?? "");
+    const lane = typeof ev.lane === "string" ? ev.lane : undefined;
+    const project_id = typeof ev.project_id === "string" ? ev.project_id : null;
+    const burst_id = typeof ev.burst_id === "string" ? ev.burst_id : undefined;
+    return { id, seq, sender: "assistant", content, lane, project_id, burst_id };
+  }
+  if (ev.type === "outbound_delivered") {
+    const seq = Number(ev.seq ?? 0);
+    const id = String(ev.message_id ?? `a-${seq}`);
+    const content = String(ev.content ?? "");
+    const lane = typeof ev.lane === "string" ? ev.lane : "bus";
+    const project_id = typeof ev.project_id === "string" ? ev.project_id : null;
+    const burst_id = typeof ev.burst_id === "string" ? ev.burst_id : undefined;
+    const batch_id = typeof ev.batch_id === "string" ? ev.batch_id : undefined;
+    const delivery_mode = typeof ev.mode === "string" ? ev.mode : undefined;
+    const model = typeof ev.model === "string" ? ev.model : null;
+    const items = Array.isArray(ev.items)
+      ? (ev.items as { source_component?: string; requires_reply?: boolean }[])
+      : [];
+    const sources = items
+      .map((i) => i.source_component)
+      .filter((s): s is string => typeof s === "string" && s.length > 0);
+    const requires_reply =
+      items.some((i) => Boolean(i.requires_reply)) ||
+      lane === "unsure" ||
+      lane === "bus_clarify";
+    return {
+      id,
+      seq,
+      sender: "assistant",
+      content,
+      lane,
+      project_id,
+      burst_id,
+      batch_id,
+      delivery_mode,
+      composed_count: items.length,
+      model,
+      requires_reply,
+      sources,
+    };
+  }
+  return null;
+}
+
+interface TimelineDisplayItem {
+  key: string;
+  isStack: boolean;
+  stackKey?: string;
+  parentStackKey?: string;
+  /** 1-based inclusive raw event cursor bounds (`1..=timelineEvents.length`). */
+  startStep: number;
+  endStep: number;
+  count: number;
+  projectId?: string;
+  badge: string;
+  detail: string;
+  color: string;
+  event: VizEvent;
+}
+
+function isStackableBuilderEvent(ev: VizEvent): boolean {
+  return (
+    ev.type === "builder_tool_activity" ||
+    ev.type === "builder_thread_updated" ||
+    ev.type === "workspace_tree_snapshot"
+  );
+}
+
+interface ProjectTimelineSpan {
+  startStep: number;
+  endStep: number;
+  active: boolean;
+  workId?: string;
+}
+
+interface ProjectTimelineMilestone {
+  step: number;
+  kind: "edit" | "done" | "checkpoint" | "feed";
+  label: string;
+  color: string;
+}
+
+interface ProjectSwimlaneTrack {
+  projectId: string;
+  slotIdx: number;
+  color: string;
+  spans: ProjectTimelineSpan[];
+  milestones: ProjectTimelineMilestone[];
+  totalEvents: number;
+}
+
+interface ParallelOverlapBand {
+  startStep: number;
+  endStep: number;
+  count: number;
+  projects: string[];
+}
+
+const PROJECT_LANE_COLORS = ["#15803d", "#2563eb", "#7e22ce", "#db2777", "#0e7490", "#ea580c"];
+
+function buildParallelTimeline(events: VizEvent[]): {
+  tracks: ProjectSwimlaneTrack[];
+  overlapBands: ParallelOverlapBand[];
+  maxParallel: number;
+} {
+  const trackOrder: string[] = [];
+  const trackMap = new Map<string, ProjectSwimlaneTrack>();
+  const openSpanByProject = new Map<string, ProjectTimelineSpan>();
+
+  const ensureTrack = (pid: string): ProjectSwimlaneTrack => {
+    let tr = trackMap.get(pid);
+    if (!tr) {
+      const slotIdx = trackOrder.length;
+      trackOrder.push(pid);
+      tr = {
+        projectId: pid,
+        slotIdx,
+        color: PROJECT_LANE_COLORS[slotIdx % PROJECT_LANE_COLORS.length],
+        spans: [],
+        milestones: [],
+        totalEvents: 0,
+      };
+      trackMap.set(pid, tr);
+    }
+    return tr;
+  };
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const step = i + 1;
+    const pid = typeof ev.project_id === "string" && ev.project_id ? ev.project_id : null;
+    if (!pid) continue;
+
+    const tr = ensureTrack(pid);
+    tr.totalEvents += 1;
+
+    const isBuilderStart =
+      ev.type === "feeder_dispatched" ||
+      ev.type === "work_activated" ||
+      (ev.type === "builder_thread_updated" && ev.status === "busy");
+    const isBuilderActivity =
+      ev.type === "builder_tool_activity" || ev.type === "workspace_file_edited";
+    const isBuilderEnd =
+      ev.type === "work_completed" ||
+      ev.type === "work_cancelled" ||
+      ev.type === "work_failed" ||
+      (ev.type === "builder_checkpoint_received" &&
+        typeof ev.reason === "string" &&
+        (ev.reason.includes("settled") || ev.reason.includes("idle")));
+
+    if (isBuilderStart || (isBuilderActivity && !openSpanByProject.has(pid))) {
+      if (!openSpanByProject.has(pid)) {
+        const span: ProjectTimelineSpan = {
+          startStep: step,
+          endStep: step,
+          active: true,
+          workId: typeof ev.work_id === "string" ? ev.work_id : undefined,
+        };
+        tr.spans.push(span);
+        openSpanByProject.set(pid, span);
+      }
+    }
+
+    const curSpan = openSpanByProject.get(pid);
+    if (curSpan) {
+      curSpan.endStep = step;
+    }
+
+    if (isBuilderEnd && curSpan) {
+      curSpan.endStep = step;
+      curSpan.active = false;
+      openSpanByProject.delete(pid);
+    }
+
+    if (ev.type === "workspace_file_edited") {
+      const paths = Array.isArray(ev.paths) ? (ev.paths as string[]).join(", ") : "files";
+      tr.milestones.push({
+        step,
+        kind: "edit",
+        label: `#${step} FS EDIT: ${paths}`,
+        color: "#ea580c",
+      });
+    } else if (ev.type === "work_completed") {
+      const wid = typeof ev.work_id === "string" ? ev.work_id : "task";
+      tr.milestones.push({
+        step,
+        kind: "done",
+        label: `#${step} DONE: ${wid}`,
+        color: "#15803d",
+      });
+    } else if (
+      ev.type === "builder_checkpoint_received" &&
+      typeof ev.reason === "string" &&
+      ev.reason.includes("settled")
+    ) {
+      tr.milestones.push({
+        step,
+        kind: "checkpoint",
+        label: `#${step} CHECKPOINT (${ev.reason})`,
+        color: "#0f766e",
+      });
+    } else if (ev.type === "feeder_dispatched") {
+      tr.milestones.push({
+        step,
+        kind: "feed",
+        label: `#${step} DISPATCH (${typeof ev.harness === "string" ? ev.harness : "builder"})`,
+        color: "#0284c7",
+      });
+    }
+  }
+
+  for (const span of openSpanByProject.values()) {
+    span.endStep = Math.max(span.endStep, events.length);
+  }
+
+  const tracks = trackOrder.map((id) => trackMap.get(id)!);
+
+  const overlapBands: ParallelOverlapBand[] = [];
+  let maxParallel = 0;
+
+  // O(S log S) sweep-line over span boundaries instead of O(N * T * S) per-step scan
+  type Boundary = { step: number; delta: 1 | -1; projectId: string };
+  const boundaries: Boundary[] = [];
+  for (const tr of tracks) {
+    for (const sp of tr.spans) {
+      if (sp.endStep >= sp.startStep) {
+        boundaries.push({ step: sp.startStep, delta: 1, projectId: tr.projectId });
+        boundaries.push({ step: sp.endStep + 1, delta: -1, projectId: tr.projectId });
+      }
+    }
+  }
+  boundaries.sort((a, b) => a.step - b.step);
+
+  const activeCounts = new Map<string, number>();
+  let bi = 0;
+  let curBand: ParallelOverlapBand | null = null;
+  while (bi < boundaries.length) {
+    const step = boundaries[bi].step;
+    while (bi < boundaries.length && boundaries[bi].step === step) {
+      const { projectId, delta } = boundaries[bi];
+      const next = (activeCounts.get(projectId) ?? 0) + delta;
+      if (next <= 0) activeCounts.delete(projectId);
+      else activeCounts.set(projectId, next);
+      bi++;
+    }
+    const nextStep = bi < boundaries.length ? boundaries[bi].step : events.length + 1;
+    const segEnd = Math.min(events.length, nextStep - 1);
+    if (step <= segEnd && activeCounts.size > 0) {
+      const count = activeCounts.size;
+      if (count > maxParallel) maxParallel = count;
+      if (count >= 2) {
+        const activeHere = Array.from(activeCounts.keys());
+        if (curBand && curBand.endStep === step - 1) {
+          curBand.endStep = segEnd;
+          curBand.count = Math.max(curBand.count, count);
+          for (const p of activeHere) {
+            if (!curBand.projects.includes(p)) curBand.projects.push(p);
+          }
+        } else {
+          curBand = {
+            startStep: step,
+            endStep: segEnd,
+            count,
+            projects: activeHere,
+          };
+          overlapBands.push(curBand);
+        }
+      } else {
+        curBand = null;
+      }
+    } else if (activeCounts.size < 2) {
+      curBand = null;
+    }
+  }
+
+  return { tracks, overlapBands, maxParallel };
+}
+
+function buildTimelineDisplayItems(
+  events: VizEvent[],
+  stackBuilder: boolean,
+  expandedStacks: Record<string, boolean>
+): TimelineDisplayItem[] {
+  const out: TimelineDisplayItem[] = [];
+  let i = 0;
+  while (i < events.length) {
+    const ev = events[i];
+    if (stackBuilder && isStackableBuilderEvent(ev)) {
+      let j = i + 1;
+      while (j < events.length && isStackableBuilderEvent(events[j])) {
+        j++;
+      }
+      const runLen = j - i;
+      if (runLen >= 2) {
+        const startStep = i + 1;
+        const endStep = j;
+        const projectCounts = new Map<string, number>();
+        for (let k = i; k < j; k++) {
+          const p = typeof events[k].project_id === "string" ? (events[k].project_id as string) : "builder";
+          projectCounts.set(p, (projectCounts.get(p) ?? 0) + 1);
+        }
+        const distinctProjects = Array.from(projectCounts.keys());
+        const isParallelRun = distinctProjects.length >= 2;
+        const primaryPid = distinctProjects[0] ?? "builder";
+        const stackKey = `bstack-${startStep}-${isParallelRun ? "parallel" : primaryPid}`;
+
+        if (expandedStacks[stackKey]) {
+          for (let k = i; k < j; k++) {
+            const raw = events[k];
+            const info = describeTimelineEvent(raw);
+            out.push({
+              key: `raw-${k + 1}-${raw.type}`,
+              isStack: false,
+              parentStackKey: stackKey,
+              startStep: k + 1,
+              endStep: k + 1,
+              count: 1,
+              projectId: typeof raw.project_id === "string" ? raw.project_id : undefined,
+              badge: info.badge,
+              detail: info.detail,
+              color: info.color,
+              event: raw,
+            });
+          }
+        } else {
+          const toolCounts = new Map<string, number>();
+          let errorCount = 0;
+          let toolOps = 0;
+          let lastSummary = "";
+          for (let k = i; k < j; k++) {
+            const r = events[k];
+            if (r.type === "builder_tool_activity") {
+              if (r.phase === "started") {
+                const tn = typeof r.tool_name === "string" && r.tool_name ? r.tool_name : "tool";
+                toolCounts.set(tn, (toolCounts.get(tn) ?? 0) + 1);
+                toolOps++;
+              }
+              if (r.is_error) errorCount++;
+              if (typeof r.summary === "string" && r.summary.trim()) {
+                lastSummary = r.summary.trim().slice(0, 48);
+              }
+            }
+          }
+          const topTools = Array.from(toolCounts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([name, cnt]) => `${cnt} ${name}`)
+            .join(", ");
+          const lastEv = events[j - 1];
+          const isLiveRunning =
+            lastEv.type === "builder_tool_activity" && lastEv.phase === "started";
+          const color = errorCount > 0
+            ? "#dc2626"
+            : isParallelRun
+              ? "#7e22ce"
+              : isLiveRunning
+                ? "#ea580c"
+                : "#0e7490";
+          const projSummary = isParallelRun
+            ? Array.from(projectCounts.entries())
+                .map(([p, c]) => `${p} ×${c}`)
+                .join(" ∥ ")
+            : primaryPid;
+          const detailParts = [
+            projSummary,
+            topTools || `${runLen} builder updates`,
+            errorCount > 0 ? `${errorCount} err` : "",
+            !isParallelRun && lastSummary ? `last: ${lastSummary}` : "",
+          ].filter(Boolean);
+          out.push({
+            key: stackKey,
+            isStack: true,
+            stackKey,
+            startStep,
+            endStep,
+            count: runLen,
+            projectId: isParallelRun ? undefined : primaryPid,
+            badge: isParallelRun
+              ? `∥ PARALLEL ×${toolOps > 0 ? toolOps : runLen}`
+              : `BUILDER ×${toolOps > 0 ? toolOps : runLen}`,
+            detail: `${detailParts.join(" · ")} (#${startStep}..#${endStep})`,
+            color,
+            event: lastEv,
+          });
+        }
+        i = j;
+        continue;
+      }
+    }
+    const info = describeTimelineEvent(ev);
+    out.push({
+      key: `raw-${i + 1}-${ev.type}`,
+      isStack: false,
+      startStep: i + 1,
+      endStep: i + 1,
+      count: 1,
+      projectId: typeof ev.project_id === "string" ? ev.project_id : undefined,
+      badge: info.badge,
+      detail: info.detail,
+      color: info.color,
+      event: ev,
+    });
+    i++;
+  }
+  return out;
+}
+
+export default function App() {
+  const bridgeRef = useRef<WasmIsoBridge | null>(null);
+  const viewportRef = useRef<IsoViewportHandle | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [wasmReady, setWasmReady] = useState(false);
+  const [wasmError, setWasmError] = useState<string | null>(null);
+  const [connectedToRustServer, setConnectedToRustServer] = useState(false);
+  const [llmStatus, setLlmStatus] = useState<LlmProviderStatus | null>(null);
+
+  // `?showcase` plays a scripted iso-motion edit of a real recording offline (`&cut=promo` for
+  // the promo cut); `?showcase=hold` waits for `window.__isoMotion.play()` (used by the recorder).
+  const showcaseParams = useMemo(() => new URLSearchParams(window.location.search), []);
+  const showcaseMode = showcaseParams.has("showcase");
+  const showcaseBoard = useMemo(() => pickStoryboard(showcaseParams.get("cut")), [showcaseParams]);
+  const showcaseAutoplay = showcaseMode && showcaseParams.get("showcase") !== "hold";
+  // `&speed=0.85` slows the whole edit evenly (1 = as scripted).
+  const showcaseSpeed = Math.min(2, Math.max(0.25, Number(showcaseParams.get("speed")) || 1));
+  const [showcaseReady, setShowcaseReady] = useState(false);
+  // Showcase renders as if connected so the chat composer and status chips look live.
+  const liveUi = connectedToRustServer || showcaseMode;
+
+  const [renderScene, setRenderScene] = useState<RenderScene | null>(null);
+  const [showGrid, setShowGrid] = useState(true);
+  const [showFsTree, setShowFsTree] = useState(true);
+  const [conveyorMotion, setConveyorMotion] = useState<ConveyorMotionMode>("on");
+  const [adoptModalOpen, setAdoptModalOpen] = useState(false);
+  const [availableEditors, setAvailableEditors] = useState<EditorOption[]>([]);
+  const [preferredEditor, setPreferredEditor] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("anvil_preferred_editor_v1") || "auto";
+    } catch {
+      return "auto";
+    }
+  });
+  const [diffModal, setDiffModal] = useState<{
+    projectId: string;
+    path: string;
+    diff: FileVisualDiff | null;
+    loading: boolean;
+    error: string | null;
+    sourceNote?: string;
+  } | null>(null);
+  const [snapStep, setSnapStep] = useState<number>(1);
+  const [studioOpen, setStudioOpen] = useState(true);
+  const [tab, setTab] = useState<StudioTab>("chat");
+
+  const [telemetry, setTelemetry] = useState<SceneTelemetry | null>(null);
+  const [parts, setParts] = useState<PartCatalogEntry[]>([]);
+  const [rules, setRules] = useState<BehaviorRule[]>([]);
+  const [macroSource, setMacroSource] = useState("");
+  const [globalPrompt, setGlobalPrompt] = useState("(no tracked projects yet)\n");
+  const [globalContext, setGlobalContext] = useState<GlobalProjectContextSnapshot>({
+    projects: [],
+  });
+  const [eventFeed, setEventFeed] = useState<VizEvent[]>([]);
+  const [timelineEvents, setTimelineEvents] = useState<VizEvent[]>([]);
+  const [timelineCursor, setTimelineCursor] = useState<number>(0);
+  const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>("medium");
+  const [isPlaying, setIsPlaying] = useState<boolean>(true);
+  const [stackBuilderEvents, setStackBuilderEvents] = useState<boolean>(true);
+  const [expandedBuilderStacks, setExpandedBuilderStacks] = useState<Record<string, boolean>>({});
+  const [showParallelTracks, setShowParallelTracks] = useState<boolean>(true);
+  const [eventProjectFilter, setEventProjectFilter] = useState<string>("all");
+  const [builderRefreshNonce, setBuilderRefreshNonce] = useState<number>(0);
+
+  const timelineRef = useRef<VizEvent[]>([]);
+  const cursorRef = useRef<number>(0);
+  const speedRef = useRef<PlaybackSpeed>("medium");
+  speedRef.current = playbackSpeed;
+  const isPlayingRef = useRef<boolean>(true);
+  isPlayingRef.current = isPlaying;
+  const lastStepAtRef = useRef<number>(0);
+  const lastGlobalPromptRef = useRef<string>("");
+  const pendingSceneSyncRafRef = useRef<number | null>(null);
+  const pendingScrubRafRef = useRef<number | null>(null);
+  const pendingScrubTargetRef = useRef<number | null>(null);
+  const lastBuilderHttpRefreshRef = useRef<number>(0);
+  const pendingBuilderHttpTimerRef = useRef<number | null>(null);
+
+  const displayTimeline = useMemo(
+    () => buildTimelineDisplayItems(timelineEvents, stackBuilderEvents, expandedBuilderStacks),
+    [timelineEvents, stackBuilderEvents, expandedBuilderStacks]
+  );
+  const displayTimelineRef = useRef<TimelineDisplayItem[]>(displayTimeline);
+  displayTimelineRef.current = displayTimeline;
+
+  const parallelTimeline = useMemo(
+    () => buildParallelTimeline(timelineEvents),
+    [timelineEvents]
+  );
+  const activeParallelAtCursor = useMemo(() => {
+    if (timelineCursor <= 0) return [];
+    return parallelTimeline.tracks
+      .filter((tr) =>
+        tr.spans.some((s) => timelineCursor >= s.startStep && timelineCursor <= s.endStep)
+      )
+      .map((tr) => tr.projectId);
+  }, [parallelTimeline.tracks, timelineCursor]);
+  const filteredEventTimeline = useMemo(() => {
+    if (eventProjectFilter === "all") return displayTimeline;
+    return displayTimeline.filter(
+      (it) =>
+        it.projectId === eventProjectFilter ||
+        (it.event.project_id as string | undefined) === eventProjectFilter ||
+        (it.isStack && it.detail.includes(eventProjectFilter))
+    );
+  }, [displayTimeline, eventProjectFilter]);
+
+  const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
+  const [unreadReplies, setUnreadReplies] = useState(0);
+  const [floatingReply, setFloatingReply] = useState<ChatMessageItem | null>(null);
+  const [quickReplyInput, setQuickReplyInput] = useState("");
+
+  const [snapToast, setSnapToast] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [sendingPromptId, setSendingPromptId] = useState<string | null>(null);
+  const [seedingAction, setSeedingAction] = useState<"seed" | "reset" | null>(null);
+  const [promptsOpen, setPromptsOpen] = useState(true);
+  const [scenarioIdx, setScenarioIdx] = useState<number>(0);
+  const [activeRecording, setActiveRecording] = useState<{
+    name: string;
+    eventCount: number;
+    durationMs: number;
+    model: string;
+  } | null>(null);
+  const activeRecordingRef = useRef(activeRecording);
+  activeRecordingRef.current = activeRecording;
+  const [simStatus, setSimStatus] = useState<SimulationStatus | null>(null);
+  const [acceptedScenarios, setAcceptedScenarios] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = window.localStorage.getItem("anvil_accepted_scenarios_v1");
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  // Interactive routing choice state
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [previewRouteId, setPreviewRouteId] = useState<string | null>(null);
+  const [routeDockOpen, setRouteDockOpen] = useState(true);
+  const [replayNonce, setReplayNonce] = useState(0);
+  const [rerouteTarget, setRerouteTarget] = useState<string>("");
+  const lastSeenRouteIdRef = useRef<string | null>(null);
+
+  const studioOpenRef = useRef(studioOpen);
+  studioOpenRef.current = studioOpen;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+
+  // Live controls state
+  const [burstConfig, setBurstConfig] = useState<BurstConfigDto>({
+    quiet_window_ms: 1800,
+    max_window_ms: 6000,
+    max_messages: 4,
+  });
+  const [msgInput, setMsgInput] = useState("");
+  const [projId, setProjId] = useState("hazy-trade");
+  const [projName, setProjName] = useState("Hazy Trade");
+  const [projSummary, setProjSummary] = useState("Rust trading engine migration");
+  const [workTitle, setWorkTitle] = useState("Promote hazy-trade-next");
+  const [workPriority, setWorkPriority] = useState(10);
+  const [activeWorkId, setActiveWorkId] = useState("wi-1");
+  const [progressText, setProgressText] = useState("Moved Cargo.toml; verifying master branch");
+  const [steerText, setSteerText] = useState("Use master as default branch and update KB");
+  const [kbSlug, setKbSlug] = useState("conventions");
+  const [bindOpenFor, setBindOpenFor] = useState<string | null>(null);
+  const [bindPathInput, setBindPathInput] = useState("");
+  const [bindWorkerInput, setBindWorkerInput] = useState("local");
+  const [threadsByProject, setThreadsByProject] = useState<Record<string, TrackedThreadSnapshot[]>>({});
+  const [openThreadsFor, setOpenThreadsFor] = useState<string | null>(null);
+  const [piSelectedProject, setPiSelectedProject] = useState<string | null>(null);
+  const [piViewMode, setPiViewMode] = useState<"milestones" | "verbatim">("milestones");
+  const [piHarnessEvents, setPiHarnessEvents] = useState<HarnessEventRecordSnapshot[]>([]);
+  const [piEvidence, setPiEvidence] = useState<WorkspaceEvidenceSnapshot | null>(null);
+  const [piLeaseData, setPiLeaseData] = useState<{
+    stack_revision: number;
+    active_lease: StackLeaseSnapshot | null;
+    leases: StackLeaseSnapshot[];
+  } | null>(null);
+  const [piLoadingProtocol, setPiLoadingProtocol] = useState(false);
+  const [expandedVerbatimSeqs, setExpandedVerbatimSeqs] = useState<Record<number, boolean>>({});
+  const [registeredHarnesses, setRegisteredHarnesses] = useState<HarnessCapabilitiesSnapshot[]>([]);
+
+  useEffect(() => {
+    if (!connectedToRustServer) return;
+    bridgeApi
+      .getHarnesses()
+      .then((res) => {
+        if (Array.isArray(res?.harnesses)) setRegisteredHarnesses(res.harnesses);
+      })
+      .catch(() => {});
+  }, [connectedToRustServer]);
+
+  const activePiProjectId = useMemo(() => {
+    const ids = globalContext.projects.map((p) => p.project.id);
+    if (piSelectedProject && ids.includes(piSelectedProject)) {
+      return piSelectedProject;
+    }
+    return ids[0] ?? null;
+  }, [globalContext.projects, piSelectedProject]);
+
+  const refreshPiProtocol = useCallback(
+    async (projectId: string | null) => {
+      if (!projectId || !connectedToRustServer) {
+        setPiHarnessEvents([]);
+        setPiEvidence(null);
+        setPiLeaseData(null);
+        return;
+      }
+      setPiLoadingProtocol(true);
+      try {
+        const [evRes, diffRes, leaseRes] = await Promise.all([
+          bridgeApi.getProjectHarnessEvents(projectId, 0, 250).catch(() => null),
+          bridgeApi.getProjectEvidence(projectId).catch(() => null),
+          bridgeApi.getProjectLease(projectId, 12).catch(() => null),
+        ]);
+        if (evRes?.events) setPiHarnessEvents(evRes.events);
+        if (diffRes) setPiEvidence(diffRes.evidence ?? null);
+        if (leaseRes) {
+          setPiLeaseData({
+            stack_revision: leaseRes.stack_revision,
+            active_lease: leaseRes.active_lease ?? null,
+            leases: leaseRes.leases ?? [],
+          });
+        }
+      } finally {
+        setPiLoadingProtocol(false);
+      }
+    },
+    [connectedToRustServer]
+  );
+
+  useEffect(() => {
+    if (tab !== "builder" || !connectedToRustServer) return;
+    const now = Date.now();
+    const elapsed = now - lastBuilderHttpRefreshRef.current;
+    if (elapsed >= 1800) {
+      lastBuilderHttpRefreshRef.current = now;
+      void refreshPiProtocol(activePiProjectId);
+      return;
+    }
+    if (pendingBuilderHttpTimerRef.current !== null) {
+      window.clearTimeout(pendingBuilderHttpTimerRef.current);
+    }
+    pendingBuilderHttpTimerRef.current = window.setTimeout(() => {
+      pendingBuilderHttpTimerRef.current = null;
+      lastBuilderHttpRefreshRef.current = Date.now();
+      void refreshPiProtocol(activePiProjectId);
+    }, 1800 - elapsed);
+    return () => {
+      if (pendingBuilderHttpTimerRef.current !== null) {
+        window.clearTimeout(pendingBuilderHttpTimerRef.current);
+        pendingBuilderHttpTimerRef.current = null;
+      }
+    };
+  }, [tab, connectedToRustServer, activePiProjectId, builderRefreshNonce, refreshPiProtocol]);
+
+  // Immediate refresh whenever the user switches to the Builders tab or selects another project
+  useEffect(() => {
+    if (tab !== "builder" || !connectedToRustServer) return;
+    lastBuilderHttpRefreshRef.current = Date.now();
+    void refreshPiProtocol(activePiProjectId);
+  }, [tab, connectedToRustServer, activePiProjectId, refreshPiProtocol]);
+
+  const showToast = useCallback((msg: string) => {
+    setSnapToast(msg);
+    window.setTimeout(() => {
+      setSnapToast((curr) => (curr === msg ? null : curr));
+    }, 2400);
+  }, []);
+
+  const applyBundleJson = useCallback((bundleJson: string) => {
+    const parsed = JSON.parse(bundleJson) as {
+      scene: RenderScene;
+      telemetry: SceneTelemetry;
+    };
+    setRenderScene(parsed.scene);
+    setTelemetry(parsed.telemetry);
+  }, []);
+
+  // Hot-path WASM sync: seeks native Rust engine to `cursorRef` & parses `{ scene, telemetry }` ONCE!
+  const syncSceneFromWasm = useCallback(() => {
+    const b = bridgeRef.current;
+    if (!b) return;
+    try {
+      applyBundleJson(b.seek_to_bundle_json(cursorRef.current));
+    } catch (err) {
+      console.error("Failed syncing scene from WASM:", err);
+    }
+  }, [applyBundleJson]);
+
+  // Coalesce high-frequency live WS bursts (e.g. rapid Codex tool streams) to <= 1 WASM render/frame
+  const scheduleSceneSync = useCallback(() => {
+    if (pendingSceneSyncRafRef.current !== null) return;
+    pendingSceneSyncRafRef.current = window.requestAnimationFrame(() => {
+      pendingSceneSyncRafRef.current = null;
+      syncSceneFromWasm();
+    });
+  }, [syncSceneFromWasm]);
+
+  // Full sync including rules & generated macro preview (only needed on init / rule edits / layout reset)
+  const syncFromWasm = useCallback(() => {
+    const b = bridgeRef.current;
+    if (!b) return;
+    try {
+      applyBundleJson(b.render_bundle_json());
+      setRules(JSON.parse(b.rules_json()) as BehaviorRule[]);
+      setMacroSource(b.macro_source_preview());
+    } catch (err) {
+      console.error("Failed syncing from WASM:", err);
+    }
+  }, [applyBundleJson]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingSceneSyncRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingSceneSyncRafRef.current);
+      }
+      if (pendingScrubRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingScrubRafRef.current);
+      }
+    };
+  }, []);
+
+  const openChatWindow = useCallback(() => {
+    setStudioOpen(true);
+    setTab("chat");
+    setUnreadReplies(0);
+    setFloatingReply(null);
+    window.requestAnimationFrame(() => {
+      chatInputRef.current?.focus();
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    });
+  }, []);
+
+  // Deterministic event-sourced time-travel renderer:
+  // Replays directly inside native Rust WASM memory (`seek_to_bundle_json`) with ZERO per-event
+  // JSON round-trips and ZERO legacy Excalidraw document rebuilds!
+  const renderAtCursor = useCallback(
+    (events: VizEvent[], targetCursor: number, forceReload = false) => {
+      const b = bridgeRef.current;
+      if (!b) return;
+      const clamped = Math.max(0, Math.min(targetCursor, events.length));
+      const prevCursor = cursorRef.current;
+
+      if (forceReload) {
+        b.load_events_json(JSON.stringify(events));
+      }
+
+      if (!forceReload && clamped >= prevCursor) {
+        const addedChat: ChatMessageItem[] = [];
+        for (let i = prevCursor; i < clamped; i++) {
+          const ci = extractChatItem(events[i]);
+          if (ci) addedChat.push(ci);
+        }
+        if (addedChat.length > 0) {
+          setChatMessages((prev) => {
+            const next = [...prev];
+            for (const ci of addedChat) {
+              if (!next.some((x) => x.id === ci.id && x.seq === ci.seq)) {
+                next.push(ci);
+              }
+            }
+            return next.sort((a, bItem) => a.seq - bItem.seq);
+          });
+        }
+        cursorRef.current = clamped;
+        setTimelineCursor(clamped);
+        applyBundleJson(b.seek_to_bundle_json(clamped));
+        return;
+      }
+
+      const rebuiltChat: ChatMessageItem[] = [];
+      for (let i = 0; i < clamped; i++) {
+        const ci = extractChatItem(events[i]);
+        if (ci && !rebuiltChat.some((x) => x.id === ci.id && x.seq === ci.seq)) {
+          rebuiltChat.push(ci);
+        }
+      }
+      rebuiltChat.sort((a, bItem) => a.seq - bItem.seq);
+      setChatMessages(rebuiltChat);
+      cursorRef.current = clamped;
+      setTimelineCursor(clamped);
+      applyBundleJson(b.seek_to_bundle_json(clamped));
+    },
+    [applyBundleJson]
+  );
+
+  // Fast-path incremental single-step apply (coalesces high-frequency live renders to 1 rAF)
+  const applySingleEventToView = useCallback(
+    (ev: VizEvent, coalesceRender = false) => {
+      const b = bridgeRef.current;
+      if (!b) return;
+      if (ev.type === "work_activated" && typeof ev.work_id === "string") {
+        setActiveWorkId(ev.work_id);
+      }
+      const chatItem = extractChatItem(ev);
+      if (chatItem) {
+        setChatMessages((prev) => {
+          if (prev.some((m) => m.id === chatItem.id && m.seq === chatItem.seq)) {
+            return prev;
+          }
+          return [...prev, chatItem].sort((a, bItem) => a.seq - bItem.seq);
+        });
+        if (chatItem.sender === "assistant") {
+          const viewingChat = studioOpenRef.current && tabRef.current === "chat";
+          if (!viewingChat) {
+            setUnreadReplies((n) => n + 1);
+            setFloatingReply(chatItem);
+          } else {
+            setFloatingReply(null);
+          }
+        }
+      }
+      if (coalesceRender) {
+        scheduleSceneSync();
+      } else {
+        syncSceneFromWasm();
+      }
+    },
+    [scheduleSceneSync, syncSceneFromWasm]
+  );
+
+  const handleIncomingEvent = useCallback(
+    (ev: VizEvent, prompt?: string, ctx?: GlobalProjectContextSnapshot) => {
+      if (prompt !== undefined && prompt !== lastGlobalPromptRef.current) {
+        lastGlobalPromptRef.current = prompt;
+        setGlobalPrompt(prompt);
+        if (ctx !== undefined) setGlobalContext(ctx);
+      } else if (prompt === undefined && ctx !== undefined) {
+        setGlobalContext(ctx);
+      }
+
+      if (ev.type === "burst_window_tick") {
+        // Only apply live countdown ticks when currently caught up at the live edge
+        if (
+          cursorRef.current === timelineRef.current.length &&
+          (speedRef.current === "live" || isPlayingRef.current)
+        ) {
+          const b = bridgeRef.current;
+          if (b) {
+            b.apply_transient_event_json(JSON.stringify(ev));
+            if (pendingSceneSyncRafRef.current === null) {
+              pendingSceneSyncRafRef.current = window.requestAnimationFrame(() => {
+                pendingSceneSyncRafRef.current = null;
+                const br = bridgeRef.current;
+                if (br) applyBundleJson(br.render_bundle_json());
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      // Append parsed event ONCE into native Rust WASM timeline (zero Excalidraw rebuild!)
+      const b = bridgeRef.current;
+      if (b) {
+        b.push_event_json(JSON.stringify(ev));
+      }
+
+      const nextEvents = [...timelineRef.current, ev];
+      timelineRef.current = nextEvents;
+      setTimelineEvents(nextEvents);
+      setEventFeed((prev) => [ev, ...prev].slice(0, 120));
+
+      if (
+        ev.type === "builder_checkpoint_received" ||
+        ev.type === "lease_updated" ||
+        ev.type === "feeder_dispatched" ||
+        ev.type === "project_properties_updated" ||
+        ev.type === "work_completed" ||
+        ev.type === "builder_tool_activity"
+      ) {
+        setBuilderRefreshNonce((n) => n + 1);
+      }
+
+      const speed = speedRef.current;
+      const wasAtHead = cursorRef.current === nextEvents.length - 1;
+
+      if (speed === "live" && isPlayingRef.current && wasAtHead) {
+        cursorRef.current = nextEvents.length;
+        setTimelineCursor(nextEvents.length);
+        lastStepAtRef.current = Date.now();
+        applySingleEventToView(ev, true);
+        return;
+      }
+
+      if (speed === "step") {
+        // Manual step mode: buffer arriving event onto timeline without jumping ahead
+        return;
+      }
+
+      // When builder activity is stacked, coalesce live streaming builder micro-events immediately
+      // while caught up so playback stays brisk instead of lagging behind 150 tool ticks.
+      if (isPlayingRef.current && wasAtHead && isStackableBuilderEvent(ev)) {
+        cursorRef.current = nextEvents.length;
+        setTimelineCursor(nextEvents.length);
+        lastStepAtRef.current = Date.now();
+        applySingleEventToView(ev, true);
+        return;
+      }
+
+      // Slow-mo playback (`slow` / `medium` / `fast`): show first idle event immediately,
+      // then let the paced timer step through subsequent events smoothly one by one!
+      const delay = getStepDelayMs(speed);
+      const elapsed = Date.now() - lastStepAtRef.current;
+      if (isPlayingRef.current && wasAtHead && elapsed >= delay) {
+        cursorRef.current = nextEvents.length;
+        setTimelineCursor(nextEvents.length);
+        lastStepAtRef.current = Date.now();
+        applySingleEventToView(ev, true);
+      }
+    },
+    [applyBundleJson, applySingleEventToView]
+  );
+
+  // Paced slow-mo playback driver stepping cleanly across displayTimeline items
+  // (jumps an entire stacked builder burst in one crisp step unless unstacked!)
+  useEffect(() => {
+    if (!isPlaying || playbackSpeed === "step") return;
+    if (timelineCursor >= timelineEvents.length) return;
+
+    if (playbackSpeed === "live") {
+      renderAtCursor(timelineEvents, timelineEvents.length);
+      lastStepAtRef.current = Date.now();
+      return;
+    }
+
+    const delay = getStepDelayMs(playbackSpeed);
+    const elapsed = Date.now() - lastStepAtRef.current;
+    const waitMs = Math.max(80, delay - elapsed);
+    const timer = window.setTimeout(() => {
+      const items = displayTimelineRef.current;
+      const nextItem = items.find((it) => it.endStep > cursorRef.current);
+      if (nextItem) {
+        lastStepAtRef.current = Date.now();
+        if (nextItem.endStep === cursorRef.current + 1) {
+          const nextEv = timelineRef.current[nextItem.endStep - 1];
+          cursorRef.current = nextItem.endStep;
+          setTimelineCursor(nextItem.endStep);
+          applySingleEventToView(nextEv);
+        } else {
+          renderAtCursor(timelineRef.current, nextItem.endStep);
+        }
+      }
+    }, waitMs);
+
+    return () => window.clearTimeout(timer);
+  }, [isPlaying, playbackSpeed, timelineCursor, timelineEvents, applySingleEventToView, renderAtCursor]);
+
+  const scrubTo = useCallback(
+    (target: number) => {
+      setIsPlaying(false);
+      renderAtCursor(timelineRef.current, target);
+    },
+    [renderAtCursor]
+  );
+
+  const scrubToDisplayIndex = useCallback(
+    (displayIdx: number) => {
+      setIsPlaying(false);
+      let target = 0;
+      if (displayIdx > 0) {
+        const items = displayTimelineRef.current;
+        const item = items[Math.min(displayIdx - 1, items.length - 1)];
+        if (!item) return;
+        target = item.endStep;
+      }
+      pendingScrubTargetRef.current = target;
+      setTimelineCursor(target);
+      if (pendingScrubRafRef.current === null) {
+        pendingScrubRafRef.current = window.requestAnimationFrame(() => {
+          pendingScrubRafRef.current = null;
+          const t = pendingScrubTargetRef.current;
+          pendingScrubTargetRef.current = null;
+          if (t !== null) {
+            renderAtCursor(timelineRef.current, t);
+          }
+        });
+      }
+    },
+    [renderAtCursor]
+  );
+
+  const stepBack = useCallback(() => {
+    setIsPlaying(false);
+    const items = displayTimelineRef.current;
+    const cur = cursorRef.current;
+    let prevStep = 0;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].endStep < cur) {
+        prevStep = items[i].endStep;
+        break;
+      }
+    }
+    renderAtCursor(timelineRef.current, prevStep);
+  }, [renderAtCursor]);
+
+  const stepForward = useCallback(() => {
+    setIsPlaying(false);
+    const items = displayTimelineRef.current;
+    const nextItem = items.find((it) => it.endStep > cursorRef.current);
+    if (!nextItem) return;
+    lastStepAtRef.current = Date.now();
+    if (nextItem.endStep === cursorRef.current + 1) {
+      const nextEv = timelineRef.current[nextItem.endStep - 1];
+      cursorRef.current = nextItem.endStep;
+      setTimelineCursor(nextItem.endStep);
+      applySingleEventToView(nextEv);
+    } else {
+      renderAtCursor(timelineRef.current, nextItem.endStep);
+    }
+  }, [applySingleEventToView, renderAtCursor]);
+
+  const togglePlayPause = useCallback(() => {
+    if (playbackSpeed === "step") {
+      setPlaybackSpeed("medium");
+      if (cursorRef.current >= timelineRef.current.length && timelineRef.current.length > 0) {
+        renderAtCursor(timelineRef.current, 0);
+      }
+      lastStepAtRef.current = 0;
+      setIsPlaying(true);
+      return;
+    }
+    if (isPlayingRef.current) {
+      setIsPlaying(false);
+    } else {
+      if (cursorRef.current >= timelineRef.current.length && timelineRef.current.length > 0) {
+        renderAtCursor(timelineRef.current, 0);
+      }
+      lastStepAtRef.current = 0;
+      setIsPlaying(true);
+    }
+  }, [playbackSpeed, renderAtCursor]);
+
+  const jumpToLive = useCallback(() => {
+    renderAtCursor(timelineRef.current, timelineRef.current.length);
+    lastStepAtRef.current = Date.now();
+    if (playbackSpeed !== "step") {
+      setIsPlaying(true);
+    }
+  }, [playbackSpeed, renderAtCursor]);
+
+  // Keyboard shortcuts for effortless timeline scrubbing (← / → to step, P to play/pause)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepBack();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepForward();
+      } else if (e.key === "p" || e.key === "P") {
+        e.preventDefault();
+        togglePlayPause();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [stepBack, stepForward, togglePlayPause]);
+
+  // Auto-scroll Chat Window & collapse quick prompts once conversation begins
+  useEffect(() => {
+    if (chatMessages.length > 0) {
+      setPromptsOpen(false);
+    }
+    if (studioOpen && tab === "chat") {
+      setUnreadReplies(0);
+      setFloatingReply(null);
+      // The showcase director eases the chat scroll on its own clock.
+      if (!showcaseMode) chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [chatMessages, studioOpen, tab, showcaseMode]);
+
+  // 1. Initialize Rust WASM Houdini isometric renderer
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        await initWasm();
+        if (cancelled) return;
+        const bridge = new WasmIsoBridge();
+        bridgeRef.current = bridge;
+        setParts(JSON.parse(bridge.part_catalog_json()) as PartCatalogEntry[]);
+        setRenderScene(JSON.parse(bridge.render_scene_json()) as RenderScene);
+        setRules(JSON.parse(bridge.rules_json()) as BehaviorRule[]);
+        setTelemetry(JSON.parse(bridge.telemetry_json()) as SceneTelemetry);
+        setMacroSource(bridge.macro_source_preview());
+        setWasmReady(true);
+      } catch (err) {
+        setWasmError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 2. Connect live to native Rust `anvil-viz-server` over WebSocket (no fake local driver)
+  useEffect(() => {
+    if (!wasmReady || showcaseMode) return;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed) return;
+      try {
+        ws = new WebSocket(SERVER_WS_URL);
+      } catch {
+        setConnectedToRustServer(false);
+        retryTimer = window.setTimeout(connect, 2000);
+        return;
+      }
+
+      ws.onopen = () => setConnectedToRustServer(true);
+
+      ws.onmessage = (evt) => {
+        const b = bridgeRef.current;
+        if (!b) return;
+        if (activeRecordingRef.current) return;
+        try {
+          const msg = JSON.parse(String(evt.data)) as ServerWireMsg;
+          if (msg.kind === "snapshot") {
+            const filtered = msg.events.filter((e) => e.type !== "burst_window_tick");
+            timelineRef.current = filtered;
+            setTimelineEvents(filtered);
+            setBurstConfig(msg.burst_config);
+            lastGlobalPromptRef.current = msg.global_context_prompt;
+            setGlobalPrompt(msg.global_context_prompt);
+            setGlobalContext(msg.global_context ?? { projects: [] });
+            setLlmStatus(msg.llm_status);
+            setEventFeed([...filtered].reverse().slice(0, 120));
+            lastStepAtRef.current = Date.now();
+            renderAtCursor(filtered, filtered.length, true);
+          } else if (msg.kind === "event") {
+            handleIncomingEvent(msg.event, msg.global_context_prompt, msg.global_context);
+          } else if (msg.kind === "config_updated") {
+            setBurstConfig(msg.burst_config);
+          } else if (msg.kind === "reset") {
+            timelineRef.current = [];
+            cursorRef.current = 0;
+            lastGlobalPromptRef.current = "(no tracked projects yet)\n";
+            setTimelineEvents([]);
+            setTimelineCursor(0);
+            setExpandedBuilderStacks({});
+            setBurstConfig(msg.burst_config);
+            setLlmStatus(msg.llm_status);
+            setEventFeed([]);
+            setChatMessages([]);
+            setUnreadReplies(0);
+            setFloatingReply(null);
+            setGlobalPrompt("(no tracked projects yet)\n");
+            setGlobalContext({ projects: [] });
+            applyBundleJson(b.clear_events_bundle_json());
+          }
+        } catch (err) {
+          console.error("WS message parse error:", err);
+        }
+      };
+
+      ws.onclose = () => {
+        setConnectedToRustServer(false);
+        if (!disposed) retryTimer = window.setTimeout(connect, 2000);
+      };
+
+      ws.onerror = () => ws?.close();
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }, [wasmReady, showcaseMode, applyBundleJson, handleIncomingEvent, renderAtCursor]);
+
+  // Drag-end isometric snapping callback -> Rust WASM inverse projection & snap
+  const handleSnapNode = useCallback(
+    (nodeId: string, worldDx: number, worldDy: number) => {
+      const b = bridgeRef.current;
+      if (!b) return;
+      const nextSceneJson = b.snap_node_delta_scene(nodeId, worldDx, worldDy);
+      setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+      setMacroSource(b.macro_source_preview());
+      try {
+        const anchors = JSON.parse(b.node_anchors_json()) as Record<
+          string,
+          { x: number; y: number; z: number }
+        >;
+        const c = anchors[nodeId];
+        if (c) {
+          showToast(`Snapped "${nodeId}" → iso (${c.x}, ${c.y})`);
+        }
+      } catch {
+        // ignore toast parse error
+      }
+    },
+    [showToast]
+  );
+
+  // Top bar actions
+  const toggleGrid = () => {
+    const next = !showGrid;
+    setShowGrid(next);
+    const b = bridgeRef.current;
+    if (b) applyBundleJson(b.set_show_grid_bundle(next));
+  };
+
+  const toggleFsTree = () => {
+    const next = !showFsTree;
+    setShowFsTree(next);
+    const b = bridgeRef.current;
+    if (b) {
+      const nextSceneJson = b.set_show_fs_tree(next);
+      setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+    }
+    showToast(`Isometric FS Tree: ${next ? "ON" : "OFF"}`);
+  };
+
+  const openFileVisualDiff = useCallback(
+    async (projectId: string, path: string) => {
+      const b = bridgeRef.current;
+      let recordedPreview: FileDiffPreviewViz | null = null;
+      if (b) {
+        try {
+          recordedPreview = JSON.parse(
+            b.fs_diff_preview_json(projectId, path)
+          ) as FileDiffPreviewViz | null;
+        } catch {
+          recordedPreview = null;
+        }
+      }
+
+      const toRecordedVisualDiff = (p: FileDiffPreviewViz): FileVisualDiff => ({
+        project_id: projectId,
+        path: p.path,
+        status: p.status,
+        added_lines: p.added_lines,
+        removed_lines: p.removed_lines,
+        is_binary: false,
+        truncated: false,
+        unified_diff: p.unified_diff,
+        old_content: "",
+        new_content: "",
+      });
+
+      // If in recording replay mode and we captured a recorded diff preview, show it immediately!
+      if (activeRecordingRef.current && recordedPreview) {
+        setDiffModal({
+          projectId,
+          path,
+          diff: toRecordedVisualDiff(recordedPreview),
+          loading: false,
+          error: null,
+          sourceNote: "Recorded snapshot",
+        });
+        return;
+      }
+
+      setDiffModal({
+        projectId,
+        path,
+        diff: recordedPreview ? toRecordedVisualDiff(recordedPreview) : null,
+        loading: connectedToRustServer,
+        error: null,
+        sourceNote: recordedPreview ? "Snapshot preview · fetching live git diff…" : undefined,
+      });
+
+      if (!connectedToRustServer) {
+        if (!recordedPreview) {
+          setDiffModal({
+            projectId,
+            path,
+            diff: null,
+            loading: false,
+            error: "anvil-viz-server (:4177) is offline and no recorded diff snapshot was stored for this file.",
+          });
+        }
+        return;
+      }
+
+      try {
+        const res = await bridgeApi.getProjectFileDiff(projectId, path);
+        setDiffModal({
+          projectId,
+          path,
+          diff: res.diff,
+          loading: false,
+          error: null,
+          sourceNote: "Live git workspace",
+        });
+      } catch (err) {
+        if (recordedPreview) {
+          setDiffModal({
+            projectId,
+            path,
+            diff: toRecordedVisualDiff(recordedPreview),
+            loading: false,
+            error: null,
+            sourceNote: "Recorded snapshot (live workspace unavailable)",
+          });
+        } else {
+          setDiffModal({
+            projectId,
+            path,
+            diff: null,
+            loading: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    },
+    [connectedToRustServer]
+  );
+
+  const handleChangePreferredEditor = useCallback((editorId: string) => {
+    setPreferredEditor(editorId);
+    try {
+      window.localStorage.setItem("anvil_preferred_editor_v1", editorId);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!connectedToRustServer) return;
+    let disposed = false;
+    void bridgeApi
+      .getEditors()
+      .then((res) => {
+        if (!disposed && Array.isArray(res.editors)) {
+          setAvailableEditors(res.editors);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, [connectedToRustServer]);
+
+  const openPathInEditor = useCallback(
+    async (projectId: string, path: string, editorOverride?: string) => {
+      const targetEditor = editorOverride ?? preferredEditor;
+      setActionError(null);
+      if (!connectedToRustServer) {
+        setActionError("anvil-viz-server (:4177) is offline — cannot launch local editor.");
+        return;
+      }
+      try {
+        const res = await bridgeApi.openInEditor(projectId, path, targetEditor);
+        showToast(
+          `Opened ${path || `${projectId}/`} in ${res.opened.editor_label}`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(msg);
+        showToast(`Open in Editor failed: ${msg}`);
+      }
+    },
+    [connectedToRustServer, preferredEditor, showToast]
+  );
+
+  const handleIsoAction = useCallback(
+    (act: { action: string; projectId: string; path?: string; editor?: string }) => {
+      const b = bridgeRef.current;
+      if (!b) return;
+      if (act.action === "belt_adopt_repo") {
+        setAdoptModalOpen(true);
+      } else if (act.action === "fs_toggle_folder") {
+        const nextSceneJson = b.toggle_fs_folder(act.projectId, act.path ?? "");
+        setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+      } else if (act.action === "fs_unfold_all") {
+        const nextSceneJson = b.set_fs_fold_all(act.projectId, false);
+        setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+        showToast(`Unfolded all folders in ${act.projectId}/`);
+      } else if (act.action === "fs_fold_all") {
+        const nextSceneJson = b.set_fs_fold_all(act.projectId, true);
+        setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+        showToast(`Folded folders in ${act.projectId}/`);
+      } else if (act.action === "fs_open_diff" && act.path) {
+        void openFileVisualDiff(act.projectId, act.path);
+      } else if (act.action === "fs_open_editor") {
+        void openPathInEditor(act.projectId, act.path ?? "", act.editor);
+      }
+    },
+    [openFileVisualDiff, openPathInEditor, showToast]
+  );
+
+  const changeSnapStep = (step: number) => {
+    setSnapStep(step);
+    const b = bridgeRef.current;
+    if (b) {
+      applyBundleJson(b.set_snap_step_bundle(step));
+      setMacroSource(b.macro_source_preview());
+    }
+    showToast(`Iso grid snap pitch: ${step} cell${step === 1 ? "" : "s"}`);
+  };
+
+  const resetLayout = () => {
+    const b = bridgeRef.current;
+    if (b) {
+      applyBundleJson(b.reset_layout_bundle());
+      setMacroSource(b.macro_source_preview());
+    }
+    window.requestAnimationFrame(() => viewportRef.current?.fitView());
+    showToast("Reset iso_graph! node coordinates");
+  };
+
+  const exportExcalidraw = () => {
+    const b = bridgeRef.current;
+    if (!b) return;
+    const json = b.export_excalidraw_json();
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "anvil-agents-live.excalidraw";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Exported anvil-agents-live.excalidraw");
+  };
+
+  const downloadLiveRecording = async () => {
+    await runServerAction(async () => {
+      const rec = await bridgeApi.exportRecording();
+      const blob = new Blob([JSON.stringify(rec, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `anvil-recording-${rec.event_count}ev.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`Saved real recording (${rec.event_count} events)`);
+    });
+  };
+
+  const applyRecordingToStudio = useCallback(
+    (rec: RecordedSimulation) => {
+      const filtered = rec.events.filter((e) => e.type !== "burst_window_tick");
+      const meta = {
+        name: rec.name,
+        eventCount: filtered.length,
+        durationMs: rec.duration_ms ?? 0,
+        model: rec.llm_status?.model ?? "unknown",
+      };
+      activeRecordingRef.current = meta;
+      setActiveRecording(meta);
+      setActionError(null);
+      setExpandedBuilderStacks({});
+      setStackBuilderEvents(true);
+      setBurstConfig(rec.burst_config);
+      lastGlobalPromptRef.current = rec.global_context_prompt;
+      setGlobalPrompt(rec.global_context_prompt);
+      setGlobalContext(rec.global_context ?? { projects: [] });
+      setLlmStatus(rec.llm_status);
+      timelineRef.current = filtered;
+      setTimelineEvents(filtered);
+      setEventFeed([...filtered].reverse().slice(0, 120));
+      setPlaybackSpeed("medium");
+      renderAtCursor(filtered, 0, true);
+      lastStepAtRef.current = 0;
+      setIsPlaying(true);
+      showToast(
+        `Replaying real recording (${filtered.length} events · ${Math.round((rec.duration_ms ?? 0) / 1000)}s real run)`
+      );
+    },
+    [renderAtCursor, showToast]
+  );
+
+  const handleReplayRecordedScenario = async (scenario: VerificationScenario) => {
+    if (!scenario.recordingUrl) return;
+    setSendingPromptId(`${scenario.id}:replay`);
+    setActionError(null);
+    try {
+      const res = await fetch(scenario.recordingUrl, { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`Could not load recording (${res.status})`);
+      }
+      const rec = (await res.json()) as RecordedSimulation;
+      applyRecordingToStudio(rec);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+    setSendingPromptId(null);
+  };
+
+  // Showcase: load the genuine recording, park the stepper, and hand the clock to the director.
+  useEffect(() => {
+    if (!showcaseMode || !wasmReady) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(showcaseBoard.recordingUrl, { cache: "no-store" });
+        if (!res.ok) throw new Error(`Could not load showcase recording (${res.status})`);
+        const rec = (await res.json()) as RecordedSimulation;
+        if (cancelled) return;
+        applyRecordingToStudio(rec);
+        setIsPlaying(false);
+        setPlaybackSpeed("step");
+        setPromptsOpen(false);
+        setStudioOpen(true);
+        setTab("chat");
+        setShowcaseReady(true);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showcaseMode, wasmReady, applyRecordingToStudio, showcaseBoard]);
+
+  const showcaseHost = useMemo(
+    () =>
+      createStudioHost({
+        viewport: () => viewportRef.current,
+        spec: showcaseBoard.spec,
+        conveyorTiming: showcaseBoard.conveyor,
+        events: () => timelineRef.current,
+        eventCount: () => timelineRef.current.length,
+        eventText: (index) => {
+          const content = timelineRef.current[index]?.content;
+          return typeof content === "string" ? content : "";
+        },
+        seek: (cursor) => renderAtCursor(timelineRef.current, cursor),
+        setComposer: (text) => setMsgInput(text),
+        openDiff: (projectId, path) => void openFileVisualDiff(projectId, path),
+        closeDiff: () => setDiffModal(null),
+      }),
+    [renderAtCursor, openFileVisualDiff, showcaseBoard]
+  );
+  const showcaseStore = useIsoMotion({
+    spec: showcaseBoard.spec,
+    host: showcaseHost,
+    enabled: showcaseMode,
+    ready: showcaseReady,
+    autoplay: showcaseAutoplay,
+    speed: showcaseSpeed,
+  });
+
+  const exitRecordingReplay = useCallback(async () => {
+    activeRecordingRef.current = null;
+    setActiveRecording(null);
+    if (!connectedToRustServer) return;
+    try {
+      const snap = await bridgeApi.getStateSnapshot();
+      const filtered = snap.events.filter((e) => e.type !== "burst_window_tick");
+      timelineRef.current = filtered;
+      setTimelineEvents(filtered);
+      setBurstConfig(snap.burst_config);
+      lastGlobalPromptRef.current = snap.global_context_prompt;
+      setGlobalPrompt(snap.global_context_prompt);
+      setGlobalContext(snap.global_context ?? { projects: [] });
+      setLlmStatus(snap.llm_status);
+      setEventFeed([...filtered].reverse().slice(0, 120));
+      lastStepAtRef.current = Date.now();
+      renderAtCursor(filtered, filtered.length, true);
+      showToast("Returned to live :4177 stream");
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  }, [connectedToRustServer, renderAtCursor, showToast]);
+
+  const handleAdoptRepoViaBelt = useCallback(
+    async (opts: { path: string; alias?: string; initialTask?: string }) => {
+      if (activeRecordingRef.current) {
+        await exitRecordingReplay();
+      }
+      const aliasPart = opts.alias ? ` as project \`${opts.alias}\`` : "";
+      const taskPart = opts.initialTask
+        ? `, and queue a task: ${opts.initialTask}`
+        : " (read-only adoption, no tasks yet)";
+      const prompt = `Adopt my existing local repo at \`${opts.path}\`${aliasPart}${taskPart}.`;
+      await bridgeApi.sendMessage(prompt);
+      await bridgeApi.flushBurst();
+      showToast(`Sent "${opts.path}" onto Burst Belt for adoption`);
+    },
+    [exitRecordingReplay, showToast]
+  );
+
+  // Poll live backend simulation status whenever connected & running (or once on connect)
+  useEffect(() => {
+    if (!connectedToRustServer) return;
+    let disposed = false;
+    const fetchStatus = async () => {
+      try {
+        const st = await bridgeApi.getSimulationStatus();
+        if (!disposed) setSimStatus(st);
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    void fetchStatus();
+    const timer = window.setInterval(() => {
+      if (simStatus?.running) {
+        void fetchStatus();
+      }
+    }, 1500);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [connectedToRustServer, simStatus?.running]);
+
+  const handleStopLiveSim = async () => {
+    await runServerAction(async () => {
+      const res = await bridgeApi.stopSimulation();
+      setSimStatus(res.simulation);
+      showToast("Stopped live simulation");
+    });
+  };
+
+  const runServerAction = async (fn: () => Promise<unknown>) => {
+    setActionError(null);
+    if (!connectedToRustServer) {
+      setActionError(
+        "anvil-viz-server (:4177) is offline — start it with `cargo run -p anvil-viz-server`."
+      );
+      return;
+    }
+    try {
+      await fn();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSendMessage = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const content = msgInput.trim();
+    if (!content) return;
+    if (activeRecordingRef.current) {
+      await exitRecordingReplay();
+    }
+    setMsgInput("");
+    await runServerAction(() => bridgeApi.sendMessage(content));
+  };
+
+  const handleSendQuickReply = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const content = quickReplyInput.trim();
+    if (!content) return;
+    setQuickReplyInput("");
+    setFloatingReply(null);
+    await runServerAction(async () => {
+      await bridgeApi.sendMessage(content);
+      await bridgeApi.flushBurst();
+    });
+  };
+
+  const handleSeedFixtureWorkspace = async () => {
+    if (activeRecordingRef.current) {
+      activeRecordingRef.current = null;
+      setActiveRecording(null);
+    }
+    setSeedingAction("seed");
+    await runServerAction(async () => {
+      await bridgeApi.seedWorkspace();
+      showToast("Seeded 3 empty fixture projects: hazy-trade, hazy-chat, scout");
+    });
+    setSeedingAction(null);
+  };
+
+  const handleResetCleanSlate = async () => {
+    if (activeRecordingRef.current) {
+      activeRecordingRef.current = null;
+      setActiveRecording(null);
+    }
+    setSeedingAction("reset");
+    await runServerAction(async () => {
+      await bridgeApi.reset();
+      showToast("Cleared workspace back to clean slate (0 projects, 0 history)");
+    });
+    setSeedingAction(null);
+  };
+
+  const handleRunScenario = async (scenario: VerificationScenario, resetFirst = false) => {
+    if (activeRecordingRef.current) {
+      activeRecordingRef.current = null;
+      setActiveRecording(null);
+    }
+    setSendingPromptId(scenario.id);
+    await runServerAction(async () => {
+      if (resetFirst && !scenario.isServerLiveSim) {
+        await bridgeApi.reset();
+        await new Promise((r) => window.setTimeout(r, 120));
+      }
+      await scenario.run();
+      if (scenario.isServerLiveSim) {
+        const st = await bridgeApi.getSimulationStatus();
+        setSimStatus(st);
+        setPlaybackSpeed("live");
+        setIsPlaying(true);
+        showToast(`Started live simulation: ${scenario.label}`);
+      } else {
+        showToast(
+          playbackSpeed === "step"
+            ? `Triggered "${scenario.label}" — step forward with → or ▶`
+            : `Running "${scenario.label}" at ${SPEED_OPTIONS.find((s) => s.id === playbackSpeed)?.label ?? "1×"}`
+        );
+      }
+    });
+    setSendingPromptId(null);
+  };
+
+  const toggleAcceptScenario = (id: string) => {
+    setAcceptedScenarios((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      try {
+        window.localStorage.setItem("anvil_accepted_scenarios_v1", JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const activeScenario = VERIFICATION_SCENARIOS[scenarioIdx] ?? VERIFICATION_SCENARIOS[0];
+  const acceptedCount = VERIFICATION_SCENARIOS.filter((s) => acceptedScenarios[s.id]).length;
+  const trackedProjectIdSet = useMemo(
+    () => new Set(globalContext.projects.map((p) => p.project.id)),
+    [globalContext.projects]
+  );
+  const seededPresentCount = SEEDED_FIXTURE_PROJECTS.filter((id) =>
+    trackedProjectIdSet.has(id)
+  ).length;
+  const allSeededPresent = seededPresentCount === SEEDED_FIXTURE_PROJECTS.length;
+  const isCleanSlate = globalContext.projects.length === 0 && timelineEvents.length === 0;
+  const bufferedAhead = Math.max(0, timelineEvents.length - timelineCursor);
+  const displayCursor = useMemo(() => {
+    if (timelineCursor <= 0) return 0;
+    for (let i = 0; i < displayTimeline.length; i++) {
+      if (timelineCursor <= displayTimeline[i].endStep) {
+        return i + 1;
+      }
+    }
+    return displayTimeline.length;
+  }, [displayTimeline, timelineCursor]);
+  const currentDisplayItem =
+    displayCursor > 0 ? displayTimeline[displayCursor - 1] ?? null : null;
+  const currentStepInfo = currentDisplayItem
+    ? {
+        badge: currentDisplayItem.badge,
+        detail: currentDisplayItem.detail,
+        color: currentDisplayItem.color,
+      }
+    : null;
+  const collapsedBuilderEventCount = Math.max(0, timelineEvents.length - displayTimeline.length);
+  const sampledTicks = useMemo(() => {
+    const MAX_TICKS = 140;
+    if (displayTimeline.length <= MAX_TICKS) {
+      return displayTimeline.map((item, idx) => ({ item, displayIdx: idx + 1 }));
+    }
+    const stride = displayTimeline.length / MAX_TICKS;
+    const out: { item: TimelineDisplayItem; displayIdx: number }[] = [];
+    for (let k = 0; k < MAX_TICKS; k++) {
+      const idx = Math.min(displayTimeline.length - 1, Math.floor(k * stride));
+      out.push({ item: displayTimeline[idx], displayIdx: idx + 1 });
+    }
+    return out;
+  }, [displayTimeline]);
+
+  const handleUpdateBurstConfig = async () => {
+    await runServerAction(() => bridgeApi.updateBurstConfig(burstConfig));
+    showToast(
+      `BurstConfig: quiet=${burstConfig.quiet_window_ms}ms, max=${burstConfig.max_window_ms}ms, cap=${burstConfig.max_messages}`
+    );
+  };
+
+  const handleResetAll = async () => {
+    await runServerAction(() => bridgeApi.reset());
+  };
+
+  const updateRule = (updated: BehaviorRule) => {
+    const b = bridgeRef.current;
+    if (!b) return;
+    applyBundleJson(b.update_rule_bundle_json(JSON.stringify(updated)));
+    setRules(JSON.parse(b.rules_json()) as BehaviorRule[]);
+    setMacroSource(b.macro_source_preview());
+  };
+
+  const resetRules = () => {
+    const b = bridgeRef.current;
+    if (!b) return;
+    applyBundleJson(b.reset_rules_bundle());
+    setRules(JSON.parse(b.rules_json()) as BehaviorRule[]);
+    setMacroSource(b.macro_source_preview());
+    showToast("Restored default Rust iso_behaviors! rules");
+  };
+
+  const groupedParts = useMemo(() => {
+    const map = new Map<string, PartCatalogEntry[]>();
+    for (const p of parts) {
+      const list = map.get(p.category) ?? [];
+      list.push(p);
+      map.set(p.category, list);
+    }
+    return Array.from(map.entries());
+  }, [parts]);
+
+  const routes: RouteDecisionViz[] = useMemo(
+    () => renderScene?.routes ?? [],
+    [renderScene]
+  );
+
+  // Spotlight strictly the chronologically active route for the current timeline step.
+  // When the current step has no active arc (e.g. pi running bash/write), past arcs dim cleanly to gray trails!
+  useEffect(() => {
+    const activeId = renderScene?.active_route_id ?? null;
+    if (activeId !== lastSeenRouteIdRef.current) {
+      lastSeenRouteIdRef.current = activeId;
+      setSelectedRouteId(activeId);
+      if (activeId) {
+        setReplayNonce((n) => n + 1);
+      }
+    }
+  }, [renderScene?.active_route_id]);
+
+  const selectedRouteIndex = useMemo(() => {
+    if (routes.length === 0 || !selectedRouteId) return -1;
+    return routes.findIndex((r) => r.id === selectedRouteId);
+  }, [routes, selectedRouteId]);
+
+  const selectedRoute: RouteDecisionViz | null =
+    selectedRouteIndex >= 0 ? routes[selectedRouteIndex] : null;
+
+  const selectedWorkLive = useMemo(() => {
+    if (!selectedRoute?.project_id || !selectedRoute.work_id) return null;
+    const snap = globalContext.projects.find((p) => p.project.id === selectedRoute.project_id);
+    if (!snap) return null;
+    if (snap.stack.active?.id === selectedRoute.work_id) {
+      return { status: "active" as const, item: snap.stack.active };
+    }
+    const q = snap.stack.queued.find((w) => w.id === selectedRoute.work_id);
+    if (q) return { status: "queued" as const, item: q };
+    const t = snap.stack.recent_terminal.find((w) => w.id === selectedRoute.work_id);
+    if (t) return { status: t.status, item: t };
+    return null;
+  }, [selectedRoute, globalContext]);
+
+  const alternateProjects = useMemo(() => {
+    if (!selectedRoute?.project_id) return [];
+    return globalContext.projects
+      .map((p) => p.project)
+      .filter((p) => p.id !== selectedRoute.project_id);
+  }, [selectedRoute, globalContext]);
+
+  useEffect(() => {
+    if (alternateProjects.length > 0) {
+      setRerouteTarget((prev) =>
+        alternateProjects.some((p) => p.id === prev) ? prev : alternateProjects[0].id
+      );
+    } else {
+      setRerouteTarget("");
+    }
+  }, [alternateProjects]);
+
+  const handleSelectRoute = useCallback((routeId: string | null) => {
+    setSelectedRouteId(routeId);
+    if (routeId) {
+      setRouteDockOpen(true);
+      setReplayNonce((n) => n + 1);
+    }
+  }, []);
+
+  const activeTimer = telemetry?.active_timer ?? null;
+  const quietPct = activeTimer
+    ? Math.max(
+        0,
+        Math.min(
+          100,
+          (activeTimer.quiet_remaining_ms / Math.max(1, activeTimer.quiet_window_ms)) * 100
+        )
+      )
+    : 0;
+
+  const llmInflight = telemetry?.categorizer_inflight ?? false;
+  const responderLane = telemetry?.responder_inflight_lane ?? null;
+  const responderProject = telemetry?.responder_inflight_project ?? null;
+  const outboundPending = telemetry?.outbound_pending_count ?? 0;
+  const outboundComposerBusy = telemetry?.outbound_composer_inflight ?? false;
+  const activeCallModel = telemetry?.active_llm_model ?? null;
+  const anyAiBusy = llmInflight || responderLane !== null || outboundComposerBusy;
+  const lastCat = telemetry?.last_categorizer ?? null;
+
+  const totalOpenTodos = useMemo(() => {
+    return globalContext.projects.reduce(
+      (sum, p) => sum + (p.stack.active ? 1 : 0) + p.stack.queued.length,
+      0
+    );
+  }, [globalContext]);
+
+  const builderEventCountAtCursor = useMemo(() => {
+    let count = 0;
+    const limit = Math.min(timelineCursor, timelineEvents.length);
+    for (let i = 0; i < limit; i++) {
+      const t = timelineEvents[i].type;
+      if (
+        t === "feeder_dispatched" ||
+        t === "builder_thread_updated" ||
+        t === "builder_tool_activity" ||
+        t === "builder_checkpoint_received" ||
+        t === "project_properties_updated" ||
+        t === "lease_updated"
+      ) {
+        count++;
+      }
+    }
+    return count;
+  }, [timelineEvents, timelineCursor]);
+
+  const formatLaneTag = (
+    m: Pick<ChatMessageItem, "lane" | "project_id" | "delivery_mode" | "composed_count" | "model">
+  ) => {
+    if (m.delivery_mode === "composed") {
+      const n = m.composed_count && m.composed_count >= 2 ? `${m.composed_count}→1` : "grouped";
+      const mod = m.model ? ` · ${m.model}` : " · unknown";
+      return `bus · ${n}${mod}`;
+    }
+    if (m.delivery_mode === "fallback_originals") {
+      return m.project_id ? `${m.project_id} · fallback` : "bus · fallback";
+    }
+    if (m.lane === "unsure") return "? clarify";
+    if (m.lane === "general")
+      return m.delivery_mode === "passthrough" ? "Q general · direct" : "Q general";
+    if (m.lane === "new_project") return m.project_id ? `new · ${m.project_id}` : "new project";
+    if (m.project_id) {
+      return m.delivery_mode === "passthrough" ? `${m.project_id} · direct` : m.project_id;
+    }
+    if (m.delivery_mode === "passthrough") return `${m.lane ?? "bus"} · direct`;
+    return m.lane ?? "system";
+  };
+
+  return (
+    <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""}`}>
+      <header className="top-floating-bar">
+        <div className="top-bar-group">
+          <span className="brand-title">ANVIL ISO STUDIO</span>
+          {activeRecording ? (
+            <>
+              <span
+                className="status-dot llm-busy"
+                title={`Replaying genuine recorded trace: ${activeRecording.name} (${activeRecording.eventCount} events · ${activeRecording.model})`}
+              >
+                ● RECORDED REPLAY · {activeRecording.eventCount}ev
+              </span>
+              {!showcaseMode && (
+                <button
+                  className="pill-btn active"
+                  onClick={() => void exitRecordingReplay()}
+                  title="Exit recorded playback and return to live :4177 stream"
+                >
+                  Back to Live :4177
+                </button>
+              )}
+            </>
+          ) : (
+            <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
+              {connectedToRustServer ? "● RUST LIVE :4177" : "● SERVER OFFLINE"}
+            </span>
+          )}
+          {liveUi && (
+            <span
+              className={`status-dot ${
+                anyAiBusy ? "llm-busy" : llmStatus?.configured ? "llm-ok" : "llm-err"
+              }`}
+              title={
+                llmStatus?.configured
+                  ? `${llmStatus.provider} · ${llmStatus.model} (${llmStatus.auth_source})`
+                  : llmStatus?.error ?? "LLM provider unconfigured"
+              }
+            >
+              {llmInflight
+                ? `● CATEGORIZER · ${activeCallModel ?? "unknown"}`
+                : outboundComposerBusy
+                  ? `● BUS COMPOSER · ${activeCallModel ?? "unknown"}`
+                  : responderLane === "general"
+                    ? `● Q AI CALLING · ${activeCallModel ?? "unknown"}`
+                    : responderLane === "unsure"
+                      ? `● ? AI CALLING · ${activeCallModel ?? "unknown"}`
+                      : responderLane === "project"
+                        ? `● ${responderProject ?? "PROJECT"} AI · ${activeCallModel ?? "unknown"}`
+                        : llmStatus?.configured
+                          ? `● LLM: ${llmStatus.model}`
+                          : "● LLM UNCONFIGURED"}
+            </span>
+          )}
+          <span className="metric-chip">
+            {telemetry?.total_messages ?? 0} msgs · {telemetry?.total_bursts ?? 0} bursts ·{" "}
+            {telemetry?.routed_clauses ?? 0} clauses · {totalOpenTodos} todos
+          </span>
+        </div>
+
+        <div className="top-bar-group">
+          <button
+            className={`pill-btn ${studioOpen && tab === "chat" ? "active" : ""}`}
+            onClick={openChatWindow}
+            title="Open live Chat Window to talk and reply to system prompts"
+          >
+            Chat ({chatMessages.length})
+            {unreadReplies > 0 && <span className="unread-dot">{unreadReplies}</span>}
+          </button>
+          <button className={`pill-btn ${showGrid ? "active" : ""}`} onClick={toggleGrid}>
+            Grid {showGrid ? "ON" : "OFF"}
+          </button>
+          <button
+            className={`pill-btn ${showFsTree ? "active" : ""}`}
+            onClick={toggleFsTree}
+            title="App-level toggle for isometric filesystem trees & live file edit animations"
+          >
+            FS Tree {showFsTree ? "ON" : "OFF"}
+          </button>
+          {!showcaseMode && (
+            <>
+              <button
+                className={`pill-btn ${conveyorMotion !== "off" ? "active" : ""}`}
+                onClick={() =>
+                  setConveyorMotion((m) => (m === "on" ? "fast" : m === "fast" ? "off" : "on"))
+                }
+                title="Toggle live conveyor belt parcel animation (On / Fast / Off — zero runtime impact)"
+              >
+                Belt {conveyorMotion.toUpperCase()}
+              </button>
+              <button
+                className="pill-btn"
+                disabled={!connectedToRustServer}
+                onClick={() => setAdoptModalOpen(true)}
+                title="Browse & adopt an existing local folder / git repo through the Burst Belt"
+              >
+                + Adopt Repo
+              </button>
+              <button
+                className="pill-btn"
+                onClick={() => changeSnapStep(snapStep === 1 ? 2 : 1)}
+                title="Drag-end isometric grid snap pitch"
+              >
+                Snap: {snapStep}c
+              </button>
+              <button className="pill-btn" onClick={resetLayout}>
+                Reset Grid
+              </button>
+              <button
+                className="pill-btn"
+                disabled={!connectedToRustServer}
+                onClick={() => void downloadLiveRecording()}
+                title="Download current live session as a genuine timestamped recording (.json)"
+              >
+                Save Rec
+              </button>
+            </>
+          )}
+          <button
+            className="pill-btn"
+            onClick={exportExcalidraw}
+            title="Download current live scene as .excalidraw v2 file"
+          >
+            Export .excalidraw
+          </button>
+          {!showcaseMode && (
+            <button className="pill-btn active" onClick={() => setStudioOpen((v) => !v)}>
+              {studioOpen ? "Hide Panel" : "Show Panel"}
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="workspace-row">
+        <div className="canvas-pane">
+          {wasmError ? (
+            <div style={{ padding: 32 }}>
+              <h3>Failed to load Rust WASM engine</h3>
+              <pre>{wasmError}</pre>
+            </div>
+          ) : (
+            <IsoViewport
+              ref={viewportRef}
+              scene={renderScene}
+              onSnapNode={handleSnapNode}
+              selectedRouteId={routeDockOpen && !showcaseMode ? selectedRoute?.id ?? null : null}
+              previewRouteId={previewRouteId}
+              replayNonce={replayNonce}
+              conveyorMotion={conveyorMotion}
+              onSelectRoute={handleSelectRoute}
+              onIsoAction={handleIsoAction}
+              editors={availableEditors}
+              preferredEditor={preferredEditor}
+              onChangePreferredEditor={handleChangePreferredEditor}
+            />
+          )}
+
+          {/* Interactive Routing Choice Dock — live after every real LLM categorization */}
+          {selectedRoute && routeDockOpen && !showcaseMode && (
+            <div className="route-dock" style={{ borderLeftColor: selectedRoute.color }}>
+              <div className="route-dock-head">
+                <div className="route-dock-title">
+                  <span
+                    className="iso-tooltip-badge"
+                    style={{ background: selectedRoute.color }}
+                  >
+                    {selectedRoute.lane.toUpperCase()}
+                  </span>
+                  <span>
+                    {selectedRoute.flow_kind === "bus_out" || selectedRoute.flow_kind === "bus_in"
+                      ? "Outbound Chat Bus"
+                      : selectedRoute.flow_kind === "tool_hook"
+                        ? "Project AI Tool Hook"
+                        : selectedRoute.burst_seq
+                          ? `Burst B${selectedRoute.burst_seq} · Clause #${selectedRoute.clause_index + 1}`
+                          : `Reroute · Clause #${selectedRoute.clause_index + 1}`}
+                  </span>
+                </div>
+                <div className="route-stepper">
+                  <button
+                    disabled={selectedRouteIndex <= 0}
+                    onClick={() => handleSelectRoute(routes[selectedRouteIndex - 1].id)}
+                    title="Previous routing choice"
+                  >
+                    ◀
+                  </button>
+                  <span>
+                    {selectedRouteIndex + 1}/{routes.length}
+                  </span>
+                  <button
+                    disabled={selectedRouteIndex >= routes.length - 1}
+                    onClick={() => handleSelectRoute(routes[selectedRouteIndex + 1].id)}
+                    title="Next routing choice"
+                  >
+                    ▶
+                  </button>
+                  <button
+                    className="pin-close"
+                    onClick={() => setRouteDockOpen(false)}
+                    title="Minimize routing inspector"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div className="route-pills-strip">
+                {routes.map((r, idx) => {
+                  const isSel = r.id === selectedRoute.id;
+                  return (
+                    <button
+                      key={r.id}
+                      className={`route-pill ${isSel ? "selected" : ""}`}
+                      style={isSel ? { background: r.color } : undefined}
+                      onMouseEnter={() => setPreviewRouteId(r.id)}
+                      onMouseLeave={() => setPreviewRouteId(null)}
+                      onClick={() => handleSelectRoute(r.id)}
+                    >
+                      #{idx + 1} {r.short_badge}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="route-flow-strip">
+                <strong>
+                  {selectedRoute.flow_kind === "bus_out"
+                    ? "Outbound Bus (out)"
+                    : selectedRoute.flow_kind === "bus_in"
+                      ? `${selectedRoute.project_id ?? selectedRoute.from_node_id ?? "Component"} (pub)`
+                      : selectedRoute.flow_kind === "tool_hook"
+                        ? `${selectedRoute.project_id ?? "Project"} AI (hook)`
+                        : selectedRoute.flow_kind === "answer"
+                          ? `${selectedRoute.from_node_id === "lane_q" ? "Q AI Building" : selectedRoute.from_node_id === "lane_unsure" ? "? AI Building" : "Project AI"} (out)`
+                          : "Clause Tray"}
+                </strong>
+                <span className="route-flow-arrow">→</span>
+                <strong style={{ color: selectedRoute.color }}>
+                  {selectedRoute.target_label}
+                </strong>
+                {selectedRoute.model && <span className="badge">{selectedRoute.model}</span>}
+                <span className="badge">{selectedRoute.intent}</span>
+                {selectedRoute.work_id && (
+                  <span className="badge">
+                    {selectedRoute.work_id}
+                    {selectedRoute.priority > 0 ? ` · p=${selectedRoute.priority}` : ""}
+                  </span>
+                )}
+                {selectedWorkLive && (
+                  <span className="badge">{selectedWorkLive.status.toUpperCase()}</span>
+                )}
+              </div>
+
+              <div className="route-detail-grid">
+                <div className="route-reason-box">
+                  <div className="route-reason-label">Decision · {selectedRoute.action_summary}</div>
+                  <div>{selectedRoute.reasoning}</div>
+                </div>
+                <div className="route-reason-box">
+                  <div className="route-reason-label">
+                    Extracted Directive · {selectedRoute.title}
+                  </div>
+                  <div>{selectedRoute.directive}</div>
+                </div>
+              </div>
+
+              <div className="route-actions-row">
+                <button
+                  className="mini-btn"
+                  onClick={() => setReplayNonce((n) => n + 1)}
+                  title="Replay animated 3D routing arc from clause tray to target"
+                >
+                  ↻ Replay Arc
+                </button>
+                <button
+                  className="mini-btn"
+                  onClick={() => viewportRef.current?.focusNode(selectedRoute.target_node_id)}
+                  title="Center isometric camera on destination floor"
+                >
+                  ◎ Focus Target
+                </button>
+                {selectedRoute.lane === "unsure" && (
+                  <button className="mini-btn green" onClick={openChatWindow}>
+                    Reply in Chat
+                  </button>
+                )}
+
+                {selectedRoute.project_id &&
+                  selectedRoute.work_id &&
+                  selectedWorkLive?.status === "queued" && (
+                    <>
+                      <button
+                        className="mini-btn green"
+                        disabled={!connectedToRustServer}
+                        onClick={() =>
+                          runServerAction(() =>
+                            bridgeApi.claimNext(selectedRoute.project_id!)
+                          )
+                        }
+                      >
+                        Claim
+                      </button>
+                      <button
+                        className="mini-btn red"
+                        disabled={!connectedToRustServer}
+                        onClick={() =>
+                          runServerAction(() =>
+                            bridgeApi.cancel(
+                              selectedRoute.project_id!,
+                              "Dropped from routing inspector",
+                              selectedRoute.work_id
+                            )
+                          )
+                        }
+                      >
+                        Drop
+                      </button>
+                      {alternateProjects.length > 0 && (
+                        <div className="route-reroute-inline">
+                          <select
+                            value={rerouteTarget}
+                            onChange={(e) => setRerouteTarget(e.target.value)}
+                            aria-label="Reroute destination project"
+                          >
+                            {alternateProjects.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                → {p.id}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            className="mini-btn"
+                            disabled={!connectedToRustServer || !rerouteTarget}
+                            onClick={() =>
+                              runServerAction(async () => {
+                                await bridgeApi.rerouteWork(
+                                  selectedRoute.project_id!,
+                                  selectedRoute.work_id!,
+                                  rerouteTarget
+                                );
+                                showToast(
+                                  `Rerouted ${selectedRoute.work_id} → ${rerouteTarget}`
+                                );
+                              })
+                            }
+                          >
+                            Reroute
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                {selectedRoute.project_id &&
+                  selectedRoute.work_id &&
+                  selectedWorkLive?.status === "active" && (
+                    <>
+                      <button
+                        className="mini-btn green"
+                        disabled={!connectedToRustServer}
+                        onClick={() =>
+                          runServerAction(() =>
+                            bridgeApi.complete(
+                              selectedRoute.project_id!,
+                              selectedRoute.work_id!,
+                              `Completed ${selectedRoute.title}.`
+                            )
+                          )
+                        }
+                      >
+                        Done
+                      </button>
+                      <button
+                        className="mini-btn red"
+                        disabled={!connectedToRustServer}
+                        onClick={() =>
+                          runServerAction(() =>
+                            bridgeApi.cancel(
+                              selectedRoute.project_id!,
+                              "Cancelled from routing inspector",
+                              selectedRoute.work_id
+                            )
+                          )
+                        }
+                      >
+                        Drop
+                      </button>
+                    </>
+                  )}
+              </div>
+            </div>
+          )}
+
+          {routes.length > 0 && !routeDockOpen && !showcaseMode && (
+            <button
+              className="route-reopen-pill"
+              onClick={() => {
+                setRouteDockOpen(true);
+                setReplayNonce((n) => n + 1);
+              }}
+            >
+              ✦ Route Choices ({routes.length})
+            </button>
+          )}
+
+          {/* Floating System Reply Toast when assistant speaks while user isn't on Chat tab */}
+          {floatingReply && (
+            <div
+              className={`system-reply-toast ${
+                floatingReply.lane === "unsure" || floatingReply.requires_reply ? "clarify" : ""
+              }`}
+            >
+              <div className="route-dock-head">
+                <div className="route-dock-title">
+                  <span className={`chat-lane-tag ${floatingReply.lane ?? ""}`}>
+                    {formatLaneTag(floatingReply)}
+                  </span>
+                  <span>System Output</span>
+                </div>
+                <div className="row" style={{ gap: 4 }}>
+                  <button className="mini-btn" onClick={openChatWindow}>
+                    Open Chat
+                  </button>
+                  <button
+                    className="pin-close"
+                    onClick={() => setFloatingReply(null)}
+                    title="Dismiss"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+              <div className="system-reply-text">
+                <ChatMarkdown content={floatingReply.content} />
+              </div>
+              <form className="row" onSubmit={handleSendQuickReply}>
+                <input
+                  type="text"
+                  placeholder="Reply right here & hit Enter..."
+                  value={quickReplyInput}
+                  onChange={(e) => setQuickReplyInput(e.target.value)}
+                />
+                <button className="btn primary" type="submit">
+                  Reply
+                </button>
+              </form>
+            </div>
+          )}
+
+          {/* Event-Sourced Timeline Scrubber & Slow-Mo Playback Dock */}
+          <div className="timeline-dock">
+            <div className="timeline-top-row">
+              <div className="timeline-transport">
+                <button
+                  onClick={() => scrubTo(0)}
+                  disabled={timelineCursor <= 0}
+                  title="Jump to start (step 0)"
+                >
+                  ⏮
+                </button>
+                <button
+                  onClick={stepBack}
+                  disabled={timelineCursor <= 0}
+                  title="Step back 1 event (←)"
+                >
+                  ◀
+                </button>
+                <button
+                  className={isPlaying && playbackSpeed !== "step" ? "active" : ""}
+                  onClick={togglePlayPause}
+                  disabled={timelineEvents.length === 0}
+                  title="Play / Pause step playback (P)"
+                >
+                  {isPlaying && playbackSpeed !== "step" && bufferedAhead > 0 ? "⏸" : "▶"}
+                </button>
+                <button
+                  onClick={stepForward}
+                  disabled={timelineCursor >= timelineEvents.length}
+                  title="Step forward 1 event (→)"
+                >
+                  ▶|
+                </button>
+              </div>
+
+              <div className="timeline-step-caption">
+                {currentStepInfo ? (
+                  <>
+                    <span
+                      className="timeline-step-dot"
+                      style={{ background: currentStepInfo.color }}
+                    />
+                    <strong className="timeline-step-count">
+                      {stackBuilderEvents && collapsedBuilderEventCount > 0
+                        ? `${displayCursor}/${displayTimeline.length} (#${timelineCursor})`
+                        : `${timelineCursor}/${timelineEvents.length}`}
+                    </strong>
+                    <span
+                      className="timeline-step-badge"
+                      style={{ background: currentStepInfo.color }}
+                    >
+                      {currentStepInfo.badge}
+                    </span>
+                    <span className="timeline-step-detail">{currentStepInfo.detail}</span>
+                  </>
+                ) : (
+                  <span className="timeline-step-detail">
+                    Timeline ready · {timelineEvents.length} events · use ←/→ to step or pick speed
+                  </span>
+                )}
+              </div>
+
+              <div className="timeline-speed-group">
+                {activeParallelAtCursor.length >= 2 ? (
+                  <span
+                    className="parallel-badge active"
+                    title={`Active concurrently at step #${timelineCursor}: ${activeParallelAtCursor.join(" ∥ ")}`}
+                  >
+                    ∥ {activeParallelAtCursor.length} PARALLEL
+                  </span>
+                ) : parallelTimeline.maxParallel >= 2 ? (
+                  <span
+                    className="parallel-badge"
+                    title={`Peak concurrent project builders in this timeline: ${parallelTimeline.maxParallel}×`}
+                  >
+                    ∥ Peak {parallelTimeline.maxParallel}×
+                  </span>
+                ) : null}
+                {parallelTimeline.tracks.length > 0 && (
+                  <button
+                    className={`timeline-speed-btn ${showParallelTracks ? "active" : ""}`}
+                    onClick={() => setShowParallelTracks((v) => !v)}
+                    title="Show/hide per-project parallel swimlane tracks"
+                  >
+                    Tracks ({parallelTimeline.tracks.length})
+                  </button>
+                )}
+                <button
+                  className={`timeline-speed-btn ${stackBuilderEvents ? "active" : ""}`}
+                  title={
+                    stackBuilderEvents
+                      ? "Builder activity stacked for speed & clarity — click to unstack all micro-events"
+                      : "Showing all individual builder micro-events — click to stack contiguous runs"
+                  }
+                  onClick={() => {
+                    setStackBuilderEvents((prev) => !prev);
+                    setExpandedBuilderStacks({});
+                  }}
+                >
+                  {stackBuilderEvents
+                    ? collapsedBuilderEventCount > 0
+                      ? `Stacked (-${collapsedBuilderEventCount})`
+                      : "Stacked"
+                    : "Unstacked"}
+                </button>
+                {SPEED_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    className={`timeline-speed-btn ${playbackSpeed === opt.id ? "active" : ""}`}
+                    title={opt.title}
+                    onClick={() => {
+                      setPlaybackSpeed(opt.id);
+                      if (opt.id === "step") {
+                        setIsPlaying(false);
+                      } else if (opt.id === "live") {
+                        renderAtCursor(timelineRef.current, timelineRef.current.length);
+                        lastStepAtRef.current = Date.now();
+                        setIsPlaying(true);
+                      } else {
+                        lastStepAtRef.current = 0;
+                        setIsPlaying(true);
+                      }
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+                <button
+                  className={`timeline-live-btn ${bufferedAhead > 0 ? "behind" : "caught-up"}`}
+                  onClick={jumpToLive}
+                  disabled={bufferedAhead === 0}
+                  title="Jump straight to the latest live event"
+                >
+                  {bufferedAhead > 0 ? `Live (+${bufferedAhead})` : "● Live"}
+                </button>
+              </div>
+            </div>
+
+            {showParallelTracks &&
+              parallelTimeline.tracks.length > 0 &&
+              timelineEvents.length > 0 && (
+                <div className="timeline-swimlanes">
+                  {parallelTimeline.tracks.map((tr) => {
+                    const total = Math.max(1, timelineEvents.length);
+                    const isBusyAtCursor = activeParallelAtCursor.includes(tr.projectId);
+                    const playheadPct = Math.min(100, (timelineCursor / total) * 100);
+                    return (
+                      <div className="swimlane-row" key={tr.projectId}>
+                        <button
+                          className="swimlane-label"
+                          onClick={() => {
+                            viewportRef.current?.focusNode(`project:${tr.slotIdx}`);
+                            setEventProjectFilter((cur) =>
+                              cur === tr.projectId ? "all" : tr.projectId
+                            );
+                          }}
+                          title={`Click to focus ${tr.projectId} on canvas & toggle Events filter`}
+                        >
+                          <span
+                            className="swimlane-dot"
+                            style={{ background: tr.color }}
+                          />
+                          <span className="swimlane-name">{tr.projectId}</span>
+                          {isBusyAtCursor && (
+                            <span
+                              className="swimlane-live-pill"
+                              style={{ background: tr.color }}
+                            >
+                              RUN
+                            </span>
+                          )}
+                        </button>
+                        <div
+                          className="swimlane-track"
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const ratio = Math.max(
+                              0,
+                              Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                            );
+                            const step = Math.max(1, Math.round(ratio * total));
+                            scrubTo(step);
+                          }}
+                          title={`Click anywhere on ${tr.projectId}'s track to scrub`}
+                        >
+                          {parallelTimeline.overlapBands.map((band, bIdx) => {
+                            const leftPct = ((band.startStep - 1) / total) * 100;
+                            const widthPct = Math.max(
+                              1.2,
+                              ((band.endStep - band.startStep + 1) / total) * 100
+                            );
+                            return (
+                              <div
+                                key={`ov-${bIdx}`}
+                                className="swimlane-overlap-band"
+                                style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                                title={`∥ ${band.count} projects running in parallel (#${band.startStep}..#${band.endStep}): ${band.projects.join(" ∥ ")}`}
+                              />
+                            );
+                          })}
+                          {tr.spans.map((span, sIdx) => {
+                            const leftPct = ((span.startStep - 1) / total) * 100;
+                            const widthPct = Math.max(
+                              1.5,
+                              ((span.endStep - span.startStep + 1) / total) * 100
+                            );
+                            return (
+                              <div
+                                key={`sp-${sIdx}`}
+                                className={`swimlane-span ${span.active ? "live" : ""}`}
+                                style={{
+                                  left: `${leftPct}%`,
+                                  width: `${widthPct}%`,
+                                  background: tr.color,
+                                }}
+                                title={`${tr.projectId} active builder (#${span.startStep}..#${span.endStep})`}
+                              />
+                            );
+                          })}
+                          {tr.milestones.map((m, mIdx) => {
+                            const leftPct = ((m.step - 0.5) / total) * 100;
+                            return (
+                              <button
+                                key={`ms-${mIdx}`}
+                                className={`swimlane-pip kind-${m.kind}`}
+                                style={{ left: `${leftPct}%`, background: m.color }}
+                                title={`${tr.projectId} · ${m.label}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  scrubTo(m.step);
+                                }}
+                              />
+                            );
+                          })}
+                          <div
+                            className="swimlane-playhead"
+                            style={{ left: `${playheadPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+            {displayTimeline.length > 0 && (
+              <div className="timeline-track-row">
+                <input
+                  type="range"
+                  className="timeline-slider"
+                  min={0}
+                  max={displayTimeline.length}
+                  value={displayCursor}
+                  onChange={(e) => scrubToDisplayIndex(Number(e.target.value))}
+                  aria-label="Scrub event timeline"
+                />
+                <div className="timeline-ticks">
+                  {sampledTicks.map(({ item, displayIdx }) => {
+                    const isCurrent = displayIdx === displayCursor;
+                    const isFuture = displayIdx > displayCursor;
+                    return (
+                      <button
+                        key={`tick-${item.key}`}
+                        className={`timeline-tick ${isCurrent ? "current" : ""} ${isFuture ? "future" : ""}`}
+                        style={{ background: item.color }}
+                        title={
+                          item.isStack
+                            ? `Stack #${item.startStep}..#${item.endStep} (${item.count} builder events): ${item.badge} — ${item.detail}`
+                            : `Step #${item.endStep}/${timelineEvents.length}: ${item.badge} — ${item.detail}`
+                        }
+                        onClick={() => scrubTo(item.endStep)}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {snapToast && !showcaseMode && <div className="snap-toast">{snapToast}</div>}
+        </div>
+
+        {studioOpen && (
+          <aside className="studio-drawer">
+            <div className="studio-header">
+              <h2>Anvil Studio</h2>
+              <button
+                className="pill-btn"
+                onClick={handleResetAll}
+                disabled={!connectedToRustServer}
+              >
+                Reset State
+              </button>
+            </div>
+
+            <div className="studio-tabs">
+              <button className={tab === "chat" ? "active" : ""} onClick={openChatWindow}>
+                Chat ({chatMessages.length})
+                {unreadReplies > 0 && <span className="unread-dot">{unreadReplies}</span>}
+              </button>
+              <button
+                className={tab === "stacks" ? "active" : ""}
+                onClick={() => setTab("stacks")}
+              >
+                Stacks ({totalOpenTodos})
+              </button>
+              <button
+                className={tab === "builder" ? "active" : ""}
+                onClick={() => setTab("builder")}
+              >
+                Builders ({builderEventCountAtCursor})
+              </button>
+              <button
+                className={tab === "behaviors" ? "active" : ""}
+                onClick={() => setTab("behaviors")}
+              >
+                Rules ({rules.length})
+              </button>
+              <button
+                className={tab === "events" ? "active" : ""}
+                onClick={() => setTab("events")}
+              >
+                Events ({timelineEvents.length})
+              </button>
+            </div>
+
+            {tab === "chat" ? (
+              <div className="chat-shell">
+                {!liveUi && (
+                  <div style={{ padding: 10 }}>
+                    <div className="offline-banner">
+                      <strong>Native Rust pipeline offline (:4177)</strong>
+                      <code>cargo run -p anvil-viz-server</code>
+                    </div>
+                  </div>
+                )}
+
+                {connectedToRustServer && llmStatus && !llmStatus.configured && (
+                  <div style={{ padding: 10 }}>
+                    <div className="error-banner">
+                      <strong>Real LLM unconfigured:</strong>{" "}
+                      {llmStatus.error ?? "Set OPENAI_API_KEY or sign in via ~/.codex/auth.json"}
+                    </div>
+                  </div>
+                )}
+
+                {actionError && (
+                  <div style={{ padding: "8px 10px 0" }}>
+                    <div className="error-banner">{actionError}</div>
+                  </div>
+                )}
+
+                <details
+                  className="chat-quick-bar"
+                  style={showcaseMode ? { display: "none" } : undefined}
+                  open={promptsOpen}
+                  onToggle={(e) => setPromptsOpen(e.currentTarget.open)}
+                >
+                  <summary>
+                    Seeding &amp; Scenario Runner · ({acceptedCount}/{VERIFICATION_SCENARIOS.length}{" "}
+                    accepted)
+                  </summary>
+
+                  {/* ZONE 1: WORKSPACE SEEDING (Fixture Setup — Visually Separated from Scenario Running) */}
+                  <div className="seed-panel">
+                    <div className="seed-panel-head">
+                      <div className="seed-panel-title">
+                        <span className="seed-kicker">SEEDING</span>
+                        <strong>Workspace Fixtures</strong>
+                      </div>
+                      <span
+                        className={`seed-status-pill ${
+                          allSeededPresent
+                            ? "ready"
+                            : isCleanSlate
+                              ? "clean"
+                              : "custom"
+                        }`}
+                      >
+                        {allSeededPresent
+                          ? `Seeded (${seededPresentCount}/3)`
+                          : isCleanSlate
+                            ? "Clean Slate (0)"
+                            : `${globalContext.projects.length} tracked`}
+                      </span>
+                    </div>
+                    <div className="seed-fixture-chips">
+                      {SEEDED_FIXTURE_PROJECTS.map((pid) => {
+                        const present = trackedProjectIdSet.has(pid);
+                        return (
+                          <span
+                            key={pid}
+                            className={`seed-chip ${present ? "present" : "missing"}`}
+                            title={
+                              present
+                                ? `${pid} is currently registered in GlobalProjectContext`
+                                : `${pid} is not registered yet`
+                            }
+                          >
+                            {present ? "✓" : "○"} {pid}
+                          </span>
+                        );
+                      })}
+                    </div>
+                    <div className="seed-actions-row">
+                      <button
+                        className="btn seed-btn"
+                        disabled={!connectedToRustServer || seedingAction !== null}
+                        onClick={() => void handleSeedFixtureWorkspace()}
+                        title="Prepare 3 empty tracked projects (hazy-trade, hazy-chat, scout) with zero fake tasks before running fixture-based scenarios"
+                      >
+                        {seedingAction === "seed"
+                          ? "Seeding…"
+                          : allSeededPresent
+                            ? "Re-Seed 3 Empty Projects"
+                            : "+ Seed 3 Empty Projects"}
+                      </button>
+                      <button
+                        className="btn"
+                        disabled={!connectedToRustServer || seedingAction !== null}
+                        onClick={() => void handleResetCleanSlate()}
+                        title="Wipe projects, history, and timeline back to a 0-project clean slate"
+                      >
+                        {seedingAction === "reset" ? "Clearing…" : "Clean Slate"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="scenario-section-divider" aria-hidden="true">
+                    <span>Scenario Runner · 1-by-1</span>
+                  </div>
+
+                  {/* ZONE 2: SCENARIO RUNNER (Strictly Real Verification Scenarios — No Seeding Mixed In) */}
+                  <div className="scenario-card">
+                    <div className="scenario-nav-row">
+                      <button
+                        className="mini-btn"
+                        disabled={scenarioIdx <= 0}
+                        onClick={() => setScenarioIdx((i) => Math.max(0, i - 1))}
+                        title="Previous scenario"
+                      >
+                        ◀
+                      </button>
+                      <select
+                        className="scenario-select"
+                        value={scenarioIdx}
+                        onChange={(e) => setScenarioIdx(Number(e.target.value))}
+                        aria-label="Choose verification scenario"
+                      >
+                        {VERIFICATION_SCENARIOS.map((sc, idx) => (
+                          <option key={sc.id} value={idx}>
+                            {acceptedScenarios[sc.id] ? "✓ " : ""}
+                            {idx + 1}/{VERIFICATION_SCENARIOS.length} · {sc.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        className="mini-btn"
+                        disabled={scenarioIdx >= VERIFICATION_SCENARIOS.length - 1}
+                        onClick={() =>
+                          setScenarioIdx((i) =>
+                            Math.min(VERIFICATION_SCENARIOS.length - 1, i + 1)
+                          )
+                        }
+                        title="Next scenario"
+                      >
+                        ▶
+                      </button>
+                    </div>
+
+                    <div className="scenario-head">
+                      <strong>{activeScenario.label}</strong>
+                      <div className="scenario-badges">
+                        <span className={`scenario-fixture-pill mode-${activeScenario.fixture}`}>
+                          {activeScenario.fixture === "clean_slate"
+                            ? "Clean Slate"
+                            : activeScenario.fixture === "seeded_workspace"
+                              ? "Uses Seeded"
+                              : activeScenario.fixture === "local_repo"
+                                ? "Local Repo"
+                                : "Any State"}
+                        </span>
+                        <span className="badge">{activeScenario.tag}</span>
+                      </div>
+                    </div>
+                    {activeScenario.fixture === "seeded_workspace" && !allSeededPresent && (
+                      <div className="scenario-prereq-hint">
+                        Expects seeded projects (<code>hazy-trade</code>, <code>hazy-chat</code>,{" "}
+                        <code>scout</code>) — click <strong>Seed 3 Empty Projects</strong> in the
+                        Seeding box above first.
+                      </div>
+                    )}
+                    {activeScenario.realRepoNotice && (
+                      <div
+                        className="scenario-prereq-hint"
+                        style={{
+                          background: "#fef3c7",
+                          borderColor: "#f59e0b",
+                          color: "#92400e",
+                        }}
+                      >
+                        <strong>Real Local Repo:</strong> {activeScenario.realRepoNotice}
+                      </div>
+                    )}
+                    <div className="scenario-expect">{activeScenario.expectation}</div>
+                    <div className="prompt-btn-quote">{activeScenario.preview}</div>
+
+                    {simStatus && simStatus.state !== "idle" && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: simStatus.running
+                            ? "#eff6ff"
+                            : simStatus.state === "completed"
+                              ? "#f0fdf4"
+                              : "#fef2f2",
+                          border: `1px solid ${
+                            simStatus.running
+                              ? "#bfdbfe"
+                              : simStatus.state === "completed"
+                                ? "#bbf7d0"
+                                : "#fecaca"
+                          }`,
+                          color: "#1e293b",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <span>
+                          <strong>
+                            {simStatus.running
+                              ? `LIVE SIM · Act ${simStatus.act}/${simStatus.total_acts}`
+                              : `LIVE SIM · ${simStatus.state.toUpperCase()}`}
+                          </strong>{" "}
+                          — {simStatus.phase}
+                        </span>
+                        {simStatus.running && (
+                          <button className="mini-btn" onClick={() => void handleStopLiveSim()}>
+                            Stop
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="scenario-actions">
+                      {activeScenario.recordingUrl ? (
+                        <>
+                          <button
+                            className="btn primary"
+                            style={{ flex: 1 }}
+                            disabled={sendingPromptId !== null}
+                            onClick={() => void handleReplayRecordedScenario(activeScenario)}
+                            title="Play back the genuine end-to-end recorded run immediately on the timeline"
+                          >
+                            {sendingPromptId === `${activeScenario.id}:replay`
+                              ? "Loading…"
+                              : "▶ Replay Recording"}
+                          </button>
+                          <button
+                            className="btn"
+                            disabled={
+                              !connectedToRustServer ||
+                              sendingPromptId !== null ||
+                              Boolean(simStatus?.running)
+                            }
+                            onClick={() => void handleRunScenario(activeScenario, true)}
+                            title="Reset to 0 projects / 0 history and run live against the active LLM & Codex builder"
+                          >
+                            {simStatus?.running ? "Running Live…" : "⚡ Run Live"}
+                          </button>
+                        </>
+                      ) : activeScenario.isServerLiveSim ? (
+                        <>
+                          <button
+                            className="btn primary"
+                            style={{ flex: 1 }}
+                            disabled={
+                              !connectedToRustServer ||
+                              sendingPromptId !== null ||
+                              Boolean(simStatus?.running)
+                            }
+                            onClick={() => void handleRunScenario(activeScenario, true)}
+                            title="Reset to a clean slate and run this multi-turn live chat simulation in real time"
+                          >
+                            {simStatus?.running
+                              ? `Running Live (Act ${simStatus.act}/${simStatus.total_acts})…`
+                              : sendingPromptId === activeScenario.id
+                                ? "Starting…"
+                                : "⚡ Run Live Chat Sim"}
+                          </button>
+                          {simStatus?.running && (
+                            <button className="btn" onClick={() => void handleStopLiveSim()}>
+                              Stop
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            className="btn primary"
+                            style={{ flex: 1 }}
+                            disabled={!connectedToRustServer || sendingPromptId !== null}
+                            onClick={() => void handleRunScenario(activeScenario, false)}
+                          >
+                            {sendingPromptId === activeScenario.id ? "Running…" : "▶ Run Scenario"}
+                          </button>
+                          <button
+                            className="btn"
+                            disabled={!connectedToRustServer || sendingPromptId !== null}
+                            onClick={() => void handleRunScenario(activeScenario, true)}
+                            title="Reset live state to clean slate, then run this scenario"
+                          >
+                            Reset &amp; Run
+                          </button>
+                        </>
+                      )}
+                      <button
+                        className={`btn ${acceptedScenarios[activeScenario.id] ? "green" : ""}`}
+                        onClick={() => toggleAcceptScenario(activeScenario.id)}
+                        title="Mark this scenario verified & accepted"
+                      >
+                        {acceptedScenarios[activeScenario.id] ? "✓ Accepted" : "Accept"}
+                      </button>
+                    </div>
+                  </div>
+                </details>
+
+                {simStatus?.running && !promptsOpen && (
+                  <div className="live-sim-banner">
+                    <span>
+                      <strong>
+                        LIVE SIM · Act {simStatus.act}/{simStatus.total_acts}
+                      </strong>{" "}
+                      — {simStatus.phase}
+                    </span>
+                    <button className="mini-btn" onClick={() => void handleStopLiveSim()}>
+                      Stop
+                    </button>
+                  </div>
+                )}
+
+                <div className="chat-messages">
+                  {chatMessages.length === 0 ? (
+                    <div className="chat-empty">
+                      <strong>Live Chat Window</strong>
+                      <br />
+                      Every message you send enters <code>MessageIngress</code>, coalesces in the
+                      Burst Crate, and gets routed by the real LLM. Whenever the system needs
+                      clarification (like asking what to name a new project), answers a{" "}
+                      <code>Q</code> question, or confirms queued tasks, it replies right here — and
+                      your follow-up uses full chat history.
+                    </div>
+                  ) : (
+                    chatMessages.map((m) => {
+                      const isAssistant = m.sender === "assistant";
+                      const isClarify =
+                        isAssistant &&
+                        (m.lane === "unsure" ||
+                          m.lane === "bus_clarify" ||
+                          Boolean(m.requires_reply));
+                      const linkedRoute = isAssistant
+                        ? (m.batch_id
+                            ? routes.find((r) => r.id === `bus_out_${m.batch_id}`)
+                            : undefined) ??
+                          (m.burst_id
+                            ? routes.find((r) => r.burst_id === m.burst_id)
+                            : undefined)
+                        : undefined;
+                      return (
+                        <div
+                          key={`${m.id}-${m.seq}`}
+                          className={`chat-row ${isAssistant ? "assistant" : "user"} ${
+                            isClarify ? "clarify" : ""
+                          }`}
+                          data-chat={`${isAssistant ? "a" : "m"}${m.seq}`}
+                          data-delivery={m.delivery_mode ?? undefined}
+                        >
+                          <div className="chat-meta">
+                            {isAssistant ? (
+                              <>
+                                <span className={`chat-lane-tag ${m.lane ?? ""}`}>
+                                  {formatLaneTag(m)}
+                                </span>
+                                <span>a{m.seq}</span>
+                                {linkedRoute && (
+                                  <button
+                                    className="chat-route-link"
+                                    onClick={() => handleSelectRoute(linkedRoute.id)}
+                                  >
+                                    show route →
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <span>you · m{m.seq}</span>
+                            )}
+                          </div>
+                          <div className="chat-bubble">
+                            {isAssistant ? <ChatMarkdown content={m.content} /> : m.content}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+
+                  {activeTimer && (
+                    <div className="chat-status-pill crate">
+                      <span>
+                        Burst Crate ({activeTimer.buffered_count}/{activeTimer.max_messages} ·{" "}
+                        {(activeTimer.quiet_remaining_ms / 1000).toFixed(1)}s)
+                      </span>
+                      <button
+                        className="mini-btn"
+                        onClick={() => runServerAction(() => bridgeApi.flushBurst())}
+                      >
+                        Flush Now
+                      </button>
+                    </div>
+                  )}
+
+                  {outboundPending > 0 && !outboundComposerBusy && (
+                    <div className="chat-status-pill crate">
+                      <span>
+                        Outbound Chat Bus window ({outboundPending} item
+                        {outboundPending === 1 ? "" : "s"} queued…)
+                      </span>
+                    </div>
+                  )}
+
+                  {anyAiBusy && (
+                    <div className="chat-status-pill thinking">
+                      <span>
+                        {llmInflight
+                          ? `Categorizer building calling ${activeCallModel ?? "unknown"}…`
+                          : outboundComposerBusy
+                            ? `Outbound Bus Composer calling ${activeCallModel ?? "unknown"}…`
+                            : responderLane === "general"
+                              ? `Q AI building calling ${activeCallModel ?? "unknown"} with ${globalContext.projects.length} projects…`
+                              : responderLane === "unsure"
+                                ? `? Lookback AI calling ${activeCallModel ?? "unknown"}…`
+                              : `${responderProject ?? "Project"} AI calling ${activeCallModel ?? "unknown"}…`}
+                      </span>
+                    </div>
+                  )}
+
+                  <div ref={chatEndRef} />
+                </div>
+
+                <form className="chat-composer" onSubmit={handleSendMessage}>
+                  {activeTimer && (
+                    <div className="countdown-bar-track">
+                      <div className="countdown-bar-fill" style={{ width: `${quietPct}%` }} />
+                    </div>
+                  )}
+                  <div className="row">
+                    <input
+                      ref={chatInputRef}
+                      type="text"
+                      placeholder="Message or follow up with assistant… (Enter to send)"
+                      value={msgInput}
+                      onChange={(e) => setMsgInput(e.target.value)}
+                      disabled={!liveUi}
+                      readOnly={showcaseMode}
+                    />
+                    <button
+                      className="btn primary"
+                      type="submit"
+                      disabled={!liveUi}
+                    >
+                      Send
+                    </button>
+                    <button
+                      className="btn orange"
+                      type="button"
+                      onClick={() => runServerAction(() => bridgeApi.flushBurst())}
+                      disabled={!liveUi}
+                      title="Flush open burst crate to LLM immediately"
+                    >
+                      Flush
+                    </button>
+                  </div>
+                </form>
+              </div>
+            ) : (
+              <div className="studio-body">
+                {!connectedToRustServer && (
+                  <div className="offline-banner">
+                    <strong>Native Rust pipeline offline (:4177)</strong>
+                    <span>
+                      No fake browser simulator is enabled. Start the live Rust backend:
+                    </span>
+                    <code>cargo run -p anvil-viz-server</code>
+                  </div>
+                )}
+
+                {connectedToRustServer && llmStatus && !llmStatus.configured && (
+                  <div className="error-banner">
+                    <strong>Real LLM Categorizer unconfigured:</strong>{" "}
+                    {llmStatus.error ?? "Set OPENAI_API_KEY or sign in via ~/.codex/auth.json"}
+                  </div>
+                )}
+
+                {actionError && <div className="error-banner">{actionError}</div>}
+
+                {tab === "stacks" && (
+                  <>
+                    {!llmInflight && lastCat && (
+                      <div
+                        className={lastCat.error ? "error-banner" : "metric-chip"}
+                        style={{ display: "flex", justifyContent: "space-between", gap: 6 }}
+                      >
+                        {lastCat.error ? (
+                          <span>LLM error: {lastCat.error}</span>
+                        ) : (
+                          <>
+                            <span>
+                              Last cut: {lastCat.clause_count} clause
+                              {lastCat.clause_count === 1 ? "" : "s"} ({lastCat.model})
+                            </span>
+                            <span>
+                              {lastCat.input_tokens}in/{lastCat.output_tokens}out
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {/* LIVE PROJECT TODO STACKS (BUILT BY REAL LLM + ROUTER) */}
+                    <div className="card">
+                      <div className="card-title">
+                        <span>Project Todo Stacks &amp; Queued Tasks</span>
+                        <span className="badge">
+                          {globalContext.projects.length} projects · {totalOpenTodos} open
+                        </span>
+                      </div>
+
+                      {globalContext.projects.length === 0 ? (
+                        <div style={{ fontSize: 11.5, color: "#64748b", lineHeight: 1.45 }}>
+                          No tracked projects yet. Ask to create one in{" "}
+                          <button className="chat-route-link" onClick={openChatWindow}>
+                            Chat
+                          </button>{" "}
+                          or seed empty tracked projects below.
+                        </div>
+                      ) : (
+                        globalContext.projects.map(({ project, stack }) => {
+                          const openCount = (stack.active ? 1 : 0) + stack.queued.length;
+                          return (
+                            <div className="stack-project-card" key={project.id}>
+                              <div className="stack-project-head">
+                                <div className="stack-project-title">
+                                  <strong>{project.name}</strong>
+                                  <span className="stack-project-id">{project.id}</span>
+                                </div>
+                                <div className="row" style={{ gap: 4 }}>
+                                  <span className="badge">
+                                    {openCount === 0
+                                      ? "idle"
+                                      : `${stack.active ? "1 active · " : ""}${stack.queued.length} queued`}
+                                  </span>
+                                  {!stack.active && stack.queued.length > 0 && (
+                                    <button
+                                      className="mini-btn green"
+                                      disabled={!connectedToRustServer}
+                                      onClick={() =>
+                                        runServerAction(() => bridgeApi.claimNext(project.id))
+                                      }
+                                      title="Claim top prioritized queued task onto active coding agent"
+                                    >
+                                      Claim
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {project.summary && (
+                                <div className="stack-project-summary">{project.summary}</div>
+                              )}
+
+                              {/* Property Steward + Worker-Addressed Builder Station (`pi` · `gpt-6.2-sol`) Controls */}
+                              {(() => {
+                                const props = project.properties;
+                                const gitState = props?.git_repo?.state ?? "missing";
+                                const binding =
+                                  props?.git_repo?.state === "acquired" ? props.git_repo.value : null;
+                                const paused = Boolean(props?.builder_paused);
+                                const harness = props?.preferred_harness ?? "pi";
+                                const shortModel = (props?.preferred_model ?? "openai-codex/gpt-6.2-sol")
+                                  .split("/")
+                                  .pop();
+                                const projThreads = threadsByProject[project.id] ?? [];
+                                return (
+                                  <div
+                                    style={{
+                                      marginTop: 6,
+                                      marginBottom: 6,
+                                      padding: "6px 8px",
+                                      borderRadius: 6,
+                                      background: "#f8fafc",
+                                      border: "1px solid #e2e8f0",
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 5,
+                                    }}
+                                  >
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        flexWrap: "wrap",
+                                        gap: 4,
+                                        fontSize: 10.5,
+                                      }}
+                                    >
+                                      <span
+                                        style={{
+                                          fontWeight: 600,
+                                          color:
+                                            gitState === "acquired"
+                                              ? "#15803d"
+                                              : gitState === "dismissed"
+                                                ? "#64748b"
+                                                : "#b45309",
+                                        }}
+                                        title={binding ? `${binding.worker_id}:${binding.path}` : "git_repo property"}
+                                      >
+                                        {gitState === "acquired" && binding
+                                          ? `git✓ ${binding.worker_id}:${binding.path.split("/").slice(-2).join("/")}`
+                                          : gitState === "dismissed"
+                                            ? "git— dismissed"
+                                            : "git? missing"}
+                                      </span>
+                                      <span style={{ color: "#0e7490", fontWeight: 600 }}>
+                                        {harness} · {shortModel}
+                                        {paused ? " (PAUSED)" : ""}
+                                      </span>
+                                    </div>
+
+                                    <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                                      {gitState !== "acquired" && (
+                                        <button
+                                          className="mini-btn green"
+                                          disabled={!connectedToRustServer}
+                                          onClick={() =>
+                                            runServerAction(async () => {
+                                              const res = await bridgeApi.initScratchWorkspace(project.id);
+                                              showToast(`Scratch git repo bound: ${res.binding.path}`);
+                                            })
+                                          }
+                                          title="Create & git init a safe isolated scratch repo (never touches HAZYFORGE)"
+                                        >
+                                          + Scratch Git
+                                        </button>
+                                      )}
+                                      <button
+                                        className="mini-btn"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() => {
+                                          if (bindOpenFor === project.id) {
+                                            setBindOpenFor(null);
+                                          } else {
+                                            setBindOpenFor(project.id);
+                                            setBindPathInput(binding?.path ?? "");
+                                            setBindWorkerInput(binding?.worker_id ?? "local");
+                                          }
+                                        }}
+                                      >
+                                        {gitState === "acquired" ? "Rebind" : "Bind Path"}
+                                      </button>
+                                      {gitState === "missing" && (
+                                        <button
+                                          className="mini-btn"
+                                          disabled={!connectedToRustServer}
+                                          onClick={() =>
+                                            runServerAction(async () => {
+                                              await bridgeApi.dismissGitRepo(project.id);
+                                              showToast(`Dismissed git_repo check on ${project.id}`);
+                                            })
+                                          }
+                                          title="Permanently silence git_repo Property Steward on this project"
+                                        >
+                                          Dismiss Git
+                                        </button>
+                                      )}
+                                      {gitState === "acquired" && (
+                                        <>
+                                          <button
+                                            className="mini-btn"
+                                            disabled={!connectedToRustServer}
+                                            onClick={() =>
+                                              runServerAction(() => bridgeApi.triggerFeeder(project.id))
+                                            }
+                                            title="Wake Project Floor Feeder to feed queued work into pi"
+                                          >
+                                            Feed
+                                          </button>
+                                          <button
+                                            className="mini-btn"
+                                            disabled={!connectedToRustServer}
+                                            onClick={() =>
+                                              runServerAction(() =>
+                                                bridgeApi.setBuilderPaused(project.id, !paused)
+                                              )
+                                            }
+                                          >
+                                            {paused ? "Resume" : "Pause"}
+                                          </button>
+                                          <button
+                                            className="mini-btn red"
+                                            disabled={!connectedToRustServer}
+                                            onClick={() =>
+                                              runServerAction(() => bridgeApi.abortBuilder(project.id))
+                                            }
+                                            title="Abort active pi turn"
+                                          >
+                                            Abort
+                                          </button>
+                                        </>
+                                      )}
+                                      <button
+                                        className="mini-btn"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(async () => {
+                                            if (openThreadsFor === project.id) {
+                                              setOpenThreadsFor(null);
+                                              return;
+                                            }
+                                            const res = await bridgeApi.getProjectThreads(project.id);
+                                            setThreadsByProject((prev) => ({
+                                              ...prev,
+                                              [project.id]: res.threads,
+                                            }));
+                                            setOpenThreadsFor(project.id);
+                                          })
+                                        }
+                                      >
+                                        Threads
+                                      </button>
+                                    </div>
+
+                                    {bindOpenFor === project.id && (
+                                      <div style={{ display: "flex", gap: 4, marginTop: 2 }}>
+                                        <input
+                                          type="text"
+                                          value={bindWorkerInput}
+                                          onChange={(e) => setBindWorkerInput(e.target.value)}
+                                          placeholder="local"
+                                          style={{ width: 64, fontSize: 11, padding: "3px 5px" }}
+                                        />
+                                        <input
+                                          type="text"
+                                          value={bindPathInput}
+                                          onChange={(e) => setBindPathInput(e.target.value)}
+                                          placeholder="/path/to/git/repo"
+                                          style={{ flex: 1, fontSize: 11, padding: "3px 6px" }}
+                                        />
+                                        <button
+                                          className="mini-btn green"
+                                          onClick={() =>
+                                            runServerAction(async () => {
+                                              await bridgeApi.bindWorkspace(
+                                                project.id,
+                                                bindPathInput,
+                                                bindWorkerInput || "local"
+                                              );
+                                              setBindOpenFor(null);
+                                              showToast(`Bound ${project.id} workspace`);
+                                            })
+                                          }
+                                        >
+                                          Save
+                                        </button>
+                                      </div>
+                                    )}
+
+                                    {openThreadsFor === project.id && (
+                                      <div
+                                        style={{
+                                          marginTop: 2,
+                                          paddingTop: 4,
+                                          borderTop: "1px dashed #cbd5e1",
+                                          fontSize: 10.5,
+                                          color: "#334155",
+                                          display: "flex",
+                                          flexDirection: "column",
+                                          gap: 4,
+                                        }}
+                                      >
+                                        {projThreads.length === 0 ? (
+                                          <span style={{ color: "#94a3b8", fontStyle: "italic" }}>
+                                            No managed or external threads tracked yet.
+                                          </span>
+                                        ) : (
+                                          projThreads.map((t) => (
+                                            <div
+                                              key={t.thread_id}
+                                              style={{
+                                                padding: "4px 6px",
+                                                background: "#fff",
+                                                borderRadius: 4,
+                                                border: "1px solid #e2e8f0",
+                                              }}
+                                            >
+                                              <div style={{ fontWeight: 600 }}>
+                                                [{t.ownership.toUpperCase()}] {t.harness_kind} · {t.status} @{" "}
+                                                {t.worker_id}
+                                              </div>
+                                              <div style={{ color: "#64748b", fontSize: 10 }}>
+                                                {t.model} {t.active_tool ? `· tool: ${t.active_tool}` : ""}
+                                              </div>
+                                              {t.rolling_summary && (
+                                                <div style={{ marginTop: 2, whiteSpace: "pre-wrap" }}>
+                                                  {t.rolling_summary.slice(0, 220)}
+                                                </div>
+                                              )}
+                                            </div>
+                                          ))
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+
+                              <div className="stack-todo-list">
+                                {stack.active && (
+                                  <div className="stack-todo-row active">
+                                    <div className="stack-todo-main">
+                                      <div className="stack-todo-title">
+                                        ▶ {stack.active.title}
+                                      </div>
+                                      <div className="stack-todo-meta">
+                                        <span>{stack.active.id}</span>
+                                        <span>ACTIVE</span>
+                                        <span>p={stack.active.priority}</span>
+                                        <span>agent={stack.active.agent_name}</span>
+                                      </div>
+                                      {stack.active.progress_note && (
+                                        <div className="stack-project-summary">
+                                          progress: {stack.active.progress_note}
+                                        </div>
+                                      )}
+                                      {stack.active.steering_notes &&
+                                        stack.active.steering_notes.length > 0 && (
+                                          <div className="stack-project-summary">
+                                            steer:{" "}
+                                            {stack.active.steering_notes
+                                              .map((n) => n.directive)
+                                              .join(" · ")}
+                                          </div>
+                                        )}
+                                    </div>
+                                    <div className="stack-todo-actions">
+                                      <button
+                                        className="mini-btn green"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(() =>
+                                            bridgeApi.complete(
+                                              project.id,
+                                              stack.active!.id,
+                                              `Completed ${stack.active!.title}.`
+                                            )
+                                          )
+                                        }
+                                      >
+                                        Done
+                                      </button>
+                                      <button
+                                        className="mini-btn red"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(() =>
+                                            bridgeApi.cancel(
+                                              project.id,
+                                              "Cancelled from studio",
+                                              stack.active!.id
+                                            )
+                                          )
+                                        }
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {stack.queued.map((item, idx) => (
+                                  <div className="stack-todo-row queued" key={item.id}>
+                                    <div className="stack-todo-main">
+                                      <div className="stack-todo-title">
+                                        {idx + 1}. {item.title}
+                                      </div>
+                                      <div className="stack-todo-meta">
+                                        <span>{item.id}</span>
+                                        <span>QUEUED</span>
+                                        <span>p={item.priority}</span>
+                                        {item.source_message_ids &&
+                                          item.source_message_ids.length > 0 && (
+                                            <span>
+                                              src={item.source_message_ids.length} msg
+                                              {item.source_message_ids.length === 1 ? "" : "s"}
+                                            </span>
+                                          )}
+                                      </div>
+                                    </div>
+                                    <div className="stack-todo-actions">
+                                      <button
+                                        className="mini-btn red"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(() =>
+                                            bridgeApi.cancel(
+                                              project.id,
+                                              "Cancelled from studio",
+                                              item.id
+                                            )
+                                          )
+                                        }
+                                        title="Cancel queued task to bin"
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+
+                                {!stack.active && stack.queued.length === 0 && (
+                                  <div
+                                    style={{
+                                      fontSize: 10.5,
+                                      color: "#94a3b8",
+                                      fontStyle: "italic",
+                                    }}
+                                  >
+                                    No queued todos yet — send a message targeting {project.id}.
+                                  </div>
+                                )}
+
+                                {stack.recent_terminal.slice(0, 2).map((item) => (
+                                  <div className="stack-todo-row terminal" key={item.id}>
+                                    <div className="stack-todo-main">
+                                      <div className="stack-todo-title">
+                                        [{item.status}] {item.title}
+                                      </div>
+                                      <div className="stack-todo-meta">
+                                        <span>{item.id}</span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+
+                      <div className="seed-panel compact">
+                        <div className="seed-panel-head">
+                          <div className="seed-panel-title">
+                            <span className="seed-kicker">SEEDING</span>
+                            <strong>Empty Workspace Fixtures</strong>
+                          </div>
+                          <span className={`seed-status-pill ${allSeededPresent ? "ready" : "clean"}`}>
+                            {seededPresentCount}/3 present
+                          </span>
+                        </div>
+                        <button
+                          className="btn seed-btn"
+                          disabled={!connectedToRustServer || seedingAction !== null}
+                          onClick={() => void handleSeedFixtureWorkspace()}
+                        >
+                          {seedingAction === "seed"
+                            ? "Seeding…"
+                            : "+ Seed Empty Tracked Projects (hazy-trade, hazy-chat, scout)"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* COLLAPSIBLE BURST CONFIG & DIRECT CRATE CONTROLS */}
+                    <details className="collapsible-card">
+                      <summary>Burst Coalescer Config &amp; Direct Crate API</summary>
+                      <div className="collapsible-body">
+                        <div className="grid-3">
+                          <label className="field-label">
+                            quiet_ms
+                            <input
+                              type="number"
+                              value={burstConfig.quiet_window_ms}
+                              onChange={(e) =>
+                                setBurstConfig({
+                                  ...burstConfig,
+                                  quiet_window_ms: Number(e.target.value),
+                                })
+                              }
+                            />
+                          </label>
+                          <label className="field-label">
+                            max_ms
+                            <input
+                              type="number"
+                              value={burstConfig.max_window_ms}
+                              onChange={(e) =>
+                                setBurstConfig({
+                                  ...burstConfig,
+                                  max_window_ms: Number(e.target.value),
+                                })
+                              }
+                            />
+                          </label>
+                          <label className="field-label">
+                            max_msgs
+                            <input
+                              type="number"
+                              min={1}
+                              value={burstConfig.max_messages}
+                              onChange={(e) =>
+                                setBurstConfig({
+                                  ...burstConfig,
+                                  max_messages: Number(e.target.value),
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                        <button
+                          className="btn"
+                          disabled={!connectedToRustServer}
+                          onClick={handleUpdateBurstConfig}
+                        >
+                          Apply BurstConfig
+                        </button>
+
+                        <div className="grid-2">
+                          <label className="field-label">
+                            Project ID
+                            <input
+                              type="text"
+                              value={projId}
+                              onChange={(e) => setProjId(e.target.value)}
+                            />
+                          </label>
+                          <label className="field-label">
+                            Name
+                            <input
+                              type="text"
+                              value={projName}
+                              onChange={(e) => setProjName(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                        <div className="row">
+                          <input
+                            type="text"
+                            placeholder="Rolling project summary"
+                            value={projSummary}
+                            onChange={(e) => setProjSummary(e.target.value)}
+                          />
+                          <button
+                            className="btn purple"
+                            disabled={!connectedToRustServer}
+                            onClick={() =>
+                              runServerAction(() =>
+                                bridgeApi.registerProject(projId, projName, projSummary)
+                              )
+                            }
+                          >
+                            Upsert
+                          </button>
+                        </div>
+
+                        <div className="row">
+                          <input
+                            type="text"
+                            placeholder="Work item title"
+                            value={workTitle}
+                            onChange={(e) => setWorkTitle(e.target.value)}
+                          />
+                          <input
+                            type="number"
+                            style={{ width: 64 }}
+                            title="Priority"
+                            value={workPriority}
+                            onChange={(e) => setWorkPriority(Number(e.target.value))}
+                          />
+                          <button
+                            className="btn primary"
+                            disabled={!connectedToRustServer}
+                            onClick={() =>
+                              runServerAction(() =>
+                                bridgeApi.enqueueWork(projId, workTitle, workPriority)
+                              )
+                            }
+                          >
+                            Enqueue
+                          </button>
+                        </div>
+
+                        <div className="row">
+                          <input
+                            type="text"
+                            value={progressText}
+                            onChange={(e) => setProgressText(e.target.value)}
+                          />
+                          <button
+                            className="btn"
+                            disabled={!connectedToRustServer}
+                            onClick={() =>
+                              runServerAction(() =>
+                                bridgeApi.updateProgress(projId, activeWorkId, progressText)
+                              )
+                            }
+                          >
+                            Progress
+                          </button>
+                        </div>
+
+                        <div className="row">
+                          <input
+                            type="text"
+                            value={steerText}
+                            onChange={(e) => setSteerText(e.target.value)}
+                          />
+                          <button
+                            className="btn orange"
+                            disabled={!connectedToRustServer}
+                            onClick={() =>
+                              runServerAction(() => bridgeApi.steer(projId, steerText))
+                            }
+                          >
+                            Steer
+                          </button>
+                        </div>
+
+                        <div className="row">
+                          <input
+                            type="text"
+                            value={kbSlug}
+                            onChange={(e) => setKbSlug(e.target.value)}
+                            placeholder="KB slug (e.g. conventions)"
+                          />
+                          <button
+                            className="btn purple"
+                            disabled={!connectedToRustServer}
+                            onClick={() =>
+                              runServerAction(() =>
+                                bridgeApi.writeKb(
+                                  projId,
+                                  kbSlug,
+                                  kbSlug,
+                                  `Updated ${kbSlug}.md from live bridge.`
+                                )
+                              )
+                            }
+                          >
+                            Write KB
+                          </button>
+                        </div>
+                      </div>
+                    </details>
+                  </>
+                )}
+
+                {tab === "behaviors" && (
+                  <>
+                    <div className="card">
+                      <div className="card-title">
+                        <span>Event → Isometric Part Bindings</span>
+                        <button className="pill-btn" onClick={resetRules}>
+                          Reset Defaults
+                        </button>
+                      </div>
+                      <p style={{ margin: 0, fontSize: 11, color: "#475569" }}>
+                        Reassign any event to any of your <strong>{parts.length}</strong> catalog
+                        parts. Changes mutate the live Rust WASM Houdini engine and regenerate the
+                        Rust macros below.
+                      </p>
+                      {rules.map((r) => (
+                        <div className="rule-row" key={r.id}>
+                          <div className="rule-row-head">
+                            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={r.enabled}
+                                onChange={(e) => updateRule({ ...r, enabled: e.target.checked })}
+                              />
+                              <span>{r.event}</span>
+                            </label>
+                            <span className="badge">
+                              {r.op} · {r.zone}
+                            </span>
+                          </div>
+                          <div className="grid-2">
+                            <select
+                              value={r.part}
+                              onChange={(e) => updateRule({ ...r, part: e.target.value })}
+                            >
+                              {groupedParts.map(([cat, list]) => (
+                                <optgroup key={cat} label={cat}>
+                                  {list.map((entry) => (
+                                    <option key={entry.id} value={entry.part}>
+                                      {entry.name} ({entry.id})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              value={r.label_template}
+                              onChange={(e) =>
+                                updateRule({ ...r, label_template: e.target.value })
+                              }
+                              title="Face badge template"
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="card">
+                      <div className="card-title">
+                        <span>Generated Rust Macro Source</span>
+                        <button
+                          className="pill-btn"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(macroSource);
+                            showToast("Copied iso_graph! + iso_behaviors! Rust macro");
+                          }}
+                        >
+                          Copy Rust
+                        </button>
+                      </div>
+                      <pre className="code-block">{macroSource}</pre>
+                    </div>
+                  </>
+                )}
+
+                {tab === "builder" && (() => {
+                  const builderEventTypes = new Set([
+                    "project_properties_updated",
+                    "feeder_dispatched",
+                    "builder_thread_updated",
+                    "builder_tool_activity",
+                    "builder_checkpoint_received",
+                    "lease_updated",
+                    "work_activated",
+                    "work_completed",
+                  ]);
+                  const pastEvents = timelineEvents.slice(0, timelineCursor);
+                  // Reconstruct per-project Builder + StackLease status at exact timelineCursor so scrubbing rewinds & replays!
+                  const timeStateByProject = new Map<
+                    string,
+                    {
+                      gitState: string;
+                      workerId: string;
+                      workspacePath?: string;
+                      harness: string;
+                      model: string;
+                      status: string;
+                      activeTool?: string;
+                      paused: boolean;
+                      lastNote?: string;
+                      leaseId?: string;
+                      leaseState?: string;
+                      leaseClaimed?: string[];
+                      leaseRev?: number;
+                      leaseRound?: number;
+                      leaseNote?: string;
+                    }
+                  >();
+                  for (const ev of pastEvents) {
+                    const pid = typeof ev.project_id === "string" ? ev.project_id : null;
+                    if (!pid) continue;
+                    const curr = timeStateByProject.get(pid) ?? {
+                      gitState: "missing",
+                      workerId: "local",
+                      harness: "pi",
+                      model: "gpt-6.2-sol",
+                      status: "unbound",
+                      paused: false,
+                    };
+                    if (ev.type === "project_properties_updated") {
+                      curr.gitState = String(ev.git_repo_state ?? curr.gitState);
+                      curr.workerId = String(ev.worker_id ?? curr.workerId);
+                      curr.workspacePath =
+                        typeof ev.workspace_path === "string" ? ev.workspace_path : undefined;
+                      curr.harness = String(ev.preferred_harness ?? curr.harness);
+                      curr.model = String(ev.preferred_model ?? curr.model).split("/").pop() ?? curr.model;
+                      curr.paused = Boolean(ev.builder_paused);
+                      if (curr.gitState === "acquired" && curr.status === "unbound") {
+                        curr.status = "idle";
+                      }
+                    } else if (ev.type === "feeder_dispatched") {
+                      curr.status = "busy";
+                      curr.lastNote = `Fed (${String(ev.mode ?? "prompt")}): ${String(ev.prompt_preview ?? "").slice(0, 90)}`;
+                    } else if (ev.type === "builder_tool_activity") {
+                      const phase = String(ev.phase ?? "");
+                      const tool = String(ev.tool_name ?? "tool");
+                      curr.status = "busy";
+                      curr.activeTool = phase === "started" ? tool : undefined;
+                      curr.lastNote = `${phase === "started" ? "▶" : ev.is_error ? "!" : "✓"} ${tool}: ${String(ev.summary ?? "").slice(0, 90)}`;
+                    } else if (ev.type === "builder_thread_updated" && ev.ownership !== "external") {
+                      curr.status = String(ev.status ?? curr.status);
+                      if (typeof ev.model === "string" && ev.model.trim()) {
+                        curr.model = ev.model.split("/").pop() ?? curr.model;
+                      }
+                      if (typeof ev.rolling_summary === "string" && ev.rolling_summary.trim()) {
+                        curr.lastNote = ev.rolling_summary.slice(0, 140);
+                      }
+                    } else if (ev.type === "builder_checkpoint_received") {
+                      curr.status = "idle";
+                      curr.activeTool = undefined;
+                      curr.lastNote = `Checkpoint (${String(ev.reason ?? "settled")}) → Project Floor AI`;
+                    } else if (ev.type === "lease_updated") {
+                      curr.leaseId = String(ev.lease_id ?? "");
+                      curr.leaseState = String(ev.state ?? "active");
+                      curr.leaseClaimed = Array.isArray(ev.claimed_work_ids)
+                        ? (ev.claimed_work_ids as string[])
+                        : [];
+                      curr.leaseRev = Number(ev.stack_revision ?? 0);
+                      curr.leaseRound = Number(ev.negotiation_round ?? 0);
+                      curr.leaseNote = typeof ev.note === "string" ? ev.note : undefined;
+                    }
+                    timeStateByProject.set(pid, curr);
+                  }
+
+                  const builderSteps = timelineEvents
+                    .map((ev, idx) => ({ ev, stepNum: idx + 1 }))
+                    .filter(({ ev }) => builderEventTypes.has(ev.type));
+
+                  const formatPrettyRaw = (raw: string) => {
+                    try {
+                      return JSON.stringify(JSON.parse(raw), null, 2);
+                    } catch {
+                      return raw;
+                    }
+                  };
+
+                  return (
+                    <>
+                      <div className="card">
+                        <div className="card-title">
+                          <span>Builder &amp; StackLease @ Step {timelineCursor}/{timelineEvents.length}</span>
+                          <span className="badge">time-synced</span>
+                        </div>
+                        {globalContext.projects.length === 0 ? (
+                          <div style={{ fontSize: 11.5, color: "#64748b" }}>
+                            No projects yet. Create a project in Chat to inspect its `pi`, `codex`, or `claude` builder.
+                          </div>
+                        ) : (
+                          globalContext.projects.map(({ project }) => {
+                            const ts = timeStateByProject.get(project.id);
+                            const liveProps = project.properties;
+                            const gitState = ts?.gitState ?? liveProps?.git_repo?.state ?? "missing";
+                            const status = ts?.status ?? (gitState === "acquired" ? "idle" : "unbound");
+                            const paused = Boolean(liveProps?.builder_paused);
+                            const liveHarness = liveProps?.preferred_harness ?? ts?.harness ?? "pi";
+                            const shownHarness = ts?.harness ?? liveHarness;
+                            const isSelected = activePiProjectId === project.id;
+                            const leaseState =
+                              ts?.leaseState ??
+                              (isSelected ? piLeaseData?.active_lease?.state : undefined);
+                            const leaseClaimed =
+                              ts?.leaseClaimed ??
+                              (isSelected ? piLeaseData?.active_lease?.claimed_work_ids : undefined) ??
+                              [];
+                            const leaseRev =
+                              ts?.leaseRev ??
+                              (isSelected ? piLeaseData?.stack_revision : project.stack_revision);
+                            const leaseRound =
+                              ts?.leaseRound ??
+                              (isSelected ? piLeaseData?.active_lease?.negotiation_round : 0) ??
+                              0;
+                            const leaseNote =
+                              ts?.leaseNote ??
+                              (isSelected ? piLeaseData?.active_lease?.note ?? undefined : undefined);
+
+                            return (
+                              <div
+                                className="stack-project-card"
+                                key={`pi-${project.id}`}
+                                style={{
+                                  borderColor: isSelected ? "#0e7490" : undefined,
+                                  boxShadow: isSelected ? "0 0 0 1px rgba(14,116,144,0.22)" : undefined,
+                                }}
+                              >
+                                <div className="stack-project-head">
+                                  <div className="stack-project-title">
+                                    <strong>{project.name}</strong>
+                                    <span className="stack-project-id">
+                                      {shownHarness} · {ts?.model ?? (liveProps?.preferred_model?.split("/").pop() || "gpt-6.2-sol")} @{" "}
+                                      {ts?.workerId ?? "local"}
+                                      {typeof leaseRev === "number" ? ` · r${leaseRev}` : ""}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className="badge"
+                                    style={{
+                                      background:
+                                        status === "busy"
+                                          ? "#ffedd5"
+                                          : gitState === "acquired"
+                                            ? "#dcfce7"
+                                            : "#fef3c7",
+                                      color:
+                                        status === "busy"
+                                          ? "#c2410c"
+                                          : gitState === "acquired"
+                                            ? "#15803d"
+                                            : "#b45309",
+                                    }}
+                                  >
+                                    {ts?.activeTool
+                                      ? `BUSY · ${ts.activeTool}`
+                                      : paused
+                                        ? "PAUSED"
+                                        : status.toUpperCase()}
+                                  </span>
+                                </div>
+                                {leaseState && (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      gap: 6,
+                                      flexWrap: "wrap",
+                                      marginTop: 4,
+                                      padding: "4px 6px",
+                                      borderRadius: 6,
+                                      background:
+                                        leaseState === "waiting_for_user"
+                                          ? "#fef3c7"
+                                          : leaseState === "negotiating"
+                                            ? "#ffedd5"
+                                            : leaseState === "active"
+                                              ? "#ecfeff"
+                                              : leaseState === "settled"
+                                                ? "#f0fdf4"
+                                                : "#f1f5f9",
+                                      fontSize: 10.5,
+                                    }}
+                                  >
+                                    <strong
+                                      style={{
+                                        color:
+                                          leaseState === "waiting_for_user"
+                                            ? "#b45309"
+                                            : leaseState === "negotiating"
+                                              ? "#c2410c"
+                                              : leaseState === "active"
+                                                ? "#0e7490"
+                                                : leaseState === "settled"
+                                                  ? "#15803d"
+                                                  : "#475569",
+                                      }}
+                                    >
+                                      LEASE · {leaseState.toUpperCase()}
+                                    </strong>
+                                    <span style={{ color: "#334155", fontFamily: "monospace" }}>
+                                      [{leaseClaimed.length > 0 ? leaseClaimed.join(", ") : "none"}]
+                                    </span>
+                                    {leaseRound > 0 && (
+                                      <span style={{ color: "#c2410c", fontWeight: 600 }}>
+                                        round {leaseRound}/2
+                                      </span>
+                                    )}
+                                    {leaseNote && (
+                                      <span style={{ color: "#475569" }}>— {leaseNote.slice(0, 88)}</span>
+                                    )}
+                                  </div>
+                                )}
+                                {ts?.workspacePath && (
+                                  <div className="stack-project-summary" style={{ fontFamily: "monospace", fontSize: 10 }}>
+                                    {ts.workerId}:{ts.workspacePath}
+                                  </div>
+                                )}
+                                {ts?.lastNote && (
+                                  <div className="stack-project-summary">{ts.lastNote}</div>
+                                )}
+                                <div className="row" style={{ gap: 4, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
+                                  <span style={{ fontSize: 10, color: "#64748b", fontWeight: 600 }}>Harness:</span>
+                                  {(registeredHarnesses.length > 0
+                                    ? registeredHarnesses.map((h) => h.harness_kind)
+                                    : ["pi", "codex", "claude"]
+                                  ).map((hKind) => {
+                                    const isCurrentHarness = liveHarness === hKind;
+                                    const cap = registeredHarnesses.find((c) => c.harness_kind === hKind);
+                                    const modelHint = cap?.default_model ? ` (${cap.default_model})` : "";
+                                    return (
+                                      <button
+                                        key={`${project.id}-h-${hKind}`}
+                                        className={`mini-btn ${isCurrentHarness ? "green" : ""}`}
+                                        disabled={!connectedToRustServer || isCurrentHarness}
+                                        title={`Switch ${project.name} builder harness to ${hKind}${modelHint}`}
+                                        onClick={() =>
+                                          runServerAction(async () => {
+                                            await bridgeApi.setBuilderHarness(project.id, hKind);
+                                            showToast(`Switched ${project.name} builder harness → ${hKind}${modelHint}`);
+                                          })
+                                        }
+                                      >
+                                        {hKind}
+                                      </button>
+                                    );
+                                  })}
+                                  {globalContext.projects.length > 1 && (
+                                    <button
+                                      className={`mini-btn ${isSelected ? "green" : ""}`}
+                                      onClick={() => setPiSelectedProject(project.id)}
+                                    >
+                                      {isSelected ? "Inspecting" : "Inspect"}
+                                    </button>
+                                  )}
+                                  {gitState !== "acquired" ? (
+                                    <>
+                                      <button
+                                        className="mini-btn green"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(async () => {
+                                            const res = await bridgeApi.initScratchWorkspace(project.id);
+                                            showToast(`Scratch git ready — ${liveHarness} waking on ${res.binding.path}`);
+                                          })
+                                        }
+                                      >
+                                        + Scratch Git (Start {liveHarness})
+                                      </button>
+                                      <button
+                                        className="mini-btn"
+                                        onClick={() => {
+                                          setTab("stacks");
+                                          setBindOpenFor(project.id);
+                                        }}
+                                      >
+                                        Bind Existing Repo…
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        className="mini-btn green"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(() => bridgeApi.triggerFeeder(project.id))
+                                        }
+                                      >
+                                        Feed Now
+                                      </button>
+                                      <button
+                                        className="mini-btn"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(() =>
+                                            bridgeApi.setBuilderPaused(project.id, !paused)
+                                          )
+                                        }
+                                      >
+                                        {paused ? "Resume" : "Pause"}
+                                      </button>
+                                      <button
+                                        className="mini-btn red"
+                                        disabled={!connectedToRustServer}
+                                        onClick={() =>
+                                          runServerAction(() => bridgeApi.abortBuilder(project.id))
+                                        }
+                                      >
+                                        Abort {liveHarness}
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {activePiProjectId && (
+                        <div className="card">
+                          <div className="card-title">
+                            <span>Workspace Evidence ({activePiProjectId})</span>
+                            <button
+                              className="mini-btn"
+                              disabled={!connectedToRustServer || piLoadingProtocol}
+                              onClick={() => void refreshPiProtocol(activePiProjectId)}
+                            >
+                              {piLoadingProtocol ? "…" : "Refresh"}
+                            </button>
+                          </div>
+                          {!piEvidence ? (
+                            <div style={{ fontSize: 11, color: "#64748b" }}>
+                              Workspace unbound or no git evidence yet.
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 5 }}>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                <span className="badge">
+                                  branch: {piEvidence.branch ?? "unborn"}
+                                </span>
+                                <span className="badge">
+                                  head: {piEvidence.head_commit ?? "none"}
+                                </span>
+                                <span className="badge">
+                                  {piEvidence.changed_files.length} changed file(s)
+                                </span>
+                              </div>
+                              {piEvidence.changed_files.length > 0 && (
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                                  {piEvidence.changed_files.map((f) => (
+                                    <span
+                                      key={f}
+                                      style={{
+                                        fontFamily: "monospace",
+                                        fontSize: 10,
+                                        background: "#ecfeff",
+                                        color: "#0e7490",
+                                        border: "1px solid #bae6fd",
+                                        padding: "1px 5px",
+                                        borderRadius: 4,
+                                      }}
+                                    >
+                                      {f}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {piEvidence.status_short && (
+                                <pre
+                                  className="code-block"
+                                  style={{ maxHeight: 88, margin: 0, fontSize: 10 }}
+                                >
+                                  {piEvidence.status_short}
+                                </pre>
+                              )}
+                              {piEvidence.diff_stat && (
+                                <pre
+                                  className="code-block"
+                                  style={{ maxHeight: 88, margin: 0, fontSize: 10 }}
+                                >
+                                  {piEvidence.diff_stat}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {registeredHarnesses.length > 0 && (
+                        <div className="card">
+                          <div className="card-title">
+                            <span>Universal Harness Adapter Matrix</span>
+                            <span className="badge">{registeredHarnesses.length} adapters</span>
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {registeredHarnesses.map((cap) => (
+                              <div
+                                key={cap.harness_kind}
+                                style={{
+                                  padding: "5px 7px",
+                                  borderRadius: 6,
+                                  border: "1px solid #e2e8f0",
+                                  background: "#f8fafc",
+                                  fontSize: 10.5,
+                                  lineHeight: 1.4,
+                                }}
+                              >
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                                  <strong style={{ textTransform: "uppercase", color: "#0f172a" }}>
+                                    {cap.harness_kind}
+                                    {cap.default_model ? (
+                                      <span style={{ fontWeight: 500, textTransform: "none", color: "#64748b", marginLeft: 5, fontSize: 10 }}>
+                                        · {cap.default_model}
+                                      </span>
+                                    ) : null}
+                                  </strong>
+                                  <span style={{ fontFamily: "monospace", color: "#0e7490", fontSize: 10 }}>
+                                    {cap.transport}
+                                  </span>
+                                </div>
+                                <div style={{ color: "#475569", marginTop: 2 }}>
+                                  Contract: <code>{cap.contract_injection}</code>
+                                </div>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 3 }}>
+                                  <span className="badge">
+                                    follow-up: {cap.native_follow_up_queue ? "native" : "adapter-queue"}
+                                  </span>
+                                  <span className="badge">
+                                    steer: {cap.supports_mid_turn_steer ? "native" : "emulated"}
+                                  </span>
+                                  <span className="badge">
+                                    plan: {cap.native_plan_stream ? "native" : "inferred"}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="card">
+                        <div className="card-title" style={{ gap: 6 }}>
+                          <span>Builder Execution Inspector</span>
+                          <div className="row" style={{ gap: 4 }}>
+                            <button
+                              className={`mini-btn ${piViewMode === "milestones" ? "green" : ""}`}
+                              onClick={() => setPiViewMode("milestones")}
+                            >
+                              Milestones ({builderSteps.length})
+                            </button>
+                            <button
+                              className={`mini-btn ${piViewMode === "verbatim" ? "green" : ""}`}
+                              onClick={() => {
+                                setPiViewMode("verbatim");
+                                void refreshPiProtocol(activePiProjectId);
+                              }}
+                            >
+                              Verbatim Log ({piHarnessEvents.length})
+                            </button>
+                          </div>
+                        </div>
+
+                        {piViewMode === "milestones" ? (
+                          builderSteps.length === 0 ? (
+                            <div style={{ fontSize: 11.5, color: "#64748b", lineHeight: 1.45 }}>
+                              No `pi` builder activity yet. Reply in Chat to bind/init a git workspace (or click{" "}
+                              <strong>+ Scratch Git (Start pi)</strong> above) to watch `pi` pick up the queued task
+                              tool-by-tool in real time and scrub through every step.
+                            </div>
+                          ) : (
+                            [...builderSteps].reverse().map(({ ev, stepNum }) => {
+                              const info = describeTimelineEvent(ev);
+                              const isCurrent = stepNum === timelineCursor;
+                              const isFuture = stepNum > timelineCursor;
+                              return (
+                                <div
+                                  key={`pi-step-${stepNum}-${ev.type}`}
+                                  className={`event-item ${isCurrent ? "current-step" : ""} ${isFuture ? "future-step" : ""}`}
+                                  style={{ cursor: "pointer", borderLeftColor: info.color }}
+                                  onClick={() => scrubTo(stepNum)}
+                                  title="Click to jump canvas & Pi state to this exact step"
+                                >
+                                  <div className="event-item-head">
+                                    <span style={{ color: info.color, fontWeight: 700 }}>
+                                      #{stepNum} · {info.badge}
+                                    </span>
+                                    {isCurrent && <span className="event-now-pill">NOW</span>}
+                                  </div>
+                                  <div className="event-item-detail">{info.detail}</div>
+                                </div>
+                              );
+                            })
+                          )
+                        ) : piHarnessEvents.length === 0 ? (
+                          <div style={{ fontSize: 11.5, color: "#64748b", lineHeight: 1.45 }}>
+                            No verbatim harness emissions stored yet for{" "}
+                            <code>{activePiProjectId ?? "project"}</code>. Every substantive JSONL record
+                            emitted by <code>pi --mode rpc</code> (tool calls, full bash stdout, full assistant
+                            replies, queue changes, settled events) is persisted here automatically.
+                          </div>
+                        ) : (
+                          [...piHarnessEvents].reverse().map((rec) => {
+                            const isOpen = Boolean(expandedVerbatimSeqs[rec.seq]);
+                            const evColor =
+                              rec.event_type.includes("error") || rec.summary.includes("ERROR")
+                                ? "#dc2626"
+                                : rec.event_type === "tool_execution_start"
+                                  ? "#ea580c"
+                                  : rec.event_type === "tool_execution_end"
+                                    ? "#0e7490"
+                                    : rec.event_type === "message_end"
+                                      ? "#15803d"
+                                      : rec.event_type === "anvil_dispatch"
+                                        ? "#7e22ce"
+                                        : "#475569";
+                            return (
+                              <div
+                                key={`raw-${rec.project_id}-${rec.seq}`}
+                                className="event-item"
+                                style={{ cursor: "pointer", borderLeftColor: evColor }}
+                                onClick={() =>
+                                  setExpandedVerbatimSeqs((prev) => ({
+                                    ...prev,
+                                    [rec.seq]: !prev[rec.seq],
+                                  }))
+                                }
+                                title="Click to expand/collapse full verbatim JSON emitted by pi"
+                              >
+                                <div className="event-item-head">
+                                  <span style={{ color: evColor, fontWeight: 700 }}>
+                                    #{rec.seq} · [{rec.harness_kind}] {rec.event_type}
+                                  </span>
+                                  <span style={{ fontSize: 9.5, color: "#64748b", fontFamily: "monospace" }}>
+                                    {rec.lease_id ? `${rec.lease_id.slice(-8)} · ` : ""}r{rec.stack_revision}{" "}
+                                    {isOpen ? "▾" : "▸"}
+                                  </span>
+                                </div>
+                                <div className="event-item-detail">{rec.summary}</div>
+                                {isOpen && (
+                                  <pre
+                                    className="code-block"
+                                    style={{
+                                      marginTop: 6,
+                                      maxHeight: 240,
+                                      fontSize: 10,
+                                      whiteSpace: "pre-wrap",
+                                      wordBreak: "break-word",
+                                    }}
+                                  >
+                                    {formatPrettyRaw(rec.raw_json)}
+                                  </pre>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
+
+                {tab === "events" && (
+                  <>
+                    <div className="card">
+                      <div className="card-title">
+                        <span>GlobalProjectContext::render_for_prompt()</span>
+                      </div>
+                      <pre className="code-block">{globalPrompt}</pre>
+                    </div>
+
+                    <div className="card">
+                      <div className="card-title">
+                        <span>Live Rust Event Stream (click any step to scrub)</span>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          <button
+                            className="mini-btn"
+                            onClick={() => {
+                              setStackBuilderEvents((prev) => !prev);
+                              setExpandedBuilderStacks({});
+                            }}
+                          >
+                            {stackBuilderEvents ? "Unstack All" : "Stack Builder"}
+                          </button>
+                          <span className="badge">
+                            {filteredEventTimeline.length}/{timelineEvents.length}
+                          </span>
+                        </div>
+                      </div>
+                      {parallelTimeline.tracks.length >= 2 && (
+                        <div className="events-lane-filter">
+                          <button
+                            className={`mini-btn ${eventProjectFilter === "all" ? "green" : ""}`}
+                            onClick={() => setEventProjectFilter("all")}
+                          >
+                            All Lanes
+                          </button>
+                          {parallelTimeline.tracks.map((tr) => (
+                            <button
+                              key={tr.projectId}
+                              className={`mini-btn ${eventProjectFilter === tr.projectId ? "green" : ""}`}
+                              onClick={() => setEventProjectFilter(tr.projectId)}
+                            >
+                              <span
+                                className="swimlane-dot"
+                                style={{ background: tr.color, marginRight: 4 }}
+                              />
+                              {tr.projectId}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {filteredEventTimeline.length === 0 ? (
+                        <div style={{ fontSize: 11.5, color: "#64748b" }}>
+                          No events yet. Run Scenario #1 or #2 or send a real message in Chat to
+                          record scrubbable events.
+                        </div>
+                      ) : (
+                        [...filteredEventTimeline].reverse().map((item) => {
+                          const ev = item.event;
+                          const isCurrent =
+                            timelineCursor >= item.startStep && timelineCursor <= item.endStep;
+                          const isFuture = item.startStep > timelineCursor;
+                          const cls =
+                            ev.type === "burst_flushed" ||
+                            ev.type === "categorization_failed" ||
+                            ev.type === "responder_failed" ||
+                            ev.type === "outbound_compose_failed"
+                              ? "event-item cutoff"
+                              : ev.type === "categorization_started" ||
+                                  ev.type === "burst_categorized" ||
+                                  ev.type === "clause_routed" ||
+                                  ev.type === "responder_started" ||
+                                  ev.type === "responder_completed" ||
+                                  ev.type === "assistant_replied" ||
+                                  ev.type.startsWith("outbound_")
+                                ? "event-item categorizer"
+                                : ev.type.startsWith("project") ||
+                                    ev.type.startsWith("work") ||
+                                    ev.type === "kb_updated"
+                                  ? "event-item project"
+                                  : "event-item";
+                          return (
+                            <div
+                              className={`${cls} clickable ${isCurrent ? "current-step" : ""} ${isFuture ? "future-step" : ""}`}
+                              key={item.key}
+                              onClick={() => scrubTo(item.endStep)}
+                              title={
+                                item.isStack
+                                  ? `Jump to end of stacked builder run (#${item.startStep}..#${item.endStep})`
+                                  : `Jump timeline to Step #${item.endStep}`
+                              }
+                            >
+                              <div
+                                className="event-step-head"
+                                style={{ justifyContent: "space-between", width: "100%" }}
+                              >
+                                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                                  <span
+                                    className="timeline-step-badge"
+                                    style={{ background: item.color }}
+                                  >
+                                    {item.isStack
+                                      ? `#${item.startStep}..${item.endStep} ${item.badge}`
+                                      : `#${item.endStep} ${item.badge}`}
+                                  </span>
+                                  <span>{item.detail}</span>
+                                </div>
+                                {item.isStack && item.stackKey && (
+                                  <button
+                                    className="mini-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setExpandedBuilderStacks((prev) => ({
+                                        ...prev,
+                                        [item.stackKey!]: true,
+                                      }));
+                                    }}
+                                    title="Purposefully unstack these builder events to inspect one by one"
+                                  >
+                                    Unstack ×{item.count} ▸
+                                  </button>
+                                )}
+                                {!item.isStack && item.parentStackKey && (
+                                  <button
+                                    className="mini-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setExpandedBuilderStacks((prev) => {
+                                        const next = { ...prev };
+                                        delete next[item.parentStackKey!];
+                                        return next;
+                                      });
+                                    }}
+                                    title="Collapse this builder run back into a single stack"
+                                  >
+                                    Restack ▾
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </aside>
+        )}
+      </div>
+
+      {diffModal && (
+        <FileDiffModal
+          projectId={diffModal.projectId}
+          path={diffModal.path}
+          diff={diffModal.diff}
+          loading={diffModal.loading}
+          error={diffModal.error}
+          sourceNote={diffModal.sourceNote}
+          onOpenInEditor={
+            connectedToRustServer
+              ? () => void openPathInEditor(diffModal.projectId, diffModal.path)
+              : undefined
+          }
+          onRefresh={
+            connectedToRustServer
+              ? () => void openFileVisualDiff(diffModal.projectId, diffModal.path)
+              : undefined
+          }
+          onClose={() => setDiffModal(null)}
+          initialViewMode={showcaseMode ? "unified" : "split"}
+        />
+      )}
+      {adoptModalOpen && (
+        <AdoptRepoModal
+          connected={connectedToRustServer}
+          onAdoptViaBelt={handleAdoptRepoViaBelt}
+          onClose={() => setAdoptModalOpen(false)}
+        />
+      )}
+      {showcaseMode && <IsoMotionOverlay store={showcaseStore} />}
+    </div>
+  );
+}

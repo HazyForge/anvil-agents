@@ -1,0 +1,190 @@
+import type {
+  BurstConfigDto,
+  EditorOption,
+  FileVisualDiff,
+  FsTreeEntryViz,
+  HarnessCapabilitiesSnapshot,
+  HarnessEventRecordSnapshot,
+  LocalDirBrowseListing,
+  OpenInEditorResult,
+  ProjectPropertiesSnapshot,
+  RecordedSimulation,
+  ServerWireMsg,
+  SimulationStatus,
+  StackLeaseSnapshot,
+  TrackedThreadSnapshot,
+  WorkspaceBindingSnapshot,
+  WorkspaceEvidenceSnapshot,
+} from "./types";
+
+export const SERVER_HTTP_BASE =
+  (import.meta.env.VITE_ANVIL_VIZ_URL as string | undefined) ?? "http://127.0.0.1:4177";
+
+export const SERVER_WS_URL = SERVER_HTTP_BASE.replace(/^http/, "ws") + "/ws";
+
+async function getJson<T = unknown>(path: string): Promise<T> {
+  const res = await fetch(`${SERVER_HTTP_BASE}${path}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+async function postJson<T = unknown>(path: string, body: unknown = {}): Promise<T> {
+  const res = await fetch(`${SERVER_HTTP_BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const bridgeApi = {
+  sendMessage: (content: string, sender = "user") =>
+    postJson("/api/messages", { content, sender }),
+  flushBurst: () => postJson("/api/messages/flush"),
+  updateBurstConfig: (cfg: BurstConfigDto) => postJson("/api/messages/config", cfg),
+  seedWorkspace: () => postJson("/api/projects/seed-workspace"),
+  getStateSnapshot: () =>
+    getJson<Extract<ServerWireMsg, { kind: "snapshot" }>>("/api/state"),
+  exportRecording: () => getJson<RecordedSimulation>("/api/recording"),
+  startFullLifecycleSim: () =>
+    postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/full-lifecycle/start"),
+  startParallelTwoSim: () =>
+    postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/parallel-two/start"),
+  startParallelChatsSim: () =>
+    postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/parallel-chats/start"),
+  startCavemanParallelSim: () =>
+    postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/caveman-parallel/start"),
+  startHazySitesRedesignSim: () =>
+    postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/hazy-sites-redesign/start"),
+  stopSimulation: () =>
+    postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/stop"),
+  getSimulationStatus: () => getJson<SimulationStatus>("/api/simulations/status"),
+  registerProject: (id: string, name: string, summary: string, default_agent = "codex") =>
+    postJson("/api/projects", { id, name, summary, default_agent }),
+  enqueueWork: (project_id: string, title: string, priority = 0) =>
+    postJson<{ work_id: string }>("/api/projects/enqueue", {
+      project_id,
+      title,
+      prompt: title,
+      priority,
+    }),
+  claimNext: (project_id: string) =>
+    postJson<{ work_id: string | null }>("/api/projects/claim", { project_id }),
+  updateProgress: (project_id: string, work_id: string, progress: string) =>
+    postJson("/api/projects/progress", { project_id, work_id, progress }),
+  steer: (project_id: string, directive: string, work_id?: string) =>
+    postJson("/api/projects/steer", { project_id, directive, work_id }),
+  complete: (
+    project_id: string,
+    work_id: string,
+    result_summary: string,
+    updated_project_summary?: string
+  ) =>
+    postJson("/api/projects/complete", {
+      project_id,
+      work_id,
+      result_summary,
+      updated_project_summary,
+    }),
+  fail: (project_id: string, work_id: string, error: string) =>
+    postJson("/api/projects/fail", { project_id, work_id, error }),
+  cancel: (project_id: string, reason: string, work_id?: string) =>
+    postJson("/api/projects/cancel", { project_id, reason, work_id }),
+  rerouteWork: (from_project_id: string, work_id: string, to_project_id: string) =>
+    postJson<{ work_id: string }>("/api/projects/reroute", {
+      from_project_id,
+      work_id,
+      to_project_id,
+    }),
+  writeKb: (project_id: string, slug: string, title: string, content: string) =>
+    postJson("/api/projects/kb", { project_id, slug, title, content }),
+  bindWorkspace: (project_id: string, path: string, worker_id = "local") =>
+    postJson<{ ok: boolean; binding: WorkspaceBindingSnapshot }>("/api/projects/workspace/bind", {
+      project_id,
+      worker_id,
+      path,
+    }),
+  initScratchWorkspace: (project_id: string, worker_id = "local", path?: string) =>
+    postJson<{ ok: boolean; binding: WorkspaceBindingSnapshot }>(
+      "/api/projects/workspace/init-scratch",
+      { project_id, worker_id, path: path || null }
+    ),
+  dismissGitRepo: (project_id: string) =>
+    postJson("/api/projects/workspace/dismiss", { project_id }),
+  setBuilderPaused: (project_id: string, paused: boolean) =>
+    postJson("/api/projects/builder/pause", { project_id, paused }),
+  setBuilderHarness: (project_id: string, harness: string, model?: string) =>
+    postJson<{ ok: boolean; properties: ProjectPropertiesSnapshot }>("/api/projects/builder/harness", {
+      project_id,
+      harness,
+      model: model ?? null,
+    }),
+  getHarnesses: () =>
+    getJson<{ ok: boolean; harnesses: HarnessCapabilitiesSnapshot[] }>("/api/harnesses"),
+  getEditors: () =>
+    getJson<{ ok: boolean; editors: EditorOption[] }>("/api/editors"),
+  browseLocalFs: (path?: string) =>
+    getJson<{ ok: boolean; listing: LocalDirBrowseListing }>(
+      path ? `/api/fs/browse?path=${encodeURIComponent(path)}` : "/api/fs/browse"
+    ),
+  openInEditor: (project_id: string, path: string, editor?: string) =>
+    postJson<{ ok: boolean; opened: OpenInEditorResult }>("/api/projects/open-in-editor", {
+      project_id,
+      path,
+      editor: editor && editor !== "auto" ? editor : null,
+    }),
+  abortBuilder: (project_id: string) =>
+    postJson("/api/projects/builder/abort", { project_id }),
+  triggerFeeder: (project_id: string, reason?: string) =>
+    postJson("/api/projects/builder/trigger", { project_id, reason }),
+  getProjectThreads: (project_id: string) =>
+    getJson<{ ok: boolean; threads: TrackedThreadSnapshot[]; live_snapshot: unknown }>(
+      `/api/projects/threads?project_id=${encodeURIComponent(project_id)}`
+    ),
+  getProjectHarnessEvents: (project_id: string, after_seq = 0, limit = 200) =>
+    getJson<{ ok: boolean; count: number; events: HarnessEventRecordSnapshot[] }>(
+      `/api/projects/harness-events?project_id=${encodeURIComponent(project_id)}&after_seq=${after_seq}&limit=${limit}`
+    ),
+  getProjectEvidence: (project_id: string) =>
+    getJson<{ ok: boolean; evidence: WorkspaceEvidenceSnapshot | null }>(
+      `/api/projects/evidence?project_id=${encodeURIComponent(project_id)}`
+    ),
+  getProjectFsTree: (project_id: string) =>
+    getJson<{
+      ok: boolean;
+      project_id: string;
+      workspace_path: string;
+      entries: FsTreeEntryViz[];
+    }>(`/api/projects/fs-tree?project_id=${encodeURIComponent(project_id)}`),
+  getProjectFileDiff: (project_id: string, path: string) =>
+    getJson<{ ok: boolean; diff: FileVisualDiff }>(
+      `/api/projects/file-diff?project_id=${encodeURIComponent(project_id)}&path=${encodeURIComponent(path)}`
+    ),
+  getProjectLease: (project_id: string, limit = 12) =>
+    getJson<{
+      ok: boolean;
+      stack_revision: number;
+      active_lease: StackLeaseSnapshot | null;
+      leases: StackLeaseSnapshot[];
+    }>(`/api/projects/lease?project_id=${encodeURIComponent(project_id)}&limit=${limit}`),
+  publishOutbound: (req: {
+    source_component: string;
+    kind: "progress_report" | "blocker" | "question" | "result";
+    content: string;
+    lane?: string;
+    project_id?: string;
+    work_id?: string;
+    title?: string;
+    requires_reply?: boolean;
+    batchable?: boolean;
+  }) => postJson<{ ok: boolean; item_id: string }>("/api/outbound/publish", req),
+  flushOutbound: () => postJson<{ ok: boolean; delivered_count: number }>("/api/outbound/flush"),
+  reset: () => postJson("/api/reset"),
+};

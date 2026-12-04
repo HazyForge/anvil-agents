@@ -1,0 +1,98 @@
+use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
+use async_trait::async_trait;
+use tokio::sync::broadcast;
+
+use crate::error::Result;
+use crate::runtime::HarnessCapabilities;
+use crate::types::{
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence,
+};
+
+/// Universal harness-agnostic worker adapter port.
+///
+/// Implementations live behind `(worker_id, harness_kind)` so `PiLocalAdapter` (`"local"`, `Pi`)
+/// and `CodexLocalAdapter` (`"local"`, `Codex`) run side-by-side while `Claude`, `OpenCode`,
+/// and future remote worker transports drop in without modifying the Project Floor Agent or Outside Stack.
+#[async_trait]
+pub trait WorkerHarnessAdapter: Send + Sync {
+    fn worker_id(&self) -> &WorkerId;
+    fn harness_kind(&self) -> HarnessKind;
+
+    /// Declare this harness's exact wire transport, contract-injection strategy, and native vs emulated capabilities.
+    fn capabilities(&self) -> HarnessCapabilities;
+
+    /// Subscribe to live normalized events from all managed threads on this adapter.
+    fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent>;
+
+    /// Subscribe to 100% of substantive raw JSONL records emitted by managed threads on this adapter.
+    fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit>;
+
+    /// Check whether a workspace path exists on this worker and inspect its git metadata.
+    async fn verify_workspace(&self, path: &str) -> Result<WorkspaceCheckResult>;
+
+    /// Gather real `git status`, `git diff --stat`, changed files, and recent commits from `path`.
+    async fn inspect_workspace_diff(&self, path: &str) -> Result<WorkspaceEvidence>;
+
+    /// Create (if needed) and initialize a git repository at `path` on this worker.
+    async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding>;
+
+    /// Persist/update the dynamic project stack contract injected into the builder's system prompt
+    /// (preserving KV-cache prefix without adding extra tools to the builder harness).
+    async fn sync_stack_contract(
+        &self,
+        project_id: &ProjectId,
+        contract_markdown: &str,
+    ) -> Result<()>;
+
+    /// Run a read-only, ephemeral side-thread consultation inside `binding` without disturbing the
+    /// active managed builder thread.
+    async fn consult_side_thread(
+        &self,
+        binding: &WorkspaceBinding,
+        model: &str,
+        question: &str,
+    ) -> Result<String>;
+
+    /// Discover recent external (user-launched) sessions in `binding` read-only with compact summaries.
+    async fn discover_external_sessions(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        max_sessions: usize,
+    ) -> Result<Vec<ExternalSessionSummary>>;
+
+    /// Ensure one dedicated Anvil-managed builder thread is running for `project_id` in `binding`.
+    async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        model: &str,
+    ) -> Result<TrackedThread>;
+
+    /// Deliver work or redirection (`prompt`, `follow_up`, or `steer`) to `project_id`'s managed thread.
+    async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        mode: DispatchMode,
+        message: &str,
+    ) -> Result<String>;
+
+    /// Abort the currently running turn on `project_id`'s managed thread.
+    async fn abort(&self, project_id: &ProjectId) -> Result<()>;
+
+    /// Clear any pending steering or follow-up queue on `project_id`'s managed thread.
+    async fn clear_queue(&self, project_id: &ProjectId) -> Result<()>;
+
+    /// Read the current compact runtime snapshot of `project_id`'s managed thread (if running).
+    async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>>;
+
+    /// Drain new compact delta entries since the Project Floor Agent's last inspection.
+    async fn take_delta_since_last_check(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<(String, ThreadSnapshot)>>;
+
+    /// Gracefully stop the managed builder subprocess for `project_id` (e.g. on reset or shutdown).
+    async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()>;
+}

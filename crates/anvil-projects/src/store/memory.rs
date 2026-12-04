@@ -1,0 +1,473 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use tokio::sync::RwLock;
+
+use crate::error::{ProjectError, Result};
+use crate::ports::ProjectStore;
+use crate::types::{
+    GlobalProjectContext, HarnessEventRecord, NewHarnessEvent, NewWorkItem, Project, ProjectId,
+    ProjectProperties, ProjectSnapshot, ProjectStack, StackLease, ThreadOwnership, TrackedThread,
+    WorkItem, WorkItemId, WorkItemStatus,
+};
+
+#[derive(Default)]
+struct Inner {
+    projects: HashMap<ProjectId, Project>,
+    counters: HashMap<ProjectId, u64>,
+    items: HashMap<ProjectId, Vec<WorkItem>>,
+    threads: HashMap<ProjectId, Vec<TrackedThread>>,
+    leases: HashMap<ProjectId, Vec<StackLease>>,
+    harness_events: HashMap<ProjectId, Vec<HarnessEventRecord>>,
+    harness_event_seq: HashMap<ProjectId, u64>,
+}
+
+/// Thread-safe in-memory [`ProjectStore`] adapter (zero DB dependencies).
+#[derive(Clone, Default)]
+pub struct InMemoryProjectStore {
+    inner: Arc<RwLock<Inner>>,
+}
+
+impl InMemoryProjectStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl ProjectStore for InMemoryProjectStore {
+    async fn upsert_project(&self, project: &Project) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        guard.projects.insert(project.id.clone(), project.clone());
+        Ok(())
+    }
+
+    async fn get_project(&self, project_id: &ProjectId) -> Result<Option<Project>> {
+        let guard = self.inner.read().await;
+        Ok(guard.projects.get(project_id).cloned())
+    }
+
+    async fn list_projects(&self) -> Result<Vec<Project>> {
+        let guard = self.inner.read().await;
+        Ok(sorted_projects(&guard.projects))
+    }
+
+    async fn touch_project(&self, project_id: &ProjectId) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        let project = guard
+            .projects
+            .get_mut(project_id)
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let now = Utc::now();
+        project.last_active_at = now;
+        project.updated_at = now;
+        Ok(())
+    }
+
+    async fn update_project_summary(&self, project_id: &ProjectId, summary: &str) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        let project = guard
+            .projects
+            .get_mut(project_id)
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let now = Utc::now();
+        project.summary = summary.to_string();
+        project.updated_at = now;
+        project.last_active_at = now;
+        Ok(())
+    }
+
+    async fn update_project_properties(
+        &self,
+        project_id: &ProjectId,
+        properties: &ProjectProperties,
+    ) -> Result<Project> {
+        let mut guard = self.inner.write().await;
+        let project = guard
+            .projects
+            .get_mut(project_id)
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let now = Utc::now();
+        project.properties = properties.clone();
+        project.default_agent = properties.preferred_harness.as_str().to_string();
+        if let Some(binding) = properties.git_repo.as_acquired()
+            && binding.worker_id.is_local()
+        {
+            project.repo_path = Some(PathBuf::from(&binding.path));
+        } else if !properties.git_repo.is_acquired() {
+            project.repo_path = None;
+        }
+        project.updated_at = now;
+        project.last_active_at = now;
+        Ok(project.clone())
+    }
+
+    async fn upsert_thread(&self, thread: &TrackedThread) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(&thread.project_id) {
+            return Err(ProjectError::ProjectNotFound(thread.project_id.to_string()));
+        }
+        let list = guard.threads.entry(thread.project_id.clone()).or_default();
+        if let Some(existing) = list.iter_mut().find(|t| t.thread_id == thread.thread_id) {
+            *existing = thread.clone();
+        } else {
+            list.push(thread.clone());
+        }
+        Ok(())
+    }
+
+    async fn list_threads(&self, project_id: &ProjectId) -> Result<Vec<TrackedThread>> {
+        let guard = self.inner.read().await;
+        let mut list = guard.threads.get(project_id).cloned().unwrap_or_default();
+        list.sort_by(|a, b| {
+            let a_rank = matches!(a.ownership, ThreadOwnership::External);
+            let b_rank = matches!(b.ownership, ThreadOwnership::External);
+            a_rank
+                .cmp(&b_rank)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+        Ok(list)
+    }
+
+    async fn upsert_lease(&self, lease: &StackLease) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(&lease.project_id) {
+            return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
+        }
+        let list = guard.leases.entry(lease.project_id.clone()).or_default();
+        if lease.state.is_open() {
+            // Enforce stack integrity: at most ONE open lease per project at a time.
+            for other in list.iter_mut() {
+                if other.lease_id != lease.lease_id && other.state.is_open() {
+                    other.state = crate::types::LeaseState::Released;
+                    other.updated_at = Utc::now();
+                }
+            }
+        }
+        if let Some(existing) = list.iter_mut().find(|l| l.lease_id == lease.lease_id) {
+            *existing = lease.clone();
+        } else {
+            list.push(lease.clone());
+        }
+        Ok(())
+    }
+
+    async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
+        let guard = self.inner.read().await;
+        let found = guard.leases.get(project_id).and_then(|list| {
+            list.iter()
+                .rev()
+                .find(|l| l.state.is_open())
+                .cloned()
+        });
+        Ok(found)
+    }
+
+    async fn list_leases(&self, project_id: &ProjectId, limit: usize) -> Result<Vec<StackLease>> {
+        let guard = self.inner.read().await;
+        let mut list = guard.leases.get(project_id).cloned().unwrap_or_default();
+        list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        list.truncate(limit.max(1));
+        Ok(list)
+    }
+
+    async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(&event.project_id) {
+            return Err(ProjectError::ProjectNotFound(event.project_id.to_string()));
+        }
+        let seq = {
+            let entry = guard
+                .harness_event_seq
+                .entry(event.project_id.clone())
+                .or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let rec = HarnessEventRecord {
+            seq,
+            project_id: event.project_id.clone(),
+            thread_id: event.thread_id,
+            worker_id: event.worker_id,
+            harness_kind: event.harness_kind,
+            lease_id: event.lease_id,
+            stack_revision: event.stack_revision,
+            event_type: event.event_type,
+            summary: event.summary,
+            raw_json: event.raw_json,
+            timestamp: Utc::now(),
+        };
+        guard
+            .harness_events
+            .entry(event.project_id)
+            .or_default()
+            .push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn list_harness_events(
+        &self,
+        project_id: &ProjectId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<HarnessEventRecord>> {
+        let guard = self.inner.read().await;
+        let out = guard
+            .harness_events
+            .get(project_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|e| e.seq > after_seq)
+                    .take(limit.max(1))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(out)
+    }
+
+    async fn enqueue_work(
+        &self,
+        project_id: &ProjectId,
+        input: NewWorkItem,
+    ) -> Result<WorkItem> {
+        let mut guard = self.inner.write().await;
+        let default_agent = guard
+            .projects
+            .get(project_id)
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?
+            .default_agent
+            .clone();
+
+        let seq = {
+            let entry = guard.counters.entry(project_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+
+        let now = Utc::now();
+        let item = WorkItem {
+            id: WorkItemId::from_seq(seq),
+            project_id: project_id.clone(),
+            title: input.title,
+            prompt: input.prompt,
+            status: WorkItemStatus::Queued,
+            priority: input.priority,
+            agent_name: input.agent_name.unwrap_or(default_agent),
+            source_message_ids: input.source_message_ids,
+            steering_notes: Vec::new(),
+            progress_note: None,
+            result_summary: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        guard
+            .items
+            .entry(project_id.clone())
+            .or_default()
+            .push(item.clone());
+        if let Some(proj) = guard.projects.get_mut(project_id) {
+            proj.stack_revision += 1;
+            proj.last_active_at = now;
+            proj.updated_at = now;
+        }
+        Ok(item)
+    }
+
+    async fn activate_next_work(&self, project_id: &ProjectId) -> Result<Option<WorkItem>> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(project_id) {
+            return Err(ProjectError::ProjectNotFound(project_id.to_string()));
+        }
+
+        let list = match guard.items.get_mut(project_id) {
+            Some(l) => l,
+            None => return Ok(None),
+        };
+
+        // Enforce at most 1 active item per project.
+        if list.iter().any(|w| w.status == WorkItemStatus::Active) {
+            return Ok(None);
+        }
+
+        let best_idx = list
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.status == WorkItemStatus::Queued)
+            .min_by(|(_, a), (_, b)| compare_queue_order(a, b))
+            .map(|(i, _)| i);
+
+        let Some(idx) = best_idx else {
+            return Ok(None);
+        };
+
+        let now = Utc::now();
+        list[idx].status = WorkItemStatus::Active;
+        list[idx].updated_at = now;
+        let activated = list[idx].clone();
+
+        if let Some(proj) = guard.projects.get_mut(project_id) {
+            proj.stack_revision += 1;
+            proj.last_active_at = now;
+            proj.updated_at = now;
+        }
+        Ok(Some(activated))
+    }
+
+    async fn get_work_item(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+    ) -> Result<Option<WorkItem>> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .items
+            .get(project_id)
+            .and_then(|list| list.iter().find(|w| &w.id == id).cloned()))
+    }
+
+    async fn update_work_item(&self, item: &WorkItem) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        let list = guard
+            .items
+            .get_mut(&item.project_id)
+            .ok_or_else(|| ProjectError::WorkItemNotFound {
+                project_id: item.project_id.to_string(),
+                work_item_id: item.id.to_string(),
+            })?;
+        let slot = list
+            .iter_mut()
+            .find(|w| w.id == item.id)
+            .ok_or_else(|| ProjectError::WorkItemNotFound {
+                project_id: item.project_id.to_string(),
+                work_item_id: item.id.to_string(),
+            })?;
+        *slot = item.clone();
+        if let Some(proj) = guard.projects.get_mut(&item.project_id) {
+            proj.stack_revision += 1;
+            proj.updated_at = Utc::now();
+        }
+        Ok(())
+    }
+
+    async fn list_work_items(&self, project_id: &ProjectId) -> Result<Vec<WorkItem>> {
+        let guard = self.inner.read().await;
+        Ok(sorted_work_items(guard.items.get(project_id)))
+    }
+
+    async fn project_stack(
+        &self,
+        project_id: &ProjectId,
+        recent_terminal_limit: usize,
+    ) -> Result<ProjectStack> {
+        let guard = self.inner.read().await;
+        if !guard.projects.contains_key(project_id) {
+            return Err(ProjectError::ProjectNotFound(project_id.to_string()));
+        }
+        Ok(build_stack(
+            sorted_work_items(guard.items.get(project_id)),
+            recent_terminal_limit,
+        ))
+    }
+
+    async fn project_snapshot(
+        &self,
+        project_id: &ProjectId,
+        recent_terminal_limit: usize,
+    ) -> Result<Option<ProjectSnapshot>> {
+        let guard = self.inner.read().await;
+        let Some(project) = guard.projects.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let stack = build_stack(
+            sorted_work_items(guard.items.get(project_id)),
+            recent_terminal_limit,
+        );
+        Ok(Some(ProjectSnapshot { project, stack }))
+    }
+
+    async fn global_context(&self, recent_terminal_limit: usize) -> Result<GlobalProjectContext> {
+        let guard = self.inner.read().await;
+        let projects = sorted_projects(&guard.projects)
+            .into_iter()
+            .map(|project| {
+                let stack = build_stack(
+                    sorted_work_items(guard.items.get(&project.id)),
+                    recent_terminal_limit,
+                );
+                ProjectSnapshot { project, stack }
+            })
+            .collect();
+        Ok(GlobalProjectContext { projects })
+    }
+}
+
+fn sorted_projects(map: &HashMap<ProjectId, Project>) -> Vec<Project> {
+    let mut projects: Vec<Project> = map.values().cloned().collect();
+    projects.sort_by(|a, b| {
+        b.last_active_at
+            .cmp(&a.last_active_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    projects
+}
+
+fn compare_queue_order(a: &WorkItem, b: &WorkItem) -> Ordering {
+    b.priority
+        .cmp(&a.priority)
+        .then_with(|| a.id.seq().cmp(&b.id.seq()))
+        .then_with(|| a.created_at.cmp(&b.created_at))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn sorted_work_items(raw: Option<&Vec<WorkItem>>) -> Vec<WorkItem> {
+    let mut items = raw.cloned().unwrap_or_default();
+    items.sort_by(|a, b| {
+        let rank = |s: WorkItemStatus| match s {
+            WorkItemStatus::Active => 0u8,
+            WorkItemStatus::Queued => 1u8,
+            _ => 2u8,
+        };
+        rank(a.status).cmp(&rank(b.status)).then_with(|| {
+            if a.status.is_open() {
+                compare_queue_order(a, b)
+            } else {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| b.id.seq().cmp(&a.id.seq()))
+                    .then_with(|| b.id.cmp(&a.id))
+            }
+        })
+    });
+    items
+}
+
+pub(crate) fn build_stack(items: Vec<WorkItem>, recent_terminal_limit: usize) -> ProjectStack {
+    let mut active = None;
+    let mut queued = Vec::new();
+    let mut recent_terminal = Vec::new();
+
+    for item in items {
+        match item.status {
+            WorkItemStatus::Active if active.is_none() => active = Some(item),
+            WorkItemStatus::Active | WorkItemStatus::Queued => queued.push(item),
+            _ => {
+                if recent_terminal.len() < recent_terminal_limit {
+                    recent_terminal.push(item);
+                }
+            }
+        }
+    }
+
+    ProjectStack {
+        active,
+        queued,
+        recent_terminal,
+    }
+}

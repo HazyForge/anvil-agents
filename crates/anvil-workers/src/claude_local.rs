@@ -1,0 +1,1422 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use anvil_projects::{
+    HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, RwLock, broadcast};
+use tracing::debug;
+
+use crate::claude_sessions::{default_claude_projects_root, discover_claude_external_sessions};
+use crate::error::{Result, WorkerError};
+use crate::pi_sessions::truncate_line;
+use crate::ports::WorkerHarnessAdapter;
+use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::types::{
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence,
+};
+use crate::workspace::{
+    init_local_git_workspace, inspect_local_workspace_diff, resolve_cli_binary,
+    verify_local_workspace,
+};
+
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "auto";
+
+struct ManagedClaudeProcess {
+    child: Mutex<Child>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    aborted_flag: Arc<AtomicBool>,
+    reader_task: tokio::task::JoinHandle<()>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    req_seq: Arc<AtomicU64>,
+}
+
+impl ManagedClaudeProcess {
+    async fn write_json_line(&self, msg: &Value) -> Result<()> {
+        write_claude_json_line(&self.stdin, msg).await
+    }
+
+    async fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown(&self) {
+        self.reader_task.abort();
+        if let Some(t) = &self.stderr_task {
+            t.abort();
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+    }
+}
+
+async fn write_claude_json_line(stdin_lock: &Arc<Mutex<ChildStdin>>, msg: &Value) -> Result<()> {
+    let mut payload = serde_json::to_string(msg)?;
+    payload.push('\n');
+    let mut stdin = stdin_lock.lock().await;
+    stdin
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| WorkerError::Process(format!("claude stdin write failed: {e}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| WorkerError::Process(format!("claude stdin flush failed: {e}")))?;
+    Ok(())
+}
+
+fn claude_user_turn_json(content: &str) -> Value {
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    })
+}
+
+/// Real local Claude Code (`claude -p --input-format stream-json --output-format stream-json --verbose`)
+/// builder harness adapter for `worker_id = "local"`.
+///
+/// Mirrors `PiLocalAdapter` and `CodexLocalAdapter` behind [`WorkerHarnessAdapter`]:
+/// - Defaults to `claude-opus-5-5` (ideal for UI visual design, frontend polish, and video editing).
+/// - Injects `stack-contract.md` via `--append-system-prompt` on startup and KV-cache-friendly
+///   turn-prefix contract deltas whenever the Outside Stack changes mid-session (zero extra tools).
+/// - Streams live tool calls (`Edit`, `Write`, `Bash`, `TodoWrite`, MCP tools) into canonical
+///   `ToolStarted`/`ToolFinished`/`PlanUpdated`/`AssistantMessage`/`AgentSettled` events plus
+///   100% verbatim `RawHarnessEmit` records.
+/// - Emulates follow-up queuing inside Layer 2 (`ManagedRuntimeState::queued_follow_ups`), draining
+///   queued follow-ups automatically on `result` before emitting `AgentSettled`.
+/// - Uses ephemeral read-only `claude -p --permission-mode plan --tools Read,Grep,Glob` for side
+///   consultations without disturbing the running managed thread.
+pub struct ClaudeLocalAdapter {
+    worker_id: WorkerId,
+    claude_binary: PathBuf,
+    permission_mode: String,
+    managed_contracts_root: PathBuf,
+    external_projects_root: Option<PathBuf>,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    processes: RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>,
+    last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+}
+
+impl ClaudeLocalAdapter {
+    pub fn new(managed_contracts_root: PathBuf) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        let (raw_events_tx, _) = broadcast::channel(1024);
+        let permission_mode = std::env::var("ANVIL_CLAUDE_PERMISSION_MODE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_CLAUDE_PERMISSION_MODE.to_string());
+        Self {
+            worker_id: WorkerId::local(),
+            claude_binary: resolve_cli_binary("ANVIL_CLAUDE_BIN", "claude"),
+            permission_mode,
+            managed_contracts_root,
+            external_projects_root: default_claude_projects_root(),
+            events_tx,
+            raw_events_tx,
+            processes: RwLock::new(HashMap::new()),
+            last_session_ids: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_claude_binary(mut self, path: impl Into<PathBuf>) -> Self {
+        self.claude_binary = path.into();
+        self
+    }
+
+    pub fn with_permission_mode(mut self, mode: impl Into<String>) -> Self {
+        self.permission_mode = mode.into();
+        self
+    }
+
+    pub fn with_external_projects_root(mut self, path: PathBuf) -> Self {
+        self.external_projects_root = Some(path);
+        self
+    }
+
+    pub fn claude_binary(&self) -> &Path {
+        &self.claude_binary
+    }
+
+    fn project_contract_path(&self, project_id: &ProjectId) -> PathBuf {
+        self.managed_contracts_root
+            .join(project_id.as_str())
+            .join("stack-contract.md")
+    }
+
+    async fn read_contract_if_present(&self, project_id: &ProjectId) -> Option<String> {
+        read_contract_file(&self.project_contract_path(project_id)).await
+    }
+}
+
+async fn read_contract_file(path: &Path) -> Option<String> {
+    tokio::fs::read_to_string(path)
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[async_trait]
+impl WorkerHarnessAdapter for ClaudeLocalAdapter {
+    fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    fn harness_kind(&self) -> HarnessKind {
+        HarnessKind::Claude
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            harness_kind: HarnessKind::Claude,
+            transport: "claude-stream-json".to_string(),
+            contract_injection: "append_system_prompt_and_turn_delta".to_string(),
+            native_follow_up_queue: false,
+            supports_mid_turn_steer: true,
+            native_plan_stream: true,
+            side_thread_strategy:
+                "claude -p --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --no-session-persistence"
+                    .to_string(),
+            default_model: DEFAULT_CLAUDE_MODEL.to_string(),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+        self.raw_events_tx.subscribe()
+    }
+
+    async fn verify_workspace(&self, path: &str) -> Result<WorkspaceCheckResult> {
+        verify_local_workspace(path).await
+    }
+
+    async fn inspect_workspace_diff(&self, path: &str) -> Result<WorkspaceEvidence> {
+        inspect_local_workspace_diff(path).await
+    }
+
+    async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding> {
+        init_local_git_workspace(&self.worker_id, path).await
+    }
+
+    async fn sync_stack_contract(
+        &self,
+        project_id: &ProjectId,
+        contract_markdown: &str,
+    ) -> Result<()> {
+        let dir = self.managed_contracts_root.join(project_id.as_str());
+        tokio::fs::create_dir_all(&dir).await?;
+        let contract_path = dir.join("stack-contract.md");
+        let tmp_path = dir.join(format!("stack-contract.{}.tmp", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp_path, contract_markdown).await?;
+        tokio::fs::rename(&tmp_path, &contract_path).await?;
+        Ok(())
+    }
+
+    async fn consult_side_thread(
+        &self,
+        binding: &WorkspaceBinding,
+        model: &str,
+        question: &str,
+    ) -> Result<String> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let claude_model = normalize_claude_model(model);
+        let mut cmd = Command::new(&self.claude_binary);
+        cmd.arg("-p")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--model")
+            .arg(&claude_model)
+            .arg("--permission-mode")
+            .arg("plan")
+            .arg("--tools")
+            .arg("Read,Grep,Glob")
+            .arg("--strict-mcp-config")
+            .arg("--mcp-config")
+            .arg(r#"{"mcpServers":{}}"#)
+            .arg("--no-session-persistence")
+            .arg(question)
+            .current_dir(&ws_path)
+            .env_remove("CLAUDECODE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process("claude read-only side consultation timed out after 60s".into())
+            })?
+            .map_err(|e| {
+                WorkerError::Process(format!("failed to spawn claude side consultation: {e}"))
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(answer) = parse_claude_stream_last_result(&stdout) {
+            return Ok(answer);
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "claude side consultation failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok("(claude side consultation completed with no assistant text)".to_string())
+    }
+
+    async fn discover_external_sessions(
+        &self,
+        _project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        max_sessions: usize,
+    ) -> Result<Vec<ExternalSessionSummary>> {
+        let Some(root) = self.external_projects_root.clone() else {
+            return Ok(Vec::new());
+        };
+        let worker_id = self.worker_id.clone();
+        let path = binding.path.clone();
+        tokio::task::spawn_blocking(move || {
+            discover_claude_external_sessions(&root, &worker_id, &path, max_sessions)
+        })
+        .await
+        .map_err(|e| WorkerError::Process(format!("claude external discovery join error: {e}")))?
+    }
+
+    async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        model: &str,
+    ) -> Result<TrackedThread> {
+        let claude_model = normalize_claude_model(model);
+
+        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            if same_ws && existing.is_alive().await {
+                let st = existing.state.read().await;
+                let mut t = TrackedThread::new_managed(
+                    st.thread_id.clone(),
+                    project_id.clone(),
+                    self.worker_id.clone(),
+                    HarnessKind::Claude,
+                    st.session_ref.clone(),
+                    st.model.clone(),
+                );
+                t.status = if st.is_busy {
+                    ThreadStatus::Busy
+                } else {
+                    ThreadStatus::Idle
+                };
+                t.active_tool = st.active_tool.clone();
+                t.rolling_summary = st.rolling_summary();
+                t.updated_at = st.updated_at;
+                return Ok(t);
+            }
+            existing.shutdown().await;
+            self.processes.write().await.remove(project_id);
+        }
+
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+
+        let initial_contract = self.read_contract_if_present(project_id).await;
+        let resume_session_id = self
+            .last_session_ids
+            .read()
+            .await
+            .get(project_id)
+            .and_then(|(ws, sid)| (ws == &binding.path).then(|| sid.clone()));
+
+        let mut cmd = Command::new(&self.claude_binary);
+        cmd.arg("-p")
+            .arg("--input-format")
+            .arg("stream-json")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--model")
+            .arg(&claude_model)
+            .arg("--permission-mode")
+            .arg(&self.permission_mode);
+        if self.permission_mode == "bypassPermissions" {
+            cmd.arg("--allow-dangerously-skip-permissions");
+        }
+        if let Some(ref contract) = initial_contract {
+            cmd.arg("--append-system-prompt").arg(contract);
+        }
+        if let Some(ref sid) = resume_session_id {
+            cmd.arg("--resume").arg(sid);
+        }
+        cmd.current_dir(&ws_path)
+            .env_remove("CLAUDECODE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn `{}` in `{}`: {e}",
+                self.claude_binary.display(),
+                ws_path.display()
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerError::Process("claude stream-json stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Process("claude stream-json stdout unavailable".into()))?;
+        let stderr = child.stderr.take();
+
+        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let req_seq = Arc::new(AtomicU64::new(0));
+        let aborted_flag = Arc::new(AtomicBool::new(false));
+        let initial_tid = resume_session_id
+            .clone()
+            .unwrap_or_else(|| format!("claude-{project_id}"));
+
+        let mut runtime_state = ManagedRuntimeState::new(
+            HarnessKind::Claude,
+            initial_tid.clone(),
+            resume_session_id.unwrap_or_else(|| binding.path.clone()),
+            claude_model.clone(),
+            binding.path.clone(),
+        );
+        runtime_state.last_injected_contract = initial_contract;
+        let state = Arc::new(RwLock::new(runtime_state));
+
+        let contract_path = self.project_contract_path(project_id);
+        let reader_task = spawn_claude_stdout_reader(
+            ClaudeReaderCtx {
+                project_id: project_id.clone(),
+                worker_id: self.worker_id.clone(),
+                stdin: Arc::clone(&stdin_arc),
+                state: Arc::clone(&state),
+                aborted_flag: Arc::clone(&aborted_flag),
+                last_session_ids: Arc::clone(&self.last_session_ids),
+                contract_path,
+                events_tx: self.events_tx.clone(),
+                raw_events_tx: self.raw_events_tx.clone(),
+            },
+            stdout,
+        );
+
+        let stderr_task = stderr.map(|err_pipe| {
+            let pid_str = project_id.to_string();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err_pipe);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        debug!(project = %pid_str, "claude stderr: {trimmed}");
+                    }
+                    buf.clear();
+                }
+            })
+        });
+
+        let proc_handle = Arc::new(ManagedClaudeProcess {
+            child: Mutex::new(child),
+            stdin: stdin_arc,
+            state: Arc::clone(&state),
+            aborted_flag,
+            reader_task,
+            stderr_task,
+            req_seq,
+        });
+
+        self.processes
+            .write()
+            .await
+            .insert(project_id.clone(), Arc::clone(&proc_handle));
+
+        let st = state.read().await;
+        let _ = self.events_tx.send(CanonicalThreadEvent::ThreadStarted {
+            project_id: project_id.clone(),
+            thread_id: st.thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Claude,
+            model: st.model.clone(),
+            session_ref: st.session_ref.clone(),
+        });
+
+        let mut tracked = TrackedThread::new_managed(
+            st.thread_id.clone(),
+            project_id.clone(),
+            self.worker_id.clone(),
+            HarnessKind::Claude,
+            st.session_ref.clone(),
+            st.model.clone(),
+        );
+        tracked.status = ThreadStatus::Idle;
+        tracked.rolling_summary = st.rolling_summary();
+        Ok(tracked)
+    }
+
+    async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        mode: DispatchMode,
+        message: &str,
+    ) -> Result<String> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let (thread_id, is_busy) = {
+            let st = proc_handle.state.read().await;
+            (st.thread_id.clone(), st.is_busy)
+        };
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Claude,
+            event_type: "anvil_dispatch".to_string(),
+            summary: format!("dispatch({}): {}", mode.as_str(), truncate_line(message, 140)),
+            raw_json: json!({
+                "type": "anvil_dispatch",
+                "harness": "claude",
+                "mode": mode.as_str(),
+                "message": message,
+            })
+            .to_string(),
+        });
+
+        match mode {
+            DispatchMode::FollowUp | DispatchMode::Prompt if is_busy => {
+                // Adapter-emulated Layer 2 follow-up queue: never disturb an active Claude turn!
+                let pending = {
+                    let mut st = proc_handle.state.write().await;
+                    st.queued_follow_ups.push_back(message.to_string());
+                    let count = st.queued_follow_ups.len();
+                    st.pending_follow_up = count;
+                    st.push_note(format!(
+                        "queued follow_up ({count}): {}",
+                        truncate_line(message, 120)
+                    ));
+                    count
+                };
+                let _ = self.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                    project_id: project_id.clone(),
+                    thread_id,
+                    steering_count: 0,
+                    follow_up_count: pending,
+                });
+                Ok("queued_follow_up".to_string())
+            }
+            DispatchMode::Steer if is_busy => {
+                // Request interrupt on active turn and prioritize the steer message immediately on `result`.
+                let req_id = format!(
+                    "anvil-int-{}",
+                    proc_handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1
+                );
+                let pending = {
+                    let mut st = proc_handle.state.write().await;
+                    st.queued_follow_ups.push_front(message.to_string());
+                    let count = st.queued_follow_ups.len();
+                    st.pending_follow_up = count;
+                    st.pending_steering = 1;
+                    st.push_note(format!("steered: {}", truncate_line(message, 140)));
+                    count
+                };
+                let _ = proc_handle
+                    .write_json_line(&json!({
+                        "type": "control_request",
+                        "request_id": req_id,
+                        "request": { "subtype": "interrupt" }
+                    }))
+                    .await;
+                let _ = self.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                    project_id: project_id.clone(),
+                    thread_id,
+                    steering_count: 1,
+                    follow_up_count: pending,
+                });
+                Ok("steered".to_string())
+            }
+            _ => {
+                let effective_msg = format_turn_with_contract_delta(
+                    &self.project_contract_path(project_id),
+                    &proc_handle.state,
+                    &self.raw_events_tx,
+                    project_id,
+                    &self.worker_id,
+                    message,
+                )
+                .await;
+
+                {
+                    let mut st = proc_handle.state.write().await;
+                    st.is_busy = true;
+                    proc_handle.aborted_flag.store(false, Ordering::SeqCst);
+                    st.push_note(format!(
+                        "dispatched ({}): {}",
+                        mode.as_str(),
+                        truncate_line(message, 140)
+                    ));
+                }
+
+                let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                    project_id: project_id.clone(),
+                    thread_id,
+                });
+
+                match proc_handle
+                    .write_json_line(&claude_user_turn_json(&effective_msg))
+                    .await
+                {
+                    Ok(()) => Ok("started".to_string()),
+                    Err(e) => {
+                        proc_handle.state.write().await.is_busy = false;
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn abort(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let req_id = format!(
+            "anvil-abort-{}",
+            proc_handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        proc_handle.aborted_flag.store(true, Ordering::SeqCst);
+        let thread_id = {
+            let mut st = proc_handle.state.write().await;
+            st.queued_follow_ups.clear();
+            st.pending_follow_up = 0;
+            st.pending_steering = 0;
+            st.is_busy = false;
+            st.active_tool = None;
+            st.push_note("aborted by operator/feeder".to_string());
+            st.thread_id.clone()
+        };
+
+        let _ = proc_handle
+            .write_json_line(&json!({
+                "type": "control_request",
+                "request_id": req_id,
+                "request": { "subtype": "interrupt" }
+            }))
+            .await;
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id,
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Claude,
+            event_type: "anvil_abort".to_string(),
+            summary: "aborted active claude turn".to_string(),
+            raw_json: json!({"type": "anvil_abort", "harness": "claude"}).to_string(),
+        });
+        Ok(())
+    }
+
+    async fn clear_queue(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+        let mut st = proc_handle.state.write().await;
+        st.queued_follow_ups.clear();
+        st.pending_steering = 0;
+        st.pending_follow_up = 0;
+        Ok(())
+    }
+
+    async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let st = proc_handle.state.read().await;
+        Ok(Some(st.snapshot(project_id, &self.worker_id)))
+    }
+
+    async fn take_delta_since_last_check(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<(String, ThreadSnapshot)>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let mut st = proc_handle.state.write().await;
+        let delta = st.drain_delta();
+        let snap = st.snapshot(project_id, &self.worker_id);
+        Ok(Some((delta, snap)))
+    }
+
+    async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
+        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+            proc_handle.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+async fn format_turn_with_contract_delta(
+    contract_path: &Path,
+    state: &Arc<RwLock<ManagedRuntimeState>>,
+    raw_events_tx: &broadcast::Sender<RawHarnessEmit>,
+    project_id: &ProjectId,
+    worker_id: &WorkerId,
+    message: &str,
+) -> String {
+    let Some(latest) = read_contract_file(contract_path).await else {
+        return message.to_string();
+    };
+    let (changed, thread_id) = {
+        let st = state.read().await;
+        (
+            st.last_injected_contract.as_deref() != Some(latest.as_str()),
+            st.thread_id.clone(),
+        )
+    };
+    if !changed {
+        return message.to_string();
+    }
+    state.write().await.last_injected_contract = Some(latest.clone());
+    let _ = raw_events_tx.send(RawHarnessEmit {
+        project_id: project_id.clone(),
+        thread_id,
+        worker_id: worker_id.clone(),
+        harness_kind: HarnessKind::Claude,
+        event_type: "anvil_contract_injected".to_string(),
+        summary: format!("attached updated stack contract ({} chars)", latest.len()),
+        raw_json: json!({
+            "type": "anvil_contract_injected",
+            "method": "turn_prefix_delta",
+            "contract": latest,
+        })
+        .to_string(),
+    });
+    format!("[ANVIL STACK CONTRACT UPDATE]\n{latest}\n---\n{message}")
+}
+
+struct ClaudeReaderCtx {
+    project_id: ProjectId,
+    worker_id: WorkerId,
+    stdin: Arc<Mutex<ChildStdin>>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    aborted_flag: Arc<AtomicBool>,
+    last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+    contract_path: PathBuf,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+}
+
+fn spawn_claude_stdout_reader(
+    ctx: ClaudeReaderCtx,
+    stdout: tokio::process::ChildStdout,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
+
+        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let raw_line = String::from_utf8_lossy(&buf).trim().to_string();
+            buf.clear();
+            if raw_line.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&raw_line) else {
+                continue;
+            };
+
+            // Update session_id & actual model whenever Claude announces them
+            let mut thread_id = {
+                let mut st = ctx.state.write().await;
+                if let Some(sid) = val
+                    .get("session_id")
+                    .or_else(|| val.get("sessionId"))
+                    .and_then(|v| v.as_str())
+                    && !sid.trim().is_empty()
+                {
+                    st.thread_id = sid.to_string();
+                    st.session_ref = sid.to_string();
+                    let ws_path = st.workspace_path.clone();
+                    ctx.last_session_ids
+                        .write()
+                        .await
+                        .insert(ctx.project_id.clone(), (ws_path, sid.to_string()));
+                }
+                if let Some(m) = val
+                    .get("message")
+                    .and_then(|m| m.get("model"))
+                    .or_else(|| val.get("model"))
+                    .and_then(|v| v.as_str())
+                    && !m.trim().is_empty()
+                {
+                    st.model = m.to_string();
+                }
+                st.thread_id.clone()
+            };
+
+            // Record substantive raw JSONL events verbatim (compact oversized system.init plugin lists to keep snapshots fast)
+            if let Some((ev_type, summary)) = summarize_claude_raw_event(&val) {
+                let raw_json = if ev_type == "system.init" && raw_line.len() > 4096 {
+                    json!({
+                        "type": "system",
+                        "subtype": "init",
+                        "session_id": val.get("session_id"),
+                        "cwd": val.get("cwd"),
+                        "model": val.get("model"),
+                        "permissionMode": val.get("permissionMode"),
+                        "tools_count": val.get("tools").and_then(|v| v.as_array()).map(Vec::len).unwrap_or(0),
+                        "mcp_servers_count": val.get("mcp_servers").and_then(|v| v.as_array()).map(Vec::len).unwrap_or(0),
+                        "truncated_original_bytes": raw_line.len(),
+                    })
+                    .to_string()
+                } else {
+                    raw_line.clone()
+                };
+                let _ = ctx.raw_events_tx.send(RawHarnessEmit {
+                    project_id: ctx.project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    worker_id: ctx.worker_id.clone(),
+                    harness_kind: HarnessKind::Claude,
+                    event_type: ev_type,
+                    summary,
+                    raw_json,
+                });
+            }
+
+            let parsed_events =
+                parse_claude_stream_events(&ctx.project_id, &thread_id, &val, &mut tool_names_by_id);
+
+            for ev in parsed_events {
+                match &ev {
+                    CanonicalThreadEvent::ToolStarted {
+                        tool_name,
+                        args_summary,
+                        ..
+                    } => {
+                        let mut st = ctx.state.write().await;
+                        st.is_busy = true;
+                        st.active_tool = Some(tool_name.clone());
+                        st.tool_calls_since_start += 1;
+                        st.push_note(format!(
+                            "tool {tool_name}: {}",
+                            truncate_line(args_summary, 140)
+                        ));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::ToolFinished {
+                        tool_name,
+                        is_error,
+                        result_summary,
+                        ..
+                    } => {
+                        let mut st = ctx.state.write().await;
+                        st.active_tool = None;
+                        let tag = if *is_error { "ERR" } else { "ok" };
+                        st.push_note(format!(
+                            "tool {tool_name} ({tag}): {}",
+                            truncate_line(result_summary, 140)
+                        ));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::PlanUpdated { items, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.push_note(format!("plan updated ({} steps)", items.len()));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::AssistantMessage { text, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.last_assistant_text = Some(text.clone());
+                        st.push_note(format!("claude: {}", truncate_line(text, 160)));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::Error { message, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.push_note(format!("claude error: {}", truncate_line(message, 160)));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::AgentSettled {
+                        aborted,
+                        last_assistant_text,
+                        ..
+                    } => {
+                        let explicitly_aborted = ctx.aborted_flag.swap(false, Ordering::SeqCst);
+                        let (next_queued, remaining_count, final_text, was_aborted) = {
+                            let mut st = ctx.state.write().await;
+                            if let Some(txt) = last_assistant_text
+                                && !txt.trim().is_empty()
+                            {
+                                st.last_assistant_text = Some(txt.clone());
+                            }
+                            let had_pending_steer = st.pending_steering > 0;
+                            let was_aborted = if had_pending_steer && !explicitly_aborted {
+                                false
+                            } else {
+                                *aborted || explicitly_aborted
+                            };
+                            st.active_tool = None;
+                            st.pending_steering = 0;
+                            thread_id = st.thread_id.clone();
+
+                            if !was_aborted
+                                && let Some(next_msg) = st.queued_follow_ups.pop_front()
+                            {
+                                let rem = st.queued_follow_ups.len();
+                                st.pending_follow_up = rem;
+                                st.is_busy = true;
+                                st.push_note(format!(
+                                    "draining queued follow_up ({rem} left): {}",
+                                    truncate_line(&next_msg, 120)
+                                ));
+                                (Some(next_msg), rem, st.last_assistant_text.clone(), false)
+                            } else {
+                                st.is_busy = false;
+                                st.pending_follow_up = st.queued_follow_ups.len();
+                                st.push_note(if was_aborted {
+                                    "claude settled (aborted)".to_string()
+                                } else {
+                                    "claude settled (idle)".to_string()
+                                });
+                                (None, 0, st.last_assistant_text.clone(), was_aborted)
+                            }
+                        };
+
+                        if let Some(next_msg) = next_queued {
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: thread_id.clone(),
+                                steering_count: 0,
+                                follow_up_count: remaining_count,
+                            });
+                            let effective = format_turn_with_contract_delta(
+                                &ctx.contract_path,
+                                &ctx.state,
+                                &ctx.raw_events_tx,
+                                &ctx.project_id,
+                                &ctx.worker_id,
+                                &next_msg,
+                            )
+                            .await;
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: thread_id.clone(),
+                            });
+                            if let Err(err) =
+                                write_claude_json_line(&ctx.stdin, &claude_user_turn_json(&effective))
+                                    .await
+                            {
+                                ctx.state.write().await.is_busy = false;
+                                let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    message: format!("failed to send queued follow_up to claude: {err}"),
+                                });
+                            }
+                        } else {
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: thread_id.clone(),
+                                aborted: was_aborted,
+                                last_assistant_text: final_text,
+                            });
+                        }
+                    }
+                    _ => {
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                }
+            }
+        }
+
+        // Subprocess EOF: mark idle so caller isn't left stuck busy
+        let was_busy = {
+            let mut st = ctx.state.write().await;
+            let b = st.is_busy;
+            st.is_busy = false;
+            st.active_tool = None;
+            b
+        };
+        if was_busy {
+            let (tid, last_text) = {
+                let st = ctx.state.read().await;
+                (st.thread_id.clone(), st.last_assistant_text.clone())
+            };
+            let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
+                project_id: ctx.project_id,
+                thread_id: tid,
+                aborted: ctx.aborted_flag.load(Ordering::SeqCst),
+                last_assistant_text: last_text,
+            });
+        }
+    })
+}
+
+/// Normalize a Claude model string into the exact CLI model ID (defaults to `claude-opus-5-5`).
+pub fn normalize_claude_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_CLAUDE_MODEL.to_string();
+    }
+    let bare = trimmed
+        .split_once('/')
+        .map(|(_, right)| right.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    match lower.as_str() {
+        "opus" | "claude-opus" | "opus-5-5" | "opus 5.5" | "claude opus 5.5" | "claude-opus-5.5" => {
+            DEFAULT_CLAUDE_MODEL.to_string()
+        }
+        _ => bare.to_string(),
+    }
+}
+
+/// Normalize Claude Code tool names to match Anvil's canonical tool naming (`edit`, `write`, `bash`, ...),
+/// ensuring live 3D FS Tree file-edit detection fires seamlessly on Claude file edits.
+pub fn normalize_claude_tool_name(raw: &str) -> String {
+    match raw.trim() {
+        "Bash" => "bash".to_string(),
+        "Edit" | "MultiEdit" | "NotebookEdit" => "edit".to_string(),
+        "Write" => "write".to_string(),
+        "Read" => "read".to_string(),
+        "Grep" => "grep".to_string(),
+        "Glob" => "find".to_string(),
+        "TodoWrite" => "todo_write".to_string(),
+        "WebFetch" => "web_fetch".to_string(),
+        "WebSearch" => "web_search".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Pure parser mapping one Claude Code `stream-json` stdout object into zero or more [`CanonicalThreadEvent`]s.
+pub fn parse_claude_stream_events(
+    project_id: &ProjectId,
+    thread_id: &str,
+    val: &Value,
+    tool_names_by_id: &mut HashMap<String, String>,
+) -> Vec<CanonicalThreadEvent> {
+    let mut out = Vec::new();
+    let Some(ev_type) = val.get("type").and_then(|v| v.as_str()) else {
+        return out;
+    };
+
+    match ev_type {
+        "assistant" => {
+            let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            else {
+                return out;
+            };
+            let mut text_parts: Vec<String> = Vec::new();
+            for block in blocks {
+                let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match btype {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                            let clean = t.trim();
+                            if !clean.is_empty() {
+                                text_parts.push(clean.to_string());
+                            }
+                        }
+                    }
+                    "tool_use" => {
+                        let call_id = block
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("toolu")
+                            .to_string();
+                        let raw_name = block
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        let norm_name = normalize_claude_tool_name(raw_name);
+                        tool_names_by_id.insert(call_id.clone(), norm_name.clone());
+                        let input = block.get("input");
+
+                        if raw_name == "TodoWrite" {
+                            let items = extract_claude_todo_items(input);
+                            if !items.is_empty() {
+                                out.push(CanonicalThreadEvent::PlanUpdated {
+                                    project_id: project_id.clone(),
+                                    thread_id: thread_id.to_string(),
+                                    items,
+                                });
+                            }
+                        }
+
+                        out.push(CanonicalThreadEvent::ToolStarted {
+                            project_id: project_id.clone(),
+                            thread_id: thread_id.to_string(),
+                            tool_call_id: call_id,
+                            tool_name: norm_name,
+                            args_summary: summarize_claude_tool_input(raw_name, input),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if !text_parts.is_empty() {
+                out.push(CanonicalThreadEvent::AssistantMessage {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    text: text_parts.join("\n"),
+                });
+            }
+        }
+        "user" => {
+            let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            else {
+                return out;
+            };
+            for block in blocks {
+                if block.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
+                    continue;
+                }
+                let call_id = block
+                    .get("tool_use_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("toolu")
+                    .to_string();
+                let tool_name = tool_names_by_id
+                    .remove(&call_id)
+                    .unwrap_or_else(|| "tool".to_string());
+                let is_error = block
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let result_summary = extract_tool_result_text(block.get("content"));
+                out.push(CanonicalThreadEvent::ToolFinished {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    tool_call_id: call_id,
+                    tool_name,
+                    is_error,
+                    result_summary,
+                });
+            }
+        }
+        "result" => {
+            let is_error = val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+            let result_text = val
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if is_error {
+                out.push(CanonicalThreadEvent::Error {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    message: result_text
+                        .clone()
+                        .unwrap_or_else(|| format!("claude result error ({subtype})")),
+                });
+            }
+
+            let aborted = subtype == "error_during_execution"
+                || val
+                    .get("terminal_reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r.contains("interrupt") || r.contains("abort"));
+            out.push(CanonicalThreadEvent::AgentSettled {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                aborted,
+                last_assistant_text: result_text,
+            });
+        }
+        _ => {}
+    }
+
+    out
+}
+
+/// Extract final result text from `claude -p --output-format stream-json --verbose` stdout.
+pub fn parse_claude_stream_last_result(stdout: &str) -> Option<String> {
+    let mut last_assistant: Option<String> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match val.get("type").and_then(|v| v.as_str()) {
+            Some("result") => {
+                if let Some(res) = val
+                    .get("result")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(res.to_string());
+                }
+            }
+            Some("assistant") => {
+                if let Some(blocks) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    let joined: Vec<&str> = blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !joined.is_empty() {
+                        last_assistant = Some(joined.join("\n"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    last_assistant
+}
+
+/// Classify substantive Claude Code `stream-json` events for durable verbatim persistence.
+pub fn summarize_claude_raw_event(val: &Value) -> Option<(String, String)> {
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    match ev_type {
+        "system" => {
+            let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("system");
+            if subtype == "init" {
+                let sid = val
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("init");
+                Some(("system.init".to_string(), format!("session {sid} initialized")))
+            } else {
+                None
+            }
+        }
+        "assistant" => {
+            let blocks = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())?;
+            let mut tool_tags = Vec::new();
+            let mut first_text = None;
+            for b in blocks {
+                match b.get("type").and_then(|v| v.as_str()) {
+                    Some("tool_use") => {
+                        if let Some(name) = b.get("name").and_then(|v| v.as_str()) {
+                            let summary = summarize_claude_tool_input(name, b.get("input"));
+                            if summary.is_empty() {
+                                tool_tags.push(name.to_string());
+                            } else {
+                                tool_tags.push(format!("{name}({summary})"));
+                            }
+                        }
+                    }
+                    Some("text") if first_text.is_none() => {
+                        if let Some(t) = b
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            first_text = Some(truncate_line(t, 150));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !tool_tags.is_empty() {
+                Some((
+                    "assistant.tool_use".to_string(),
+                    truncate_line(&tool_tags.join(", "), 180),
+                ))
+            } else {
+                first_text.map(|t| ("assistant.text".to_string(), t))
+            }
+        }
+        "user" => {
+            let blocks = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())?;
+            let results: Vec<String> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                .map(|b| {
+                    let err = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let txt = extract_tool_result_text(b.get("content"));
+                    if err {
+                        format!("ERR: {txt}")
+                    } else {
+                        txt
+                    }
+                })
+                .collect();
+            if results.is_empty() {
+                None
+            } else {
+                Some((
+                    "user.tool_result".to_string(),
+                    truncate_line(&results.join(" | "), 180),
+                ))
+            }
+        }
+        "result" => {
+            let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("done");
+            let res = val
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(|s| truncate_line(s, 140))
+                .unwrap_or_default();
+            Some((
+                format!("result.{subtype}"),
+                if res.is_empty() {
+                    subtype.to_string()
+                } else {
+                    res
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn summarize_claude_tool_input(raw_name: &str, input: Option<&Value>) -> String {
+    let Some(inp) = input else {
+        return String::new();
+    };
+    match raw_name {
+        "Bash" => inp
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_line(s, 110))
+            .unwrap_or_default(),
+        "Edit" | "MultiEdit" | "Write" | "Read" | "NotebookEdit" => inp
+            .get("file_path")
+            .or_else(|| inp.get("path"))
+            .or_else(|| inp.get("notebook_path"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_line(s, 110))
+            .unwrap_or_default(),
+        "Grep" | "Glob" => inp
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_line(s, 110))
+            .unwrap_or_default(),
+        "TodoWrite" => {
+            let n = inp
+                .get("todos")
+                .and_then(|v| v.as_array())
+                .map(Vec::len)
+                .unwrap_or(0);
+            format!("{n} todo item(s)")
+        }
+        _ => truncate_line(&inp.to_string(), 100),
+    }
+}
+
+fn extract_claude_todo_items(input: Option<&Value>) -> Vec<String> {
+    let Some(todos) = input.and_then(|i| i.get("todos")).and_then(|t| t.as_array()) else {
+        return Vec::new();
+    };
+    todos
+        .iter()
+        .filter_map(|item| {
+            let content = item.get("content").and_then(|v| v.as_str())?.trim();
+            if content.is_empty() {
+                return None;
+            }
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending");
+            Some(format!("[{status}] {content}"))
+        })
+        .collect()
+}
+
+fn extract_tool_result_text(content: Option<&Value>) -> String {
+    let Some(c) = content else {
+        return "ok".to_string();
+    };
+    if let Some(s) = c.as_str() {
+        let t = truncate_line(s, 160);
+        return if t.is_empty() { "ok".to_string() } else { t };
+    }
+    if let Some(arr) = c.as_array() {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            return truncate_line(&joined.join(" "), 160);
+        }
+    }
+    truncate_line(&c.to_string(), 160)
+}

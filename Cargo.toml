@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "vendor/harness/crates/harness-core",
+    "vendor/harness/crates/harness-mcp",
+    "vendor/harness/crates/harness-openai",
+    "vendor/harness/crates/harness",
+    "crates/anvil-tool-macros",
+    "crates/anvil-tools",
+    "crates/anvil-messages",
+    "crates/anvil-projects",
+    "crates/anvil-workers",
+    "crates/anvil-categorizer",
+    "crates/anvil-project-manager",
+    "crates/anvil-iso",
+    "crates/anvil-viz-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures-core = "0.3"
+harness = { path = "vendor/harness/crates/harness", version = "0.1.0" }
+harness-core = { path = "vendor/harness/crates/harness-core", version = "0.1.0" }
+harness-mcp = { path = "vendor/harness/crates/harness-mcp", version = "0.1.0" }
+harness-openai = { path = "vendor/harness/crates/harness-openai", version = "0.1.0" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp = { version = "3.11", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "process", "sync", "time", "rt", "rt-multi-thread", "macros"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }

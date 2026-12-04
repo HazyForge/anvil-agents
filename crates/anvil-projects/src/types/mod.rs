@@ -1,0 +1,21 @@
+pub mod context;
+pub mod event;
+pub mod id;
+pub mod plinth;
+pub mod project;
+pub mod stack;
+pub mod work_item;
+pub mod worker;
+
+pub use context::{GlobalProjectContext, ProjectSnapshot};
+pub use event::ProjectEvent;
+pub use id::{ProjectId, WorkItemId};
+pub use plinth::{GitCommitSummary, GitRepoSnapshot, KbDoc, ProjectPlinthContext};
+pub use project::{Project, default_agent_name};
+pub use stack::ProjectStack;
+pub use work_item::{NewWorkItem, SteeringNote, WorkItem, WorkItemStatus};
+pub use worker::{
+    DEFAULT_BUILDER_MODEL, HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseState,
+    NewHarnessEvent, ProjectProperties, PropertyState, StackLease, ThreadOwnership, ThreadStatus,
+    TrackedThread, WorkerId, WorkspaceBinding,
+};

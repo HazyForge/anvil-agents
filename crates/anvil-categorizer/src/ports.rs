@@ -1,0 +1,136 @@
+use anvil_messages::{MessageBurst, StoredMessage};
+use anvil_projects::{GlobalProjectContext, WorkspaceBinding};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::error::Result;
+use crate::types::{CategorizerEvent, CutBurst};
+
+/// Real LLM call result produced by a [`ResponseSpeaker`], preserving the actual model name
+/// and token usage for observability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakerOutput {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Pluggable Cutter & Categorizer port.
+///
+/// Consumes one coalesced [`MessageBurst`], the recent tail of the durable `history stack`,
+/// and the globally readable [`GlobalProjectContext`] (all active project stacks & summaries),
+/// returning clean structured [`CutBurst`] clauses for the deterministic Router.
+#[async_trait]
+pub trait BurstCategorizer: Send + Sync {
+    /// Configured model identifier for this categorizer, if known (`None` renders explicitly as `unknown`).
+    fn model_name(&self) -> Option<&str> {
+        None
+    }
+
+    async fn categorize(
+        &self,
+        burst: &MessageBurst,
+        history_tail: &[StoredMessage],
+        global_context: &GlobalProjectContext,
+    ) -> Result<CutBurst>;
+
+    /// Categorize while streaming real `harness::Hook` / capability events onto `events` if present.
+    async fn categorize_with_events(
+        &self,
+        burst: &MessageBurst,
+        history_tail: &[StoredMessage],
+        global_context: &GlobalProjectContext,
+        _events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<CutBurst> {
+        self.categorize(burst, history_tail, global_context).await
+    }
+}
+
+/// Pluggable real LLM responder for outbound assistant chat replies (`Q` general answers,
+/// project-grounded Q&A, and `?` clarifying follow-up questions).
+#[async_trait]
+pub trait ResponseSpeaker: Send + Sync {
+    /// Configured model identifier for this responder, if known (`None` renders explicitly as `unknown`).
+    fn model_name(&self) -> Option<&str> {
+        None
+    }
+
+    async fn answer_general(
+        &self,
+        question: &str,
+        global_context: &GlobalProjectContext,
+        history_tail: &[StoredMessage],
+    ) -> Result<SpeakerOutput>;
+
+    async fn answer_general_with_events(
+        &self,
+        question: &str,
+        global_context: &GlobalProjectContext,
+        history_tail: &[StoredMessage],
+        _call_id: &str,
+        _events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<SpeakerOutput> {
+        self.answer_general(question, global_context, history_tail)
+            .await
+    }
+
+    async fn answer_project_question(
+        &self,
+        project_id: &str,
+        project_context: &str,
+        question: &str,
+        history_tail: &[StoredMessage],
+    ) -> Result<SpeakerOutput>;
+
+    async fn draft_clarification(
+        &self,
+        reason: &str,
+        directive: &str,
+        global_context: &GlobalProjectContext,
+        history_tail: &[StoredMessage],
+    ) -> Result<SpeakerOutput>;
+
+    async fn draft_clarification_with_events(
+        &self,
+        reason: &str,
+        directive: &str,
+        global_context: &GlobalProjectContext,
+        history_tail: &[StoredMessage],
+        _call_id: &str,
+        _events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<SpeakerOutput> {
+        self.draft_clarification(reason, directive, global_context, history_tail)
+            .await
+    }
+}
+
+/// Verified metadata returned when adopting an existing local folder/git repository via the Burst Belt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedRepoReport {
+    pub canonical_path: String,
+    pub verified_git: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub dirty_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_stack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme_summary: Option<String>,
+    pub binding: WorkspaceBinding,
+}
+
+/// Pluggable local-filesystem port invoked by [`BurstPipeline`](crate::BurstPipeline) when a
+/// `NewProject` clause specifies an existing `repo_path` to adopt read-only without mutating files.
+#[async_trait]
+pub trait WorkspaceAdopter: Send + Sync {
+    async fn adopt_existing_repo(
+        &self,
+        raw_path: &str,
+    ) -> std::result::Result<AdoptedRepoReport, String>;
+}

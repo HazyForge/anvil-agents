@@ -1,0 +1,344 @@
+{
+  "id": "mixed-conveyor-fixture",
+  "name": "Mixed-Batch Categorizer Conveyor & Splitter",
+  "description": "Recorded fixture demonstrating a 5-clause mixed batch leaving the Categorizer output dock on one trunk belt, sorting through the deterministic Router Splitter into Q AI, ? Lookback AI, Project A (pulsecheck), Project B (notes-cli), and Fluff Bin, entering each input dock, and activating green LLM boxes only when an LLM runs.",
+  "recorded_at_unix_ms": 1764860400000,
+  "duration_ms": 16000,
+  "event_count": 26,
+  "burst_config": {
+    "quiet_window_ms": 1200,
+    "max_window_ms": 4000,
+    "max_messages": 4
+  },
+  "llm_status": {
+    "configured": true,
+    "provider": "openai-codex",
+    "model": "gpt-6.2-sol",
+    "endpoint": "recorded-fixture"
+  },
+  "global_context": {
+    "projects": [
+      {
+        "project": {
+          "id": "pulsecheck",
+          "name": "pulsecheck",
+          "summary": "Zero-dependency Rust 2024 CLI parsing service=ok|down lines.",
+          "default_agent": "codex",
+          "aliases": []
+        },
+        "stack": {
+          "active": null,
+          "queued": [
+            {
+              "id": "wi-1",
+              "title": "Parse name=ok|down table CLI",
+              "priority": 0,
+              "status": "queued",
+              "agent_name": "codex",
+              "steering_notes": []
+            }
+          ],
+          "recent_terminal": []
+        },
+        "kb_slugs": ["overview"]
+      }
+    ]
+  },
+  "global_context_prompt": "- pulsecheck: Zero-dependency Rust 2024 CLI parsing service=ok|down lines. [1 queued]\n",
+  "event_offsets_ms": [
+    0, 0, 1200, 1800, 1900, 3200, 3200, 3200, 3200, 3200, 3200, 3201,
+    5600, 5650, 5700, 6200, 6800, 7400, 7900, 8400, 9000, 9600, 10200, 11200, 11800, 12400
+  ],
+  "events": [
+    {
+      "type": "project_upserted",
+      "project_id": "pulsecheck",
+      "name": "pulsecheck",
+      "summary": "Zero-dependency Rust 2024 CLI parsing service=ok|down lines.",
+      "default_agent": "codex"
+    },
+    {
+      "type": "work_queued",
+      "project_id": "pulsecheck",
+      "work_id": "wi-1",
+      "title": "Parse name=ok|down table CLI",
+      "priority": 0,
+      "agent_name": "codex"
+    },
+    {
+      "type": "message_stored",
+      "seq": 1,
+      "id": "msg-mix-1",
+      "sender": "user",
+      "content": "Quick question: what's on our stacks right now? Also bump the timeout on the other service, queue an exit-code-2 check on pulsecheck, create a new project called notes-cli for local markdown notes, and thanks!"
+    },
+    {
+      "type": "burst_flushed",
+      "burst_id": "burst-mix001",
+      "burst_seq": 1,
+      "first_seq": 1,
+      "last_seq": 1,
+      "message_seqs": [1],
+      "flush_reason": "quiet_window",
+      "coalesced_preview": "Quick question: what's on our stacks right now? Also bump the timeout on the other service, queue an exit-code-2 check on pulsecheck, create a new project called notes-cli for local markdown notes, and thanks!"
+    },
+    {
+      "type": "categorization_started",
+      "burst_id": "burst-mix001",
+      "model": "gpt-6.2-sol",
+      "message_count": 1,
+      "preview": "Quick question + ambiguous timeout + pulsecheck task + new project notes-cli + thanks"
+    },
+    {
+      "type": "burst_categorized",
+      "burst_id": "burst-mix001",
+      "model": "gpt-6.2-sol",
+      "clause_count": 5,
+      "input_tokens": 512,
+      "output_tokens": 248
+    },
+    {
+      "type": "clause_routed",
+      "burst_id": "burst-mix001",
+      "clause_index": 0,
+      "lane": "general",
+      "project_id": null,
+      "work_id": null,
+      "priority": 0,
+      "intent": "status_check",
+      "title": "List current project stacks",
+      "directive": "What's on our stacks right now?",
+      "reasoning": "Cross-project workspace question → General Q AI lane.",
+      "action_summary": "Routed decoupled question to Q lane"
+    },
+    {
+      "type": "clause_routed",
+      "burst_id": "burst-mix001",
+      "clause_index": 1,
+      "lane": "unsure",
+      "project_id": null,
+      "work_id": null,
+      "priority": 0,
+      "intent": "new_work",
+      "title": "Clarify target for timeout bump",
+      "directive": "Bump the timeout on the other service",
+      "reasoning": "Ambiguous target ('the other service') → ? Lookback Clarifier AI.",
+      "action_summary": "Routed to ? lane: ambiguous target"
+    },
+    {
+      "type": "clause_routed",
+      "burst_id": "burst-mix001",
+      "clause_index": 2,
+      "lane": "project",
+      "project_id": "pulsecheck",
+      "work_id": null,
+      "priority": 0,
+      "intent": "new_work",
+      "title": "Exit code 2 on malformed lines",
+      "directive": "Queue an exit-code-2 check on malformed input lines with unit tests.",
+      "reasoning": "Explicitly targets tracked project `pulsecheck`.",
+      "action_summary": "Routed new_work to `pulsecheck` AI Agent to organize stack"
+    },
+    {
+      "type": "clause_routed",
+      "burst_id": "burst-mix001",
+      "clause_index": 3,
+      "lane": "new_project",
+      "project_id": "notes-cli",
+      "work_id": null,
+      "priority": 0,
+      "intent": "new_work",
+      "title": "Register notes-cli project",
+      "directive": "Create a new project called notes-cli for local markdown notes.",
+      "reasoning": "Explicit project name `notes-cli` provided → deterministic project registration (no LLM).",
+      "action_summary": "Registered new project 'notes-cli' (notes-cli)"
+    },
+    {
+      "type": "clause_routed",
+      "burst_id": "burst-mix001",
+      "clause_index": 4,
+      "lane": "fluff",
+      "project_id": null,
+      "work_id": null,
+      "priority": 0,
+      "intent": "fluff",
+      "title": "Conversational thanks",
+      "directive": "thanks!",
+      "reasoning": "Pure conversational acknowledgment → discard to fluff bin.",
+      "action_summary": "Dropped conversational fluff into bin"
+    },
+    {
+      "type": "project_upserted",
+      "project_id": "notes-cli",
+      "name": "notes-cli",
+      "summary": "Local markdown notes CLI.",
+      "default_agent": "codex"
+    },
+    {
+      "type": "responder_started",
+      "call_id": "call-mix001-0",
+      "burst_id": "burst-mix001",
+      "lane": "general",
+      "project_id": null,
+      "model": "gpt-6.2-sol",
+      "uses_global_context": true,
+      "input_preview": "What's on our stacks right now?",
+      "context_preview": "pulsecheck (1 queued), notes-cli (0 queued)"
+    },
+    {
+      "type": "responder_started",
+      "call_id": "call-mix001-1",
+      "burst_id": "burst-mix001",
+      "lane": "unsure",
+      "project_id": null,
+      "model": "gpt-6.2-sol",
+      "uses_global_context": true,
+      "input_preview": "Bump the timeout on the other service",
+      "context_preview": "pulsecheck, notes-cli"
+    },
+    {
+      "type": "responder_started",
+      "call_id": "call-mix001-2",
+      "burst_id": "burst-mix001",
+      "lane": "project",
+      "project_id": "pulsecheck",
+      "model": "gpt-6.2-sol",
+      "uses_global_context": true,
+      "input_preview": "[new_work] Exit code 2 on malformed lines",
+      "context_preview": "pulsecheck stack: wi-1 queued"
+    },
+    {
+      "type": "factory_capability_started",
+      "factory_id": "general_q",
+      "call_id": "call-mix001-0",
+      "invocation_id": "call-mix001-0:general_q_turn:t1",
+      "capability_name": "general_q_turn",
+      "capability_kind": "hook",
+      "arguments_summary": "turn 1 · global context · 0 tools"
+    },
+    {
+      "type": "factory_capability_started",
+      "factory_id": "lookback",
+      "call_id": "call-mix001-1",
+      "invocation_id": "call-mix001-1:clarify_turn:t1",
+      "capability_name": "clarify_turn",
+      "capability_kind": "hook",
+      "arguments_summary": "turn 1 · ambiguity context · 0 tools"
+    },
+    {
+      "type": "project_tool_call_started",
+      "call_id": "call-mix001-2",
+      "tool_call_id": "tc-mix-1",
+      "burst_id": "burst-mix001",
+      "project_id": "pulsecheck",
+      "tool_name": "add_todo",
+      "arguments_summary": "title=\"Exit code 2 on malformed lines\""
+    },
+    {
+      "type": "work_queued",
+      "project_id": "pulsecheck",
+      "work_id": "wi-2",
+      "title": "Exit code 2 on malformed lines",
+      "priority": 0,
+      "agent_name": "codex"
+    },
+    {
+      "type": "project_tool_call_completed",
+      "call_id": "call-mix001-2",
+      "tool_call_id": "tc-mix-1",
+      "burst_id": "burst-mix001",
+      "project_id": "pulsecheck",
+      "tool_name": "add_todo",
+      "success": true,
+      "result_summary": "Queued wi-2 on pulsecheck"
+    },
+    {
+      "type": "factory_capability_completed",
+      "factory_id": "general_q",
+      "call_id": "call-mix001-0",
+      "invocation_id": "call-mix001-0:general_q_turn:t1",
+      "capability_name": "general_q_turn",
+      "capability_kind": "hook",
+      "success": true,
+      "result_summary": "gpt-6.2-sol · 118 out"
+    },
+    {
+      "type": "responder_completed",
+      "call_id": "call-mix001-0",
+      "burst_id": "burst-mix001",
+      "lane": "general",
+      "project_id": null,
+      "model": "gpt-6.2-sol",
+      "input_tokens": 390,
+      "output_tokens": 118,
+      "output_preview": "**pulsecheck** has `wi-1` and `wi-2` queued; **notes-cli** is newly registered with an empty stack."
+    },
+    {
+      "type": "factory_capability_completed",
+      "factory_id": "lookback",
+      "call_id": "call-mix001-1",
+      "invocation_id": "call-mix001-1:clarify_turn:t1",
+      "capability_name": "clarify_turn",
+      "capability_kind": "hook",
+      "success": true,
+      "result_summary": "gpt-6.2-sol · 42 out"
+    },
+    {
+      "type": "responder_completed",
+      "call_id": "call-mix001-1",
+      "burst_id": "burst-mix001",
+      "lane": "unsure",
+      "project_id": null,
+      "model": "gpt-6.2-sol",
+      "input_tokens": 360,
+      "output_tokens": 42,
+      "output_preview": "Which service should have its timeout bumped?"
+    },
+    {
+      "type": "responder_completed",
+      "call_id": "call-mix001-2",
+      "burst_id": "burst-mix001",
+      "lane": "project",
+      "project_id": "pulsecheck",
+      "model": "gpt-6.2-sol",
+      "input_tokens": 480,
+      "output_tokens": 64,
+      "output_preview": "Queued `wi-2` (exit code 2 on malformed lines) on `pulsecheck`."
+    },
+    {
+      "type": "outbound_delivered",
+      "batch_id": "batch-mix-1",
+      "mode": "composed",
+      "items": [
+        {
+          "id": "out-mix-q",
+          "source_component": "general_q",
+          "lane": "general",
+          "kind": "result",
+          "title": "Stack status",
+          "content": "pulsecheck has wi-1 and wi-2 queued; notes-cli registered."
+        },
+        {
+          "id": "out-mix-u",
+          "source_component": "lookback_ai",
+          "lane": "unsure",
+          "kind": "question",
+          "title": "Clarify timeout target",
+          "content": "Which service should have its timeout bumped?",
+          "requires_reply": true
+        }
+      ],
+      "composed": true,
+      "fallback_used": false,
+      "model": "gpt-6.2-sol",
+      "input_tokens": 410,
+      "output_tokens": 96,
+      "message_id": "msg-mix-2",
+      "seq": 2,
+      "lane": "bus_clarify",
+      "project_id": null,
+      "burst_id": "burst-mix001",
+      "content": "**Stacks updated:**\n- **pulsecheck** — queued `wi-2` (*Exit code 2 on malformed lines*) behind `wi-1`.\n- **notes-cli** — registered cleanly (empty stack, idle).\n\n**Quick question before touching timeouts:** Which service did you mean by *\"the other service\"*?"
+    }
+  ]
+}

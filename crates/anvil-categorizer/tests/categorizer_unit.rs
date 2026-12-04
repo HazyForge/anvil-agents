@@ -1,0 +1,582 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anvil_categorizer::{
+    BurstPipeline, CategorizerEvent, HarnessCategorizer, RouteAction, StrictCutBurst,
+    strict_openai_schema,
+};
+use anvil_messages::{BurstConfig, HistoryStore, InMemoryHistoryStore, MessageIngress};
+use anvil_projects::{
+    InMemoryKnowledgeBase, InMemoryProjectStore, NoopGitLogReader, Project, ProjectId,
+    ProjectRegistry,
+};
+use harness::adapters::MockModel;
+use serde_json::{Value, json};
+
+#[test]
+fn strict_openai_schema_satisfies_all_openai_constraints() {
+    let schema = strict_openai_schema::<StrictCutBurst>();
+    assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
+    assert_strict_recursive(&schema, "$");
+}
+
+fn assert_strict_recursive(node: &Value, path: &str) {
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+
+    for forbidden in ["$schema", "title", "default", "format", "minimum", "maximum", "oneOf"] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "forbidden strict-mode keyword '{forbidden}' found at {path}: {node}"
+        );
+    }
+
+    if obj.contains_key("$ref") {
+        assert_eq!(
+            obj.len(),
+            1,
+            "$ref node at {path} must not contain sibling keys: {node}"
+        );
+        return;
+    }
+
+    if obj.get("type").and_then(Value::as_str) == Some("object") || obj.contains_key("properties") {
+        assert_eq!(
+            obj.get("additionalProperties").and_then(Value::as_bool),
+            Some(false),
+            "object at {path} missing additionalProperties=false"
+        );
+        let props = obj
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("object has properties");
+        let req: Vec<&str> = obj
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("object has required")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for key in props.keys() {
+            assert!(
+                req.contains(&key.as_str()),
+                "property '{key}' at {path} missing from required"
+            );
+            assert_strict_recursive(&props[key], &format!("{path}.{key}"));
+        }
+    }
+
+    for defs_key in ["$defs", "definitions"] {
+        if let Some(Value::Object(defs)) = obj.get(defs_key) {
+            for (k, v) in defs {
+                assert_strict_recursive(v, &format!("{path}.{defs_key}.{k}"));
+            }
+        }
+    }
+    for comb in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(arr)) = obj.get(comb) {
+            for (i, v) in arr.iter().enumerate() {
+                assert_strict_recursive(v, &format!("{path}.{comb}[{i}]"));
+            }
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        assert_strict_recursive(items, &format!("{path}.items"));
+    }
+}
+
+#[tokio::test]
+async fn pipeline_routes_clauses_and_builds_project_todo_stacks_deterministically() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let (ingress, mut burst_rx) = MessageIngress::spawn(
+        Arc::clone(&history),
+        BurstConfig {
+            quiet_window: Duration::from_millis(20),
+            max_window: Duration::from_millis(100),
+            max_messages: 10,
+        },
+    )
+    .unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(
+            Project::new("hazy-trade", "Hazy Trade")
+                .with_aliases(["hazy trade"])
+                .with_summary("Rust trading engine"),
+        )
+        .await
+        .unwrap();
+    registry
+        .register_project(Project::new("hazy-chat", "Hazy Chat").with_summary("Encrypted chat app"))
+        .await
+        .unwrap();
+
+    // Scripted structured JSON response matching StrictCutBurst schema.
+    let mock_json = json!({
+        "clauses": [
+            {
+                "subject_kind": "project",
+                "project_ref": "hazy-trade",
+                "new_project_summary": null,
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Design hazy-trade icon in hazy-chat style",
+                "directive": "Create a hazy-trade icon matching the visual style of hazy-chat.",
+                "priority": 10,
+                "target_work_id": null,
+                "source_message_ids": ["msg-1"],
+                "reasoning": "hazy-chat is only a visual style reference; deliverable belongs to hazy-trade.",
+                "clarification_question": null
+            },
+            {
+                "subject_kind": "new_project",
+                "project_ref": "marketing",
+                "new_project_summary": "HazyForge marketing campaigns and assets",
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Create marketing project",
+                "directive": "Register new project marketing.",
+                "priority": 0,
+                "target_work_id": null,
+                "source_message_ids": ["msg-1"],
+                "reasoning": "User explicitly asked to create a new project called marketing.",
+                "clarification_question": null
+            },
+            {
+                "subject_kind": "project",
+                "project_ref": "marketing",
+                "new_project_summary": null,
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Set up marketing project brief",
+                "directive": "Initialize the marketing project structure and initial campaign checklist.",
+                "priority": 0,
+                "target_work_id": null,
+                "source_message_ids": ["msg-1"],
+                "reasoning": "Initial task for the newly created marketing project.",
+                "clarification_question": null
+            },
+            {
+                "subject_kind": "general",
+                "project_ref": null,
+                "new_project_summary": null,
+                "intent": "question",
+                "confidence": "clear",
+                "title": "Lean concurrency support",
+                "directive": "Does Lean support concurrency and multithreading?",
+                "priority": 0,
+                "target_work_id": null,
+                "source_message_ids": ["msg-1"],
+                "reasoning": "General programming language question unrelated to any coding project.",
+                "clarification_question": null
+            },
+            {
+                "subject_kind": "project",
+                "project_ref": "hazy-chat",
+                "new_project_summary": null,
+                "intent": "fluff",
+                "confidence": "clear",
+                "title": "Acknowledgment",
+                "directive": "ok sounds good thanks",
+                "priority": 0,
+                "target_work_id": null,
+                "source_message_ids": ["msg-1"],
+                "reasoning": "Pure conversational acknowledgment.",
+                "clarification_question": null
+            }
+        ]
+    });
+
+    let mock_model = MockModel::new().with_text(mock_json.to_string());
+    let categorizer = Arc::new(HarnessCategorizer::new(mock_model));
+    let pipeline = BurstPipeline::new(categorizer, Arc::clone(&history), registry.clone());
+    let mut events = pipeline.subscribe();
+
+    ingress
+        .ingest_user("in the same style of hazy chat I need a hazy trade icon, create marketing project, also does Lean do multithreading? ok thanks")
+        .await
+        .unwrap();
+    let burst = ingress.flush_now().await.expect("burst flushed");
+    let _ = burst_rx.try_recv();
+
+    let processed = pipeline.process_burst(&burst).await.unwrap();
+    assert_eq!(processed.cut_burst.clauses.len(), 5);
+
+    // 1. hazy-trade received wi-1 (priority=10) on its ProjectStack; hazy-chat stayed completely idle!
+    let hazy_stack = registry
+        .project_stack(&ProjectId::new("hazy-trade"))
+        .await
+        .unwrap();
+    assert_eq!(hazy_stack.queued.len(), 1);
+    assert_eq!(hazy_stack.queued[0].id.as_str(), "wi-1");
+    assert_eq!(hazy_stack.queued[0].priority, 10);
+
+    let chat_stack = registry
+        .project_stack(&ProjectId::new("hazy-chat"))
+        .await
+        .unwrap();
+    assert!(chat_stack.is_idle(), "hazy-chat must not receive work from style reference or fluff");
+
+    // 2. New project `marketing` was registered AND got its initial todo wi-1!
+    let mkt = registry
+        .get_project(&ProjectId::new("marketing"))
+        .await
+        .unwrap()
+        .expect("marketing registered");
+    assert_eq!(mkt.summary, "HazyForge marketing campaigns and assets");
+    let mkt_stack = registry
+        .project_stack(&ProjectId::new("marketing"))
+        .await
+        .unwrap();
+    assert_eq!(mkt_stack.queued.len(), 1);
+
+    // 3. Verify RouteActions include General and DroppedFluff.
+    assert!(processed
+        .actions
+        .iter()
+        .any(|a| matches!(a, RouteAction::RoutedGeneral { .. })));
+    assert!(processed
+        .actions
+        .iter()
+        .any(|a| matches!(a, RouteAction::DroppedFluff { .. })));
+
+    // 4. Verify CategorizerEvent stream fired Started -> real capability hooks -> Categorized -> ClauseRouted.
+    let mut emitted = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        emitted.push(ev);
+    }
+    assert!(matches!(
+        emitted.first(),
+        Some(CategorizerEvent::CategorizationStarted { .. })
+    ));
+    let idx_schema_done = emitted
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                CategorizerEvent::FactoryCapabilityCompleted {
+                    factory_id,
+                    capability_name,
+                    success: true,
+                    ..
+                } if factory_id == "categorizer" && capability_name == "anvil_cut_burst"
+            )
+        })
+        .expect("real JsonSchemaHook capability completion event must fire");
+    let idx_categorized = emitted
+        .iter()
+        .position(|e| matches!(e, CategorizerEvent::BurstCategorized { .. }))
+        .expect("BurstCategorized event");
+    let idx_routed = emitted
+        .iter()
+        .position(|e| matches!(e, CategorizerEvent::ClauseRouted { .. }))
+        .expect("ClauseRouted event");
+    assert!(idx_schema_done < idx_categorized && idx_categorized < idx_routed);
+}
+
+#[tokio::test]
+async fn unnamed_new_project_refuses_placeholder_and_emits_assistant_clarification() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let (ingress, mut burst_rx) = MessageIngress::spawn(
+        Arc::clone(&history),
+        BurstConfig {
+            quiet_window: Duration::from_millis(20),
+            max_window: Duration::from_millis(100),
+            max_messages: 10,
+        },
+    )
+    .unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+
+    // Even if a model tries to return `new_project` with null or `"new-project"`,
+    // the safety guard must NEVER register a bogus `"new-project"` and must emit a
+    // clarifying assistant message persisted to HistoryStore.
+    let mock_json = json!({
+        "clauses": [
+            {
+                "subject_kind": "new_project",
+                "project_ref": "new-project",
+                "new_project_summary": null,
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Set up new project",
+                "directive": "Ask the user what to name the new project.",
+                "priority": 0,
+                "target_work_id": null,
+                "source_message_ids": ["msg-1"],
+                "reasoning": "User wants a new project but gave no name.",
+                "clarification_question": "What would you like to name the new project, and what will it be about?"
+            }
+        ]
+    });
+
+    let categorizer = Arc::new(HarnessCategorizer::new(
+        MockModel::new().with_text(mock_json.to_string()),
+    ));
+    let pipeline = BurstPipeline::new(categorizer, Arc::clone(&history), registry.clone());
+
+    ingress
+        .ingest_user("we should create a new project")
+        .await
+        .unwrap();
+    let burst = ingress.flush_now().await.unwrap();
+    let _ = burst_rx.try_recv();
+
+    let processed = pipeline.process_burst(&burst).await.unwrap();
+    assert!(
+        registry.list_projects().await.unwrap().is_empty(),
+        "placeholder 'new-project' must NOT be registered"
+    );
+    assert!(processed.actions.iter().any(|a| matches!(
+        a,
+        RouteAction::RoutedUnsure {
+            clarification_question: Some(_),
+            ..
+        }
+    )));
+    assert_eq!(processed.replies.len(), 1);
+    assert!(
+        processed.replies[0].content.contains("name"),
+        "expected clarifying reply asking for project name, got: {}",
+        processed.replies[0].content
+    );
+    let recent = history.recent(10).await.unwrap();
+    assert_eq!(recent.len(), 2, "expected user msg + assistant clarification in HistoryStore");
+}
+
+#[tokio::test]
+async fn unsure_lane_always_invokes_ask_llm_factory_even_with_categorizer_draft() {
+    use anvil_categorizer::{
+        BurstCategorizer, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst, CutClause,
+        HarnessResponder, ResponseSpeaker,
+    };
+    use anvil_messages::{FlushReason, MessageBurst, StoredMessage};
+    use anvil_projects::LocalGitLogReader;
+    use async_trait::async_trait;
+
+    struct StubUnsureCategorizer;
+
+    #[async_trait]
+    impl BurstCategorizer for StubUnsureCategorizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-cat")
+        }
+
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[StoredMessage],
+            _global_context: &anvil_projects::GlobalProjectContext,
+        ) -> anvil_categorizer::Result<CutBurst> {
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                model: "stub-cat".into(),
+                input_tokens: 10,
+                output_tokens: 10,
+                clauses: vec![CutClause {
+                    index: 0,
+                    subject: ClauseSubject::Unsure {
+                        reason: "Target project not specified".into(),
+                    },
+                    intent: ClauseIntent::Question,
+                    title: "Clarify target project".into(),
+                    directive: "add dark mode".into(),
+                    priority: 0,
+                    source_message_ids: vec!["m1".into()],
+                    target_work_id: None,
+                    confidence: ClauseConfidence::Ambiguous,
+                    reasoning: "Could apply to multiple tracked projects.".into(),
+                    clarification_question: Some(
+                        "Which project should I add dark mode to?".into(),
+                    ),
+                }],
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let stored = history
+        .append(anvil_messages::InboundMessage::user("add dark mode"))
+        .await
+        .unwrap();
+    let burst = MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored],
+        flush_reason: FlushReason::ManualFlush,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    registry
+        .register_project(Project::new("hazy-trade", "Hazy Trade"))
+        .await
+        .unwrap();
+
+    let mock_responder = MockModel::new();
+    mock_responder.push_response(harness::prelude::ModelResponse::text(
+        "Which project would you like dark mode added to — Hazy Trade or another workspace?",
+    ));
+    let responder: Arc<dyn ResponseSpeaker> = Arc::new(HarnessResponder::new(mock_responder));
+
+    let pipe = BurstPipeline::new(Arc::new(StubUnsureCategorizer), history, registry)
+        .with_responder(responder);
+    let mut rx = pipe.subscribe();
+
+    let processed = pipe.process_burst(&burst).await.expect("process burst");
+    assert_eq!(processed.replies.len(), 1);
+    assert!(processed.replies[0].content.contains("Hazy Trade"));
+
+    let mut saw_unsure_started = false;
+    let mut saw_unsure_completed = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            CategorizerEvent::ResponderStarted { lane, .. } if lane == "unsure" => {
+                saw_unsure_started = true;
+            }
+            CategorizerEvent::ResponderCompleted { lane, .. } if lane == "unsure" => {
+                saw_unsure_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_unsure_started, "expected ? Ask LLM factory ResponderStarted");
+    assert!(
+        saw_unsure_completed,
+        "expected ? Ask LLM factory ResponderCompleted"
+    );
+}
+
+#[tokio::test]
+async fn adopting_existing_repo_from_burst_belt_registers_and_binds_workspace() {
+    use anvil_categorizer::{
+        AdoptedRepoReport, BurstCategorizer, ClauseConfidence, ClauseIntent, ClauseSubject,
+        CutBurst, CutClause, WorkspaceAdopter,
+    };
+    use anvil_messages::{FlushReason, MessageBurst, StoredMessage};
+    use anvil_projects::{LocalGitLogReader, WorkspaceBinding};
+    use async_trait::async_trait;
+
+    struct StubAdoptCategorizer;
+    #[async_trait]
+    impl BurstCategorizer for StubAdoptCategorizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-cat")
+        }
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[StoredMessage],
+            _global_context: &anvil_projects::GlobalProjectContext,
+        ) -> anvil_categorizer::Result<CutBurst> {
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                model: "stub-cat".into(),
+                input_tokens: 12,
+                output_tokens: 14,
+                clauses: vec![CutClause {
+                    index: 0,
+                    subject: ClauseSubject::NewProject {
+                        suggested_name: "demo-repo".into(),
+                        summary: "Adopt existing repo".into(),
+                        repo_path: Some("/tmp/demo-repo".into()),
+                    },
+                    intent: ClauseIntent::NewWork,
+                    confidence: ClauseConfidence::Clear,
+                    title: "Adopt demo-repo".into(),
+                    directive: "Adopt /tmp/demo-repo".into(),
+                    priority: 0,
+                    target_work_id: None,
+                    source_message_ids: vec!["m1".into()],
+                    reasoning: "User supplied an existing local repo path.".into(),
+                    clarification_question: None,
+                }],
+            })
+        }
+    }
+
+    struct StubAdopter;
+    #[async_trait]
+    impl WorkspaceAdopter for StubAdopter {
+        async fn adopt_existing_repo(&self, raw_path: &str) -> Result<AdoptedRepoReport, String> {
+            Ok(AdoptedRepoReport {
+                canonical_path: raw_path.to_string(),
+                verified_git: true,
+                branch: Some("main".to_string()),
+                head_commit: Some("abc1234".to_string()),
+                dirty_files: 0,
+                detected_stack: Some("Rust (Cargo.toml)".to_string()),
+                readme_summary: Some("Fast local CLI".to_string()),
+                binding: WorkspaceBinding::local(raw_path)
+                    .with_git_verified(true)
+                    .with_branch("main"),
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let stored = history
+        .append(anvil_messages::InboundMessage::user("adopt /tmp/demo-repo"))
+        .await
+        .unwrap();
+    let burst = MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored],
+        flush_reason: FlushReason::ManualFlush,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pipe = BurstPipeline::new(Arc::new(StubAdoptCategorizer), history, registry.clone())
+        .with_workspace_adopter(Arc::new(StubAdopter));
+
+    let processed = pipe.process_burst(&burst).await.expect("process adopt burst");
+    assert_eq!(processed.actions.len(), 1);
+    match &processed.actions[0] {
+        RouteAction::RegisteredProject {
+            project_id,
+            adopted_repo_path,
+            verified_git,
+            branch,
+            ..
+        } => {
+            assert_eq!(project_id.as_str(), "demo-repo");
+            assert_eq!(adopted_repo_path.as_deref(), Some("/tmp/demo-repo"));
+            assert!(*verified_git);
+            assert_eq!(branch.as_deref(), Some("main"));
+        }
+        other => panic!("expected RegisteredProject, got {other:?}"),
+    }
+
+    let proj = registry
+        .get_project(&anvil_projects::ProjectId::new("demo-repo"))
+        .await
+        .unwrap()
+        .expect("project registered");
+    assert!(proj.properties.git_repo.is_acquired());
+    assert_eq!(
+        proj.properties.git_repo.as_acquired().map(|b| b.path.as_str()),
+        Some("/tmp/demo-repo")
+    );
+    assert!(processed.replies[0].content.contains("Adopted existing local repo"));
+}

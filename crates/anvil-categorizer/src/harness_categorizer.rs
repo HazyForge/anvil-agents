@@ -1,0 +1,181 @@
+use anvil_messages::{MessageBurst, StoredMessage};
+use anvil_projects::GlobalProjectContext;
+use anvil_tools::{CategorizerCapability, HarnessFactoryId};
+use async_trait::async_trait;
+use harness::adapters::JsonSchemaHook;
+use harness::openai::response_model;
+use harness::prelude::*;
+use tokio::sync::broadcast;
+
+use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
+use crate::error::{CategorizerError, Result};
+use crate::ports::BurstCategorizer;
+use crate::prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
+use crate::types::{CategorizerEvent, CutBurst, StrictCutBurst, strict_openai_schema};
+
+/// Real LLM-backed Cutter & Categorizer built directly on bare [`harness::Harness`]
+/// with strict `schemars` JSON Schema enforcement via [`JsonSchemaHook`].
+pub struct HarnessCategorizer<M: Model + Clone + 'static> {
+    model: M,
+    schema: serde_json::Value,
+    system_prompt: String,
+}
+
+impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
+    pub fn new(model: M) -> Self {
+        Self {
+            model,
+            schema: strict_openai_schema::<StrictCutBurst>(),
+            system_prompt: CATEGORIZER_SYSTEM_PROMPT.to_string(),
+        }
+    }
+
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = prompt.into();
+        self
+    }
+
+    /// Expose the generated OpenAI `strict: true` JSON Schema derived via `schemars`.
+    pub fn json_schema(&self) -> &serde_json::Value {
+        &self.schema
+    }
+
+    async fn run_categorize(
+        &self,
+        burst: &MessageBurst,
+        history_tail: &[StoredMessage],
+        global_context: &GlobalProjectContext,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<CutBurst> {
+        let call_id = format!("cat-{}", burst.id);
+        let sink = events.cloned().map(CapabilitySink::Categorizer);
+
+        let user_prompt = build_categorizer_user_prompt(burst, history_tail, global_context);
+        emit_capability_step(
+            sink.as_ref(),
+            HarnessFactoryId::Categorizer,
+            &call_id,
+            CategorizerCapability::ContextInjector.descriptor(),
+            format!(
+                "{} msg(s) · {} history · {} project(s)",
+                burst.len(),
+                history_tail.len(),
+                global_context.projects.len()
+            ),
+            true,
+            format!("prompt built ({} chars)", user_prompt.len()),
+        );
+
+        let mut builder = Harness::builder(self.model.clone())
+            .system_prompt(&self.system_prompt)
+            .hook(JsonSchemaHook::new(
+                CategorizerCapability::JsonSchemaGuard.name(),
+                self.schema.clone(),
+            ))
+            .max_turns(2);
+        if let Some(s) = sink.clone() {
+            builder = builder.hook(MiniFactoryCapabilityHook::new(
+                HarnessFactoryId::Categorizer,
+                call_id.clone(),
+                CategorizerCapability::JsonSchemaGuard.descriptor(),
+                s,
+            ));
+        }
+        let h = builder.build()?;
+        let output = h.run(user_prompt).await?;
+
+        let raw_content = output.final_message.content.trim();
+        let json_str = strip_markdown_json_fence(raw_content);
+        let strict_out = match serde_json::from_str::<StrictCutBurst>(json_str) {
+            Ok(parsed) => {
+                emit_capability_step(
+                    sink.as_ref(),
+                    HarnessFactoryId::Categorizer,
+                    &call_id,
+                    CategorizerCapability::StrictClauseParser.descriptor(),
+                    format!("{} JSON chars", json_str.len()),
+                    true,
+                    format!("parsed {} clause(s)", parsed.clauses.len()),
+                );
+                parsed
+            }
+            Err(e) => {
+                let err_msg = format!(
+                    "{e}; raw model response snippet: {}",
+                    raw_content.chars().take(240).collect::<String>()
+                );
+                emit_capability_step(
+                    sink.as_ref(),
+                    HarnessFactoryId::Categorizer,
+                    &call_id,
+                    CategorizerCapability::StrictClauseParser.descriptor(),
+                    format!("{} JSON chars", json_str.len()),
+                    false,
+                    err_msg.chars().take(140).collect(),
+                );
+                return Err(CategorizerError::Parse(err_msg));
+            }
+        };
+
+        let fallback_ids: Vec<String> = burst
+            .messages
+            .iter()
+            .map(|m| m.id.to_string())
+            .collect();
+        let model_id = response_model(&output.final_message)
+            .unwrap_or_else(|| self.model.name())
+            .to_string();
+
+        Ok(strict_out.into_cut_burst(
+            burst.id.clone(),
+            &fallback_ids,
+            model_id,
+            output.usage.input_tokens,
+            output.usage.output_tokens,
+        ))
+    }
+}
+
+#[async_trait]
+impl<M: Model + Clone + 'static> BurstCategorizer for HarnessCategorizer<M> {
+    fn model_name(&self) -> Option<&str> {
+        let name = self.model.name().trim();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    async fn categorize(
+        &self,
+        burst: &MessageBurst,
+        history_tail: &[StoredMessage],
+        global_context: &GlobalProjectContext,
+    ) -> Result<CutBurst> {
+        self.run_categorize(burst, history_tail, global_context, None)
+            .await
+    }
+
+    async fn categorize_with_events(
+        &self,
+        burst: &MessageBurst,
+        history_tail: &[StoredMessage],
+        global_context: &GlobalProjectContext,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<CutBurst> {
+        self.run_categorize(burst, history_tail, global_context, events)
+            .await
+    }
+}
+
+fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json")
+        && let Some(inner) = rest.strip_suffix("```")
+    {
+        return inner.trim();
+    }
+    if let Some(rest) = trimmed.strip_prefix("```")
+        && let Some(inner) = rest.strip_suffix("```")
+    {
+        return inner.trim();
+    }
+    trimmed
+}

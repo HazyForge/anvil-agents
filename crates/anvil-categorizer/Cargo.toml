@@ -1,0 +1,24 @@
+[package]
+name = "anvil-categorizer"
+description = "Context-aware Cutter & Categorizer (schemars + harness LLM) and deterministic Router / ProjectStack builder for Anvil Agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-messages = { path = "../anvil-messages", default-features = false }
+anvil-projects = { path = "../anvil-projects", default-features = false }
+anvil-tools = { path = "../anvil-tools" }
+async-trait.workspace = true
+chrono.workspace = true
+harness = { workspace = true, features = ["memory", "openai"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+harness = { workspace = true, features = ["memory", "mock", "openai"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

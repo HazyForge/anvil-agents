@@ -1,0 +1,658 @@
+//! Single-source-of-truth Anvil agent capability catalog.
+//!
+//! Every tool, hook, and prompt/schema contract wired onto an Anvil `Harness` factory is declared
+//! ONCE via `#[derive(AnvilToolCatalog)]`:
+//! - `anvil-project-manager` references [`ProjectManagerTool`] variants imperatively when
+//!   registering tools and handling hooks.
+//! - `anvil-categorizer` references [`CategorizerCapability`], [`GeneralQCapability`],
+//!   [`LookbackCapability`], and [`OutboundComposerCapability`] imperatively when attaching
+//!   `JsonSchemaHook`, prompt contracts, and live telemetry hooks on each mini harness factory.
+//! - `anvil-iso` (including the WASM Studio visualizer) iterates `HarnessFactoryId::catalog()`
+//!   to render identical zero-drift Tool & Capability Boards on every AI factory building.
+
+pub use anvil_tool_macros::AnvilToolCatalog;
+use serde::{Deserialize, Serialize};
+
+/// Whether a capability on a factory's board is an LLM-chosen tool, a deterministic runtime
+/// `harness::Hook`, or a structured prompt/input contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityKind {
+    /// Model-chosen `harness::Tool` registered on the Harness (AI decides whether to call it).
+    Tool,
+    /// Deterministic `harness::Hook` or schema guard enforced by Rust runtime on every turn.
+    Hook,
+    /// Structured prompt/context contract injected into the Harness turn.
+    Contract,
+}
+
+impl CapabilityKind {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Tool => "AI Tool (model-chosen)",
+            Self::Hook => "Harness Hook (runtime guard)",
+            Self::Contract => "Prompt Contract (context input)",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Tool => "AI TOOL",
+            Self::Hook => "HOOK",
+            Self::Contract => "CTX",
+        }
+    }
+}
+
+/// Authoritative identifier for every Rust `Harness` AI factory in Anvil Agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessFactoryId {
+    Categorizer,
+    GeneralQ,
+    Lookback,
+    OutboundComposer,
+    ProjectManager,
+}
+
+impl HarnessFactoryId {
+    pub const ALL_MINI: &'static [Self] = &[
+        Self::Categorizer,
+        Self::GeneralQ,
+        Self::Lookback,
+        Self::OutboundComposer,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Categorizer => "categorizer",
+            Self::GeneralQ => "general_q",
+            Self::Lookback => "lookback",
+            Self::OutboundComposer => "outbound_composer",
+            Self::ProjectManager => "project_manager",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "categorizer" => Some(Self::Categorizer),
+            "general_q" => Some(Self::GeneralQ),
+            "lookback" => Some(Self::Lookback),
+            "outbound_composer" => Some(Self::OutboundComposer),
+            "project_manager" => Some(Self::ProjectManager),
+            _ => None,
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Categorizer => "Categorizer AI (Cutter & Router)",
+            Self::GeneralQ => "General Q AI",
+            Self::Lookback => "? Lookback Clarifier AI",
+            Self::OutboundComposer => "Outbound Composer AI",
+            Self::ProjectManager => "Project Manager AI",
+        }
+    }
+
+    /// Compile-time capability catalog for this factory (zero visual/runtime drift).
+    pub const fn catalog(self) -> &'static [ToolDescriptor] {
+        match self {
+            Self::Categorizer => CategorizerCapability::CATALOG,
+            Self::GeneralQ => GeneralQCapability::CATALOG,
+            Self::Lookback => LookbackCapability::CATALOG,
+            Self::OutboundComposer => OutboundComposerCapability::CATALOG,
+            Self::ProjectManager => ProjectManagerTool::CATALOG,
+        }
+    }
+
+    /// Rust enum type name shown in empty tool-slot inspect details.
+    pub const fn catalog_enum_name(self) -> &'static str {
+        match self {
+            Self::Categorizer => "CategorizerCapability",
+            Self::GeneralQ => "GeneralQCapability",
+            Self::Lookback => "LookbackCapability",
+            Self::OutboundComposer => "OutboundComposerCapability",
+            Self::ProjectManager => "ProjectManagerTool",
+        }
+    }
+}
+
+/// High-level functional capability category on a Harness AI Factory Tool Board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolGroup {
+    Stack,
+    Inspect,
+    Steward,
+    Lease,
+    Builder,
+    Control,
+    Context,
+    Schema,
+    Hook,
+    Routing,
+}
+
+impl ToolGroup {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Stack => "Stack Organizer",
+            Self::Inspect => "2-Stage Inspection",
+            Self::Steward => "Property Steward",
+            Self::Lease => "StackLease Protocol",
+            Self::Builder => "Builder Dispatch",
+            Self::Control => "Harness & Bus Control",
+            Self::Context => "Context Contract",
+            Self::Schema => "Strict Schema Hook",
+            Self::Hook => "Harness Lifecycle Hook",
+            Self::Routing => "Clause Parsing & Output",
+        }
+    }
+}
+
+/// Architectural target zone a capability acts upon (drives exact isometric action arcs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTarget {
+    TodoStack,
+    Summary,
+    PropertySteward,
+    StackLease,
+    BuilderThread,
+    BuilderWorkspace,
+    OutboundBus,
+    StackUnchanged,
+    ModelTurn,
+    ClauseChute,
+    ChatOutput,
+}
+
+/// Compile-time metadata record generated for every variant of an `AnvilToolCatalog` enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDescriptor {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub kind: CapabilityKind,
+    pub group: ToolGroup,
+    pub target: ToolTarget,
+    pub row: usize,
+    pub col: usize,
+    pub mutates_stack: bool,
+    pub description: &'static str,
+}
+
+/// Authoritative catalog of every tool registered on the unified Project Manager Agent.
+///
+/// Reference variants imperatively anywhere in Rust (e.g. `ProjectManagerTool::BrokerLease.name()`),
+/// or iterate `ProjectManagerTool::ALL` / `ProjectManagerTool::CATALOG` for UI & drift checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectManagerTool {
+    // Row 0 — Outside Stack Organizer
+    #[tool(
+        name = "add_todo",
+        label = "+todo",
+        group = Stack,
+        target = TodoStack,
+        row = 0,
+        col = 0,
+        mutates_stack = true,
+        desc = "Enqueue a new work item onto this project's Outside Stack."
+    )]
+    AddTodo,
+    #[tool(
+        name = "reprioritize_todo",
+        label = "repri",
+        group = Stack,
+        target = TodoStack,
+        row = 0,
+        col = 1,
+        mutates_stack = true,
+        desc = "Reorganize an existing queued todo item's priority, title, or prompt on this project's Outside Stack."
+    )]
+    ReprioritizeTodo,
+    #[tool(
+        name = "steer_work",
+        label = "steerW",
+        group = Stack,
+        target = TodoStack,
+        row = 0,
+        col = 2,
+        mutates_stack = true,
+        desc = "Attach a steering note to the active or specified open work item on the Outside Stack."
+    )]
+    SteerWork,
+    #[tool(
+        name = "cancel_todo",
+        label = "cancel",
+        group = Stack,
+        target = TodoStack,
+        row = 0,
+        col = 3,
+        mutates_stack = true,
+        desc = "Cancel an obsolete or dropped active/queued work item on this project's stack."
+    )]
+    CancelTodo,
+    #[tool(
+        name = "sync_work_status",
+        label = "sync",
+        group = Stack,
+        target = TodoStack,
+        row = 0,
+        col = 4,
+        mutates_stack = true,
+        desc = "Sync a work item's execution status (`active`, `completed`, `failed`, or `queued`) and crisp progress/result note from observed builder activity."
+    )]
+    SyncWorkStatus,
+    #[tool(
+        name = "update_project_summary",
+        label = "sum",
+        group = Stack,
+        target = Summary,
+        row = 0,
+        col = 5,
+        mutates_stack = true,
+        desc = "Update this project's concise rolling summary readable across global context."
+    )]
+    UpdateProjectSummary,
+
+    // Row 1 — 2-Stage Thread/Workspace Inspection & Property Steward
+    #[tool(
+        name = "inspect_working_thread",
+        label = "insp1",
+        group = Inspect,
+        target = BuilderThread,
+        row = 1,
+        col = 0,
+        mutates_stack = false,
+        desc = "STAGE 1 (always call first, zero builder disturbance): Inspect the active StackLease, live builder thread status, and the most recent verbatim harness events."
+    )]
+    InspectWorkingThread,
+    #[tool(
+        name = "read_thread_entries",
+        label = "read2",
+        group = Inspect,
+        target = BuilderThread,
+        row = 1,
+        col = 1,
+        mutates_stack = false,
+        desc = "STAGE 2 (deeper verbatim scan): Read full stored JSONL entries (full bash stdout, tool args, assistant replies) starting after `from_seq`."
+    )]
+    ReadThreadEntries,
+    #[tool(
+        name = "inspect_workspace_diff",
+        label = "diff2",
+        group = Inspect,
+        target = BuilderWorkspace,
+        row = 1,
+        col = 2,
+        mutates_stack = false,
+        desc = "STAGE 2 (real git evidence): Inspect `git status --short`, `git diff --stat`, changed files, branch, and recent commits in this project's bound workspace without disturbing the builder."
+    )]
+    InspectWorkspaceDiff,
+    #[tool(
+        name = "consult_side_thread",
+        label = "side2",
+        group = Inspect,
+        target = BuilderWorkspace,
+        row = 1,
+        col = 3,
+        mutates_stack = false,
+        desc = "STAGE 2 (read-only ephemeral side consultation): Run a separate read-only query against the bound workspace via this project's configured builder harness (`pi`, `codex`, or `claude`) without disturbing the active builder thread."
+    )]
+    ConsultSideThread,
+    #[tool(
+        name = "bind_workspace",
+        label = "bind",
+        group = Steward,
+        target = PropertySteward,
+        row = 1,
+        col = 4,
+        mutates_stack = true,
+        desc = "Bind this project's `git_repo` property to an explicit worker-addressed directory path provided by the user. Permanently satisfies the Property Steward for `git_repo`."
+    )]
+    BindWorkspace,
+    #[tool(
+        name = "init_git_workspace",
+        label = "initG",
+        group = Steward,
+        target = PropertySteward,
+        row = 1,
+        col = 5,
+        mutates_stack = true,
+        desc = "Create and `git init` an isolated scratch (or explicitly named) git workspace on a worker, then acquire the project's `git_repo` property."
+    )]
+    InitGitWorkspace,
+
+    // Row 2 — 3-Party StackLease Protocol & Builder Dispatch
+    #[tool(
+        name = "broker_lease",
+        label = "lease",
+        group = Lease,
+        target = StackLease,
+        row = 2,
+        col = 0,
+        mutates_stack = true,
+        desc = "Commit explicit brokered `claimed_work_ids` and `StackLease` state (`active`, `negotiating`, `waiting_for_user`, `settled`, or `released`) onto this project and sync the builder's stack contract."
+    )]
+    BrokerLease,
+    #[tool(
+        name = "negotiate_with_builder",
+        label = "negot",
+        group = Lease,
+        target = StackLease,
+        row = 2,
+        col = 1,
+        mutates_stack = true,
+        desc = "Negotiate scope or direction changes with the active builder under the current `StackLease` (bounded to max 2 rounds; automatically escalates to `waiting_for_user` if round > 2)."
+    )]
+    NegotiateWithBuilder,
+    #[tool(
+        name = "feed_builder",
+        label = "feed",
+        group = Builder,
+        target = BuilderThread,
+        row = 2,
+        col = 2,
+        mutates_stack = true,
+        desc = "Dispatch 1 or a cohesive bundle of top Outside Stack work items to this project's single managed builder thread (`pi`, `codex`, or `claude`). Requires `git_repo` to be Acquired and builder not paused."
+    )]
+    FeedBuilder,
+    #[tool(
+        name = "queue_follow_up",
+        label = "fup",
+        group = Builder,
+        target = BuilderThread,
+        row = 2,
+        col = 3,
+        mutates_stack = true,
+        desc = "Queue a follow-up prompt on the builder thread to run ONLY AFTER its current turn naturally finishes (zero mid-turn disturbance)."
+    )]
+    QueueFollowUp,
+    #[tool(
+        name = "steer_builder",
+        label = "steerB",
+        group = Builder,
+        target = BuilderThread,
+        row = 2,
+        col = 4,
+        mutates_stack = true,
+        desc = "Interrupt/redirect the currently running builder thread mid-turn. Use ONLY when a cancellation or direct conflict makes current active work wasted."
+    )]
+    SteerBuilder,
+    #[tool(
+        name = "abort_builder",
+        label = "abort",
+        group = Builder,
+        target = BuilderThread,
+        row = 2,
+        col = 5,
+        mutates_stack = true,
+        desc = "Abort the currently running turn on this project's managed builder thread."
+    )]
+    AbortBuilder,
+
+    // Row 3 — Harness Switcher, Outbound Chat Bus & Guard Controls
+    #[tool(
+        name = "set_builder_harness",
+        label = "switch",
+        group = Control,
+        target = BuilderThread,
+        row = 3,
+        col = 0,
+        mutates_stack = true,
+        desc = "Switch this project's coding builder harness (`pi`, `codex`, or `claude`) and optional model (prefer `claude` / `claude-opus-5-5` for UI polish, visual design, or video editing)."
+    )]
+    SetBuilderHarness,
+    #[tool(
+        name = "leave_undisturbed",
+        label = "wait",
+        group = Control,
+        target = BuilderThread,
+        row = 3,
+        col = 1,
+        mutates_stack = false,
+        desc = "Explicitly leave the running builder thread undisturbed while it finishes its current turn."
+    )]
+    LeaveUndisturbed,
+    #[tool(
+        name = "publish_update",
+        label = "chat",
+        group = Control,
+        target = OutboundBus,
+        row = 3,
+        col = 2,
+        mutates_stack = false,
+        desc = "Publish a concise progress report, blocker, property question, or result onto the shared Outbound Chat Bus."
+    )]
+    PublishUpdate,
+    #[tool(
+        name = "dismiss_property",
+        label = "dism",
+        group = Steward,
+        target = PropertySteward,
+        row = 3,
+        col = 3,
+        mutates_stack = true,
+        desc = "Permanently dismiss an acquirable project property (e.g. `git_repo`) when the user asks Anvil to stop asking about it."
+    )]
+    DismissProperty,
+    #[tool(
+        name = "keep_stack_unchanged",
+        label = "keep",
+        group = Control,
+        target = StackUnchanged,
+        row = 3,
+        col = 4,
+        mutates_stack = false,
+        desc = "Explicitly record that the project's Outside Stack is already organized and no stack mutation is needed."
+    )]
+    KeepStackUnchanged,
+}
+
+/// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
+/// (`HarnessCategorizer` in `anvil-categorizer`).
+///
+/// Single-turn structured-output harness: 0 LLM-chosen tools right now; deterministic
+/// `JsonSchemaHook` + prompt context + strict parser. Any `kind = Tool` added here renders
+/// automatically on its isometric Tool Board and lights up via `MiniFactoryCapabilityHook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum CategorizerCapability {
+    #[tool(
+        name = "ctx_global_history",
+        label = "ctx+H",
+        kind = Contract,
+        group = Context,
+        target = ModelTurn,
+        row = 0,
+        col = 0,
+        desc = "Injects live GlobalProjectContext, recent History Tail, and the sealed MessageBurst into the categorizer prompt."
+    )]
+    ContextInjector,
+    #[tool(
+        name = "anvil_cut_burst",
+        label = "schema",
+        kind = Hook,
+        group = Schema,
+        target = ModelTurn,
+        row = 0,
+        col = 1,
+        desc = "JsonSchemaHook(\"anvil_cut_burst\"): deterministic harness::Hook::before_model enforcing strict schemars StrictCutBurst JSON output."
+    )]
+    JsonSchemaGuard,
+    #[tool(
+        name = "parse_cut_burst",
+        label = "parse",
+        kind = Hook,
+        group = Routing,
+        target = ClauseChute,
+        row = 0,
+        col = 2,
+        desc = "Validates and converts the StrictCutBurst JSON response into typed CutBurst clauses for the deterministic Router."
+    )]
+    StrictClauseParser,
+}
+
+/// Authoritative capability catalog for the General `Q` mini harness factory
+/// (`HarnessResponder::answer_general` in `anvil-categorizer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralQCapability {
+    #[tool(
+        name = "global_project_context",
+        label = "globCtx",
+        kind = Contract,
+        group = Context,
+        target = ModelTurn,
+        row = 0,
+        col = 0,
+        desc = "Injects live GlobalProjectContext (all tracked projects, summaries, active & queued stacks) plus recent chat history."
+    )]
+    GlobalContextPrompt,
+    #[tool(
+        name = "general_q_turn",
+        label = "qHook",
+        kind = Hook,
+        group = Hook,
+        target = ChatOutput,
+        row = 0,
+        col = 1,
+        desc = "Deterministic harness::Hook observing the single-turn General Q model call (strictly read-only, zero project mutations)."
+    )]
+    GeneralQTurnHook,
+}
+
+/// Authoritative capability catalog for the `?` Lookback Clarifier mini harness factory
+/// (`HarnessResponder::draft_clarification` in `anvil-categorizer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum LookbackCapability {
+    #[tool(
+        name = "ambiguity_context",
+        label = "ambCtx",
+        kind = Contract,
+        group = Context,
+        target = ModelTurn,
+        row = 0,
+        col = 0,
+        desc = "Injects ambiguity reason, user directive summary, live GlobalProjectContext, and recent conversation history."
+    )]
+    AmbiguityContextPrompt,
+    #[tool(
+        name = "clarify_turn",
+        label = "askHook",
+        kind = Hook,
+        group = Hook,
+        target = ChatOutput,
+        row = 0,
+        col = 1,
+        desc = "Deterministic harness::Hook observing the single-turn clarifying question call before any project state is mutated."
+    )]
+    ClarifyTurnHook,
+}
+
+/// Authoritative capability catalog for the Outbound Chat Bus Composer mini harness factory
+/// (`HarnessOutboundComposer` in `anvil-categorizer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundComposerCapability {
+    #[tool(
+        name = "batch_items_prompt",
+        label = "2+ctx",
+        kind = Contract,
+        group = Context,
+        target = ModelTurn,
+        row = 0,
+        col = 0,
+        desc = "Bundles 2+ compatible OutboundItems (preserving project/work IDs, blockers, and asks) plus recent local Chat context."
+    )]
+    BatchItemsPrompt,
+    #[tool(
+        name = "compose_turn",
+        label = "cmpHook",
+        kind = Hook,
+        group = Hook,
+        target = OutboundBus,
+        row = 0,
+        col = 1,
+        desc = "Deterministic harness::Hook observing the single-turn composer call (bypassed on 1-item passthrough; falls back to originals on error)."
+    )]
+    ComposeTurnHook,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn assert_catalog_well_formed(catalog: &[ToolDescriptor]) {
+        let mut names = HashSet::new();
+        let mut slots = HashSet::new();
+        for def in catalog {
+            assert!(names.insert(def.name), "duplicate capability name {}", def.name);
+            assert!(
+                slots.insert((def.row, def.col)),
+                "overlapping deck slot ({}, {}) for {}",
+                def.row,
+                def.col,
+                def.name
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_has_unique_names_labels_and_grid_slots() {
+        assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
+        assert_eq!(ProjectManagerTool::ALL.len(), 23);
+        assert_catalog_well_formed(ProjectManagerTool::CATALOG);
+
+        for tool in ProjectManagerTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(ProjectManagerTool::from_name(tool.name()), Some(*tool));
+        }
+
+        // Imperative ergonomic lookups work cleanly.
+        assert_eq!(ProjectManagerTool::BrokerLease.name(), "broker_lease");
+        assert_eq!(ProjectManagerTool::BrokerLease.target(), ToolTarget::StackLease);
+        assert!(ProjectManagerTool::BrokerLease.mutates_stack());
+        assert!(!ProjectManagerTool::InspectWorkingThread.mutates_stack());
+    }
+
+    #[test]
+    fn mini_factory_catalogs_are_valid_and_honestly_zero_tools() {
+        assert_eq!(CategorizerCapability::ALL.len(), 3);
+        assert_eq!(GeneralQCapability::ALL.len(), 2);
+        assert_eq!(LookbackCapability::ALL.len(), 2);
+        assert_eq!(OutboundComposerCapability::ALL.len(), 2);
+
+        assert_eq!(
+            CategorizerCapability::JsonSchemaGuard.name(),
+            "anvil_cut_burst"
+        );
+        assert_eq!(
+            CategorizerCapability::JsonSchemaGuard.kind(),
+            CapabilityKind::Hook
+        );
+
+        for factory in HarnessFactoryId::ALL_MINI {
+            let catalog = factory.catalog();
+            assert!(!catalog.is_empty());
+            assert_catalog_well_formed(catalog);
+            assert_eq!(
+                HarnessFactoryId::parse(factory.as_str()),
+                Some(*factory)
+            );
+            let tool_count = catalog
+                .iter()
+                .filter(|d| d.kind == CapabilityKind::Tool)
+                .count();
+            assert_eq!(
+                tool_count, 0,
+                "mini factory {:?} should honestly report 0 LLM tools right now",
+                factory
+            );
+        }
+    }
+}
