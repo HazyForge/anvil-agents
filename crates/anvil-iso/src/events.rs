@@ -275,6 +275,10 @@ pub enum VizEvent {
         id: String,
         sender: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_surface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_node: Option<String>,
     },
     /// Prior historical chat turn pre-seeded into `HistoryStore` before live ingress begins
     /// (populates `HISTORY STACK` and Chat Window without entering the open orange Burst Crate).

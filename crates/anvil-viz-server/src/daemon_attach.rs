@@ -99,13 +99,26 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             history_seq,
             sender,
             content,
+            source_surface,
             ..
-        } => vec![VizEvent::MessageStored {
-            seq: *history_seq,
-            id: message_id.clone(),
-            sender: sender.clone(),
-            content: content.clone(),
-        }],
+        } => {
+            let surface_str = source_surface.as_ref().map(|s| match s {
+                ClientSurface::Cli => "cli".to_string(),
+                ClientSurface::Tui => "tui".to_string(),
+                ClientSurface::Mobile => "mobile".to_string(),
+                ClientSurface::Desktop => "desktop".to_string(),
+                ClientSurface::Studio => "studio".to_string(),
+                ClientSurface::Bridge(b) => b.clone(),
+            });
+            vec![VizEvent::MessageStored {
+                seq: *history_seq,
+                id: message_id.clone(),
+                sender: sender.clone(),
+                content: content.clone(),
+                source_surface: surface_str,
+                origin_node: Some(env.origin_node.to_string()),
+            }]
+        }
         DaemonEvent::BurstFlushed {
             burst_id,
             first_seq,
@@ -142,13 +155,20 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             items,
             composed,
             fallback_used,
+            model,
+            input_tokens,
+            output_tokens,
             ..
         } => {
             let viz_items = items
                 .iter()
                 .enumerate()
                 .map(|(idx, i)| OutboundItemViz {
-                    id: format!("{delivery_id}-{idx}"),
+                    id: if i.id.is_empty() {
+                        format!("{delivery_id}-{idx}")
+                    } else {
+                        i.id.clone()
+                    },
                     source_component: i.source.clone(),
                     lane: i.lane.clone(),
                     project_id: i.project_id.clone(),
@@ -190,9 +210,9 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 composed: *composed,
                 fallback_used: *fallback_used,
                 fallback_error: None,
-                model: None,
-                input_tokens: 0,
-                output_tokens: 0,
+                model: model.clone(),
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
                 message_id: message_id.clone(),
                 seq: *history_seq,
                 lane: lane.clone(),

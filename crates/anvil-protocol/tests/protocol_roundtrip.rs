@@ -43,6 +43,9 @@ fn cursor_ordering_and_topic_filtering() {
             requires_reply: false,
             composed: true,
             fallback_used: false,
+            model: Some("gpt-6.2-sol".to_string()),
+            input_tokens: 120,
+            output_tokens: 45,
         },
     };
 

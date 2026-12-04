@@ -728,6 +728,67 @@ export interface ChatMessageItem {
   item_kinds?: string[];
   widgets?: ChatWidget[];
   telemetry?: OutboundDeliveryTelemetry | null;
+  source_surface?: string | null;
+  origin_node?: string | null;
+}
+
+export interface DaemonHealthSnapshot {
+  ok: boolean;
+  service: string;
+  protocol_version: number;
+  node: {
+    node_id: string;
+    label: string;
+    created_at: string;
+  };
+  role: {
+    role: "leader" | "follower" | "electing";
+    term: number;
+    leader_id?: string;
+    leader_label?: string;
+    leader_addr?: string | null;
+  };
+  head_cursor: {
+    term: number;
+    seq: number;
+  };
+  llm_configured: boolean;
+  llm_provider: string;
+  llm_model: string;
+  llm_error?: string | null;
+  mesh_provider: string;
+  mesh_online: boolean;
+  mesh_ip?: string | null;
+}
+
+export interface DaemonClusterSnapshot {
+  self_node: {
+    node_id: string;
+    label: string;
+  };
+  role: DaemonHealthSnapshot["role"];
+  term: number;
+  failover_policy: string;
+  leader_id?: string | null;
+  leader_addr?: string | null;
+  head_cursor: {
+    term: number;
+    seq: number;
+  };
+  mesh: {
+    provider: string;
+    online: boolean;
+    ip?: string | null;
+    dns_name?: string | null;
+  };
+  peers: Array<{
+    node_id: string;
+    label: string;
+    advertise_addr: string;
+    role: string;
+    online: boolean;
+    last_applied_seq: number;
+  }>;
 }
 
 export type ServerWireMsg =

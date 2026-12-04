@@ -1,5 +1,7 @@
 import type {
   BurstConfigDto,
+  DaemonClusterSnapshot,
+  DaemonHealthSnapshot,
   EditorOption,
   FileVisualDiff,
   FsTreeEntryViz,
@@ -129,6 +131,10 @@ export const bridgeApi = {
     }),
   getHarnesses: () =>
     getJson<{ ok: boolean; harnesses: HarnessCapabilitiesSnapshot[] }>("/api/harnesses"),
+  getDaemonStatus: () =>
+    getJson<{ attached: boolean; daemon: DaemonHealthSnapshot | null }>("/api/daemon/status"),
+  getDaemonCluster: () =>
+    getJson<{ attached: boolean; cluster: DaemonClusterSnapshot | null }>("/api/daemon/cluster"),
   getEditors: () =>
     getJson<{ ok: boolean; editors: EditorOption[] }>("/api/editors"),
   browseLocalFs: (path?: string) =>

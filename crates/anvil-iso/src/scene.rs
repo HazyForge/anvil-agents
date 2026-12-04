@@ -43,6 +43,12 @@ pub struct StoredMessageViz {
     pub burst_seq: Option<u64>,
     /// Set on the last message of a sealed burst to draw the exact cutoff seam on the history stack.
     pub cutoff_after: Option<BurstFlushReason>,
+    /// Originating client surface thumbprint (`"studio"`, `"cli"`, `"mobile"`, `"tui"`, `"desktop"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_surface: Option<String>,
+    /// Originating daemon node identifier (`NodeId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_node: Option<String>,
 }
 
 /// Conveyor lifecycle state of a sealed [`FlushedBurstViz`].
@@ -1077,6 +1083,8 @@ impl IsoSceneEngine {
                 id,
                 sender,
                 content,
+                source_surface,
+                origin_node,
             } => {
                 if !self.history_messages.iter().any(|m| m.seq == seq) {
                     self.history_messages.push(StoredMessageViz {
@@ -1086,6 +1094,8 @@ impl IsoSceneEngine {
                         content,
                         burst_seq: None,
                         cutoff_after: None,
+                        source_surface,
+                        origin_node,
                     });
                 }
                 if !self.open_crate_seqs.contains(&seq) {
@@ -1107,6 +1117,8 @@ impl IsoSceneEngine {
                         content,
                         burst_seq: Some(0),
                         cutoff_after: None,
+                        source_surface: None,
+                        origin_node: None,
                     });
                 }
             }
@@ -1557,6 +1569,8 @@ impl IsoSceneEngine {
                         content,
                         burst_seq: Some(0),
                         cutoff_after: None,
+                        source_surface: None,
+                        origin_node: None,
                     });
                 }
             }
@@ -1679,6 +1693,8 @@ impl IsoSceneEngine {
                         content: content.clone(),
                         burst_seq: Some(0),
                         cutoff_after: None,
+                        source_surface: None,
+                        origin_node: None,
                     });
                 }
 

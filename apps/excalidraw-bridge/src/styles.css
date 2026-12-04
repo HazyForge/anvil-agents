@@ -2967,3 +2967,63 @@ label.field-label {
     0 28px 60px rgba(15, 23, 42, 0.3),
     0 0 0 2px rgba(22, 163, 74, 0.55);
 }
+
+/* Daemon gateway pill & multi-client input thumbprint badges */
+.status-dot.daemon-live {
+  background: rgba(8, 145, 178, 0.14);
+  color: #0e7490;
+  border: 1px solid rgba(8, 145, 178, 0.38);
+  font-weight: 700;
+}
+
+.chat-thumbprint-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid rgba(100, 116, 139, 0.32);
+  background: rgba(100, 116, 139, 0.1);
+  color: #334155;
+}
+
+.chat-thumbprint-badge.surface-studio {
+  background: rgba(8, 145, 178, 0.14);
+  border-color: rgba(8, 145, 178, 0.42);
+  color: #0e7490;
+}
+
+.chat-thumbprint-badge.surface-cli {
+  background: rgba(124, 58, 237, 0.13);
+  border-color: rgba(124, 58, 237, 0.4);
+  color: #6d28d9;
+}
+
+.chat-thumbprint-badge.surface-mobile {
+  background: rgba(219, 39, 119, 0.13);
+  border-color: rgba(219, 39, 119, 0.4);
+  color: #be185d;
+}
+
+.chat-thumbprint-badge.surface-tui {
+  background: rgba(202, 138, 4, 0.15);
+  border-color: rgba(202, 138, 4, 0.42);
+  color: #a16207;
+}
+
+.chat-thumbprint-badge.surface-desktop {
+  background: rgba(37, 99, 235, 0.13);
+  border-color: rgba(37, 99, 235, 0.4);
+  color: #1d4ed8;
+}
+
+.chat-node-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  color: #64748b;
+  opacity: 0.85;
+}

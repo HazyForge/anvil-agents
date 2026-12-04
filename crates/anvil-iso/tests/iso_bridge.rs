@@ -52,6 +52,8 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             id: "msg-1".into(),
             sender: "user".into(),
             content: "redesign hazy chat".into(),
+            source_surface: Some("studio".into()),
+            origin_node: Some("node-local".into()),
         }
     );
     iso_emit!(
@@ -61,6 +63,8 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             id: "msg-2".into(),
             sender: "user".into(),
             content: "actually use rust gpu".into(),
+            source_surface: Some("cli".into()),
+            origin_node: Some("node-local".into()),
         }
     );
     assert_eq!(engine.telemetry().open_crate_count, 2);
@@ -88,6 +92,8 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             id: "msg-3".into(),
             sender: "user".into(),
             content: "also check scout runner".into(),
+            source_surface: Some("mobile".into()),
+            origin_node: Some("node-local".into()),
         }
     );
 
@@ -2010,6 +2016,8 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             id: "m-1".into(),
             sender: "user".into(),
             content: "make a script for this repo".into(),
+            source_surface: Some("studio".into()),
+            origin_node: Some("node-local".into()),
         }
     );
     iso_emit!(
@@ -2019,6 +2027,8 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             id: "m-2".into(),
             sender: "user".into(),
             content: "actually more like a skill".into(),
+            source_surface: Some("cli".into()),
+            origin_node: Some("node-local".into()),
         }
     );
     let buffered = engine.render_scene();
@@ -2026,6 +2036,22 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
         p,
         anvil_iso::RenderPrimitive::Box { id, node_id, .. }
             if id == "crate_msg_1" && node_id == "history"
+    )));
+    // Client thumbprint 3D stamps & daemon ingress badge render cleanly for Studio + CLI inputs.
+    assert!(buffered.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "hist_thumb_1" && lbl == "STU"
+    )));
+    assert!(buffered.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "hist_thumb_2" && lbl == "CLI"
+    )));
+    assert!(buffered.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::ModelTag { id, model_label, .. }
+            if id == "daemon_ingress_thumbprint" && model_label.contains("CLI")
     )));
     assert!(buffered.primitives.iter().any(|p| matches!(
         p,

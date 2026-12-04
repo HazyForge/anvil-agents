@@ -16,6 +16,8 @@ import type {
   BehaviorRule,
   BurstConfigDto,
   ChatMessageItem,
+  DaemonClusterSnapshot,
+  DaemonHealthSnapshot,
   EditorOption,
   FileDiffPreviewViz,
   FileVisualDiff,
@@ -595,7 +597,15 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
     const id = String(ev.id ?? `m-${seq}`);
     const sender = String(ev.sender ?? "user");
     const content = String(ev.content ?? "");
-    return { id, seq, sender, content };
+    const source_surface =
+      typeof ev.source_surface === "string" && ev.source_surface.trim().length > 0
+        ? ev.source_surface.trim()
+        : null;
+    const origin_node =
+      typeof ev.origin_node === "string" && ev.origin_node.trim().length > 0
+        ? ev.origin_node.trim()
+        : null;
+    return { id, seq, sender, content, source_surface, origin_node };
   }
   if (ev.type === "history_message_seeded") {
     const seq = Number(ev.seq ?? 0);
@@ -1229,15 +1239,41 @@ export default function App() {
   const [piLoadingProtocol, setPiLoadingProtocol] = useState(false);
   const [expandedVerbatimSeqs, setExpandedVerbatimSeqs] = useState<Record<number, boolean>>({});
   const [registeredHarnesses, setRegisteredHarnesses] = useState<HarnessCapabilitiesSnapshot[]>([]);
+  const [daemonAttached, setDaemonAttached] = useState(false);
+  const [daemonHealth, setDaemonHealth] = useState<DaemonHealthSnapshot | null>(null);
+  const [daemonCluster, setDaemonCluster] = useState<DaemonClusterSnapshot | null>(null);
 
   useEffect(() => {
-    if (!connectedToRustServer) return;
+    if (!connectedToRustServer) {
+      setDaemonAttached(false);
+      setDaemonHealth(null);
+      setDaemonCluster(null);
+      return;
+    }
     bridgeApi
       .getHarnesses()
       .then((res) => {
         if (Array.isArray(res?.harnesses)) setRegisteredHarnesses(res.harnesses);
       })
       .catch(() => {});
+
+    const refreshDaemon = () => {
+      Promise.all([
+        bridgeApi.getDaemonStatus().catch(() => null),
+        bridgeApi.getDaemonCluster().catch(() => null),
+      ]).then(([st, cl]) => {
+        if (st) {
+          setDaemonAttached(Boolean(st.attached));
+          setDaemonHealth(st.daemon ?? null);
+        }
+        if (cl) {
+          setDaemonCluster(cl.cluster ?? null);
+        }
+      });
+    };
+    refreshDaemon();
+    const timer = window.setInterval(refreshDaemon, 5000);
+    return () => window.clearInterval(timer);
   }, [connectedToRustServer]);
 
   const activePiProjectId = useMemo(() => {
@@ -2746,9 +2782,27 @@ export default function App() {
               )}
             </>
           ) : (
-            <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
-              {connectedToRustServer ? "● RUST LIVE :4177" : "● SERVER OFFLINE"}
-            </span>
+            <>
+              {connectedToRustServer && daemonAttached && daemonHealth ? (
+                <span
+                  className="status-dot daemon-live"
+                  title={`Attached to anvil-agentd (${daemonHealth.node.node_id}) · role=${daemonHealth.role.role} · term=${daemonHealth.role.term} · mesh=${daemonHealth.mesh_provider} (${daemonHealth.mesh_ip ?? "-"}) · peers=${daemonCluster?.peers.length ?? 0}`}
+                >
+                  ◎ {daemonHealth.role.role.toUpperCase()} t{daemonHealth.role.term} ·{" "}
+                  {daemonHealth.node.label}
+                  {daemonHealth.mesh_provider !== "static"
+                    ? ` · ${daemonHealth.mesh_provider}`
+                    : ""}
+                  {daemonCluster && daemonCluster.peers.length > 0
+                    ? ` · ${daemonCluster.peers.filter((p) => p.online).length}/${daemonCluster.peers.length}p`
+                    : ""}
+                </span>
+              ) : (
+                <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
+                  {connectedToRustServer ? "● RUST LIVE :4177" : "● SERVER OFFLINE"}
+                </span>
+              )}
+            </>
           )}
           {liveUi && (
             <span
@@ -3848,13 +3902,28 @@ export default function App() {
                 <div className="chat-messages">
                   {chatMessages.length === 0 ? (
                     <div className="chat-empty">
-                      <strong>Live Chat Window</strong>
+                      <strong>
+                        {daemonAttached ? "Live Daemon Chat (Studio Client)" : "Live Chat Window"}
+                      </strong>
                       <br />
-                      Every message you send enters <code>MessageIngress</code>, coalesces in the
-                      Burst Crate, and gets routed by the real LLM. Whenever the system needs
-                      clarification (like asking what to name a new project), answers a{" "}
-                      <code>Q</code> question, or confirms queued tasks, it replies right here — and
-                      your follow-up uses full chat history.
+                      {daemonAttached ? (
+                        <>
+                          Connected as the <code>STUDIO</code> client to{" "}
+                          <code>anvil-agentd</code> (
+                          <code>{daemonHealth?.node.label ?? "daemon"}</code>). Messages sent here
+                          get stamped with a <code>STUDIO</code> thumbprint, and messages sent from{" "}
+                          <code>CLI</code>, <code>TUI</code>, or <code>MOBILE</code> stream in live
+                          with their own thumbprints too.
+                        </>
+                      ) : (
+                        <>
+                          Every message you send enters <code>MessageIngress</code>, coalesces in
+                          the Burst Crate, and gets routed by the real LLM. Whenever the system
+                          needs clarification (like asking what to name a new project), answers a{" "}
+                          <code>Q</code> question, or confirms queued tasks, it replies right here —
+                          and your follow-up uses full chat history.
+                        </>
+                      )}
                     </div>
                   ) : (
                     chatMessages.map((m) => {
@@ -3917,7 +3986,27 @@ export default function App() {
                                 )}
                               </>
                             ) : (
-                              <span>you · m{m.seq}</span>
+                              <>
+                                <span>you · m{m.seq}</span>
+                                {m.source_surface && (
+                                  <span
+                                    className={`chat-thumbprint-badge surface-${m.source_surface.toLowerCase()}`}
+                                    title={`Client thumbprint: ${m.source_surface}${m.origin_node ? ` · daemon node: ${m.origin_node}` : ""}`}
+                                  >
+                                    ◎ {m.source_surface.toUpperCase()}
+                                  </span>
+                                )}
+                                {m.origin_node && m.origin_node !== "local" && (
+                                  <span
+                                    className="chat-node-chip"
+                                    title={`Origin daemon node: ${m.origin_node}`}
+                                  >
+                                    {m.origin_node.length > 12
+                                      ? m.origin_node.slice(0, 12)
+                                      : m.origin_node}
+                                  </span>
+                                )}
+                              </>
                             )}
                           </div>
                           <div className="chat-bubble">

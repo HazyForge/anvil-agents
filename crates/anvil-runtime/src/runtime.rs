@@ -2454,6 +2454,7 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
         .items
         .into_iter()
         .map(|i| ChatDeliveryItemDto {
+            id: i.id,
             source: i.source_component,
             kind: i.kind.as_str().to_string(),
             title: i.title,
@@ -2478,6 +2479,9 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
         requires_reply,
         composed: delivery.composed,
         fallback_used: delivery.fallback_used,
+        model: delivery.model,
+        input_tokens: delivery.input_tokens,
+        output_tokens: delivery.output_tokens,
     }
 }
 

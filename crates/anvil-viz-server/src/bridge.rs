@@ -5105,6 +5105,8 @@ async fn map_ingress_event(
                 id: message.id.to_string(),
                 sender: message.sender.to_string(),
                 content: message.content,
+                source_surface: Some("studio".to_string()),
+                origin_node: Some("local".to_string()),
             }
         }
         IngressEvent::BurstFlushed { burst } => {

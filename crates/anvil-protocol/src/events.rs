@@ -100,6 +100,12 @@ pub enum DaemonEvent {
         composed: bool,
         #[serde(default)]
         fallback_used: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
     },
     ChatActivityChanged {
         destination: String,

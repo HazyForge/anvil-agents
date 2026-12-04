@@ -470,11 +470,42 @@ impl IsoSceneEngine {
                 } else {
                     palette_for_part(rule.part, IsoPalette::Blue)
                 };
+                let surface_tag = msg
+                    .source_surface
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let label = if is_assistant {
                     format!("a{}", msg.seq)
                 } else {
-                    render_template(&rule.label_template, &[("seq", &msg.seq.to_string())])
+                    let base =
+                        render_template(&rule.label_template, &[("seq", &msg.seq.to_string())]);
+                    match surface_tag {
+                        Some(surf) => format!("{base}·{}", surf.to_ascii_uppercase()),
+                        None => base,
+                    }
                 };
+                let mut fields = vec![
+                    ("Sequence".into(), format!("seq = {}", msg.seq)),
+                    (
+                        "Cutoff After".into(),
+                        msg.cutoff_after
+                            .map(|r| r.as_str().to_string())
+                            .unwrap_or_else(|| {
+                                if is_assistant {
+                                    "outbound reply (context for follow-ups)".into()
+                                } else {
+                                    "none (grouped with next)".into()
+                                }
+                            }),
+                    ),
+                ];
+                if let Some(surf) = surface_tag {
+                    fields.push(("Client Thumbprint".into(), surf.to_ascii_uppercase()));
+                }
+                if let Some(node) = msg.origin_node.as_deref().filter(|s| !s.is_empty()) {
+                    fields.push(("Origin Daemon Node".into(), node.to_string()));
+                }
                 primitives.push(RenderPrimitive::Box {
                     id: format!("hist_msg_{}", msg.seq),
                     node_id: "history".into(),
@@ -498,6 +529,8 @@ impl IsoSceneEngine {
                         },
                         badge: if is_assistant {
                             "ASSISTANT OUT".into()
+                        } else if let Some(surf) = surface_tag {
+                            format!("IN · {}", surf.to_ascii_uppercase())
                         } else {
                             msg.burst_seq
                                 .map(|b| format!("Burst B{b}"))
@@ -510,25 +543,66 @@ impl IsoSceneEngine {
                         } else {
                             "#1971c2".into()
                         },
-                        subtitle: Some(format!("id={} · sender={}", msg.id, msg.sender)),
+                        subtitle: Some(match surface_tag {
+                            Some(surf) => format!("id={} · sender={} · client={surf}", msg.id, msg.sender),
+                            None => format!("id={} · sender={}", msg.id, msg.sender),
+                        }),
                         body: Some(msg.content.clone()),
-                        fields: vec![
-                            ("Sequence".into(), format!("seq = {}", msg.seq)),
-                            (
-                                "Cutoff After".into(),
-                                msg.cutoff_after
-                                    .map(|r| r.as_str().to_string())
-                                    .unwrap_or_else(|| {
-                                        if is_assistant {
-                                            "outbound reply (context for follow-ups)".into()
-                                        } else {
-                                            "none (grouped with next)".into()
-                                        }
-                                    }),
-                            ),
-                        ],
+                        fields,
                     }),
                 });
+                // Tactile 3D client thumbprint stamp on the front-left corner of every incoming message slab.
+                if !is_assistant
+                    && let Some(surf) = surface_tag
+                {
+                    let (thumb_pal, thumb_accent) = match surf.to_ascii_lowercase().as_str() {
+                        "studio" => (IsoPalette::Cyan, "#0891b2"),
+                        "cli" => (IsoPalette::Purple, "#7c3aed"),
+                        "mobile" => (IsoPalette::Pink, "#db2777"),
+                        "tui" => (IsoPalette::Yellow, "#ca8a04"),
+                        "desktop" => (IsoPalette::Blue, "#2563eb"),
+                        _ => (IsoPalette::Grey, "#475569"),
+                    };
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("hist_thumb_{}", msg.seq),
+                        node_id: "history".into(),
+                        x: history_cell.x + 10.52,
+                        y: history_cell.y + 1.65,
+                        z: z + 0.10,
+                        w: 0.72,
+                        d: 0.95,
+                        h: 0.68,
+                        palette: thumb_pal,
+                        opacity: 0.98,
+                        dashed: false,
+                        struck: false,
+                        face_label: Some(
+                            surf.chars()
+                                .take(3)
+                                .collect::<String>()
+                                .to_ascii_uppercase(),
+                        ),
+                        anim: AnimHint::PulseActive,
+                        inspect: Some(InspectInfo {
+                            title: format!("Client Thumbprint · {}", surf.to_ascii_uppercase()),
+                            badge: "DAEMON INPUT".into(),
+                            accent: thumb_accent.into(),
+                            subtitle: msg
+                                .origin_node
+                                .as_ref()
+                                .map(|n| format!("daemon node: {n}")),
+                            body: Some(format!(
+                                "Inbound message m{} arrived from the {} client surface.",
+                                msg.seq,
+                                surf.to_ascii_uppercase()
+                            )),
+                            fields: vec![
+                                ("Surface".into(), surf.to_string()),
+                                ("Message".into(), format!("m{}", msg.seq)),
+                            ],
+                        }),
+                    });
+                }
             }
             z += 1.10;
 
@@ -577,6 +651,46 @@ impl IsoSceneEngine {
                 });
                 z += 0.68;
             }
+        }
+
+        // Latest incoming client thumbprint tag above the History Stack so multi-client daemon inputs
+        // (Studio, CLI, Mobile, TUI) are immediately recognizable at a glance on the 3D floor.
+        if let Some(latest_in) = self
+            .history_messages
+            .iter()
+            .rev()
+            .find(|m| m.sender != "assistant" && m.source_surface.is_some())
+            && let Some(surf) = latest_in.source_surface.as_deref()
+        {
+            let surf_upper = surf.to_ascii_uppercase();
+            let node_short = latest_in
+                .origin_node
+                .as_deref()
+                .map(|n| if n.len() > 14 { &n[..14] } else { n });
+            primitives.push(RenderPrimitive::ModelTag {
+                id: "daemon_ingress_thumbprint".into(),
+                node_id: "history".into(),
+                at: IsoCoord::new(history_cell.x + 14.3, history_cell.y + 3.5, z + 0.85),
+                model_label: format!("◎ IN · {surf_upper}"),
+                status: "ok".into(),
+                detail: node_short.map(|n| format!("daemon:{n}")),
+                inspect: Some(InspectInfo {
+                    title: format!("Daemon Client Ingress · {surf_upper}"),
+                    badge: "CLIENT THUMBPRINT".into(),
+                    accent: "#0891b2".into(),
+                    subtitle: latest_in
+                        .origin_node
+                        .as_ref()
+                        .map(|n| format!("origin_node = {n}")),
+                    body: Some(
+                        "Shows which client surface (Studio, CLI, Mobile, TUI, Desktop) stamped the latest message into anvil-agentd.".into(),
+                    ),
+                    fields: vec![
+                        ("Latest Client".into(), surf_upper),
+                        ("Message".into(), format!("m{}", latest_in.seq)),
+                    ],
+                }),
+            });
         }
 
         // Front nameplate bezel on the History Stack plinth

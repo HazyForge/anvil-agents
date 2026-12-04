@@ -31,6 +31,8 @@ pub enum ChatWidgetDto {
 /// Compact metadata describing one upstream agent item folded into an outbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatDeliveryItemDto {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub source: String,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
