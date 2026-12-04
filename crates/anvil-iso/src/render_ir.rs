@@ -349,7 +349,99 @@ pub enum RenderPrimitive {
     },
 }
 
-/// Draggable node footprint metadata used for hit-testing & ghost-cell snap previews.
+/// Axis-aligned 3D bounding box in isometric grid cells (`x`, `y`, `z`).
+/// Captures the true aggregate footprint of a grouped object (base pad + docks + tool boards + stacks).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IsoBounds {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+impl IsoBounds {
+    pub const fn new(
+        min_x: f64,
+        min_y: f64,
+        min_z: f64,
+        max_x: f64,
+        max_y: f64,
+        max_z: f64,
+    ) -> Self {
+        Self {
+            min_x,
+            min_y,
+            min_z,
+            max_x,
+            max_y,
+            max_z,
+        }
+    }
+
+    pub fn from_box(x: f64, y: f64, z: f64, w: f64, d: f64, h: f64) -> Self {
+        Self {
+            min_x: x,
+            min_y: y,
+            min_z: z,
+            max_x: x + w.max(0.0),
+            max_y: y + d.max(0.0),
+            max_z: z + h.max(0.0),
+        }
+    }
+
+    pub fn width(&self) -> f64 {
+        (self.max_x - self.min_x).max(0.0)
+    }
+
+    pub fn depth(&self) -> f64 {
+        (self.max_y - self.min_y).max(0.0)
+    }
+
+    pub fn height(&self) -> f64 {
+        (self.max_z - self.min_z).max(0.0)
+    }
+
+    pub fn union(&self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            min_z: self.min_z.min(other.min_z),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+            max_z: self.max_z.max(other.max_z),
+        }
+    }
+
+    pub fn translated(&self, dx: f64, dy: f64, dz: f64) -> Self {
+        Self {
+            min_x: self.min_x + dx,
+            min_y: self.min_y + dy,
+            min_z: self.min_z + dz,
+            max_x: self.max_x + dx,
+            max_y: self.max_y + dy,
+            max_z: self.max_z + dz,
+        }
+    }
+
+    /// Translate local group bounds (relative to the group's anchor) into world grid coordinates.
+    pub fn at_anchor(&self, anchor: IsoCoord) -> Self {
+        self.translated(anchor.x, anchor.y, anchor.z)
+    }
+
+    /// True if two bounds overlap in the XY floor plane (including a required clearance `gap`).
+    pub fn intersects_xy(&self, other: &Self, gap: f64) -> bool {
+        let eps = 1e-4;
+        self.min_x < other.max_x + gap - eps
+            && self.max_x + gap - eps > other.min_x
+            && self.min_y < other.max_y + gap - eps
+            && self.max_y + gap - eps > other.min_y
+    }
+}
+
+/// Draggable node footprint metadata used for hit-testing, ghost-cell snap previews,
+/// conveyor obstacle avoidance, and non-overlapping placement of newly spawned objects.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DraggableNodeInfo {
     pub node_id: String,
@@ -357,6 +449,8 @@ pub struct DraggableNodeInfo {
     pub anchor: IsoCoord,
     pub width: f64,
     pub depth: f64,
+    /// True aggregate 3D bounding box across all structural primitives belonging to this group.
+    pub bounds: IsoBounds,
     pub accent: String,
 }
 

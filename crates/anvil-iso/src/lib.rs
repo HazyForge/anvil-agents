@@ -7,7 +7,9 @@
 //! - [`iso_emit!`] feeds live [`VizEvent`]s from Rust code into [`IsoSceneEngine`].
 //! - With `--features wasm`, [`WasmIsoBridge`] compiles directly to WebAssembly for the browser!
 
+pub mod belt_router;
 pub mod events;
+pub mod floor_layout;
 pub mod grid;
 pub mod library;
 pub mod macros;
@@ -28,15 +30,24 @@ pub const DEFAULT_LIBRARY_JSON: &str =
 pub const DEFAULT_REDRAW_JSON: &str =
     include_str!("../../../assets/excalidraw/anvil-agents-iso-redraw.excalidraw");
 
+pub use belt_router::{
+    BELT_SURFACE_Z_OFFSET, BRIDGE_LIFT_Z, BeltNetwork, BeltRouter, BeltSpec, BeltTerminal,
+    ObstacleRect, RoutedBelt,
+};
 pub use events::{
     BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz,
     OutboundDeliveryTelemetryViz, OutboundItemViz, ProjectQueueReceiptViz, VizEvent, VizEventKind,
+};
+pub use floor_layout::{
+    FloorPlacer, OccupiedGroup, PlacementBias, core_group_local_bounds, fs_island_dimensions,
+    fs_island_local_bounds, preferred_project_slot, project_group_local_bounds,
+    structural_primitive_bounds, sync_node_group_bounds,
 };
 pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};
 pub use parts::{IsoPart, PartCatalogEntry};
 pub use render_ir::{
-    AnimHint, BeltChevronStyle, BeltRailStyle, DraggableNodeInfo, InspectInfo, IsoDir,
+    AnimHint, BeltChevronStyle, BeltRailStyle, DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir,
     IsoInteraction, ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
 };
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};

@@ -62,6 +62,339 @@ export interface EvaluatedParcel {
   atDock: boolean;
 }
 
+export interface SmoothedBeltSample {
+  x: number;
+  y: number;
+  z: number;
+  /** Unit forward tangent in XY plane */
+  tx: number;
+  ty: number;
+  /** Unit left normal in XY plane (-ty, tx) */
+  nx: number;
+  ny: number;
+  /** Cumulative 3D arc length from start */
+  dist: number;
+  /** Left & right top-edge world XY offsets for any rail/deck half-width (safe against tight inner-curve folding) */
+  arcCenterX: number | null;
+  arcCenterY: number | null;
+  arcRadius: number;
+  /** +1 if turning left (inner = left), -1 if turning right (inner = right), 0 on straight segments */
+  arcTurnSign: number;
+}
+
+export function beltFilletRadius(halfW: number): number {
+  return Math.max(halfW * 1.65, 1.35);
+}
+
+/**
+ * Compute offset point `(x, y)` on the left (`side = +1`) or right (`side = -1`) of a smoothed belt sample.
+ * On tight curves where `r < offset + minInner`, clamps inner radius radially from the arc center so
+ * inside rails & edges stay smooth and NEVER fold or self-intersect.
+ */
+function sampleOffsetXY(
+  s: SmoothedBeltSample,
+  side: 1 | -1,
+  offset: number
+): { x: number; y: number } {
+  if (s.arcCenterX !== null && s.arcCenterY !== null && s.arcTurnSign !== 0) {
+    const isInner = side === s.arcTurnSign;
+    const radX = (s.x - s.arcCenterX) / Math.max(1e-6, s.arcRadius);
+    const radY = (s.y - s.arcCenterY) / Math.max(1e-6, s.arcRadius);
+    const rEff = isInner ? Math.max(0.05, s.arcRadius - offset) : s.arcRadius + offset;
+    return {
+      x: s.arcCenterX + radX * rEff,
+      y: s.arcCenterY + radY * rEff,
+    };
+  }
+  return {
+    x: s.x + s.nx * (offset * side),
+    y: s.y + s.ny * (offset * side),
+  };
+}
+
+/**
+ * Convert an orthogonal (or general) 3D waypoint polyline into a smooth C¹ circular-fillet ribbon centerline.
+ * Preserves exact start/end port anchors and optionally tracks the arc-length distance of `splitIdx`.
+ */
+export function buildSmoothedBeltPath(
+  rawPts: IsoCoord[],
+  targetRadius: number,
+  splitWaypointIdx?: number
+): { samples: SmoothedBeltSample[]; totalLen: number; splitDist: number } {
+  // 1. Deduplicate near-identical consecutive points while remapping splitWaypointIdx
+  const pts: IsoCoord[] = [];
+  let mappedSplitIdx = splitWaypointIdx ?? -1;
+  for (let i = 0; i < rawPts.length; i++) {
+    const p = rawPts[i];
+    const prev = pts[pts.length - 1];
+    if (
+      prev &&
+      Math.hypot(p.x - prev.x, p.y - prev.y) < 1e-4 &&
+      Math.abs(p.z - prev.z) < 1e-4
+    ) {
+      if (i === splitWaypointIdx) mappedSplitIdx = pts.length - 1;
+      continue;
+    }
+    if (i === splitWaypointIdx) mappedSplitIdx = pts.length;
+    pts.push(p);
+  }
+
+  if (pts.length === 0) {
+    return { samples: [], totalLen: 0, splitDist: 0 };
+  }
+  if (pts.length === 1) {
+    return {
+      samples: [
+        {
+          x: pts[0].x,
+          y: pts[0].y,
+          z: pts[0].z,
+          tx: 1,
+          ty: 0,
+          nx: 0,
+          ny: 1,
+          dist: 0,
+          arcCenterX: null,
+          arcCenterY: null,
+          arcRadius: 0,
+          arcTurnSign: 0,
+        },
+      ],
+      totalLen: 0,
+      splitDist: 0,
+    };
+  }
+
+  const n = pts.length;
+  const samples: SmoothedBeltSample[] = [];
+  let totalDist = 0;
+  let splitDist = 0;
+  let splitCaptured = false;
+
+  const pushSample = (
+    x: number,
+    y: number,
+    z: number,
+    tx: number,
+    ty: number,
+    arcCenterX: number | null = null,
+    arcCenterY: number | null = null,
+    arcRadius = 0,
+    arcTurnSign = 0
+  ) => {
+    const prev = samples[samples.length - 1];
+    if (prev) {
+      const step = Math.hypot(x - prev.x, y - prev.y, z - prev.z);
+      if (step < 1e-4) {
+        // Update tangent/arc metadata on degenerate join if needed
+        return;
+      }
+      totalDist += step;
+    }
+    const tLen = Math.hypot(tx, ty) || 1;
+    const utx = tx / tLen;
+    const uty = ty / tLen;
+    samples.push({
+      x,
+      y,
+      z,
+      tx: utx,
+      ty: uty,
+      nx: -uty,
+      ny: utx,
+      dist: totalDist,
+      arcCenterX,
+      arcCenterY,
+      arcRadius,
+      arcTurnSign,
+    });
+  };
+
+  // Precompute per-corner fillet radii so adjacent corners never consume past their shared segment's midpoint
+  const cornerRadii = new Array<number>(n).fill(0);
+  for (let i = 1; i < n - 1; i++) {
+    const a = pts[i - 1];
+    const c = pts[i];
+    const b = pts[i + 1];
+    if (Math.abs(a.z - c.z) > 1e-3 || Math.abs(b.z - c.z) > 1e-3) continue;
+    const len1 = Math.hypot(c.x - a.x, c.y - a.y);
+    const len2 = Math.hypot(b.x - c.x, b.y - c.y);
+    if (len1 < 0.25 || len2 < 0.25) continue;
+    const u1x = (c.x - a.x) / len1;
+    const u1y = (c.y - a.y) / len1;
+    const u2x = (b.x - c.x) / len2;
+    const u2y = (b.y - c.y) / len2;
+    const dot = u1x * u2x + u1y * u2y;
+    if (Math.abs(dot) > 0.985) continue; // collinear or 180°
+
+    // Free endpoints aren't filleted, so a corner adjacent to an endpoint can take up to 80% of that stub!
+    const max1 = i - 1 === 0 ? Math.max(0, len1 - 0.24) * 0.92 : len1 * 0.48;
+    const max2 = i + 1 === n - 1 ? Math.max(0, len2 - 0.24) * 0.92 : len2 * 0.48;
+    const r = Math.min(targetRadius, max1, max2);
+    if (r >= 0.22) {
+      cornerRadii[i] = r;
+    }
+  }
+
+  // Initial point
+  {
+    const d0x = pts[1].x - pts[0].x;
+    const d0y = pts[1].y - pts[0].y;
+    const d0l = Math.hypot(d0x, d0y) || 1;
+    pushSample(pts[0].x, pts[0].y, pts[0].z, d0x / d0l, d0y / d0l);
+    if (mappedSplitIdx === 0) {
+      splitDist = 0;
+      splitCaptured = true;
+    }
+  }
+
+  const ARC_STEPS = 10;
+
+  for (let i = 1; i < n - 1; i++) {
+    const a = pts[i - 1];
+    const c = pts[i];
+    const b = pts[i + 1];
+    const len1 = Math.hypot(c.x - a.x, c.y - a.y) || 1;
+    const len2 = Math.hypot(b.x - c.x, b.y - c.y) || 1;
+    const u1x = (c.x - a.x) / len1;
+    const u1y = (c.y - a.y) / len1;
+    const u2x = (b.x - c.x) / len2;
+    const u2y = (b.y - c.y) / len2;
+    const r = cornerRadii[i];
+
+    if (r <= 0) {
+      // Elevation ramp or collinear vertex — keep exact
+      pushSample(c.x, c.y, c.z, u1x, u1y);
+      if (i === mappedSplitIdx) {
+        splitDist = totalDist;
+        splitCaptured = true;
+      }
+      continue;
+    }
+
+    const t1x = c.x - u1x * r;
+    const t1y = c.y - u1y * r;
+    const t2x = c.x + u2x * r;
+    const t2y = c.y + u2y * r;
+    const dot = u1x * u2x + u1y * u2y;
+    const cross = u1x * u2y - u1y * u2x;
+    const turnSign = cross >= 0 ? 1 : -1;
+
+    // Exact circular quarter-arc for 90° orthogonal bends (constant concentric rail width!)
+    if (Math.abs(dot) < 0.08) {
+      const ox = t1x + u2x * r;
+      const oy = t1y + u2y * r;
+
+      // End of incoming straight segment (also arc start theta = 0)
+      pushSample(t1x, t1y, c.z, u1x, u1y, ox, oy, r, turnSign);
+
+      for (let k = 1; k < ARC_STEPS; k++) {
+        const theta = (k / ARC_STEPS) * (Math.PI * 0.5);
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+        const px = ox - u2x * (r * cosT) + u1x * (r * sinT);
+        const py = oy - u2y * (r * cosT) + u1y * (r * sinT);
+        const tx = u1x * cosT + u2x * sinT;
+        const ty = u1y * cosT + u2y * sinT;
+        pushSample(px, py, c.z, tx, ty, ox, oy, r, turnSign);
+        if (i === mappedSplitIdx && k === Math.floor(ARC_STEPS / 2)) {
+          splitDist = totalDist;
+          splitCaptured = true;
+        }
+      }
+
+      // End of arc / start of outgoing straight segment (theta = pi/2)
+      pushSample(t2x, t2y, c.z, u2x, u2y, ox, oy, r, turnSign);
+    } else {
+      // Smooth quadratic Bézier fillet fallback for any non-90° bend
+      pushSample(t1x, t1y, c.z, u1x, u1y);
+      for (let k = 1; k < ARC_STEPS; k++) {
+        const u = k / ARC_STEPS;
+        const om = 1 - u;
+        const px = om * om * t1x + 2 * om * u * c.x + u * u * t2x;
+        const py = om * om * t1y + 2 * om * u * c.y + u * u * t2y;
+        const tx = 2 * om * (c.x - t1x) + 2 * u * (t2x - c.x);
+        const ty = 2 * om * (c.y - t1y) + 2 * u * (t2y - c.y);
+        pushSample(px, py, c.z, tx, ty);
+        if (i === mappedSplitIdx && k === Math.floor(ARC_STEPS / 2)) {
+          splitDist = totalDist;
+          splitCaptured = true;
+        }
+      }
+      pushSample(t2x, t2y, c.z, u2x, u2y);
+    }
+  }
+
+  // Final point
+  {
+    const a = pts[n - 2];
+    const b = pts[n - 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dl = Math.hypot(dx, dy) || 1;
+    pushSample(b.x, b.y, b.z, dx / dl, dy / dl);
+    if (!splitCaptured && mappedSplitIdx >= n - 1) {
+      splitDist = totalDist;
+    }
+  }
+
+  return { samples, totalLen: totalDist, splitDist };
+}
+
+function sampleSmoothedBelt(samples: SmoothedBeltSample[], dist: number): SmoothedBeltSample {
+  if (samples.length === 0) {
+    return {
+      x: 0,
+      y: 0,
+      z: 0,
+      tx: 1,
+      ty: 0,
+      nx: 0,
+      ny: 1,
+      dist: 0,
+      arcCenterX: null,
+      arcCenterY: null,
+      arcRadius: 0,
+      arcTurnSign: 0,
+    };
+  }
+  if (samples.length === 1 || dist <= 0) return samples[0];
+  const last = samples[samples.length - 1];
+  if (dist >= last.dist) return last;
+
+  // Binary search on monotonically increasing `dist`
+  let lo = 0;
+  let hi = samples.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid].dist <= dist) lo = mid;
+    else hi = mid;
+  }
+  const a = samples[lo];
+  const b = samples[hi];
+  const segLen = Math.max(1e-6, b.dist - a.dist);
+  const u = (dist - a.dist) / segLen;
+  const tx = a.tx + (b.tx - a.tx) * u;
+  const ty = a.ty + (b.ty - a.ty) * u;
+  const tl = Math.hypot(tx, ty) || 1;
+  const utx = tx / tl;
+  const uty = ty / tl;
+  return {
+    x: a.x + (b.x - a.x) * u,
+    y: a.y + (b.y - a.y) * u,
+    z: a.z + (b.z - a.z) * u,
+    tx: utx,
+    ty: uty,
+    nx: -uty,
+    ny: utx,
+    dist,
+    arcCenterX: null,
+    arcCenterY: null,
+    arcRadius: 0,
+    arcTurnSign: 0,
+  };
+}
+
 export function polyLengths(pts: IsoCoord[]): { cum: number[]; total: number } {
   const cum: number[] = [0];
   let total = 0;
@@ -115,9 +448,16 @@ export function evaluateParcelMotion(
   }
 ): EvaluatedParcel {
   const path = parcel.path;
-  const { cum, total } = polyLengths(path);
+  const parcelHalfW =
+    parcel.lane === "fluff"
+      ? 0.525
+      : parcel.lane === "project" || parcel.lane === "new_project"
+        ? 0.825
+        : 0.775;
   const splitIdx = Math.max(0, Math.min(path.length - 1, parcel.splitter_waypoint_index));
-  const splitDist = cum[splitIdx] ?? 0;
+  const smoothed = buildSmoothedBeltPath(path, beltFilletRadius(parcelHalfW), splitIdx);
+  const total = smoothed.totalLen;
+  const splitDist = smoothed.splitDist;
   const dockPt = path[path.length - 1] ?? parcel.entry_target;
 
   if (!opts.showcase && opts.mode === "off") {
@@ -193,7 +533,8 @@ export function evaluateParcelMotion(
   if (elapsedSec < beltDurSec) {
     const u = elapsedSec / Math.max(1e-6, beltDurSec);
     const dist = u * total;
-    const pos = samplePolyline(path, cum, dist);
+    const s = sampleSmoothedBelt(smoothed.samples, dist);
+    const pos: IsoCoord = { x: s.x, y: s.y, z: s.z };
     const sDist = Math.abs(dist - splitDist);
     return {
       parcel,
@@ -355,8 +696,25 @@ function drawRoundedPill(
   ctx.restore();
 }
 
+function blendHexColor(hexA: string, hexB: string, t: number): string {
+  const c = Math.max(0, Math.min(1, t));
+  const a = parseInt(hexA.slice(1), 16);
+  const b = parseInt(hexB.slice(1), 16);
+  const ar = (a >> 16) & 255;
+  const ag = (a >> 8) & 255;
+  const ab = a & 255;
+  const br = (b >> 16) & 255;
+  const bg = (b >> 8) & 255;
+  const bb = b & 255;
+  const rr = Math.round(ar + (br - ar) * c);
+  const rg = Math.round(ag + (bg - ag) * c);
+  const rb = Math.round(ab + (bb - ab) * c);
+  return `rgb(${rr}, ${rg}, ${rb})`;
+}
+
 /**
- * Draw a reusable orthogonal multi-segment isometric conveyor belt with non-color rail & chevron cues.
+ * Draw a seamless, curved 3D isometric conveyor belt ribbon with continuous rails & rotating chevrons.
+ * Replaces overlapped corner slabs with exact circular-fillet 3D extrusions and a single continuous deck.
  */
 export function drawIsoBeltRun(
   ctx: CanvasRenderingContext2D,
@@ -379,65 +737,257 @@ export function drawIsoBeltRun(
   const rightColor = isChute ? "#cbd5e1" : "#334155";
   const edgeStroke = isHovered ? "#2563eb" : activeFlow ? pal.stroke : "#334155";
 
-  // Sort segments back-to-front by centroid (x + y) so isometric depth is clean
-  type Seg = { ax: number; ay: number; bx: number; by: number; z: number; idx: number };
-  const segs: Seg[] = [];
-  for (let i = 0; i < pts.length - 1; i++) {
-    const a = pts[i];
-    const b = pts[i + 1];
-    if (Math.hypot(b.x - a.x, b.y - a.y) < 1e-3) continue;
-    segs.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, z: a.z, idx: i });
+  const { samples, totalLen } = buildSmoothedBeltPath(pts, beltFilletRadius(halfW));
+  if (samples.length < 2) return [];
+
+  // Split into contiguous elevation spans (1 single span for planar belts; ground + bridge spans if lifted)
+  type Span = { samples: SmoothedBeltSample[]; maxZ: number };
+  const spans: Span[] = [];
+  let curSpan: SmoothedBeltSample[] = [samples[0]];
+  let curElevated = samples[0].z > 0.15;
+  for (let i = 1; i < samples.length; i++) {
+    const s = samples[i];
+    const elev = s.z > 0.15;
+    if (elev !== curElevated && curSpan.length >= 2) {
+      curSpan.push(s);
+      spans.push({
+        samples: curSpan,
+        maxZ: curSpan.reduce((m, p) => Math.max(m, p.z), 0),
+      });
+      curSpan = [samples[i - 1], s];
+      curElevated = elev;
+    } else {
+      curSpan.push(s);
+    }
   }
-  const sortedSegs = [...segs].sort(
-    (s1, s2) => s1.ax + s1.bx + s1.ay + s1.by - (s2.ax + s2.bx + s2.ay + s2.by)
-  );
+  if (curSpan.length >= 2) {
+    spans.push({
+      samples: curSpan,
+      maxZ: curSpan.reduce((m, p) => Math.max(m, p.z), 0),
+    });
+  }
+  spans.sort((a, b) => a.maxZ - b.maxZ);
 
-  let firstPoly: Pt[] = [];
+  let hitPoly: Pt[] = [];
 
-  for (const s of sortedSegs) {
-    const dx = s.bx - s.ax;
-    const dy = s.by - s.ay;
-    const horizX = Math.abs(dx) >= Math.abs(dy);
-    const minX = horizX ? Math.min(s.ax, s.bx) - halfW * 0.65 : s.ax - halfW;
-    const maxX = horizX ? Math.max(s.ax, s.bx) + halfW * 0.65 : s.ax + halfW;
-    const minY = horizX ? s.ay - halfW : Math.min(s.ay, s.by) - halfW * 0.65;
-    const maxY = horizX ? s.ay + halfW : Math.max(s.ay, s.by) + halfW * 0.65;
+  for (const span of spans) {
+    const sp = span.samples;
+    const m = sp.length;
+    const isBridge = span.maxZ > 0.15;
 
-    const poly = drawSlab3D(
-      ctx,
-      toScreen,
-      minX,
-      minY,
-      s.z,
-      maxX - minX,
-      maxY - minY,
-      bedH,
-      topColor,
-      leftColor,
-      rightColor,
-      edgeStroke,
-      isHovered ? 1.8 : 1.0
-    );
-    if (firstPoly.length === 0) firstPoly = poly;
+    const leftWorld: { x: number; y: number; z: number }[] = new Array(m);
+    const rightWorld: { x: number; y: number; z: number }[] = new Array(m);
+    const leftBot: Pt[] = new Array(m);
+    const leftTop: Pt[] = new Array(m);
+    const rightBot: Pt[] = new Array(m);
+    const rightTop: Pt[] = new Array(m);
 
-    // Non-color rail patterns + direction-aware moving chevrons on top surface (z + bedH + 0.02)
-    const len = Math.hypot(dx, dy);
-    const ux = dx / len;
-    const uy = dy / len;
-    const px = -uy;
-    const py = ux;
-    const topZ = s.z + bedH + 0.03;
+    for (let i = 0; i < m; i++) {
+      const s = sp[i];
+      const lw = sampleOffsetXY(s, 1, halfW);
+      const rw = sampleOffsetXY(s, -1, halfW);
+      leftWorld[i] = { x: lw.x, y: lw.y, z: s.z };
+      rightWorld[i] = { x: rw.x, y: rw.y, z: s.z };
+      leftBot[i] = toScreen(lw.x, lw.y, s.z);
+      leftTop[i] = toScreen(lw.x, lw.y, s.z + bedH);
+      rightBot[i] = toScreen(rw.x, rw.y, s.z);
+      rightTop[i] = toScreen(rw.x, rw.y, s.z + bedH);
+    }
+
+    // Pass 1: Continuous curved ground shadow underneath lifted 3D bridge spans
+    if (isBridge) {
+      ctx.save();
+      ctx.beginPath();
+      const s0 = toScreen(leftWorld[0].x, leftWorld[0].y, 0.04);
+      ctx.moveTo(s0.x, s0.y);
+      for (let i = 1; i < m; i++) {
+        const p = toScreen(leftWorld[i].x, leftWorld[i].y, 0.04);
+        ctx.lineTo(p.x, p.y);
+      }
+      for (let i = m - 1; i >= 0; i--) {
+        const p = toScreen(rightWorld[i].x, rightWorld[i].y, 0.04);
+        ctx.lineTo(p.x, p.y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(15, 23, 42, 0.24)";
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Pass 2: Seamless 3D extruded curved side walls (front-facing quads sorted back-to-front)
+    type WallQuad = {
+      botA: Pt;
+      botB: Pt;
+      topB: Pt;
+      topA: Pt;
+      fill: string;
+      depth: number;
+      drawSilhouetteStart: boolean;
+      drawSilhouetteEnd: boolean;
+    };
+    const walls: WallQuad[] = [];
+
+    const collectEdgeWalls = (
+      worldPts: { x: number; y: number; z: number }[],
+      botPts: Pt[],
+      topPts: Pt[],
+      normalSign: 1 | -1
+    ) => {
+      const vis: boolean[] = new Array(m - 1).fill(false);
+      const norms: { mx: number; my: number }[] = new Array(m - 1);
+      for (let i = 0; i < m - 1; i++) {
+        const a = worldPts[i];
+        const b = worldPts[i + 1];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const l = Math.hypot(dx, dy);
+        if (l < 1e-4) {
+          norms[i] = { mx: 0, my: 0 };
+          continue;
+        }
+        // Left-edge outward normal is (-dy, dx)/l; right-edge outward normal is (dy, -dx)/l
+        const mx = (-dy / l) * normalSign;
+        const my = (dx / l) * normalSign;
+        norms[i] = { mx, my };
+        vis[i] = mx + my > 0.015;
+      }
+      for (let i = 0; i < m - 1; i++) {
+        if (!vis[i]) continue;
+        const { mx, my } = norms[i];
+        const a = worldPts[i];
+        const b = worldPts[i + 1];
+        const shadeT = 0.5 + (mx - my) * 0.5;
+        walls.push({
+          botA: botPts[i],
+          botB: botPts[i + 1],
+          topB: topPts[i + 1],
+          topA: topPts[i],
+          fill: blendHexColor(leftColor, rightColor, shadeT),
+          depth: (a.x + b.x + a.y + b.y) * 0.5,
+          drawSilhouetteStart: i === 0 || !vis[i - 1],
+          drawSilhouetteEnd: i === m - 2 || !vis[i + 1],
+        });
+      }
+    };
+
+    collectEdgeWalls(leftWorld, leftBot, leftTop, 1);
+    collectEdgeWalls(rightWorld, rightBot, rightTop, -1);
+
+    // Front-facing start cap (outward normal = -T[0])
+    if (-(sp[0].tx + sp[0].ty) > 0.015) {
+      const mx = -sp[0].tx;
+      const my = -sp[0].ty;
+      walls.push({
+        botA: leftBot[0],
+        botB: rightBot[0],
+        topB: rightTop[0],
+        topA: leftTop[0],
+        fill: blendHexColor(leftColor, rightColor, 0.5 + (mx - my) * 0.5),
+        depth: sp[0].x + sp[0].y,
+        drawSilhouetteStart: true,
+        drawSilhouetteEnd: true,
+      });
+    }
+    // Front-facing end cap (outward normal = +T[m-1])
+    if (sp[m - 1].tx + sp[m - 1].ty > 0.015) {
+      const mx = sp[m - 1].tx;
+      const my = sp[m - 1].ty;
+      walls.push({
+        botA: leftBot[m - 1],
+        botB: rightBot[m - 1],
+        topB: rightTop[m - 1],
+        topA: leftTop[m - 1],
+        fill: blendHexColor(leftColor, rightColor, 0.5 + (mx - my) * 0.5),
+        depth: sp[m - 1].x + sp[m - 1].y,
+        drawSilhouetteStart: true,
+        drawSilhouetteEnd: true,
+      });
+    }
+
+    walls.sort((w1, w2) => w1.depth - w2.depth);
 
     ctx.save();
-    // 1. Rail cues (distinguish Project / Q / ? / Fluff without relying solely on color)
-    const railOff = halfW - 0.16;
-    const drawRailLine = (offset: number, dash: number[], color: string, widthPx: number) => {
-      const r0 = toScreen(s.ax + px * offset, s.ay + py * offset, topZ);
-      const r1 = toScreen(s.bx + px * offset, s.by + py * offset, topZ);
+    for (const w of walls) {
       ctx.beginPath();
+      ctx.moveTo(w.botA.x, w.botA.y);
+      ctx.lineTo(w.botB.x, w.botB.y);
+      ctx.lineTo(w.topB.x, w.topB.y);
+      ctx.lineTo(w.topA.x, w.topA.y);
+      ctx.closePath();
+      ctx.fillStyle = w.fill;
+      ctx.fill();
+      // Sub-pixel same-color stroke seals anti-aliased hairline gaps between adjacent curve slices
+      ctx.strokeStyle = w.fill;
+      ctx.lineWidth = 0.65;
+      ctx.stroke();
+    }
+    // Crisp continuous bottom skirt outline & silhouette edges only (zero internal slice seams!)
+    ctx.strokeStyle = edgeStroke;
+    ctx.lineWidth = isHovered ? 1.55 : 0.95;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    for (const w of walls) {
+      ctx.moveTo(w.botA.x, w.botA.y);
+      ctx.lineTo(w.botB.x, w.botB.y);
+      if (w.drawSilhouetteStart) {
+        ctx.moveTo(w.botA.x, w.botA.y);
+        ctx.lineTo(w.topA.x, w.topA.y);
+      }
+      if (w.drawSilhouetteEnd) {
+        ctx.moveTo(w.botB.x, w.botB.y);
+        ctx.lineTo(w.topB.x, w.topB.y);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // Pass 3: ONE single continuous seamless top deck ribbon polygon (zero overlapped seams!)
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(leftTop[0].x, leftTop[0].y);
+    for (let i = 1; i < m; i++) ctx.lineTo(leftTop[i].x, leftTop[i].y);
+    for (let i = m - 1; i >= 0; i--) ctx.lineTo(rightTop[i].x, rightTop[i].y);
+    ctx.closePath();
+    ctx.fillStyle = topColor;
+    ctx.fill();
+    ctx.strokeStyle = edgeStroke;
+    ctx.lineWidth = isHovered ? 1.8 : 1.05;
+    ctx.lineJoin = "round";
+    ctx.stroke();
+    ctx.restore();
+
+    if (hitPoly.length === 0) {
+      // Compact hit-test polygon sampling every few vertices along the ribbon outline
+      const step = Math.max(1, Math.floor(m / 18));
+      const poly: Pt[] = [];
+      for (let i = 0; i < m; i += step) poly.push(leftTop[i]);
+      if ((m - 1) % step !== 0) poly.push(leftTop[m - 1]);
+      for (let i = m - 1; i >= 0; i -= step) poly.push(rightTop[i]);
+      if ((m - 1) % step !== 0) poly.push(rightTop[0]);
+      hitPoly = poly;
+    }
+
+    // Pass 4: Continuous curved side & center rails (one unbroken stroked curve per rail!)
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    const railOff = Math.max(0.18, halfW - 0.16);
+    const drawCurvedRail = (
+      side: 1 | -1 | 0,
+      offset: number,
+      dash: number[],
+      color: string,
+      widthPx: number
+    ) => {
+      ctx.beginPath();
+      for (let i = 0; i < m; i++) {
+        const s = sp[i];
+        const xy = side === 0 ? { x: s.x, y: s.y } : sampleOffsetXY(s, side, offset);
+        const p = toScreen(xy.x, xy.y, s.z + bedH + 0.03);
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      }
       ctx.setLineDash(dash);
-      ctx.moveTo(r0.x, r0.y);
-      ctx.lineTo(r1.x, r1.y);
       ctx.strokeStyle = color;
       ctx.lineWidth = widthPx;
       ctx.stroke();
@@ -446,53 +996,56 @@ export function drawIsoBeltRun(
 
     const railAccent = activeFlow ? pal.top : "rgba(226, 232, 240, 0.72)";
     if (belt.rail_style === "solid") {
-      drawRailLine(railOff, [], pal.stroke, 1.8);
-      drawRailLine(-railOff, [], pal.stroke, 1.8);
-      drawRailLine(railOff * 0.72, [], railAccent, 0.9);
-      drawRailLine(-railOff * 0.72, [], railAccent, 0.9);
+      drawCurvedRail(1, railOff, [], pal.stroke, 1.8);
+      drawCurvedRail(-1, railOff, [], pal.stroke, 1.8);
+      drawCurvedRail(1, railOff * 0.72, [], railAccent, 0.9);
+      drawCurvedRail(-1, railOff * 0.72, [], railAccent, 0.9);
     } else if (belt.rail_style === "dotted") {
-      drawRailLine(railOff, [], pal.stroke, 1.3);
-      drawRailLine(-railOff, [], pal.stroke, 1.3);
-      drawRailLine(0, [2.2, 4.2], railAccent, 1.6);
+      drawCurvedRail(1, railOff, [], pal.stroke, 1.3);
+      drawCurvedRail(-1, railOff, [], pal.stroke, 1.3);
+      drawCurvedRail(0, 0, [2.2, 4.2], railAccent, 1.6);
     } else if (belt.rail_style === "dashed") {
-      drawRailLine(railOff, [6, 4], pal.top, 1.8);
-      drawRailLine(-railOff, [6, 4], pal.top, 1.8);
+      drawCurvedRail(1, railOff, [6, 4], pal.top, 1.8);
+      drawCurvedRail(-1, railOff, [6, 4], pal.top, 1.8);
     } else {
-      // Chute: subtle slate side rails + cross grates
-      drawRailLine(railOff, [], "#64748b", 1.3);
-      drawRailLine(-railOff, [], "#64748b", 1.3);
+      drawCurvedRail(1, railOff, [], "#64748b", 1.3);
+      drawCurvedRail(-1, railOff, [], "#64748b", 1.3);
     }
 
-    // 2. Direction-aware animated chevrons (`Single`, `Double`, `Bracketed`)
+    // Pass 5: Arc-length-uniform chevrons that rotate smoothly around every curved elbow!
     const spacing = belt.chevron_style === "double" ? 2.1 : 1.85;
-    const phase = activeFlow ? ((phaseTimeMs * 0.0028) % spacing) : 0.45;
+    const phase = activeFlow ? (phaseTimeMs * 0.0028) % spacing : 0.45;
     ctx.strokeStyle = isChute
       ? "rgba(71, 85, 105, 0.52)"
       : activeFlow
         ? "rgba(248, 250, 252, 0.78)"
         : "rgba(248, 250, 252, 0.36)";
     ctx.lineWidth = isChute ? 1.1 : 1.45;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
 
+    const spanStartDist = sp[0].dist;
+    const spanEndDist = sp[m - 1].dist;
     const chevHalf = halfW * 0.56;
     const chevDepth = 0.34;
-    for (let dist = phase + 0.5; dist < len - 0.4; dist += spacing) {
-      const cx = s.ax + ux * dist;
-      const cy = s.ay + uy * dist;
+    const firstK = Math.ceil((spanStartDist + 0.55 - phase) / spacing);
 
-      const strokeChevron = (shift: number) => {
-        const bx = cx + ux * shift;
-        const by = cy + uy * shift;
-        const tip = toScreen(bx + ux * chevDepth, by + uy * chevDepth, topZ);
+    for (let k = firstK; ; k++) {
+      const d = phase + k * spacing;
+      if (d > spanEndDist - 0.45) break;
+      if (d < spanStartDist + 0.45) continue;
+
+      const strokeChevronAt = (distPos: number) => {
+        if (distPos < spanStartDist + 0.2 || distPos > spanEndDist - 0.2) return;
+        const cs = sampleSmoothedBelt(sp, distPos);
+        const topZ = cs.z + bedH + 0.03;
+        const tip = toScreen(cs.x + cs.tx * chevDepth, cs.y + cs.ty * chevDepth, topZ);
         const wingL = toScreen(
-          bx - ux * chevDepth * 0.65 + px * chevHalf,
-          by - uy * chevDepth * 0.65 + py * chevHalf,
+          cs.x - cs.tx * chevDepth * 0.65 + cs.nx * chevHalf,
+          cs.y - cs.ty * chevDepth * 0.65 + cs.ny * chevHalf,
           topZ
         );
         const wingR = toScreen(
-          bx - ux * chevDepth * 0.65 - px * chevHalf,
-          by - uy * chevDepth * 0.65 - py * chevHalf,
+          cs.x - cs.tx * chevDepth * 0.65 - cs.nx * chevHalf,
+          cs.y - cs.ty * chevDepth * 0.65 - cs.ny * chevHalf,
           topZ
         );
         ctx.beginPath();
@@ -502,20 +1055,21 @@ export function drawIsoBeltRun(
         ctx.stroke();
       };
 
-      strokeChevron(0);
+      strokeChevronAt(d);
       if (belt.chevron_style === "double") {
-        strokeChevron(-0.46);
+        strokeChevronAt(d - 0.46);
       } else if (belt.chevron_style === "bracketed") {
-        // Side bracket ticks flanking the chevron (distinct ? Lookback visual signature)
+        const cs = sampleSmoothedBelt(sp, d);
+        const topZ = cs.z + bedH + 0.03;
         for (const side of [-1, 1]) {
           const b0 = toScreen(
-            cx - ux * 0.25 + px * (chevHalf * 1.15 * side),
-            cy - uy * 0.25 + py * (chevHalf * 1.15 * side),
+            cs.x - cs.tx * 0.25 + cs.nx * (chevHalf * 1.15 * side),
+            cs.y - cs.ty * 0.25 + cs.ny * (chevHalf * 1.15 * side),
             topZ
           );
           const b1 = toScreen(
-            cx + ux * 0.28 + px * (chevHalf * 1.15 * side),
-            cy + uy * 0.28 + py * (chevHalf * 1.15 * side),
+            cs.x + cs.tx * 0.28 + cs.nx * (chevHalf * 1.15 * side),
+            cs.y + cs.ty * 0.28 + cs.ny * (chevHalf * 1.15 * side),
             topZ
           );
           ctx.beginPath();
@@ -528,21 +1082,27 @@ export function drawIsoBeltRun(
     ctx.restore();
   }
 
-  // Subtle stencil label pill on the primary straight run of each branch (skip tiny stubs so pills never crowd)
-  if (belt.label && segs.length > 0 && zoom >= 0.52) {
-    const longest = segs.reduce((best, cur) =>
-      Math.hypot(cur.bx - cur.ax, cur.by - cur.ay) >
-      Math.hypot(best.bx - best.ax, best.by - best.ay)
-        ? cur
-        : best
-    );
-    const longestLen = Math.hypot(longest.bx - longest.ax, longest.by - longest.ay);
-    if (longestLen >= 3.8) {
-      const mid = toScreen(
-        (longest.ax + longest.bx) * 0.5,
-        (longest.ay + longest.by) * 0.5,
-        longest.z + bedH + 0.35
-      );
+  // Place stencil pill on the last straight segment >= 3.4 cells (keeps shared-spine project labels on their own spur!)
+  if (belt.label && pts.length >= 2 && zoom >= 0.52) {
+    let labelMid: IsoCoord | null = null;
+    for (let i = pts.length - 2; i >= 0; i--) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (Math.hypot(b.x - a.x, b.y - a.y) >= 3.4) {
+        labelMid = {
+          x: (a.x + b.x) * 0.5,
+          y: (a.y + b.y) * 0.5,
+          z: Math.max(a.z, b.z),
+        };
+        break;
+      }
+    }
+    if (!labelMid && totalLen >= 2.2) {
+      const sMid = sampleSmoothedBelt(samples, totalLen * 0.5);
+      labelMid = { x: sMid.x, y: sMid.y, z: sMid.z };
+    }
+    if (labelMid) {
+      const mid = toScreen(labelMid.x, labelMid.y, labelMid.z + bedH + 0.35);
       const idleFg = belt.palette === "dark" ? pal.stroke : pal.text;
       drawRoundedPill(
         ctx,
@@ -557,7 +1117,7 @@ export function drawIsoBeltRun(
     }
   }
 
-  return firstPoly;
+  return hitPoly;
 }
 
 function dirVector(dir: IsoDir): { dx: number; dy: number } {

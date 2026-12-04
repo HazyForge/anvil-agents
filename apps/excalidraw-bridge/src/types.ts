@@ -263,12 +263,22 @@ export type RenderPrimitive =
       inspect?: InspectInfo;
     };
 
+export interface IsoBounds {
+  min_x: number;
+  min_y: number;
+  min_z: number;
+  max_x: number;
+  max_y: number;
+  max_z: number;
+}
+
 export interface DraggableNodeInfo {
   node_id: string;
   label: string;
   anchor: IsoCoord;
   width: number;
   depth: number;
+  bounds: IsoBounds;
   accent: string;
 }
 

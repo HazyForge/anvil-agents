@@ -389,7 +389,9 @@ pub struct SceneTelemetry {
     pub last_categorizer: Option<CategorizerRunViz>,
 }
 
-/// Default Houdini-style isometric graph coordinates declared via [`iso_graph!`].
+/// Default Houdini-style isometric graph coordinates for core static stations declared via [`iso_graph!`].
+/// Dynamic grouped objects (`project:*`, `fs:*`) are placed on demand via [`crate::FloorPlacer`]
+/// so newly spawned groups never start overlapped with existing or user-dragged buildings.
 pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
     iso_graph! {
         node "ingress"         @ (  0,   0, 0),
@@ -400,11 +402,7 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "global"          @ ( 48, -17, 0),
         node "fluff_bin"       @ ( -6,  16, 0),
         node "lane_q"          @ ( 10,  21, 0),
-        node "lane_unsure"     @ ( -2,  31, 0),
-        node "project:0"       @ ( 48,   2, 0),
-        node "project:1"       @ ( 48,  37, 0),
-        node "project:2"       @ ( 84,   2, 0),
-        node "project:3"       @ ( 84,  37, 0),
+        node "lane_unsure"     @ ( -6,  33, 0),
     }
 }
 
@@ -419,6 +417,8 @@ pub struct IsoSceneEngine {
     pub(crate) fs_folded_by_project: BTreeMap<String, BTreeSet<String>>,
     pub(crate) snap_step: f64,
     pub(crate) node_anchors: BTreeMap<String, IsoCoord>,
+    /// Nodes explicitly moved by the user via `snap_node_delta` (never auto-nudged on growth).
+    pub(crate) manually_dragged_nodes: BTreeSet<String>,
     pub(crate) event_count: u64,
     pub(crate) history_messages: Vec<StoredMessageViz>,
     pub(crate) open_crate_seqs: Vec<u64>,
@@ -470,6 +470,7 @@ impl IsoSceneEngine {
             fs_folded_by_project: BTreeMap::new(),
             snap_step: 1.0,
             node_anchors: default_node_anchors(),
+            manually_dragged_nodes: BTreeSet::new(),
             event_count: 0,
             history_messages: Vec::new(),
             open_crate_seqs: Vec::new(),
@@ -585,19 +586,192 @@ impl IsoSceneEngine {
             .and_then(|p| p.fs_diff_previews.get(&norm))
     }
 
+    /// Build a [`crate::FloorPlacer`] populated with the true aggregate [`crate::IsoBounds`] of
+    /// every currently active grouped object on the floor (core stations, registered/pending
+    /// projects, and active filesystem islands).
+    pub(crate) fn build_floor_placer(
+        &self,
+        exclude_node_id: Option<&str>,
+        tight_parent_id: Option<&str>,
+    ) -> crate::floor_layout::FloorPlacer {
+        let mut placer = crate::floor_layout::FloorPlacer::new();
+
+        // 1. Always-present core stations (base pad + docks + tool decks)
+        const CORE_IDS: [&str; 9] = [
+            "ingress",
+            "belt",
+            "router_splitter",
+            "history",
+            "outbound_bus",
+            "global",
+            "fluff_bin",
+            "lane_q",
+            "lane_unsure",
+        ];
+        let defaults = default_node_anchors();
+        for cid in CORE_IDS {
+            if exclude_node_id == Some(cid) {
+                continue;
+            }
+            let anchor = self
+                .node_anchors
+                .get(cid)
+                .copied()
+                .or_else(|| defaults.get(cid).copied())
+                .unwrap_or_else(|| IsoCoord::new(0.0, 0.0, 0.0));
+            let bounds = crate::floor_layout::core_group_local_bounds(cid).at_anchor(anchor);
+            placer.add_occupied(cid, bounds);
+        }
+
+        // 2. Active registered projects + pending reserved slots
+        let proj_local = crate::floor_layout::project_group_local_bounds();
+        let total_slots = self.projects.len() + self.pending_project_slots.len();
+        for slot_idx in 0..total_slots {
+            let key = format!("project:{slot_idx}");
+            if exclude_node_id == Some(key.as_str()) {
+                continue;
+            }
+            let anchor = self
+                .node_anchors
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| crate::floor_layout::preferred_project_slot(slot_idx));
+            let bounds = proj_local.at_anchor(anchor);
+            if tight_parent_id == Some(key.as_str()) {
+                placer.add_occupied_with_gap(key, bounds, 1.5);
+            } else {
+                placer.add_occupied(key, bounds);
+            }
+        }
+
+        // 3. Active Filesystem Islands (including their current unfolded row depth!)
+        let empty_folded = BTreeSet::new();
+        for (slot_idx, proj) in self.projects.iter().enumerate() {
+            let has_fs = proj.workspace_path.is_some()
+                || !proj.fs_entries.is_empty()
+                || proj.git_repo_state == "acquired";
+            if !has_fs {
+                continue;
+            }
+            let fs_key = format!("fs:{}", proj.id);
+            if exclude_node_id == Some(fs_key.as_str()) {
+                continue;
+            }
+            let folded = self
+                .fs_folded_by_project
+                .get(&proj.id)
+                .unwrap_or(&empty_folded);
+            let local = crate::floor_layout::fs_island_local_bounds(proj, folded);
+            let anchor = self.fs_anchor_for(slot_idx, &proj.id);
+            placer.add_occupied(fs_key, local.at_anchor(anchor));
+        }
+
+        placer
+    }
+
+    /// Place any grouped node onto the closest snapped anchor that does not overlap any existing
+    /// grouped object on the floor, and persist the anchor in `self.node_anchors`.
+    pub fn place_node_without_overlap(
+        &mut self,
+        node_id: &str,
+        preferred: IsoCoord,
+        local_bounds: crate::render_ir::IsoBounds,
+        clearance: f64,
+        bias: crate::floor_layout::PlacementBias,
+    ) -> IsoCoord {
+        let placer = self.build_floor_placer(Some(node_id), None);
+        let chosen = placer.place(preferred, local_bounds, clearance, self.snap_step, bias);
+        self.node_anchors.insert(node_id.to_string(), chosen);
+        chosen
+    }
+
+    /// Ensure `project:{slot_idx}` has a persisted, non-overlapping anchor in `self.node_anchors`.
+    pub(crate) fn ensure_project_anchor(&mut self, slot_idx: usize) -> IsoCoord {
+        let key = format!("project:{slot_idx}");
+        if let Some(existing) = self.node_anchors.get(&key).copied() {
+            return existing;
+        }
+        let preferred = crate::floor_layout::preferred_project_slot(slot_idx);
+        let local = crate::floor_layout::project_group_local_bounds();
+        let placer = self.build_floor_placer(Some(&key), None);
+        let chosen = placer.place(
+            preferred,
+            local,
+            4.0,
+            self.snap_step,
+            crate::floor_layout::PlacementBias::EastSouth,
+        );
+        self.node_anchors.insert(key, chosen);
+        chosen
+    }
+
+    /// Ensure `fs:{project_id}` has a persisted, non-overlapping anchor beside its parent project.
+    /// If the island was auto-placed (not manually dragged) and its newly loaded tree expands into
+    /// a neighboring group, automatically nudges it to the closest clear spot.
+    pub(crate) fn ensure_fs_anchor(&mut self, slot_idx: usize, project_id: &str) -> IsoCoord {
+        let fs_key = format!("fs:{project_id}");
+        let parent_key = format!("project:{slot_idx}");
+        let empty_folded = BTreeSet::new();
+        let local = self
+            .projects
+            .get(slot_idx)
+            .map(|proj| {
+                let folded = self
+                    .fs_folded_by_project
+                    .get(&proj.id)
+                    .unwrap_or(&empty_folded);
+                crate::floor_layout::fs_island_local_bounds(proj, folded)
+            })
+            .unwrap_or_else(|| crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, 14.5, 12.0, 3.0));
+
+        if let Some(existing) = self.node_anchors.get(&fs_key).copied() {
+            if self.manually_dragged_nodes.contains(&fs_key) {
+                return existing;
+            }
+            let placer = self.build_floor_placer(Some(&fs_key), Some(&parent_key));
+            // Keep existing auto-placed anchor stable unless growth actually collides with a neighbor.
+            if placer.is_free(existing, local, 0.5) {
+                return existing;
+            }
+            let chosen = placer.place(
+                existing,
+                local,
+                2.0,
+                self.snap_step,
+                crate::floor_layout::PlacementBias::NearestRadial,
+            );
+            self.node_anchors.insert(fs_key, chosen);
+            return chosen;
+        }
+
+        let pcell = self.anchor(
+            &parent_key,
+            crate::floor_layout::preferred_project_slot(slot_idx),
+        );
+        let preferred = IsoCoord::new(pcell.x + 18.0, pcell.y + 15.0, 0.0);
+        let placer = self.build_floor_placer(Some(&fs_key), Some(&parent_key));
+        let chosen = placer.place(
+            preferred,
+            local,
+            2.0,
+            self.snap_step,
+            crate::floor_layout::PlacementBias::NearestRadial,
+        );
+        self.node_anchors.insert(fs_key, chosen);
+        chosen
+    }
+
     pub(crate) fn fs_anchor_for(&self, slot_idx: usize, project_id: &str) -> IsoCoord {
         let fs_node_key = format!("fs:{project_id}");
         if let Some(coord) = self.node_anchors.get(&fs_node_key) {
             return *coord;
         }
         let proj_node_key = format!("project:{slot_idx}");
-        let pfallback = IsoCoord::new(
-            48.0 + ((slot_idx / 2) as f64) * 36.0,
-            2.0 + ((slot_idx % 2) as f64) * 35.0,
-            0.0,
+        let pcell = self.anchor(
+            &proj_node_key,
+            crate::floor_layout::preferred_project_slot(slot_idx),
         );
-        let pcell = self.anchor(&proj_node_key, pfallback);
-        IsoCoord::new(pcell.x + 17.5, pcell.y + 15.0, 0.0)
+        IsoCoord::new(pcell.x + 18.0, pcell.y + 15.0, 0.0)
     }
 
     pub fn snap_step(&self) -> f64 {
@@ -614,6 +788,25 @@ impl IsoSceneEngine {
 
     pub fn reset_layout(&mut self) {
         self.node_anchors = default_node_anchors();
+        self.manually_dragged_nodes.clear();
+        let total_slots = self.projects.len() + self.pending_project_slots.len();
+        for slot_idx in 0..total_slots {
+            self.ensure_project_anchor(slot_idx);
+        }
+        let fs_targets: Vec<(usize, String)> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.workspace_path.is_some()
+                    || !p.fs_entries.is_empty()
+                    || p.git_repo_state == "acquired"
+            })
+            .map(|(idx, p)| (idx, p.id.clone()))
+            .collect();
+        for (slot_idx, pid) in fs_targets {
+            self.ensure_fs_anchor(slot_idx, &pid);
+        }
     }
 
     /// Snap a dragged node onto the exact isometric lattice after Excalidraw drag end!
@@ -625,16 +818,21 @@ impl IsoSceneEngine {
     pub fn snap_node_delta(&mut self, node_id: &str, screen_dx: f64, screen_dy: f64) -> Option<IsoCoord> {
         let current = if let Some(c) = self.node_anchors.get(node_id).copied() {
             c
-        } else {
-            let pid = node_id.strip_prefix("fs:")?;
+        } else if let Some(pid) = node_id.strip_prefix("fs:") {
             let slot_idx = self.projects.iter().position(|p| p.id == pid)?;
             self.fs_anchor_for(slot_idx, pid)
+        } else if let Some(idx_str) = node_id.strip_prefix("project:") {
+            let slot_idx: usize = idx_str.parse().ok()?;
+            crate::floor_layout::preferred_project_slot(slot_idx)
+        } else {
+            return None;
         };
         let old_screen = current.project_from(WORLD_ORIGIN);
         let moved_screen = old_screen.offset(screen_dx, screen_dy);
         let snapped =
             IsoCoord::unproject_from(moved_screen, WORLD_ORIGIN, current.z).snap_xy(self.snap_step);
         self.node_anchors.insert(node_id.to_string(), snapped);
+        self.manually_dragged_nodes.insert(node_id.to_string());
         Some(snapped)
     }
 
@@ -683,6 +881,12 @@ impl IsoSceneEngine {
         self.pending_project_slots.clear();
         self.projects.clear();
         self.bin_entries.clear();
+        // Clear dynamic anchors for projects & FS islands so fresh replays place cleanly against
+        // current core station bounds (while preserving any user-dragged core station positions).
+        self.node_anchors
+            .retain(|k, _| !k.starts_with("project:") && !k.starts_with("fs:"));
+        self.manually_dragged_nodes
+            .retain(|k| !k.starts_with("project:") && !k.starts_with("fs:"));
     }
 
     pub fn telemetry(&self) -> SceneTelemetry {
@@ -967,6 +1171,8 @@ impl IsoSceneEngine {
                     && !self.pending_project_slots.iter().any(|p| p == pid)
                 {
                     self.pending_project_slots.push(pid.to_string());
+                    let slot = self.projects.len() + self.pending_project_slots.len() - 1;
+                    self.ensure_project_anchor(slot);
                 }
                 self.next_route_seq += 1;
                 let route_seq = self.next_route_seq;
@@ -1493,6 +1699,8 @@ impl IsoSceneEngine {
                         fs_last_edit_tool: None,
                         fs_last_edit_harness: None,
                     });
+                    let slot = self.projects.len() - 1;
+                    self.ensure_project_anchor(slot);
                 }
             }
             VizEvent::ProjectSummaryUpdated {
@@ -1746,6 +1954,14 @@ impl IsoSceneEngine {
                     format!("git_repo={git_repo_state}")
                 });
                 proj.last_touched_tick = tick;
+                let has_fs = proj.workspace_path.is_some()
+                    || !proj.fs_entries.is_empty()
+                    || proj.git_repo_state == "acquired";
+                if has_fs
+                    && let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id)
+                {
+                    self.ensure_fs_anchor(slot_idx, &project_id);
+                }
             }
             VizEvent::BuilderThreadUpdated {
                 project_id,
@@ -1974,6 +2190,9 @@ impl IsoSceneEngine {
                 sort_fs_entries(&mut normalized);
                 proj.fs_entries = normalized;
                 proj.last_touched_tick = tick;
+                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
+                    self.ensure_fs_anchor(slot_idx, &project_id);
+                }
             }
             VizEvent::WorkspaceFileEdited {
                 project_id,
@@ -3431,6 +3650,7 @@ impl IsoSceneEngine {
                 fs_last_edit_harness: None,
             });
             let idx = self.projects.len() - 1;
+            self.ensure_project_anchor(idx);
             &mut self.projects[idx]
         }
     }

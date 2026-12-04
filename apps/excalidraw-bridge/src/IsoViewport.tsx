@@ -422,12 +422,20 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       let maxY = -Infinity;
 
       for (const n of sc.nodes) {
+        const b = n.bounds ?? {
+          min_x: n.anchor.x,
+          min_y: n.anchor.y,
+          min_z: 0,
+          max_x: n.anchor.x + n.width,
+          max_y: n.anchor.y + n.depth,
+          max_z: 9,
+        };
         const corners = [
-          isoToWorld(n.anchor.x, n.anchor.y, 0),
-          isoToWorld(n.anchor.x + n.width, n.anchor.y, 0),
-          isoToWorld(n.anchor.x + n.width, n.anchor.y + n.depth, 0),
-          isoToWorld(n.anchor.x, n.anchor.y + n.depth, 0),
-          isoToWorld(n.anchor.x, n.anchor.y, 9),
+          isoToWorld(b.min_x, b.min_y, 0),
+          isoToWorld(b.max_x, b.min_y, 0),
+          isoToWorld(b.max_x, b.max_y, 0),
+          isoToWorld(b.min_x, b.max_y, 0),
+          isoToWorld(b.min_x, b.min_y, Math.max(9, b.max_z)),
         ];
         for (const c of corners) {
           minX = Math.min(minX, c.x);
@@ -1688,17 +1696,44 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           ctx.fillRect(0, 0, W, H);
           paintBatchedGrid(ctx);
 
-          // Ghost Isometric Snap Footprint preview BEFORE mouse-up!
+          // Ghost Isometric Snap Footprint preview BEFORE mouse-up using true aggregate group bounds!
           if (activeDrag?.nodeInfo) {
             const ni = activeDrag.nodeInfo;
             const step = sc.snap_step > 0 ? sc.snap_step : 1;
             const sx = Math.round((ni.anchor.x + dragIsoDelta.x) / step) * step;
             const sy = Math.round((ni.anchor.y + dragIsoDelta.y) / step) * step;
+            const shiftX = sx - ni.anchor.x;
+            const shiftY = sy - ni.anchor.y;
+            const nb = ni.bounds ?? {
+              min_x: ni.anchor.x,
+              min_y: ni.anchor.y,
+              min_z: 0,
+              max_x: ni.anchor.x + ni.width,
+              max_y: ni.anchor.y + ni.depth,
+              max_z: 1,
+            };
+            const gMinX = nb.min_x + shiftX;
+            const gMaxX = nb.max_x + shiftX;
+            const gMinY = nb.min_y + shiftY;
+            const gMaxY = nb.max_y + shiftY;
 
-            const c0 = toScreen(sx, sy, 0);
-            const c1 = toScreen(sx + ni.width, sy, 0);
-            const c2 = toScreen(sx + ni.width, sy + ni.depth, 0);
-            const c3 = toScreen(sx, sy + ni.depth, 0);
+            const overlapsOther = sc.nodes.some((other) => {
+              if (other.node_id === ni.node_id) return false;
+              const ob = other.bounds ?? {
+                min_x: other.anchor.x,
+                min_y: other.anchor.y,
+                min_z: 0,
+                max_x: other.anchor.x + other.width,
+                max_y: other.anchor.y + other.depth,
+                max_z: 1,
+              };
+              return gMinX < ob.max_x && gMaxX > ob.min_x && gMinY < ob.max_y && gMaxY > ob.min_y;
+            });
+
+            const c0 = toScreen(gMinX, gMinY, 0);
+            const c1 = toScreen(gMaxX, gMinY, 0);
+            const c2 = toScreen(gMaxX, gMaxY, 0);
+            const c3 = toScreen(gMinX, gMaxY, 0);
 
             ctx.save();
             ctx.beginPath();
@@ -1707,18 +1742,20 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             ctx.lineTo(c2.x, c2.y);
             ctx.lineTo(c3.x, c3.y);
             ctx.closePath();
-            ctx.fillStyle = "rgba(37, 99, 235, 0.11)";
+            ctx.fillStyle = overlapsOther
+              ? "rgba(220, 38, 38, 0.14)"
+              : "rgba(37, 99, 235, 0.11)";
             ctx.fill();
             ctx.setLineDash([6, 4]);
-            ctx.strokeStyle = "#2563eb";
+            ctx.strokeStyle = overlapsOther ? "#dc2626" : "#2563eb";
             ctx.lineWidth = 2;
             ctx.stroke();
 
             ctx.setLineDash([]);
-            const tag = `snap (${sx}, ${sy})`;
+            const tag = overlapsOther ? `overlap · snap (${sx}, ${sy})` : `snap (${sx}, ${sy})`;
             const tagFont = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
             const tw = measureTextCached(ctx, tagFont, tag) + 12;
-            ctx.fillStyle = "#1d4ed8";
+            ctx.fillStyle = overlapsOther ? "#b91c1c" : "#1d4ed8";
             roundRect(ctx, c3.x - 4, c3.y + 6, tw, 20, 6);
             ctx.fill();
             ctx.font = tagFont;

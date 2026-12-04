@@ -1294,6 +1294,321 @@ fn categorizer_conveyor_splitter_routes_mixed_batch_to_exact_docks_with_non_colo
     assert_ne!(before_q_end, after_q_end, "dragged node must keep branch belt attached");
 }
 
+#[test]
+fn procedural_belt_router_avoids_all_buildings_and_auto_extends_for_five_projects() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    // Register 5 projects — procedural router must automatically extend the shared Project Spine
+    // to all 5 project input docks without clipping through any building!
+    for (i, name) in [
+        "pulsecheck",
+        "notes-cli",
+        "hazy-trade",
+        "anvil-docs",
+        "mesh-watch",
+    ]
+    .iter()
+    .enumerate()
+    {
+        iso_emit!(
+            engine,
+            ProjectUpserted {
+                project_id: (*name).into(),
+                name: (*name).into(),
+                summary: format!("Project #{i}"),
+                default_agent: "codex".into(),
+            }
+        );
+        iso_emit!(
+            engine,
+            ClauseRouted {
+                burst_id: "b-ext".into(),
+                clause_index: i,
+                lane: "project".into(),
+                project_id: Some((*name).into()),
+                work_id: None,
+                priority: 0,
+                intent: "new_work".into(),
+                title: format!("Task on {name}"),
+                directive: format!("Build on {name}"),
+                reasoning: "auto extension test".into(),
+                action_summary: format!("routed to {name}"),
+            }
+        );
+    }
+
+    let scene = engine.render_scene();
+
+    // Verify ALL belts on the default 5-project floor plan are 100% planar (0 forced bridges / crossings)!
+    for prim in &scene.primitives {
+        if let anvil_iso::RenderPrimitive::BeltRun { id, waypoints, .. } = prim {
+            assert!(
+                waypoints.iter().all(|w| w.z <= 0.1),
+                "default floor belt `{id}` unexpectedly required a crossing bridge: {waypoints:?}"
+            );
+        }
+    }
+
+    // All 5 project belts AND 5 ConveyorParcels must exist and connect cleanly!
+    for pidx in 0..5 {
+        let expected_belt = format!("belt_branch_proj_{pidx}");
+        let belt = scene.primitives.iter().find_map(|p| match p {
+            anvil_iso::RenderPrimitive::BeltRun { id, waypoints, .. } if id == &expected_belt => {
+                Some(waypoints)
+            }
+            _ => None,
+        });
+        let waypoints = belt.unwrap_or_else(|| panic!("missing auto-extended `{expected_belt}`"));
+        assert!(waypoints.len() >= 2, "{expected_belt} must have >= 2 waypoints");
+
+        // Verify no interior belt point slices through any building pad (except tiny terminal dock throat).
+        for seg in waypoints.windows(2) {
+            let a = seg[0];
+            let b = seg[1];
+            let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+            let samples = (len.ceil() as usize).max(2);
+            for s in 1..samples {
+                let u = s as f64 / samples as f64;
+                let px = a.x + (b.x - a.x) * u;
+                let py = a.y + (b.y - a.y) * u;
+                for node in &scene.nodes {
+                    if node.node_id == "router_splitter" {
+                        continue;
+                    }
+                    let strict_inside = px > node.anchor.x + 0.4
+                        && px < node.anchor.x + node.width - 0.4
+                        && py > node.anchor.y + 0.4
+                        && py < node.anchor.y + node.depth - 0.4;
+                    assert!(
+                        !strict_inside,
+                        "procedural belt `{expected_belt}` clipped through building `{}` at ({px:.1}, {py:.1})",
+                        node.node_id
+                    );
+                }
+            }
+        }
+    }
+
+    // Every project parcel (including project #4 / slot 4 = "E") must ride on top of its auto-extended belt!
+    let parcel_4 = scene
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::ConveyorParcel {
+                clause_index: 4,
+                target_node_id,
+                glyph,
+                path,
+                ..
+            } => Some((target_node_id.as_str(), glyph.as_str(), path.clone())),
+            _ => None,
+        })
+        .expect("expected 5th project parcel");
+    assert_eq!(parcel_4.0, "project:4");
+    assert_eq!(parcel_4.1, "E");
+    assert!(
+        parcel_4.2.iter().all(|pt| pt.z >= anvil_iso::BELT_SURFACE_Z_OFFSET - 1e-4),
+        "parcel must ride strictly on top of belt surface"
+    );
+
+    // Drag `fluff_bin` directly east into the `?` corridor and verify `belt_branch_unsure` detours cleanly!
+    engine.snap_node_delta("fluff_bin", 120.0, 70.0);
+    let rerouted = engine.render_scene();
+    let moved_bin = rerouted
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "fluff_bin")
+        .unwrap();
+    let unsure_belt = rerouted
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::BeltRun { id, waypoints, .. }
+                if id == "belt_branch_unsure" =>
+            {
+                Some(waypoints)
+            }
+            _ => None,
+        })
+        .expect("belt_branch_unsure exists after drag");
+    for seg in unsure_belt.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        let samples = (len.ceil() as usize).max(2);
+        for s in 1..samples {
+            let u = s as f64 / samples as f64;
+            let px = a.x + (b.x - a.x) * u;
+            let py = a.y + (b.y - a.y) * u;
+            let inside = px > moved_bin.anchor.x + 0.4
+                && px < moved_bin.anchor.x + moved_bin.width - 0.4
+                && py > moved_bin.anchor.y + 0.4
+                && py < moved_bin.anchor.y + moved_bin.depth - 0.4;
+            assert!(
+                !inside,
+                "belt_branch_unsure must detour around moved fluff_bin at ({px:.1}, {py:.1})"
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overlapped() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    // 1. Spawn project:0 (`alpha`) + attach a wide, deeply nested 20-file FS island that expands
+    //    into x = 66..85 (overlapping where project:2's default slot at x = 84 would normally start!).
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "alpha".into(),
+            name: "Alpha".into(),
+            summary: "First project".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    let mut entries = Vec::new();
+    for i in 0..20 {
+        entries.push(anvil_iso::FsTreeEntryViz {
+            path: format!("src/deep/nested/module_{i}/file_{i}.rs"),
+            is_dir: false,
+            status: if i % 4 == 0 { "modified".into() } else { "clean".into() },
+            added_lines: i as u32,
+            removed_lines: 0,
+        });
+    }
+    iso_emit!(
+        engine,
+        WorkspaceTreeSnapshot {
+            project_id: "alpha".into(),
+            workspace_path: "/tmp/alpha".into(),
+            entries: entries,
+        }
+    );
+
+    // 2. Spawn projects 1..4 (`beta`, `gamma`, `delta`, `epsilon`) + another FS island on `beta`!
+    for (id, name) in [
+        ("beta", "Beta"),
+        ("gamma", "Gamma"),
+        ("delta", "Delta"),
+        ("epsilon", "Epsilon"),
+    ] {
+        iso_emit!(
+            engine,
+            ProjectUpserted {
+                project_id: id.into(),
+                name: name.into(),
+                summary: format!("Project {name}"),
+                default_agent: "codex".into(),
+            }
+        );
+    }
+    iso_emit!(
+        engine,
+        WorkspaceTreeSnapshot {
+            project_id: "beta".into(),
+            workspace_path: "/tmp/beta".into(),
+            entries: (0..12)
+                .map(|i| anvil_iso::FsTreeEntryViz {
+                    path: format!("pkg/sub/item_{i}.rs"),
+                    is_dir: false,
+                    status: "clean".into(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                })
+                .collect(),
+        }
+    );
+
+    let scene = engine.render_scene();
+
+    // Verify EVERY grouped object's `.bounds` encloses ALL structural primitives belonging to its `node_id`!
+    for prim in &scene.primitives {
+        if let Some((nid, pb)) = anvil_iso::structural_primitive_bounds(prim)
+            && let Some(node) = scene.nodes.iter().find(|n| n.node_id == nid)
+        {
+            assert!(
+                pb.min_x >= node.bounds.min_x - 1e-4
+                    && pb.max_x <= node.bounds.max_x + 1e-4
+                    && pb.min_y >= node.bounds.min_y - 1e-4
+                    && pb.max_y <= node.bounds.max_y + 1e-4
+                    && pb.max_z <= node.bounds.max_z + 1e-4,
+                "node `{nid}` bounds {:?} failed to enclose structural primitive bounds {:?}",
+                node.bounds,
+                pb
+            );
+        }
+    }
+
+    // Specifically verify `belt` encloses `cat_out_dock` (+17.2) and `project:0` encloses `p_in_dock` (-2.1)!
+    let belt_node = scene.nodes.iter().find(|n| n.node_id == "belt").unwrap();
+    assert!(
+        belt_node.bounds.max_x >= belt_node.anchor.x + 17.1,
+        "belt bounds must include cat_out_dock, got {:?}",
+        belt_node.bounds
+    );
+    let p0_node = scene.nodes.iter().find(|n| n.node_id == "project:0").unwrap();
+    assert!(
+        p0_node.bounds.min_x <= p0_node.anchor.x - 2.0,
+        "project:0 bounds must include protruding p_in_dock, got {:?}",
+        p0_node.bounds
+    );
+
+    // Verify ZERO pairwise overlap across ALL 16 grouped objects (9 core + 5 projects + 2 large FS islands)!
+    for i in 0..scene.nodes.len() {
+        for j in (i + 1)..scene.nodes.len() {
+            let a = &scene.nodes[i];
+            let b = &scene.nodes[j];
+            assert!(
+                !a.bounds.intersects_xy(&b.bounds, 0.0),
+                "grouped objects `{}` ({:?}) and `{}` ({:?}) started overlapped!",
+                a.node_id,
+                a.bounds,
+                b.node_id,
+                b.bounds
+            );
+        }
+    }
+
+    // 3. Now test dragging a core building (`global`) right onto `project:0`'s default slot (48, 2)
+    //    BEFORE any project exists — newly spawned `project:0` MUST NOT overlap the dragged `global`!
+    engine.reset_state();
+    let global_before = *engine.node_anchors().get("global").unwrap(); // (48, -17)
+    // Move `global` from (48, -17) down to (48, 2) (dy = +19 cells)
+    let from_s = global_before.project_from(anvil_iso::WORLD_ORIGIN);
+    let to_s = anvil_iso::IsoCoord::new(48.0, 2.0, 0.0).project_from(anvil_iso::WORLD_ORIGIN);
+    engine.snap_node_delta("global", to_s.x - from_s.x, to_s.y - from_s.y);
+
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "fresh".into(),
+            name: "Fresh".into(),
+            summary: "Spawned after global moved into default slot".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    let after_drag_spawn = engine.render_scene();
+    let moved_global = after_drag_spawn
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "global")
+        .unwrap();
+    let fresh_proj = after_drag_spawn
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "project:0")
+        .unwrap();
+    assert!(
+        !fresh_proj.bounds.intersects_xy(&moved_global.bounds, 0.0),
+        "newly spawned project:0 ({:?}) must not start overlapped with dragged global ({:?})",
+        fresh_proj.bounds,
+        moved_global.bounds
+    );
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

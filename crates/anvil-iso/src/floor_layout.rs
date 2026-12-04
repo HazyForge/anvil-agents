@@ -1,0 +1,497 @@
+//! Group Bounding Box Aggregation & Non-Overlapping Floor Placement Engine.
+//!
+//! Every grouped station/building on the isometric floor is composed of multiple primitives sharing
+//! a `node_id` (base pad, protruding `PortDock`s, attached `ftool_deck_*` / `ptool_deck_*` boards,
+//! stacked blocks, dynamically unfolding `fs:*` rows).
+//!
+//! This module provides two single-source-of-truth capabilities:
+//! 1. [`sync_node_group_bounds`]: computes each [`DraggableNodeInfo`]'s exact aggregate 3D
+//!    [`IsoBounds`] from its emitted structural primitives so `BeltRouter`, drag previews,
+//!    camera fit, and future placements all respect the true outer footprint.
+//! 2. [`FloorPlacer`]: places newly spawned grouped objects (`project:*`, `fs:*`, or any future
+//!    dynamic node) onto the closest snapped floor anchor that does not overlap any existing
+//!    grouped object's bounds (including user-dragged buildings and expanded FS trees).
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::grid::IsoCoord;
+use crate::render_ir::{DraggableNodeInfo, IsoBounds, RenderPrimitive};
+use crate::scene::{ProjectVizState, ancestor_dirs};
+
+/// Compute the 3D bounding box of a single structural primitive, returning `(node_id, bounds)`.
+/// Cross-node edges (`Connector`, `BeltRun`, `ConveyorParcel`, `FileEditBeam`) and floating HUD
+/// overlays (`FloorCaption`, `ModelTag`, `IsoActionChip`, `IsoBadge`) are excluded from group
+/// floor footprint bounds.
+pub fn structural_primitive_bounds(prim: &RenderPrimitive) -> Option<(&str, IsoBounds)> {
+    match prim {
+        RenderPrimitive::Box {
+            node_id,
+            x,
+            y,
+            z,
+            w,
+            d,
+            h,
+            ..
+        }
+        | RenderPrimitive::FsNode {
+            node_id,
+            x,
+            y,
+            z,
+            w,
+            d,
+            h,
+            ..
+        } => Some((node_id.as_str(), IsoBounds::from_box(*x, *y, *z, *w, *d, *h))),
+        RenderPrimitive::Belt {
+            node_id,
+            x,
+            y,
+            z,
+            length,
+            width,
+            ..
+        } => Some((
+            node_id.as_str(),
+            IsoBounds::from_box(*x, *y, *z, *length, *width, 0.72),
+        )),
+        RenderPrimitive::CutoffPlane {
+            node_id,
+            x,
+            y,
+            z,
+            w,
+            d,
+            ..
+        } => Some((
+            node_id.as_str(),
+            IsoBounds::from_box(*x, *y, *z, *w, *d, 2.2),
+        )),
+        RenderPrimitive::PortDock {
+            id,
+            node_id,
+            x,
+            y,
+            z,
+            w,
+            d,
+            ..
+        } => {
+            // Standalone remote manifold/pending stubs positioned far from `router_splitter`
+            // are not part of the splitter's own local physical footprint.
+            if node_id == "router_splitter"
+                && (id == "proj_manifold_stub" || id.starts_with("p_in_dock_"))
+            {
+                return None;
+            }
+            Some((
+                node_id.as_str(),
+                IsoBounds::from_box(*x, *y, *z, *w, *d, 0.72),
+            ))
+        }
+        RenderPrimitive::SplitterHub {
+            node_id,
+            x,
+            y,
+            z,
+            w,
+            d,
+            ..
+        } => Some((
+            node_id.as_str(),
+            IsoBounds::from_box(*x, *y, *z, *w, *d, 1.85),
+        )),
+        RenderPrimitive::Connector { .. }
+        | RenderPrimitive::BeltRun { .. }
+        | RenderPrimitive::ConveyorParcel { .. }
+        | RenderPrimitive::FloorCaption { .. }
+        | RenderPrimitive::ModelTag { .. }
+        | RenderPrimitive::TimerDial { .. }
+        | RenderPrimitive::IsoActionChip { .. }
+        | RenderPrimitive::IsoBadge { .. }
+        | RenderPrimitive::FileEditBeam { .. } => None,
+    }
+}
+
+/// Recompute every [`DraggableNodeInfo::bounds`] as the exact 3D union of its nominal pad and all
+/// structural primitives grouped under its `node_id`.
+pub fn sync_node_group_bounds(nodes: &mut [DraggableNodeInfo], primitives: &[RenderPrimitive]) {
+    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        node.bounds = IsoBounds::from_box(
+            node.anchor.x,
+            node.anchor.y,
+            node.anchor.z,
+            node.width,
+            node.depth,
+            0.5,
+        );
+        index_by_id.insert(node.node_id.clone(), idx);
+    }
+
+    for prim in primitives {
+        if let Some((nid, b)) = structural_primitive_bounds(prim)
+            && let Some(&idx) = index_by_id.get(nid)
+        {
+            nodes[idx].bounds = nodes[idx].bounds.union(b);
+        }
+    }
+}
+
+/// Known aggregate local bounds (relative to each group's anchor) for core always-present stations,
+/// matching their base floor + protruding docks + attached mini-factory tool boards.
+pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
+    match node_id {
+        "ingress" => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 8.0, 4.5),
+        // Categorizer base (15.6 x 8.2) + `cat_out_dock` (+1.6 east) + `ftool_deck_categorizer` (y=5.7..8.5)
+        "belt" => IsoBounds::new(0.0, 0.0, 0.0, 17.2, 8.5, 5.2),
+        "router_splitter" => IsoBounds::new(0.0, 0.0, 0.0, 4.4, 4.4, 1.85),
+        "history" => IsoBounds::new(0.0, 0.0, 0.0, 10.0, 8.0, 5.0),
+        // Outbound Bus (14.5 x 11.2) + `ftool_deck_outbound` (y=8.6..11.4)
+        "outbound_bus" => IsoBounds::new(0.0, 0.0, 0.0, 14.5, 11.4, 4.6),
+        "global" => IsoBounds::new(0.0, 0.0, 0.0, 16.0, 8.0, 3.0),
+        "fluff_bin" => IsoBounds::new(0.0, 0.0, 0.0, 9.0, 7.0, 3.5),
+        // General Q AI (13.8 x 11.2) + north `lane_q_port_in` (-0.3) + `ftool_deck_general_q` (y=8.4..11.2)
+        "lane_q" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
+        // ? Lookback AI (13.8 x 11.2) + north `lane_unsure_port_in` (-0.3) + `ftool_deck_lookback`
+        "lane_unsure" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
+        _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),
+    }
+}
+
+/// True aggregate local bounds (relative to `project:{idx}` anchor), including the protruding
+/// west conveyor input dock (`p_in_dock_*` at `x = -2.1`), project pad, tool deck, and builder bay.
+pub const fn project_group_local_bounds() -> IsoBounds {
+    IsoBounds::new(-2.1, 0.0, 0.0, 16.0, 30.6, 5.5)
+}
+
+/// Preferred default slot coordinate for project index `pidx` before collision resolution.
+pub fn preferred_project_slot(pidx: usize) -> IsoCoord {
+    let col = (pidx / 2) as f64;
+    let row = (pidx % 2) as f64;
+    IsoCoord::new(48.0 + col * 36.0, 2.0 + row * 35.0, 0.0)
+}
+
+/// Single-source-of-truth `(plinth_w, plinth_d)` calculation for a project's Filesystem Island,
+/// shared identically between `FloorPlacer` and `emit_project_fs_island`.
+pub fn fs_island_dimensions(
+    proj: &ProjectVizState,
+    folded_set: &BTreeSet<String>,
+) -> (f64, f64) {
+    const MAX_VISIBLE_ROWS: usize = 36;
+    let root_folded = folded_set.contains("");
+    let mut visible_count = 1usize; // root directory row
+    let mut max_depth = 0usize;
+
+    if !root_folded {
+        for e in &proj.fs_entries {
+            let ancs = ancestor_dirs(&e.path);
+            if ancs.iter().any(|a| folded_set.contains(a)) {
+                continue;
+            }
+            if visible_count >= MAX_VISIBLE_ROWS {
+                continue;
+            }
+            let depth = ancs.len() + 1;
+            max_depth = max_depth.max(depth);
+            visible_count += 1;
+        }
+    }
+
+    let clamped_depth = max_depth.clamp(1, 5);
+    let plinth_w = (11.2 + (clamped_depth as f64) * 1.45).clamp(13.0, 19.0);
+    let row_pitch = 1.48;
+    let plinth_d = (3.4 + (visible_count as f64) * row_pitch).max(6.2);
+    (plinth_w, plinth_d)
+}
+
+/// Local bounds of an FS Island relative to its anchor (`min_x = 0, min_y = 0`).
+pub fn fs_island_local_bounds(
+    proj: &ProjectVizState,
+    folded_set: &BTreeSet<String>,
+) -> IsoBounds {
+    let (w, d) = fs_island_dimensions(proj, folded_set);
+    // Reserve a sensible minimum height (`12.0`) when the workspace was just bound and the first
+    // `WorkspaceTreeSnapshot` hasn't landed yet, so neighbors don't crowd the island right away.
+    let eff_d = if proj.fs_entries.is_empty() {
+        d.max(12.0)
+    } else {
+        d
+    };
+    IsoBounds::new(0.0, 0.0, 0.0, w, eff_d, 3.0)
+}
+
+/// Occupied group entry registered in [`FloorPlacer`].
+#[derive(Debug, Clone)]
+pub struct OccupiedGroup {
+    pub node_id: String,
+    pub bounds: IsoBounds,
+    /// Optional custom clearance override when checking against a specific node (e.g. an FS island
+    /// attached tightly beside its own parent project).
+    pub gap_override: Option<f64>,
+}
+
+/// Directional growth preference when resolving a placement collision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementBias {
+    /// Prefer expanding east (`+x`) and south (`+y`) — natural factory growth direction for projects.
+    EastSouth,
+    /// Prefer staying tight around the preferred anchor (e.g. FS islands attached near their parent).
+    NearestRadial,
+}
+
+/// Deterministic bounds-aware floor placer that finds the closest snapped, non-overlapping anchor
+/// for any newly spawned grouped object.
+#[derive(Debug, Default)]
+pub struct FloorPlacer {
+    occupied: Vec<OccupiedGroup>,
+}
+
+impl FloorPlacer {
+    pub fn new() -> Self {
+        Self {
+            occupied: Vec::new(),
+        }
+    }
+
+    pub fn add_occupied(&mut self, node_id: impl Into<String>, bounds: IsoBounds) {
+        self.occupied.push(OccupiedGroup {
+            node_id: node_id.into(),
+            bounds,
+            gap_override: None,
+        });
+    }
+
+    pub fn add_occupied_with_gap(
+        &mut self,
+        node_id: impl Into<String>,
+        bounds: IsoBounds,
+        gap_override: f64,
+    ) {
+        self.occupied.push(OccupiedGroup {
+            node_id: node_id.into(),
+            bounds,
+            gap_override: Some(gap_override),
+        });
+    }
+
+    /// Returns `true` if placing `local_bounds` at `candidate` clears every occupied group by at
+    /// least `default_gap` (or that group's `gap_override`).
+    pub fn is_free(
+        &self,
+        candidate: IsoCoord,
+        local_bounds: IsoBounds,
+        default_gap: f64,
+    ) -> bool {
+        let world = local_bounds.at_anchor(candidate);
+        for occ in &self.occupied {
+            let gap = occ.gap_override.unwrap_or(default_gap);
+            if world.intersects_xy(&occ.bounds, gap) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Find the closest grid-snapped anchor to `preferred` where `local_bounds` does not overlap
+    /// any registered occupied group (respecting `default_gap` aisle clearance).
+    ///
+    /// Always checks `preferred` verbatim first so clean, uncollided default layouts stay exact.
+    pub fn place(
+        &self,
+        preferred: IsoCoord,
+        local_bounds: IsoBounds,
+        default_gap: f64,
+        snap_step: f64,
+        bias: PlacementBias,
+    ) -> IsoCoord {
+        if self.is_free(preferred, local_bounds, default_gap) {
+            return preferred;
+        }
+
+        let step = snap_step.max(1.0);
+        // Coarse lattice search stride keeps search fast even across sprawling multi-project floors.
+        let stride = (step * 2.0).max(2.0);
+        let base_x = (preferred.x / step).round() * step;
+        let base_y = (preferred.y / step).round() * step;
+
+        let mut best: Option<(f64, IsoCoord)> = None;
+
+        // 1. Check exact boundary-hugging candidates just outside every blocking obstacle first!
+        //    This finds tight, clean aisle-aligned slots immediately without overshooting by a ring.
+        let mut boundary_xs: Vec<f64> = vec![base_x];
+        let mut boundary_ys: Vec<f64> = vec![base_y];
+        for occ in &self.occupied {
+            let gap = occ.gap_override.unwrap_or(default_gap);
+            let east_x = ((occ.bounds.max_x + gap - local_bounds.min_x) / step).ceil() * step;
+            let west_x = ((occ.bounds.min_x - gap - local_bounds.max_x) / step).floor() * step;
+            let south_y = ((occ.bounds.max_y + gap - local_bounds.min_y) / step).ceil() * step;
+            let north_y = ((occ.bounds.min_y - gap - local_bounds.max_y) / step).floor() * step;
+            boundary_xs.push(east_x);
+            boundary_xs.push(west_x);
+            boundary_ys.push(south_y);
+            boundary_ys.push(north_y);
+        }
+
+        let score_candidate = |cand: IsoCoord| -> f64 {
+            let dx = cand.x - preferred.x;
+            let dy = cand.y - preferred.y;
+            let dist = dx.hypot(dy);
+            match bias {
+                PlacementBias::EastSouth => {
+                    // Gently prefer sliding east/south into open factory expansion space rather
+                    // than crowding west back toward the splitter/core bus or far north.
+                    let west_pen = if dx < -0.5 { (-dx) * 0.65 } else { 0.0 };
+                    let north_pen = if dy < -0.5 { (-dy) * 0.35 } else { 0.0 };
+                    dist + west_pen + north_pen
+                }
+                PlacementBias::NearestRadial => {
+                    // Slight preference for staying on the same side (east/south) of parent project
+                    let west_pen = if dx < -0.5 { (-dx) * 0.15 } else { 0.0 };
+                    dist + west_pen
+                }
+            }
+        };
+
+        for &cx in &boundary_xs {
+            for &cy in &boundary_ys {
+                let cand = IsoCoord::new(cx, cy, preferred.z);
+                if self.is_free(cand, local_bounds, default_gap) {
+                    let s = score_candidate(cand);
+                    if best.is_none_or(|(bs, _)| s < bs - 1e-6) {
+                        best = Some((s, cand));
+                    }
+                }
+            }
+        }
+
+        // 2. Also sweep expanding lattice rings around `preferred` in case an intermediate clear
+        //    pocket sits between obstacles not aligned to a single obstacle edge.
+        let max_ring = 28i32;
+        for ring in 1..=max_ring {
+            let min_ring_dist = ((ring - 1) as f64) * stride;
+            if let Some((best_score, _)) = best
+                && min_ring_dist > best_score
+            {
+                break;
+            }
+            for ix in -ring..=ring {
+                for iy in -ring..=ring {
+                    if ix.abs() != ring && iy.abs() != ring {
+                        continue;
+                    }
+                    let cand = IsoCoord::new(
+                        base_x + (ix as f64) * stride,
+                        base_y + (iy as f64) * stride,
+                        preferred.z,
+                    );
+                    if self.is_free(cand, local_bounds, default_gap) {
+                        let s = score_candidate(cand);
+                        if best.is_none_or(|(bs, _)| s < bs - 1e-6) {
+                            best = Some((s, cand));
+                        }
+                    }
+                }
+            }
+        }
+
+        best.map(|(_, c)| c).unwrap_or_else(|| {
+            // Ultimate fallback far east of all occupied bounds (always guaranteed non-overlapping)
+            let far_x = self
+                .occupied
+                .iter()
+                .map(|o| o.bounds.max_x)
+                .fold(preferred.x, f64::max);
+            let safe_x = ((far_x + default_gap - local_bounds.min_x) / step).ceil() * step;
+            IsoCoord::new(safe_x, base_y, preferred.z)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_ir::{AnimHint, IsoDir};
+    use crate::sop::IsoPalette;
+
+    #[test]
+    fn sync_node_group_bounds_unions_protruding_docks_and_tool_boards() {
+        let mut nodes = vec![DraggableNodeInfo {
+            node_id: "project:0".into(),
+            label: "PULSECHECK".into(),
+            anchor: IsoCoord::new(48.0, 2.0, 0.0),
+            width: 16.0,
+            depth: 30.6,
+            bounds: IsoBounds::from_box(48.0, 2.0, 0.0, 16.0, 30.6, 0.5),
+            accent: "#862e9c".into(),
+        }];
+
+        let primitives = vec![
+            RenderPrimitive::PortDock {
+                id: "p_in_dock_pulsecheck".into(),
+                node_id: "project:0".into(),
+                role: "input".into(),
+                x: 45.9,
+                y: 6.9,
+                z: 0.0,
+                w: 2.1,
+                d: 2.6,
+                facing: IsoDir::NegX,
+                stencil: "IN·A".into(),
+                palette: IsoPalette::Purple,
+                active: false,
+                queued_count: 0,
+                inspect: None,
+            },
+            RenderPrimitive::Box {
+                id: "pwork_high".into(),
+                node_id: "project:0".into(),
+                x: 55.8,
+                y: 4.0,
+                z: 4.0,
+                w: 3.4,
+                d: 3.2,
+                h: 2.5,
+                palette: IsoPalette::Yellow,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            },
+        ];
+
+        sync_node_group_bounds(&mut nodes, &primitives);
+        let b = nodes[0].bounds;
+        assert!((b.min_x - 45.9).abs() < 1e-6, "must include west protruding dock");
+        assert!((b.max_x - 64.0).abs() < 1e-6);
+        assert!((b.min_y - 2.0).abs() < 1e-6);
+        assert!((b.max_y - 32.6).abs() < 1e-6);
+        assert!((b.max_z - 6.5).abs() < 1e-6, "must include tall stack height");
+    }
+
+    #[test]
+    fn floor_placer_slides_new_group_cleanly_past_overlapping_obstacle() {
+        let mut placer = FloorPlacer::new();
+        // Existing large FS island occupying x = 66..85, y = 17..45
+        placer.add_occupied(
+            "fs:pulsecheck",
+            IsoBounds::new(66.0, 17.0, 0.0, 85.0, 45.0, 3.0),
+        );
+
+        let proj_local = project_group_local_bounds(); // min_x = -2.1, max_x = 16.0, min_y = 0, max_y = 30.6
+        let preferred = IsoCoord::new(84.0, 2.0, 0.0); // would start at x = 81.9, overlapping fs:pulsecheck!
+        let placed = placer.place(preferred, proj_local, 4.0, 2.0, PlacementBias::EastSouth);
+
+        let world = proj_local.at_anchor(placed);
+        assert!(
+            !world.intersects_xy(&IsoBounds::new(66.0, 17.0, 0.0, 85.0, 45.0, 3.0), 4.0),
+            "placed bounds {world:?} must clear existing FS island by >= 4.0 cells"
+        );
+        // Should slide cleanly east to x = 92.0 (min_x = 89.9 >= 85.0 + 4.0 = 89.0) keeping y = 2.0!
+        assert!(placed.x >= 91.0, "expected east shift past FS island, got {placed:?}");
+        assert!((placed.y - 2.0).abs() < 1e-6, "should keep preferred row y=2.0, got {placed:?}");
+    }
+}

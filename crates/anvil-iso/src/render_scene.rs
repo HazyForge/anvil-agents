@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anvil_tools::{CapabilityKind, HarnessFactoryId, ProjectManagerTool, ToolGroup, ToolTarget};
 
+use crate::belt_router::{BeltRouter, BeltSpec, BeltTerminal, ObstacleRect};
 use crate::events::VizEventKind;
+use crate::floor_layout::{fs_island_dimensions, preferred_project_slot, sync_node_group_bounds};
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
 use crate::render_ir::{
-    AnimHint, BeltChevronStyle, BeltRailStyle, DraggableNodeInfo, InspectInfo, IsoDir, ParcelShape,
-    RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
+    AnimHint, BeltChevronStyle, BeltRailStyle, DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir,
+    ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
 };
 use crate::rules::BehaviorOp;
 use crate::scene::{
@@ -25,10 +27,10 @@ fn palette_for_tool_group(group: ToolGroup) -> IsoPalette {
     }
 }
 
+const MAX_RENDERED_PROJECTS: usize = 8;
+
 fn project_fallback(pidx: usize) -> IsoCoord {
-    let col = (pidx / 2) as f64;
-    let row = (pidx % 2) as f64;
-    IsoCoord::new(48.0 + col * 36.0, 2.0 + row * 35.0, 0.0)
+    preferred_project_slot(pidx)
 }
 
 fn intent_sub_glyph(intent: &str) -> Option<&'static str> {
@@ -41,21 +43,6 @@ fn intent_sub_glyph(intent: &str) -> Option<&'static str> {
         "status_check" => Some("◎"),
         _ => None,
     }
-}
-
-fn dedup_waypoints(raw: Vec<IsoCoord>) -> Vec<IsoCoord> {
-    let mut out: Vec<IsoCoord> = Vec::with_capacity(raw.len());
-    for pt in raw {
-        if let Some(last) = out.last()
-            && (last.x - pt.x).abs() < 1e-4
-            && (last.y - pt.y).abs() < 1e-4
-            && (last.z - pt.z).abs() < 1e-4
-        {
-            continue;
-        }
-        out.push(pt);
-    }
-    out
 }
 
 fn project_tool_slot_origin(pcell: IsoCoord, row: usize, col: usize) -> (f64, f64) {
@@ -90,7 +77,7 @@ impl IsoSceneEngine {
         let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
         let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
         let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 21.0, 0.0));
-        let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-2.0, 31.0, 0.0));
+        let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
 
         // -------------------------------------------------------------------
         // Dynamic world connectors that follow dragged/snapped nodes
@@ -136,6 +123,7 @@ impl IsoSceneEngine {
             anchor: ingress_cell,
             width: 12.0,
             depth: 8.0,
+            bounds: IsoBounds::from_box(ingress_cell.x, ingress_cell.y, ingress_cell.z, 12.0, 8.0, 0.5),
             accent: "#e8590c".into(),
         });
 
@@ -317,6 +305,7 @@ impl IsoSceneEngine {
             anchor: belt_cell,
             width: 15.6,
             depth: 8.2,
+            bounds: IsoBounds::from_box(belt_cell.x, belt_cell.y, belt_cell.z, 15.6, 8.2, 0.5),
             accent: "#343a40".into(),
         });
 
@@ -565,6 +554,7 @@ impl IsoSceneEngine {
             anchor: history_cell,
             width: 10.0,
             depth: 8.0,
+            bounds: IsoBounds::from_box(history_cell.x, history_cell.y, history_cell.z, 10.0, 8.0, 0.5),
             accent: "#1971c2".into(),
         });
 
@@ -743,6 +733,14 @@ impl IsoSceneEngine {
             anchor: outbound_bus_cell,
             width: 14.5,
             depth: 11.2,
+            bounds: IsoBounds::from_box(
+                outbound_bus_cell.x,
+                outbound_bus_cell.y,
+                outbound_bus_cell.z,
+                14.5,
+                11.2,
+                0.5,
+            ),
             accent: "#15803d".into(),
         });
 
@@ -1113,6 +1111,7 @@ impl IsoSceneEngine {
             anchor: global_cell,
             width: 16.0,
             depth: 8.0,
+            bounds: IsoBounds::from_box(global_cell.x, global_cell.y, global_cell.z, 16.0, 8.0, 0.5),
             accent: "#1971c2".into(),
         });
 
@@ -1247,7 +1246,7 @@ impl IsoSceneEngine {
             .find(VizEventKind::WorkSteered, BehaviorOp::AttachBadge);
         let kb_rule = self.rules.find(VizEventKind::KbUpdated, BehaviorOp::StackZ);
 
-        for (pidx, proj) in self.projects.iter().take(4).enumerate() {
+        for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
             let node_key = format!("project:{pidx}");
             let pcell = self.anchor(&node_key, project_fallback(pidx));
             let badge_pal = project_palette(pidx);
@@ -1259,6 +1258,7 @@ impl IsoSceneEngine {
                 anchor: pcell,
                 width: 16.0,
                 depth: 30.6,
+                bounds: IsoBounds::from_box(pcell.x, pcell.y, pcell.z, 16.0, 30.6, 0.5),
                 accent: "#862e9c".into(),
             });
 
@@ -2545,6 +2545,7 @@ impl IsoSceneEngine {
             anchor: bin_cell,
             width: 9.0,
             depth: 7.0,
+            bounds: IsoBounds::from_box(bin_cell.x, bin_cell.y, bin_cell.z, 9.0, 7.0, 0.5),
             accent: "#2b8a3e".into(),
         });
 
@@ -2675,6 +2676,7 @@ impl IsoSceneEngine {
             anchor: lane_q_cell,
             width: 13.8,
             depth: 11.2,
+            bounds: IsoBounds::from_box(lane_q_cell.x, lane_q_cell.y, lane_q_cell.z, 13.8, 11.2, 0.5),
             accent: "#0e7490".into(),
         });
         primitives.push(RenderPrimitive::Box {
@@ -2977,6 +2979,14 @@ impl IsoSceneEngine {
             anchor: lane_unsure_cell,
             width: 13.8,
             depth: 11.2,
+            bounds: IsoBounds::from_box(
+                lane_unsure_cell.x,
+                lane_unsure_cell.y,
+                lane_unsure_cell.z,
+                13.8,
+                11.2,
+                0.5,
+            ),
             accent: "#b45309".into(),
         });
         primitives.push(RenderPrimitive::Box {
@@ -3258,6 +3268,14 @@ impl IsoSceneEngine {
             anchor: splitter_cell,
             width: 4.4,
             depth: 4.4,
+            bounds: IsoBounds::from_box(
+                splitter_cell.x,
+                splitter_cell.y,
+                splitter_cell.z,
+                4.4,
+                4.4,
+                0.5,
+            ),
             accent: "#334155".into(),
         });
 
@@ -3332,23 +3350,56 @@ impl IsoSceneEngine {
             color: "#334155".into(),
         });
 
+        // Compute each grouped object's true aggregate 3D `IsoBounds` from all its emitted
+        // structural primitives (base pad + protruding docks + attached tool decks + stacks + FS rows)
+        // so `BeltRouter` automatically avoids the real outer footprint of every group!
+        sync_node_group_bounds(&mut nodes, &primitives);
+
+        // -------------------------------------------------------------------
+        // PROCEDURAL ORTHOGONAL BELT ROUTER (Obstacle-aware A* + Shared Spines + Carry Surface)
+        // Automatically routes around every grouped object's true aggregate bounds, keeps distinct
+        // routes in parallel non-overlapping lanes, extends automatically for new/dragged projects,
+        // and computes the exact 3D top-surface polyline each ConveyorParcel rides on top of!
+        // -------------------------------------------------------------------
+        let mut belt_router = BeltRouter::new();
+        for node in &nodes {
+            let pad = match node.node_id.as_str() {
+                "router_splitter" => 0.35,
+                "belt" | "lane_q" | "lane_unsure" => 0.50,
+                _ => 0.65,
+            };
+            belt_router.add_obstacle(ObstacleRect {
+                id: node.node_id.clone(),
+                x: node.bounds.min_x,
+                y: node.bounds.min_y,
+                w: node.bounds.width(),
+                d: node.bounds.depth(),
+                pad,
+            });
+        }
+
         // 1. Mixed-stream Output Trunk: Categorizer `out` dock -> Splitter Hub north intake
-        let trunk_waypoints = dedup_waypoints(vec![
-            belt_cell.add(17.2, 1.75, 0.0),
-            IsoCoord::new(splitter_in.x, belt_cell.y + 1.75, 0.0),
-            splitter_in,
-        ]);
-        primitives.push(RenderPrimitive::BeltRun {
+        belt_router.add_belt(BeltSpec {
             id: "belt_cat_out".into(),
             node_id: "router_splitter".into(),
             route_key: "mixed_trunk".into(),
-            waypoints: trunk_waypoints.clone(),
+            shared_group: None,
             width: 1.9,
             palette: IsoPalette::Dark,
             rail_style: BeltRailStyle::Solid,
             chevron_style: BeltChevronStyle::Single,
             active_flow: !self.routed_clauses.is_empty() || self.categorizer_inflight.is_some(),
             label: Some("MIXED".into()),
+            start: BeltTerminal {
+                anchor: belt_cell.add(17.2, 1.75, 0.0),
+                dir: IsoDir::PosX,
+                stub_len: 1.5,
+            },
+            end: BeltTerminal {
+                anchor: splitter_in,
+                dir: IsoDir::NegY,
+                stub_len: 1.2,
+            },
             inspect: Some(InspectInfo {
                 title: "Categorizer Output Conveyor".into(),
                 badge: format!("{} blocks", self.routed_clauses.len()),
@@ -3359,127 +3410,140 @@ impl IsoSceneEngine {
             }),
         });
 
-        // 2. Q / General Question AI branch belt (dotted center rail + double chevrons)
-        let q_corridor_y = (belt_cell.y + 12.6).max(splitter_cell.y + 8.6);
-        let q_belt_waypoints = dedup_waypoints(vec![
-            exit_q_pt,
-            IsoCoord::new(exit_q_pt.x, q_corridor_y, 0.0),
-            IsoCoord::new(lane_q_cell.x + 2.75, q_corridor_y, 0.0),
-            IsoCoord::new(lane_q_cell.x + 2.75, lane_q_cell.y, 0.0),
-        ]);
-        primitives.push(RenderPrimitive::BeltRun {
-            id: "belt_branch_q".into(),
-            node_id: "router_splitter".into(),
-            route_key: "general".into(),
-            waypoints: q_belt_waypoints.clone(),
-            width: 1.55,
-            palette: IsoPalette::Cyan,
-            rail_style: BeltRailStyle::Dotted,
-            chevron_style: BeltChevronStyle::Double,
-            active_flow: !general_clauses.is_empty() || q_thinking,
-            label: Some("Q".into()),
-            inspect: Some(InspectInfo {
-                title: "Q / General AI Branch Belt".into(),
-                badge: format!("{} routed", general_clauses.len()),
-                accent: "#0e7490".into(),
-                subtitle: Some("Dotted-rail lane feeding General Q AI input dock".into()),
-                body: None,
-                fields: vec![],
-            }),
-        });
-
-        // 3. ? Lookback AI branch belt (dashed side rails + bracketed chevrons, parallel south of Q belt)
-        let u_corridor_y = q_corridor_y + 2.8;
-        let u_avenue_x = ((bin_cell.x + 9.0 + lane_q_cell.x) * 0.5).clamp(bin_cell.x + 10.2, lane_q_cell.x - 1.8);
-        let u_approach_y = lane_unsure_cell.y - 2.2;
-        let u_belt_waypoints = dedup_waypoints(vec![
-            exit_unsure_pt,
-            IsoCoord::new(exit_unsure_pt.x, u_corridor_y, 0.0),
-            IsoCoord::new(u_avenue_x, u_corridor_y, 0.0),
-            IsoCoord::new(u_avenue_x, u_approach_y, 0.0),
-            IsoCoord::new(lane_unsure_cell.x + 2.75, u_approach_y, 0.0),
-            IsoCoord::new(lane_unsure_cell.x + 2.75, lane_unsure_cell.y, 0.0),
-        ]);
-        primitives.push(RenderPrimitive::BeltRun {
-            id: "belt_branch_unsure".into(),
-            node_id: "router_splitter".into(),
-            route_key: "unsure".into(),
-            waypoints: u_belt_waypoints.clone(),
-            width: 1.55,
-            palette: IsoPalette::Yellow,
-            rail_style: BeltRailStyle::Dashed,
-            chevron_style: BeltChevronStyle::Bracketed,
-            active_flow: !unsure_clauses.is_empty() || unsure_thinking,
-            label: Some("?".into()),
-            inspect: Some(InspectInfo {
-                title: "? Lookback AI Branch Belt".into(),
-                badge: format!("{} routed", unsure_clauses.len()),
-                accent: "#b45309".into(),
-                subtitle: Some("Dashed-rail lane feeding ? Lookback Clarifier input dock".into()),
-                body: None,
-                fields: vec![],
-            }),
-        });
-
-        // 4. Fluff / Discard narrow chute (west exit -> Cancel/Fluff Bin)
-        let f_corridor_y = (belt_cell.y + 10.2).max(splitter_cell.y + 6.2);
-        let f_belt_waypoints = dedup_waypoints(vec![
-            exit_fluff_pt,
-            IsoCoord::new(exit_fluff_pt.x - 2.2, exit_fluff_pt.y, 0.0),
-            IsoCoord::new(exit_fluff_pt.x - 2.2, f_corridor_y, 0.0),
-            IsoCoord::new(bin_cell.x + 6.5, f_corridor_y, 0.0),
-            IsoCoord::new(bin_cell.x + 6.5, bin_cell.y + 1.2, 0.0),
-        ]);
-        primitives.push(RenderPrimitive::BeltRun {
+        // 2. Fluff / Discard narrow chute (west exit -> north wall of Cancel/Fluff Bin)
+        belt_router.add_belt(BeltSpec {
             id: "belt_branch_fluff".into(),
             node_id: "router_splitter".into(),
             route_key: "fluff".into(),
-            waypoints: f_belt_waypoints.clone(),
+            shared_group: None,
             width: 1.05,
             palette: IsoPalette::Grey,
             rail_style: BeltRailStyle::Chute,
             chevron_style: BeltChevronStyle::Single,
             active_flow: has_fluff_clauses,
             label: Some("⊘".into()),
+            start: BeltTerminal {
+                anchor: exit_fluff_pt,
+                dir: IsoDir::NegX,
+                stub_len: 2.0,
+            },
+            end: BeltTerminal {
+                anchor: IsoCoord::new(bin_cell.x + 6.5, bin_cell.y, 0.0),
+                dir: IsoDir::NegY,
+                stub_len: 1.5,
+            },
             inspect: Some(InspectInfo {
                 title: "Fluff Discard Chute".into(),
                 badge: format!("{} dropped", self.bin_entries.len()),
                 accent: "#64748b".into(),
-                subtitle: Some("Narrow chute dropping pure conversational fluff into the bin (zero LLM calls)".into()),
+                subtitle: Some("Procedural narrow chute dropping conversational fluff into the bin (zero LLM calls)".into()),
                 body: None,
                 fields: vec![],
             }),
         });
 
-        // 5. Project Distribution Manifold (+x from Splitter -> per-project spurs into each Project `in` dock)
-        let manifold_x = splitter_cell.x + 8.0;
-        let proj_trunk_end = IsoCoord::new(manifold_x, exit_proj_pt.y, 0.0);
-        let proj_trunk_waypoints = dedup_waypoints(vec![exit_proj_pt, proj_trunk_end]);
-        primitives.push(RenderPrimitive::BeltRun {
-            id: "belt_branch_proj_trunk".into(),
+        // 3. ? Lookback AI branch belt (middle planar lane: exits west-side +y port -> runs past Q AI -> drops cleanly into ? Lookback)
+        belt_router.add_belt(BeltSpec {
+            id: "belt_branch_unsure".into(),
             node_id: "router_splitter".into(),
-            route_key: "project".into(),
-            waypoints: proj_trunk_waypoints,
-            width: 1.75,
-            palette: IsoPalette::Purple,
-            rail_style: BeltRailStyle::Solid,
-            chevron_style: BeltChevronStyle::Single,
-            active_flow: has_proj_clauses,
-            label: Some("PROJ".into()),
+            route_key: "unsure".into(),
+            shared_group: None,
+            width: 1.55,
+            palette: IsoPalette::Yellow,
+            rail_style: BeltRailStyle::Dashed,
+            chevron_style: BeltChevronStyle::Bracketed,
+            active_flow: !unsure_clauses.is_empty() || unsure_thinking,
+            label: Some("?".into()),
+            start: BeltTerminal {
+                anchor: exit_unsure_pt,
+                dir: IsoDir::PosY,
+                stub_len: 3.2,
+            },
+            end: BeltTerminal {
+                anchor: IsoCoord::new(lane_unsure_cell.x + 2.75, lane_unsure_cell.y - 0.3, 0.0),
+                dir: IsoDir::NegY,
+                stub_len: 1.5,
+            },
             inspect: Some(InspectInfo {
-                title: "Project Branch Trunk".into(),
-                badge: format!("{} project(s)", self.projects.len()),
-                accent: "#7e22ce".into(),
-                subtitle: Some("Feeds resolved project clauses into the Project Distribution Manifold".into()),
+                title: "? Lookback AI Branch Belt".into(),
+                badge: format!("{} routed", unsure_clauses.len()),
+                accent: "#b45309".into(),
+                subtitle: Some("Procedural dashed-rail lane routing cleanly into ? Lookback AI input dock".into()),
                 body: None,
                 fields: vec![],
             }),
         });
 
-        let total_project_slots = (self.projects.len() + self.pending_project_slots.len()).min(4);
-        let mut proj_spur_waypoints: HashMap<usize, Vec<IsoCoord>> = HashMap::new();
+        // 4. Q / General Question AI branch belt (bottom planar lane: exits east-side +y port -> wraps cleanly outside ? with 0 crossings into IN·Q)
+        belt_router.add_belt(BeltSpec {
+            id: "belt_branch_q".into(),
+            node_id: "router_splitter".into(),
+            route_key: "general".into(),
+            shared_group: None,
+            width: 1.55,
+            palette: IsoPalette::Cyan,
+            rail_style: BeltRailStyle::Dotted,
+            chevron_style: BeltChevronStyle::Double,
+            active_flow: !general_clauses.is_empty() || q_thinking,
+            label: Some("Q".into()),
+            start: BeltTerminal {
+                anchor: exit_q_pt,
+                dir: IsoDir::PosY,
+                stub_len: 6.2,
+            },
+            end: BeltTerminal {
+                anchor: IsoCoord::new(lane_q_cell.x + 2.75, lane_q_cell.y - 0.3, 0.0),
+                dir: IsoDir::NegY,
+                stub_len: 1.5,
+            },
+            inspect: Some(InspectInfo {
+                title: "Q / General AI Branch Belt".into(),
+                badge: format!("{} routed", general_clauses.len()),
+                accent: "#0e7490".into(),
+                subtitle: Some("Procedural dotted-rail lane routing around obstacles into Q AI input dock".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 5. Auto-extending Project Distribution Belts (`shared_group = "project_manifold"`):
+        //    Automatically share a clean procedural spine leaving `exit_proj_pt` and extend to
+        //    every registered or pending project floor (0..MAX_RENDERED_PROJECTS) around all obstacles!
+        let manifold_x = splitter_cell.x + 8.0;
+        let total_project_slots =
+            (self.projects.len() + self.pending_project_slots.len()).min(MAX_RENDERED_PROJECTS);
+
         if total_project_slots == 0 {
-            // Ready-state Project Manifold stub when floor starts empty
+            belt_router.add_belt(BeltSpec {
+                id: "belt_branch_proj_trunk".into(),
+                node_id: "router_splitter".into(),
+                route_key: "project".into(),
+                shared_group: Some("project_manifold".into()),
+                width: 1.75,
+                palette: IsoPalette::Purple,
+                rail_style: BeltRailStyle::Solid,
+                chevron_style: BeltChevronStyle::Single,
+                active_flow: has_proj_clauses,
+                label: Some("PROJ".into()),
+                start: BeltTerminal {
+                    anchor: exit_proj_pt,
+                    dir: IsoDir::PosX,
+                    stub_len: 1.2,
+                },
+                end: BeltTerminal {
+                    anchor: IsoCoord::new(manifold_x, exit_proj_pt.y, 0.0),
+                    dir: IsoDir::NegX,
+                    stub_len: 1.2,
+                },
+                inspect: Some(InspectInfo {
+                    title: "Project Branch Trunk".into(),
+                    badge: "0 projects".into(),
+                    accent: "#7e22ce".into(),
+                    subtitle: Some("Auto-extends procedurally as tracked projects are registered on the floor".into()),
+                    body: None,
+                    fields: vec![],
+                }),
+            });
             primitives.push(RenderPrimitive::PortDock {
                 id: "proj_manifold_stub".into(),
                 node_id: "router_splitter".into(),
@@ -3523,45 +3587,28 @@ impl IsoSceneEngine {
                         .iter()
                         .any(|c| c.project_id.as_deref() == Some(pid))
                 });
-                let spur_pts = if pidx < 2 {
-                    dedup_waypoints(vec![
-                        proj_trunk_end,
-                        IsoCoord::new(manifold_x, dock_y, 0.0),
-                        IsoCoord::new(dock_entry_x, dock_y, 0.0),
-                    ])
-                } else if pidx == 2 {
-                    let north_y = pcell.y - 4.0;
-                    let col2_x = pcell.x - 4.2;
-                    dedup_waypoints(vec![
-                        proj_trunk_end,
-                        IsoCoord::new(manifold_x, north_y, 0.0),
-                        IsoCoord::new(col2_x, north_y, 0.0),
-                        IsoCoord::new(col2_x, dock_y, 0.0),
-                        IsoCoord::new(dock_entry_x, dock_y, 0.0),
-                    ])
-                } else {
-                    let mid_y = pcell.y - 2.5;
-                    let col2_x = pcell.x - 4.2;
-                    dedup_waypoints(vec![
-                        proj_trunk_end,
-                        IsoCoord::new(manifold_x, mid_y, 0.0),
-                        IsoCoord::new(col2_x, mid_y, 0.0),
-                        IsoCoord::new(col2_x, dock_y, 0.0),
-                        IsoCoord::new(dock_entry_x, dock_y, 0.0),
-                    ])
-                };
-                proj_spur_waypoints.insert(pidx, spur_pts.clone());
-                primitives.push(RenderPrimitive::BeltRun {
+
+                belt_router.add_belt(BeltSpec {
                     id: format!("belt_branch_proj_{pidx}"),
                     node_id: "router_splitter".into(),
                     route_key: format!("project:{pidx}"),
-                    waypoints: spur_pts,
+                    shared_group: Some("project_manifold".into()),
                     width: 1.65,
                     palette: pal,
                     rail_style: BeltRailStyle::Solid,
                     chevron_style: BeltChevronStyle::Single,
                     active_flow: spur_active,
                     label: Some(letter.clone()),
+                    start: BeltTerminal {
+                        anchor: exit_proj_pt,
+                        dir: IsoDir::PosX,
+                        stub_len: 2.2,
+                    },
+                    end: BeltTerminal {
+                        anchor: IsoCoord::new(dock_entry_x, dock_y, 0.0),
+                        dir: IsoDir::NegX,
+                        stub_len: 1.5,
+                    },
                     inspect: Some(InspectInfo {
                         title: format!(
                             "Project {} Branch Belt ({})",
@@ -3570,7 +3617,7 @@ impl IsoSceneEngine {
                         ),
                         badge: format!("slot {pidx}"),
                         accent: pal.colors().stroke.into(),
-                        subtitle: Some("Solid-rail project spur feeding the project floor's input dock".into()),
+                        subtitle: Some("Procedural solid-rail spine auto-extending around obstacles to this project's input dock".into()),
                         body: None,
                         fields: vec![],
                     }),
@@ -3607,8 +3654,12 @@ impl IsoSceneEngine {
             }
         }
 
+        let belt_network = belt_router.route_all();
+        primitives.extend(belt_network.into_primitives());
+
         // -------------------------------------------------------------------
         // INTERACTIVE ROUTING DECISIONS & PHYSICAL CONVEYOR PARCELS
+        // Every parcel rides strictly along the exact 3D top-surface centerline computed by `BeltNetwork`!
         // -------------------------------------------------------------------
         let mut burst_totals: HashMap<&str, usize> = HashMap::new();
         for clause in &self.routed_clauses {
@@ -3639,14 +3690,6 @@ impl IsoSceneEngine {
                 .map(|b| b.burst_seq);
             let mut linked_prim_ids = vec![parcel_id.clone()];
 
-            // Common trunk prefix ending at Splitter Hub center (index = 2 in normalized path)
-            let mut parcel_path: Vec<IsoCoord> = vec![
-                cat_out_center,
-                IsoCoord::new(splitter_center.x, cat_out_center.y, 0.56),
-                splitter_center,
-            ];
-            let splitter_waypoint_index = parcel_path.len() - 1;
-
             let (
                 target_node_id,
                 target_label,
@@ -3654,6 +3697,7 @@ impl IsoSceneEngine {
                 palette,
                 short_badge,
                 exit_id,
+                branch_belt_id,
                 shape,
                 glyph,
                 sub_glyph,
@@ -3665,11 +3709,7 @@ impl IsoSceneEngine {
                         "lane_q_item_{}_{}",
                         clause.burst_id, clause.clause_index
                     ));
-                    for pt in &q_belt_waypoints {
-                        parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
-                    }
                     let dock_center = lane_q_cell.add(2.75, 3.85, 0.85);
-                    parcel_path.push(dock_center);
                     let claimed = self.q_call.burst_id.as_deref() == Some(clause.burst_id.as_str())
                         && self.q_call.status != "idle";
                     (
@@ -3679,6 +3719,7 @@ impl IsoSceneEngine {
                         IsoPalette::Cyan,
                         "→ Q AI · in".to_string(),
                         "exit_general".to_string(),
+                        "belt_branch_q".to_string(),
                         ParcelShape::Pill,
                         "Q".to_string(),
                         intent_sub_glyph(&clause.intent).map(str::to_string),
@@ -3691,11 +3732,7 @@ impl IsoSceneEngine {
                         "lane_unsure_item_{}_{}",
                         clause.burst_id, clause.clause_index
                     ));
-                    for pt in &u_belt_waypoints {
-                        parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
-                    }
                     let dock_center = lane_unsure_cell.add(2.75, 3.85, 0.85);
-                    parcel_path.push(dock_center);
                     let claimed = self.unsure_call.burst_id.as_deref()
                         == Some(clause.burst_id.as_str())
                         && self.unsure_call.status != "idle";
@@ -3706,6 +3743,7 @@ impl IsoSceneEngine {
                         IsoPalette::Yellow,
                         "→ ? AI · in".to_string(),
                         "exit_unsure".to_string(),
+                        "belt_branch_unsure".to_string(),
                         ParcelShape::Parcel,
                         "?".to_string(),
                         None,
@@ -3714,11 +3752,7 @@ impl IsoSceneEngine {
                     )
                 }
                 "fluff" => {
-                    for pt in &f_belt_waypoints {
-                        parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
-                    }
                     let bin_drop = bin_cell.add(4.5, 3.45, 1.6);
-                    parcel_path.push(bin_drop);
                     (
                         "fluff_bin".to_string(),
                         "Cancel / Fluff Bin".to_string(),
@@ -3726,6 +3760,7 @@ impl IsoSceneEngine {
                         IsoPalette::Red,
                         "→ bin · fluff".to_string(),
                         "exit_fluff".to_string(),
+                        "belt_branch_fluff".to_string(),
                         ParcelShape::Chip,
                         "⊘".to_string(),
                         None,
@@ -3738,7 +3773,9 @@ impl IsoSceneEngine {
                         .project_id
                         .as_deref()
                         .and_then(|pid| resolve_project_slot(pid));
-                    if let Some((pidx, proj_name, is_registered)) = slot_opt.filter(|(i, _, _)| *i < 4) {
+                    if let Some((pidx, proj_name, is_registered)) =
+                        slot_opt.filter(|(i, _, _)| *i < MAX_RENDERED_PROJECTS)
+                    {
                         let pid = clause.project_id.clone().unwrap_or_else(|| proj_name.clone());
                         let node_key = format!("project:{pidx}");
                         let pcell = self.anchor(&node_key, project_fallback(pidx));
@@ -3755,14 +3792,7 @@ impl IsoSceneEngine {
                             linked_prim_ids.push(format!("p_in_dock_{pid}"));
                             linked_prim_ids.push(format!("pagent_cube_{pid}"));
                         }
-                        parcel_path.push(IsoCoord::new(exit_proj_pt.x, exit_proj_pt.y, 0.56));
-                        if let Some(spur) = proj_spur_waypoints.get(&pidx) {
-                            for pt in spur {
-                                parcel_path.push(IsoCoord::new(pt.x, pt.y, 0.56));
-                            }
-                        }
                         let dock_center = pcell.add(-1.05, 6.2, 0.72);
-                        parcel_path.push(dock_center);
                         let entry_pt = pcell.add(1.85, 6.1, 1.35);
                         let badge = if let Some(wid) = &clause.work_id {
                             if clause.priority > 0 {
@@ -3802,6 +3832,7 @@ impl IsoSceneEngine {
                             pal,
                             badge,
                             "exit_project".to_string(),
+                            format!("belt_branch_proj_{pidx}"),
                             ParcelShape::Ticket,
                             glyph,
                             sub,
@@ -3813,9 +3844,7 @@ impl IsoSceneEngine {
                             .project_id
                             .clone()
                             .unwrap_or_else(|| clause.lane.clone());
-                        let fallback_pt = global_cell.add(8.0, 4.0, 2.5);
-                        parcel_path.push(IsoCoord::new(exit_proj_pt.x, exit_proj_pt.y, 0.56));
-                        parcel_path.push(IsoCoord::new(manifold_x, exit_proj_pt.y, 0.56));
+                        let fallback_pt = IsoCoord::new(manifold_x, exit_proj_pt.y, 0.56);
                         let shape = if clause.lane == "discovery" {
                             ParcelShape::Loupe
                         } else {
@@ -3833,6 +3862,7 @@ impl IsoSceneEngine {
                             IsoPalette::Purple,
                             format!("→ {pid}"),
                             "exit_project".to_string(),
+                            "belt_branch_proj_trunk".to_string(),
                             shape,
                             glyph,
                             None,
@@ -3843,7 +3873,13 @@ impl IsoSceneEngine {
                 }
             };
 
-            let parcel_path = dedup_waypoints(parcel_path);
+            let (parcel_path, splitter_waypoint_index) = belt_network.carry_path(
+                cat_out_center,
+                "belt_cat_out",
+                splitter_center,
+                &branch_belt_id,
+                to,
+            );
             let inspect = InspectInfo {
                 title: format!("Clause #{}: {}", clause.clause_index + 1, clause.title),
                 badge: format!("{} · {}", clause.lane, clause.intent),
@@ -3921,7 +3957,7 @@ impl IsoSceneEngine {
             let Some(pidx) = self.projects.iter().position(|p| p.id == tc.project_id) else {
                 continue;
             };
-            if pidx >= 4 {
+            if pidx >= MAX_RENDERED_PROJECTS {
                 continue;
             }
             let proj = &self.projects[pidx];
@@ -4040,7 +4076,7 @@ impl IsoSceneEngine {
             let Some(pidx) = self.projects.iter().position(|p| p.id == flow.project_id) else {
                 continue;
             };
-            if pidx >= 4 {
+            if pidx >= MAX_RENDERED_PROJECTS {
                 continue;
             }
             let proj = &self.projects[pidx];
@@ -4179,7 +4215,7 @@ impl IsoSceneEngine {
                         .project_id
                         .as_deref()
                         .and_then(|pid| self.projects.iter().position(|p| p.id == pid));
-                    if let Some(pidx) = pidx_opt.filter(|&i| i < 4) {
+                    if let Some(pidx) = pidx_opt.filter(|&i| i < MAX_RENDERED_PROJECTS) {
                         let proj = &self.projects[pidx];
                         let node_key = format!("project:{pidx}");
                         let pcell = self.anchor(&node_key, project_fallback(pidx));
@@ -4258,7 +4294,7 @@ impl IsoSceneEngine {
             }
             if let Some(pid) = item.project_id.as_deref()
                 && let Some(pidx) = self.projects.iter().position(|p| p.id == pid)
-                && pidx < 4
+                && pidx < MAX_RENDERED_PROJECTS
             {
                 let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
                 return (
@@ -4484,6 +4520,8 @@ impl IsoSceneEngine {
             });
         }
 
+        sync_node_group_bounds(&mut nodes, &primitives);
+
         RenderScene {
             show_grid: self.show_grid,
             show_fs_tree: self.show_fs_tree,
@@ -4587,10 +4625,8 @@ impl IsoSceneEngine {
             }
         }
 
-        let max_depth = visible.iter().map(|r| r.depth).max().unwrap_or(1).min(5);
-        let plinth_w = (11.2 + (max_depth as f64) * 1.45).clamp(13.0, 19.0);
+        let (plinth_w, plinth_d) = fs_island_dimensions(proj, folded_set);
         let row_pitch = 1.48;
-        let plinth_d = (3.4 + (visible.len() as f64) * row_pitch).max(6.2);
 
         nodes.push(DraggableNodeInfo {
             node_id: fs_node_id.clone(),
@@ -4598,6 +4634,7 @@ impl IsoSceneEngine {
             anchor: fs_cell,
             width: plinth_w,
             depth: plinth_d,
+            bounds: IsoBounds::from_box(fs_cell.x, fs_cell.y, fs_cell.z, plinth_w, plinth_d, 0.5),
             accent: "#0f766e".into(),
         });
 
