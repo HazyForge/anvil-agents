@@ -303,11 +303,17 @@ async fn cmd_start(args: Vec<String>) -> Result<(), String> {
     let mut child_args = vec!["run".to_string()];
     child_args.extend(args);
 
-    let child = std::process::Command::new(exe)
-        .args(&child_args)
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&child_args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
+        .stderr(Stdio::from(log_err));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
         .spawn()
         .map_err(|e| format!("spawn background daemon: {e}"))?;
 
