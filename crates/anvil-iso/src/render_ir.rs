@@ -159,6 +159,33 @@ pub enum RenderPrimitive {
         dashed: bool,
         animated: bool,
     },
+    /// Off-grid external cable emerging from beyond the factory horizon and plugging into the
+    /// Leader Intake Port (clients like STUDIO/CLI/MOBILE/TUI and remote NetBird/Tailscale peers).
+    ExternalCable {
+        id: String,
+        node_id: String,
+        /// Far off-grid origin point (fades smoothly into the outer isometric grid).
+        from: IsoCoord,
+        /// First orthogonal isometric elbow turning from the outer lane toward the port face.
+        elbow_outer: IsoCoord,
+        /// Second orthogonal isometric elbow aligning with the exact plug socket on the Leader Port.
+        elbow_inner: IsoCoord,
+        /// Exact socket plug-in coordinate on the Leader Intake Port.
+        to: IsoCoord,
+        /// Primary inline cable badge label (e.g., `"STUDIO"`, `"CLI"`, `"MOBILE"`, `"PEER · laptop"`).
+        label: String,
+        /// Optional compact transport/count detail (e.g., `"ws · 2m"`, `"uds · 1m"`, `"netbird"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// Accent hex color for the cable trace, socket LED, pulse beads, and pill border.
+        color: String,
+        /// Animated flow direction: `"inbound"`, `"outbound"`, or `"idle"`.
+        flow: String,
+        /// Highlights the cable with brighter trace + soft halo when active.
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspect: Option<InspectInfo>,
+    },
     /// Minimalist floor title stamped along a node's front edge (e.g. `INGRESS`, `HISTORY STACK`).
     FloorCaption {
         id: String,

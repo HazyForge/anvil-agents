@@ -1399,6 +1399,38 @@ export default function App() {
     setTelemetry(parsed.telemetry);
   }, []);
 
+  // Sync live daemon role & mesh peer topology into the Rust WASM scene so the west-edge
+  // Leader Gate + external off-grid cables reflect our active leader/peer state immediately.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!wasmReady || !bridge || typeof bridge.set_daemon_topology_bundle_json !== "function") {
+      return;
+    }
+    const payload =
+      !activeRecording && daemonAttached && daemonHealth
+        ? {
+            attached: true,
+            role: daemonHealth.role.role,
+            term: daemonHealth.role.term,
+            node_id: daemonHealth.node.node_id,
+            node_label: daemonHealth.node.label,
+            mesh_provider: daemonHealth.mesh_provider,
+            peers: (daemonCluster?.peers ?? []).map((p) => ({
+              node_id: p.node_id,
+              label: p.label,
+              role: p.role,
+              mesh_provider: daemonCluster?.mesh.provider ?? daemonHealth.mesh_provider,
+              online: p.online,
+            })),
+          }
+        : null;
+    try {
+      applyBundleJson(bridge.set_daemon_topology_bundle_json(JSON.stringify(payload)));
+    } catch {
+      // Ignore transient bridge init timing
+    }
+  }, [wasmReady, activeRecording, daemonAttached, daemonHealth, daemonCluster, applyBundleJson]);
+
   // Hot-path WASM sync: seeks native Rust engine to `cursorRef` & parses `{ scene, telemetry }` ONCE!
   const syncSceneFromWasm = useCallback(() => {
     const b = bridgeRef.current;

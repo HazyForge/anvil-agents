@@ -120,6 +120,7 @@ pub fn structural_primitive_bounds(prim: &RenderPrimitive) -> Option<(&str, IsoB
             IsoBounds::from_box(*x, *y, *z, *w, *d, 1.85),
         )),
         RenderPrimitive::Connector { .. }
+        | RenderPrimitive::ExternalCable { .. }
         | RenderPrimitive::BeltRun { .. }
         | RenderPrimitive::ConveyorParcel { .. }
         | RenderPrimitive::FloorCaption { .. }

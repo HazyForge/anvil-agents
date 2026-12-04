@@ -281,7 +281,7 @@ impl IsoSceneEngine {
             primitives.push(RenderPrimitive::TimerDial {
                 id: "ingress_timer_dial".into(),
                 node_id: "history".into(),
-                at: history_cell.add(1.2, -0.5, 3.5),
+                at: history_cell.add(0.4, 2.2, 3.4),
                 is_open,
                 buffered_count: buffered,
                 max_messages: max_m,
@@ -478,12 +478,7 @@ impl IsoSceneEngine {
                 let label = if is_assistant {
                     format!("a{}", msg.seq)
                 } else {
-                    let base =
-                        render_template(&rule.label_template, &[("seq", &msg.seq.to_string())]);
-                    match surface_tag {
-                        Some(surf) => format!("{base}·{}", surf.to_ascii_uppercase()),
-                        None => base,
-                    }
+                    render_template(&rule.label_template, &[("seq", &msg.seq.to_string())])
                 };
                 let mut fields = vec![
                     ("Sequence".into(), format!("seq = {}", msg.seq)),
@@ -501,7 +496,7 @@ impl IsoSceneEngine {
                     ),
                 ];
                 if let Some(surf) = surface_tag {
-                    fields.push(("Client Thumbprint".into(), surf.to_ascii_uppercase()));
+                    fields.push(("Client Surface".into(), surf.to_ascii_uppercase()));
                 }
                 if let Some(node) = msg.origin_node.as_deref().filter(|s| !s.is_empty()) {
                     fields.push(("Origin Daemon Node".into(), node.to_string()));
@@ -551,58 +546,6 @@ impl IsoSceneEngine {
                         fields,
                     }),
                 });
-                // Tactile 3D client thumbprint stamp on the front-left corner of every incoming message slab.
-                if !is_assistant
-                    && let Some(surf) = surface_tag
-                {
-                    let (thumb_pal, thumb_accent) = match surf.to_ascii_lowercase().as_str() {
-                        "studio" => (IsoPalette::Cyan, "#0891b2"),
-                        "cli" => (IsoPalette::Purple, "#7c3aed"),
-                        "mobile" => (IsoPalette::Pink, "#db2777"),
-                        "tui" => (IsoPalette::Yellow, "#ca8a04"),
-                        "desktop" => (IsoPalette::Blue, "#2563eb"),
-                        _ => (IsoPalette::Grey, "#475569"),
-                    };
-                    primitives.push(RenderPrimitive::Box {
-                        id: format!("hist_thumb_{}", msg.seq),
-                        node_id: "history".into(),
-                        x: history_cell.x + 10.52,
-                        y: history_cell.y + 1.65,
-                        z: z + 0.10,
-                        w: 0.72,
-                        d: 0.95,
-                        h: 0.68,
-                        palette: thumb_pal,
-                        opacity: 0.98,
-                        dashed: false,
-                        struck: false,
-                        face_label: Some(
-                            surf.chars()
-                                .take(3)
-                                .collect::<String>()
-                                .to_ascii_uppercase(),
-                        ),
-                        anim: AnimHint::PulseActive,
-                        inspect: Some(InspectInfo {
-                            title: format!("Client Thumbprint · {}", surf.to_ascii_uppercase()),
-                            badge: "DAEMON INPUT".into(),
-                            accent: thumb_accent.into(),
-                            subtitle: msg
-                                .origin_node
-                                .as_ref()
-                                .map(|n| format!("daemon node: {n}")),
-                            body: Some(format!(
-                                "Inbound message m{} arrived from the {} client surface.",
-                                msg.seq,
-                                surf.to_ascii_uppercase()
-                            )),
-                            fields: vec![
-                                ("Surface".into(), surf.to_string()),
-                                ("Message".into(), format!("m{}", msg.seq)),
-                            ],
-                        }),
-                    });
-                }
             }
             z += 1.10;
 
@@ -653,44 +596,349 @@ impl IsoSceneEngine {
             }
         }
 
-        // Latest incoming client thumbprint tag above the History Stack so multi-client daemon inputs
-        // (Studio, CLI, Mobile, TUI) are immediately recognizable at a glance on the 3D floor.
-        if let Some(latest_in) = self
-            .history_messages
-            .iter()
-            .rev()
-            .find(|m| m.sender != "assistant" && m.source_surface.is_some())
-            && let Some(surf) = latest_in.source_surface.as_deref()
+        // 1c-ext. Leader Intake Port + Off-Grid External Connections (Clients & Mesh Peers)
+        // Visualizes outside clients (STUDIO, CLI, MOBILE, TUI, DESKTOP) and NetBird/Tailscale peers
+        // plugging into our Leader daemon from beyond the factory horizon instead of stacking cubes on History.
         {
-            let surf_upper = surf.to_ascii_uppercase();
-            let node_short = latest_in
-                .origin_node
-                .as_deref()
-                .map(|n| if n.len() > 14 { &n[..14] } else { n });
-            primitives.push(RenderPrimitive::ModelTag {
-                id: "daemon_ingress_thumbprint".into(),
-                node_id: "history".into(),
-                at: IsoCoord::new(history_cell.x + 14.3, history_cell.y + 3.5, z + 0.85),
-                model_label: format!("◎ IN · {surf_upper}"),
-                status: "ok".into(),
-                detail: node_short.map(|n| format!("daemon:{n}")),
-                inspect: Some(InspectInfo {
-                    title: format!("Daemon Client Ingress · {surf_upper}"),
-                    badge: "CLIENT THUMBPRINT".into(),
-                    accent: "#0891b2".into(),
-                    subtitle: latest_in
-                        .origin_node
-                        .as_ref()
-                        .map(|n| format!("origin_node = {n}")),
-                    body: Some(
-                        "Shows which client surface (Studio, CLI, Mobile, TUI, Desktop) stamped the latest message into anvil-agentd.".into(),
-                    ),
-                    fields: vec![
-                        ("Latest Client".into(), surf_upper),
-                        ("Message".into(), format!("m{}", latest_in.seq)),
-                    ],
-                }),
-            });
+            struct ExtConnEntry {
+                key: String,
+                label: String,
+                detail: Option<String>,
+                color: String,
+                is_peer: bool,
+                peer_is_leader: bool,
+                peer_online: bool,
+                count: usize,
+                last_seq: Option<u64>,
+                origin_node: Option<String>,
+            }
+
+            let surface_meta = |surf: &str| -> (&'static str, &'static str) {
+                match surf {
+                    "studio" => ("#0891b2", "ws"),
+                    "cli" => ("#7c3aed", "uds"),
+                    "mobile" => ("#db2777", "ws"),
+                    "tui" => ("#d97706", "uds"),
+                    "desktop" => ("#2563eb", "ws"),
+                    _ => ("#475569", "ext"),
+                }
+            };
+
+            let mut entries: Vec<ExtConnEntry> = Vec::new();
+            let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+
+            if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached) {
+                // Studio is always attached as an external client when connected to anvil-agentd.
+                let (color, transport) = surface_meta("studio");
+                key_to_idx.insert("studio".into(), entries.len());
+                entries.push(ExtConnEntry {
+                    key: "studio".into(),
+                    label: "STUDIO".into(),
+                    detail: Some(transport.into()),
+                    color: color.into(),
+                    is_peer: false,
+                    peer_is_leader: false,
+                    peer_online: true,
+                    count: 0,
+                    last_seq: None,
+                    origin_node: Some(topo.node_id.clone()),
+                });
+            }
+
+            let mut latest_surface_key: Option<String> = None;
+            let mut latest_origin_node: Option<String> = None;
+            for msg in &self.history_messages {
+                if msg.sender == "assistant" {
+                    continue;
+                }
+                let Some(raw_surf) = msg.source_surface.as_deref().filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                let key = raw_surf.trim().to_ascii_lowercase();
+                latest_surface_key = Some(key.clone());
+                latest_origin_node = msg.origin_node.clone();
+                let (color, transport) = surface_meta(&key);
+                if let Some(&idx) = key_to_idx.get(&key) {
+                    let e = &mut entries[idx];
+                    e.count += 1;
+                    e.last_seq = Some(msg.seq);
+                    if msg.origin_node.is_some() {
+                        e.origin_node = msg.origin_node.clone();
+                    }
+                    e.detail = Some(format!("{transport} · {}m", e.count));
+                } else {
+                    key_to_idx.insert(key.clone(), entries.len());
+                    entries.push(ExtConnEntry {
+                        key: key.clone(),
+                        label: key.to_ascii_uppercase(),
+                        detail: Some(format!("{transport} · 1m")),
+                        color: color.into(),
+                        is_peer: false,
+                        peer_is_leader: false,
+                        peer_online: true,
+                        count: 1,
+                        last_seq: Some(msg.seq),
+                        origin_node: msg.origin_node.clone(),
+                    });
+                }
+            }
+
+            if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached) {
+                for peer in &topo.peers {
+                    let key = format!("peer_{}", peer.node_id);
+                    let mesh_lbl = if peer.mesh_provider.is_empty() || peer.mesh_provider == "static"
+                    {
+                        "mesh".to_string()
+                    } else {
+                        peer.mesh_provider.clone()
+                    };
+                    let status_lbl = if peer.online {
+                        if peer.role.eq_ignore_ascii_case("leader") {
+                            format!("{mesh_lbl} · leader")
+                        } else {
+                            format!("{mesh_lbl} · peer")
+                        }
+                    } else {
+                        format!("{mesh_lbl} · offline")
+                    };
+                    entries.push(ExtConnEntry {
+                        key,
+                        label: format!("PEER · {}", peer.label.to_ascii_uppercase()),
+                        detail: Some(status_lbl),
+                        color: if peer.online {
+                            "#0d9488".into()
+                        } else {
+                            "#94a3b8".into()
+                        },
+                        is_peer: true,
+                        peer_is_leader: peer.role.eq_ignore_ascii_case("leader"),
+                        peer_online: peer.online,
+                        count: 0,
+                        last_seq: None,
+                        origin_node: Some(peer.node_id.clone()),
+                    });
+                }
+            }
+
+            if !entries.is_empty() {
+                let topo = self.daemon_topology.as_ref().filter(|t| t.attached);
+                let is_follower = topo
+                    .map(|t| t.role.eq_ignore_ascii_case("follower"))
+                    .unwrap_or(false);
+                let is_leader = topo
+                    .map(|t| t.role.eq_ignore_ascii_case("leader"))
+                    .unwrap_or(false);
+                let is_outbound_fanout =
+                    self.last_event_kind == Some(VizEventKind::OutboundDelivered);
+                let is_inbound_active = !self.open_crate_seqs.is_empty()
+                    || matches!(
+                        self.last_event_kind,
+                        Some(VizEventKind::MessageStored | VizEventKind::BurstFlushed)
+                    );
+
+                let port_y = history_cell.y - 1.05;
+                let cap_pal = if is_follower {
+                    IsoPalette::Yellow
+                } else if is_leader {
+                    IsoPalette::Cyan
+                } else {
+                    IsoPalette::Blue
+                };
+                let gate_title = if is_follower {
+                    "FOLLOWER GATE"
+                } else if is_leader {
+                    "LEADER GATE"
+                } else {
+                    "CLIENT GATE"
+                };
+                let gate_metric = match topo {
+                    Some(t) if t.mesh_provider != "static" && !t.mesh_provider.is_empty() => {
+                        format!("t{} · {} · {} ext", t.term, t.mesh_provider, entries.len())
+                    }
+                    Some(t) => format!("t{} · {} ext", t.term, entries.len()),
+                    None => format!("{} ext", entries.len()),
+                };
+
+                // Sleek north-edge Leader Intake Port flush against the Burst Crate, opening into
+                // the wide-open north (`-y`) horizon so external cables stay clear of the Decision Card.
+                primitives.push(RenderPrimitive::Box {
+                    id: "daemon_leader_port".into(),
+                    node_id: "history".into(),
+                    x: history_cell.x + 1.0,
+                    y: port_y,
+                    z: 0.0,
+                    w: 6.4,
+                    d: 1.25,
+                    h: 0.72,
+                    palette: IsoPalette::Dark,
+                    opacity: 0.96,
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(if is_follower {
+                        "FWD".into()
+                    } else if is_leader {
+                        "LEAD".into()
+                    } else {
+                        "GATE".into()
+                    }),
+                    anim: AnimHint::Static,
+                    inspect: Some(InspectInfo {
+                        title: format!("{gate_title} · External Ingress Manifold"),
+                        badge: gate_metric.clone(),
+                        accent: if is_follower {
+                            "#d97706".into()
+                        } else {
+                            "#0891b2".into()
+                        },
+                        subtitle: topo.map(|t| {
+                            format!(
+                                "anvil-agentd {} ({}) · role={} · mesh={}",
+                                t.node_label, t.node_id, t.role, t.mesh_provider
+                            )
+                        }),
+                        body: Some(
+                            "Receives external connections from detached clients (Studio, CLI, Mobile, TUI, Desktop) and mesh peer daemons outside the factory perimeter, feeding inbound messages straight into the Burst Crate and fanning replies back out.".into(),
+                        ),
+                        fields: vec![
+                            ("External Connections".into(), entries.len().to_string()),
+                            (
+                                "Mode".into(),
+                                if is_follower {
+                                    "Follower (forwarding to leader)".into()
+                                } else if is_leader {
+                                    "Elected Leader (accepting external connections)".into()
+                                } else {
+                                    "Local Bridge".into()
+                                },
+                            ),
+                        ],
+                    }),
+                });
+                primitives.push(RenderPrimitive::Box {
+                    id: "daemon_leader_port_cap".into(),
+                    node_id: "history".into(),
+                    x: history_cell.x + 1.2,
+                    y: port_y + 0.16,
+                    z: 0.72,
+                    w: 6.0,
+                    d: 0.92,
+                    h: 0.14,
+                    palette: cap_pal,
+                    opacity: 0.96,
+                    dashed: false,
+                    struck: false,
+                    face_label: None,
+                    anim: if is_inbound_active || is_outbound_fanout {
+                        AnimHint::PulseActive
+                    } else {
+                        AnimHint::Static
+                    },
+                    inspect: None,
+                });
+                primitives.push(RenderPrimitive::FloorCaption {
+                    id: "daemon_leader_port_caption".into(),
+                    node_id: "history".into(),
+                    at: IsoCoord::new(history_cell.x - 5.4, port_y - 5.6, 0.0),
+                    title: gate_title.into(),
+                    metric: Some(gate_metric),
+                    color: if is_follower {
+                        "#b45309".into()
+                    } else {
+                        "#0e7490".into()
+                    },
+                });
+
+                let count = entries.len();
+                for (i, entry) in entries.into_iter().enumerate() {
+                    let port_x = if count == 1 {
+                        history_cell.x + 4.2
+                    } else {
+                        history_cell.x + 1.6 + (i as f64 / (count - 1) as f64) * 5.2
+                    };
+                    let offset_from_center = i as f64 - (count as f64 - 1.0) / 2.0;
+                    let lane_x = (history_cell.x + 3.8) + offset_from_center * 4.4;
+                    let elbow_dy = 2.4 + offset_from_center.abs() * 1.35;
+
+                    let (flow, active) = if entry.is_peer {
+                        if is_follower && entry.peer_is_leader && entry.peer_online {
+                            ("outbound", true)
+                        } else if is_inbound_active
+                            && entry.peer_online
+                            && entry.origin_node.is_some()
+                            && entry.origin_node == latest_origin_node
+                        {
+                            ("inbound", true)
+                        } else {
+                            ("idle", false)
+                        }
+                    } else if is_outbound_fanout {
+                        ("outbound", true)
+                    } else if is_inbound_active
+                        && latest_surface_key.as_deref() == Some(entry.key.as_str())
+                    {
+                        ("inbound", true)
+                    } else {
+                        ("idle", false)
+                    };
+
+                    let mut fields = vec![
+                        (
+                            "Connection".into(),
+                            if entry.is_peer {
+                                "Mesh Peer Node".into()
+                            } else {
+                                "External Client Surface".into()
+                            },
+                        ),
+                        ("Flow State".into(), flow.to_ascii_uppercase()),
+                    ];
+                    if !entry.is_peer {
+                        fields.push(("Messages Sent".into(), entry.count.to_string()));
+                    }
+                    if let Some(seq) = entry.last_seq {
+                        fields.push(("Latest Message".into(), format!("m{seq}")));
+                    }
+                    if let Some(ref node) = entry.origin_node {
+                        fields.push(("Node ID".into(), node.clone()));
+                    }
+
+                    primitives.push(RenderPrimitive::ExternalCable {
+                        id: format!("ext_cable_{}", entry.key),
+                        node_id: "history".into(),
+                        from: IsoCoord::new(lane_x, port_y - 24.0, 0.42),
+                        elbow_outer: IsoCoord::new(lane_x, port_y - elbow_dy, 0.42),
+                        elbow_inner: IsoCoord::new(port_x, port_y - elbow_dy, 0.42),
+                        to: IsoCoord::new(port_x, port_y, 0.42),
+                        label: entry.label.clone(),
+                        detail: entry.detail.clone(),
+                        color: entry.color.clone(),
+                        flow: flow.into(),
+                        active,
+                        inspect: Some(InspectInfo {
+                            title: format!("External Connection · {}", entry.label),
+                            badge: match flow {
+                                "inbound" => "INBOUND → LEADER".into(),
+                                "outbound" => "REPLY FAN-OUT ←".into(),
+                                _ => "CONNECTED".into(),
+                            },
+                            accent: entry.color,
+                            subtitle: entry
+                                .detail
+                                .map(|d| format!("transport: {d}")),
+                            body: Some(if entry.is_peer {
+                                "Peer anvil-agentd host connected across the overlay mesh to coordinate leader election, replication, and request forwarding.".into()
+                            } else {
+                                format!(
+                                    "Detached {} client plugged into the Leader Gate from outside the runtime floor. Inputs enter the Burst Crate; composed replies fan back out along this line.",
+                                    entry.label
+                                )
+                            }),
+                            fields,
+                        }),
+                    });
+                }
+            }
         }
 
         // Front nameplate bezel on the History Stack plinth

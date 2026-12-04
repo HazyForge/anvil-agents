@@ -102,6 +102,21 @@ export type RenderPrimitive =
       animated: boolean;
     }
   | {
+      kind: "external_cable";
+      id: string;
+      node_id: string;
+      from: IsoCoord;
+      elbow_outer: IsoCoord;
+      elbow_inner: IsoCoord;
+      to: IsoCoord;
+      label: string;
+      detail?: string;
+      color: string;
+      flow: "inbound" | "outbound" | "idle" | string;
+      active: boolean;
+      inspect?: InspectInfo;
+    }
+  | {
       kind: "floor_caption";
       id: string;
       node_id: string;

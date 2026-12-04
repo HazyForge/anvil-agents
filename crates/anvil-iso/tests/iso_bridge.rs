@@ -2037,21 +2037,25 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
         anvil_iso::RenderPrimitive::Box { id, node_id, .. }
             if id == "crate_msg_1" && node_id == "history"
     )));
-    // Client thumbprint 3D stamps & daemon ingress badge render cleanly for Studio + CLI inputs.
-    assert!(buffered.primitives.iter().any(|p| matches!(
+    // Off-grid external cables & Leader Gate port render for Studio + CLI inputs (no cluttered cubes on History Stack).
+    assert!(!buffered.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "hist_thumb_1" && lbl == "STU"
+        anvil_iso::RenderPrimitive::Box { id, .. } if id.starts_with("hist_thumb_")
     )));
     assert!(buffered.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "hist_thumb_2" && lbl == "CLI"
+        anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+            if id == "daemon_leader_port" && node_id == "history"
     )));
     assert!(buffered.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::ModelTag { id, model_label, .. }
-            if id == "daemon_ingress_thumbprint" && model_label.contains("CLI")
+        anvil_iso::RenderPrimitive::ExternalCable { id, label, .. }
+            if id == "ext_cable_studio" && label == "STUDIO"
+    )));
+    assert!(buffered.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::ExternalCable { id, label, flow, active, .. }
+            if id == "ext_cable_cli" && label == "CLI" && flow == "inbound" && *active
     )));
     assert!(buffered.primitives.iter().any(|p| matches!(
         p,

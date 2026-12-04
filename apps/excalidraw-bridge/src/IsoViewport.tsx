@@ -293,6 +293,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     type SceneRenderCache = {
       scene: RenderScene;
       connectors: Extract<RenderPrimitive, { kind: "connector" }>[];
+      externalCables: Extract<RenderPrimitive, { kind: "external_cable" }>[];
       beltRuns: Extract<RenderPrimitive, { kind: "belt_run" }>[];
       conveyorParcels: Extract<RenderPrimitive, { kind: "conveyor_parcel" }>[];
       captions: Extract<RenderPrimitive, { kind: "floor_caption" }>[];
@@ -741,6 +742,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         let cache = sceneCacheRef.current;
         if (!cache || cache.scene !== sc) {
           const connectors: Extract<RenderPrimitive, { kind: "connector" }>[] = [];
+          const externalCables: Extract<RenderPrimitive, { kind: "external_cable" }>[] = [];
           const beltRuns: Extract<RenderPrimitive, { kind: "belt_run" }>[] = [];
           const conveyorParcels: Extract<RenderPrimitive, { kind: "conveyor_parcel" }>[] = [];
           const captions: Extract<RenderPrimitive, { kind: "floor_caption" }>[] = [];
@@ -755,6 +757,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             if (prim.kind === "connector") {
               if (prim.animated) hasAnimatedPrimitives = true;
               connectors.push(prim);
+            } else if (prim.kind === "external_cable") {
+              if (prim.flow !== "idle") hasAnimatedPrimitives = true;
+              externalCables.push(prim);
             } else if (prim.kind === "belt_run") {
               if (prim.active_flow) hasAnimatedPrimitives = true;
               beltRuns.push(prim);
@@ -795,6 +800,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           cache = {
             scene: sc,
             connectors,
+            externalCables,
             beltRuns,
             conveyorParcels,
             captions,
@@ -835,6 +841,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
         const {
           connectors,
+          externalCables,
           beltRuns,
           conveyorParcels,
           captions,
@@ -1372,13 +1379,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const isDragged = activeDrag?.nodeId === cap.node_id;
             const ox = isDragged ? dragIsoDelta.x : 0;
             const oy = isDragged ? dragIsoDelta.y : 0;
-            const bottomCorner = toScreen(
-              node.anchor.x + ox + node.width,
-              node.anchor.y + oy + node.depth,
-              isDragged ? 0.5 : 0
-            );
+            const isExplicitAt = cap.id === "daemon_leader_port_caption";
+            const bottomCorner = isExplicitAt
+              ? toScreen(cap.at.x + ox, cap.at.y + oy, cap.at.z + (isDragged ? 0.5 : 0))
+              : toScreen(
+                  node.anchor.x + ox + node.width,
+                  node.anchor.y + oy + node.depth,
+                  isDragged ? 0.5 : 0
+                );
             const isOutboundBus = cap.node_id === "outbound_bus";
-            const cy = bottomCorner.y + (isOutboundBus ? 14 : 15);
+            const cy = isExplicitAt
+              ? bottomCorner.y - 74 * cam.zoom
+              : bottomCorner.y + (isOutboundBus ? 14 : 15);
             const fs = Math.max(9, Math.min(11, 9.5 * cam.zoom));
             const titleFont = `800 ${fs}px ui-sans-serif, system-ui, sans-serif`;
             const metricFont = `600 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
@@ -1390,9 +1402,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const pillH = fs + 8;
             // Outbound Chat Bus exits its south `OUT` dock down-left onto `belt_outbound_to_history`;
             // anchor its floor caption slightly east of the corner so it sits cleanly clear of the green belt.
-            const left = isOutboundBus
-              ? bottomCorner.x - 8 * cam.zoom
-              : bottomCorner.x - pillW * 0.5;
+            const left = isExplicitAt
+              ? bottomCorner.x + 2 * cam.zoom
+              : isOutboundBus
+                ? bottomCorner.x - 8 * cam.zoom
+                : bottomCorner.x - pillW * 0.5;
             const top = cy - pillH * 0.5;
 
             cctx.save();
@@ -1484,6 +1498,38 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               },
             });
           }
+        };
+
+        const renderOneExternalCable = (
+          ectx: CanvasRenderingContext2D,
+          cable: Extract<RenderPrimitive, { kind: "external_cable" }>,
+          outHits: HitRegion[]
+        ) => {
+          const isDragged = activeDrag?.nodeId === cable.node_id;
+          const ox = isDragged ? dragIsoDelta.x : 0;
+          const oy = isDragged ? dragIsoDelta.y : 0;
+          const zLift = isDragged ? 0.5 : 0;
+          const p0 = toScreen(cable.from.x + ox, cable.from.y + oy, cable.from.z + zLift);
+          const p1 = toScreen(
+            cable.elbow_outer.x + ox,
+            cable.elbow_outer.y + oy,
+            cable.elbow_outer.z + zLift
+          );
+          const p2 = toScreen(
+            cable.elbow_inner.x + ox,
+            cable.elbow_inner.y + oy,
+            cable.elbow_inner.z + zLift
+          );
+          const p3 = toScreen(cable.to.x + ox, cable.to.y + oy, cable.to.z + zLift);
+          const isHovered = hoveredIdRef.current === cable.id;
+          const pillPoly = drawExternalCable(ectx, [p0, p1, p2, p3], cable, now, cam.zoom, isHovered);
+          outHits.push({
+            id: cable.id,
+            nodeId: cable.node_id,
+            polygon: pillPoly,
+            inspect: cable.inspect,
+            accent: cable.color,
+          });
         };
 
         const renderOneModelTag = (
@@ -1690,6 +1736,12 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
               renderFloorCaptions(sctx);
 
+              // Idle off-grid external client/peer cables (active/flowing ones animate on dynamic layer)
+              for (const cable of externalCables) {
+                if (cable.flow !== "idle") continue;
+                renderOneExternalCable(sctx, cable, staticHits);
+              }
+
               // Inactive/grayed-out route trails (physical belts replace floating route/bus_out arches unless hovered/selected)
               for (const route of visibleRoutes) {
                 if (route.id === activeRouteId) continue;
@@ -1736,6 +1788,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           for (const h of sl.hitRegions) hitRegions.push(h);
 
           // Draw ONLY the tiny dynamic overlay items on top!
+          for (const cable of externalCables) {
+            if (cable.flow === "idle") continue;
+            renderOneExternalCable(ctx, cable, hitRegions);
+          }
+
           for (const conn of connectors) {
             if (!conn.animated) continue;
             const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
@@ -1892,6 +1949,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
             const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
             drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, conn.animated, now);
+          }
+
+          for (const cable of externalCables) {
+            renderOneExternalCable(ctx, cable, hitRegions);
           }
 
           // Floor conveyor belts drawn underneath nodes, docks & parcels
@@ -3638,4 +3699,250 @@ function drawFileEditBeam(
   }
 
   ctx.restore();
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "").trim();
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  }
+  return hex;
+}
+
+function evalPolylineAt(pts: Pt[], u: number): Pt {
+  const segLens: number[] = [];
+  let total = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+    segLens.push(d);
+    total += d;
+  }
+  if (total <= 0.001) return pts[0];
+  let dist = Math.max(0, Math.min(1, u)) * total;
+  for (let i = 0; i < segLens.length; i++) {
+    const l = segLens[i];
+    if (dist <= l || i === segLens.length - 1) {
+      const f = l > 0.001 ? dist / l : 0;
+      return {
+        x: pts[i].x + (pts[i + 1].x - pts[i].x) * f,
+        y: pts[i].y + (pts[i + 1].y - pts[i].y) * f,
+      };
+    }
+    dist -= l;
+  }
+  return pts[pts.length - 1];
+}
+
+function traceRoundedPolyline(ctx: CanvasRenderingContext2D, pts: Pt[], radius: number) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const next = pts[i + 1];
+    const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+    const r = Math.min(radius, d1 * 0.4, d2 * 0.4);
+    if (r > 0.5) {
+      const a = {
+        x: curr.x - ((curr.x - prev.x) / d1) * r,
+        y: curr.y - ((curr.y - prev.y) / d1) * r,
+      };
+      const b = {
+        x: curr.x + ((next.x - curr.x) / d2) * r,
+        y: curr.y + ((next.y - curr.y) / d2) * r,
+      };
+      ctx.lineTo(a.x, a.y);
+      ctx.quadraticCurveTo(curr.x, curr.y, b.x, b.y);
+    } else {
+      ctx.lineTo(curr.x, curr.y);
+    }
+  }
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last.x, last.y);
+}
+
+/**
+ * Draw an off-grid external cable emerging from beyond the factory perimeter (`pts[0]`) and
+ * plugging into the Leader Intake Port (`pts[3]`), with a horizon fade gradient, inline client
+ * badge, metallic socket collar, and animated inbound/outbound signal pulse beads.
+ */
+function drawExternalCable(
+  ctx: CanvasRenderingContext2D,
+  pts: [Pt, Pt, Pt, Pt],
+  cable: Extract<RenderPrimitive, { kind: "external_cable" }>,
+  now: number,
+  zoom: number,
+  isHovered: boolean
+): Pt[] {
+  const [p0, p1, , p3] = pts;
+  const isInbound = cable.flow === "inbound";
+  const isOutbound = cable.flow === "outbound";
+  const isFlowing = isInbound || isOutbound;
+  const highlight = cable.active || isHovered || isFlowing;
+  const cornerR = Math.max(4, 7 * zoom);
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // Smooth horizon fade gradient from off-grid `p0` -> full cable opacity into Leader Port `p3`
+  const grad = ctx.createLinearGradient(p0.x, p0.y, p3.x, p3.y);
+  const baseAlpha = highlight ? 0.92 : 0.44;
+  grad.addColorStop(0.0, hexToRgba(cable.color, 0.0));
+  grad.addColorStop(0.32, hexToRgba(cable.color, baseAlpha * 0.72));
+  grad.addColorStop(0.55, hexToRgba(cable.color, baseAlpha));
+  grad.addColorStop(1.0, hexToRgba(cable.color, baseAlpha));
+
+  // Subtle soft glow halo beneath active/hovered external cables
+  if (highlight) {
+    traceRoundedPolyline(ctx, pts, cornerR);
+    const haloGrad = ctx.createLinearGradient(p0.x, p0.y, p3.x, p3.y);
+    haloGrad.addColorStop(0.0, hexToRgba(cable.color, 0.0));
+    haloGrad.addColorStop(0.45, hexToRgba(cable.color, 0.16));
+    haloGrad.addColorStop(1.0, hexToRgba(cable.color, 0.22));
+    ctx.strokeStyle = haloGrad;
+    ctx.lineWidth = Math.max(4.5, 6.2 * zoom);
+    ctx.stroke();
+  }
+
+  // Primary crisp isometric cable conduit
+  traceRoundedPolyline(ctx, pts, cornerR);
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = Math.max(1.3, (highlight ? 2.35 : 1.55) * zoom);
+  if (!highlight) {
+    ctx.setLineDash([6 * zoom, 4 * zoom]);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Animated signal comet beads flowing inward (client -> leader) or outward (reply fan-out)
+  if (isFlowing) {
+    const beadCount = 2;
+    const speed = isInbound ? 0.00052 : 0.00046;
+    const beadColor = isOutbound ? "#15803d" : cable.color;
+    for (let b = 0; b < beadCount; b++) {
+      const phase = ((now * speed) + b / beadCount) % 1;
+      const uHead = isInbound ? phase : 1 - phase;
+      const edgeFade = Math.min(1, uHead * 4.5, (1 - uHead) * 6.0);
+      if (edgeFade <= 0.02) continue;
+
+      for (let k = 3; k >= 1; k--) {
+        const uTrail = isInbound ? uHead - k * 0.028 : uHead + k * 0.028;
+        if (uTrail <= 0 || uTrail >= 1) continue;
+        const tp = evalPolylineAt(pts, uTrail);
+        ctx.beginPath();
+        ctx.arc(tp.x, tp.y, Math.max(1.8, (4.2 - k * 0.85) * zoom), 0, Math.PI * 2);
+        ctx.fillStyle = hexToRgba(beadColor, (0.48 - k * 0.11) * edgeFade);
+        ctx.fill();
+      }
+
+      const hp = evalPolylineAt(pts, uHead);
+      ctx.beginPath();
+      ctx.arc(hp.x, hp.y, Math.max(2.8, 4.1 * zoom), 0, Math.PI * 2);
+      ctx.fillStyle = "#ffffff";
+      ctx.globalAlpha = edgeFade;
+      ctx.shadowColor = beadColor;
+      ctx.shadowBlur = 9;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = beadColor;
+      ctx.lineWidth = Math.max(1.5, 2.0 * zoom);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // Plug-in socket collar + LED right on the west face of the Leader Intake Port (`p3`)
+  const sockR = Math.max(3.2, 4.4 * zoom);
+  ctx.beginPath();
+  ctx.arc(p3.x, p3.y, sockR, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.strokeStyle = highlight ? cable.color : "#64748b";
+  ctx.lineWidth = Math.max(1.4, 1.9 * zoom);
+  ctx.stroke();
+
+  const ledPulse = isFlowing ? 0.65 + 0.35 * Math.sin(now * 0.01) : 1;
+  ctx.beginPath();
+  ctx.arc(p3.x, p3.y, sockR * 0.48, 0, Math.PI * 2);
+  ctx.fillStyle = isOutbound
+    ? hexToRgba("#15803d", ledPulse)
+    : hexToRgba(cable.color, highlight ? ledPulse : 0.6);
+  ctx.fill();
+
+  // Sleek inline connection pill mounted along the outer horizontal leg (`p0 -> p1`)
+  const anchor = {
+    x: p0.x + (p1.x - p0.x) * 0.56,
+    y: p0.y + (p1.y - p0.y) * 0.56,
+  };
+  const fs = Math.max(9.0, Math.min(11.5, 10.0 * zoom));
+  const dirGlyph = isInbound ? " ↙" : isOutbound ? " ↗" : "";
+  const detailText = cable.detail ? ` · ${cable.detail}` : "";
+  const labelFont = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const detailFont = `600 ${fs * 0.9}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const labelW = measureTextCached(ctx, labelFont, cable.label);
+  const detailW = detailText ? measureTextCached(ctx, detailFont, detailText) : 0;
+  const dirW = dirGlyph ? measureTextCached(ctx, labelFont, dirGlyph) : 0;
+
+  const dotSpace = 12;
+  const padX = 8;
+  const pw = dotSpace + labelW + detailW + dirW + padX * 2;
+  const ph = fs + 8;
+  const left = anchor.x - pw * 0.5;
+  const top = anchor.y - ph * 0.5;
+
+  ctx.shadowColor = highlight ? hexToRgba(cable.color, 0.22) : "rgba(15, 23, 42, 0.08)";
+  ctx.shadowBlur = highlight ? 9 : 4;
+  ctx.fillStyle = highlight ? "rgba(255, 255, 255, 0.98)" : "rgba(255, 255, 255, 0.91)";
+  roundRect(ctx, left, top, pw, ph, ph * 0.5);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.strokeStyle = isHovered ? "#0f172a" : highlight ? cable.color : hexToRgba(cable.color, 0.45);
+  ctx.lineWidth = isHovered ? 2.0 : highlight ? 1.65 : 1.15;
+  ctx.stroke();
+
+  // Live status dot inside pill
+  const dotX = left + padX + 3.5;
+  const dotY = top + ph * 0.5;
+  ctx.beginPath();
+  ctx.arc(dotX, dotY, 3.1, 0, Math.PI * 2);
+  ctx.fillStyle = isOutbound ? "#15803d" : cable.color;
+  ctx.fill();
+
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  let curX = left + padX + dotSpace;
+  ctx.font = labelFont;
+  ctx.fillStyle = "#0f172a";
+  ctx.fillText(cable.label, curX, dotY + 0.5);
+  curX += labelW;
+
+  if (detailText) {
+    ctx.font = detailFont;
+    ctx.fillStyle = "#64748b";
+    ctx.fillText(detailText, curX, dotY + 0.5);
+    curX += detailW;
+  }
+
+  if (dirGlyph) {
+    ctx.font = labelFont;
+    ctx.fillStyle = isOutbound ? "#15803d" : cable.color;
+    ctx.fillText(dirGlyph, curX, dotY + 0.5);
+  }
+
+  ctx.restore();
+
+  return [
+    { x: left, y: top },
+    { x: left + pw, y: top },
+    { x: left + pw, y: top + ph },
+    { x: left, y: top + ph },
+  ];
 }

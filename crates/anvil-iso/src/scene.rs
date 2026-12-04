@@ -425,6 +425,38 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
     }
 }
 
+/// Peer node snapshot rendered as an external mesh conduit when attached to a live `anvil-agentd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonPeerViz {
+    pub node_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub mesh_provider: String,
+    #[serde(default)]
+    pub online: bool,
+}
+
+/// Live daemon role & mesh peer context injected from `/api/daemon/status` + `/api/daemon/cluster`.
+/// Persists across timeline rewinds (`reset_state`) because it reflects host cluster topology.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonTopologyViz {
+    pub attached: bool,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub term: u64,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub node_label: String,
+    #[serde(default)]
+    pub mesh_provider: String,
+    #[serde(default)]
+    pub peers: Vec<DaemonPeerViz>,
+}
+
 /// Core Rust isometric scene mutator (runs identically on native Rust and in browser WASM).
 pub struct IsoSceneEngine {
     pub(crate) library: IsoLibrary,
@@ -471,6 +503,8 @@ pub struct IsoSceneEngine {
     pub(crate) pending_project_slots: Vec<String>,
     pub(crate) projects: Vec<ProjectVizState>,
     pub(crate) bin_entries: Vec<BinEntryViz>,
+    pub(crate) last_event_kind: Option<VizEventKind>,
+    pub(crate) daemon_topology: Option<DaemonTopologyViz>,
 }
 
 impl IsoSceneEngine {
@@ -523,7 +557,13 @@ impl IsoSceneEngine {
             pending_project_slots: Vec::new(),
             projects: Vec::new(),
             bin_entries: Vec::new(),
+            last_event_kind: None,
+            daemon_topology: None,
         })
+    }
+
+    pub fn set_daemon_topology(&mut self, topology: Option<DaemonTopologyViz>) {
+        self.daemon_topology = topology.filter(|t| t.attached);
     }
 
     pub fn library(&self) -> &IsoLibrary {
@@ -967,6 +1007,7 @@ impl IsoSceneEngine {
         self.pending_project_slots.clear();
         self.projects.clear();
         self.bin_entries.clear();
+        self.last_event_kind = None;
         self.fs_folded_by_project.clear();
         self.worktree_scroll_by_project.clear();
         // Clear dynamic anchors for projects & FS islands so fresh replays place cleanly against
@@ -1036,6 +1077,9 @@ impl IsoSceneEngine {
     pub fn apply(&mut self, event: VizEvent) {
         self.event_count += 1;
         let tick = self.event_count;
+        if !matches!(event, VizEvent::BurstWindowTick { .. }) {
+            self.last_event_kind = Some(event.kind());
+        }
 
         // Track ONLY the exact active route for the current chronological step;
         // once any non-route step arrives (or we move on), past routes fade cleanly into gray trails.

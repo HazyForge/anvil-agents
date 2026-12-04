@@ -5,7 +5,9 @@ use crate::events::VizEvent;
 use crate::parts::IsoPart;
 use crate::render_ir::RenderScene;
 use crate::rules::BehaviorRule;
-use crate::scene::{IsoSceneEngine, SceneMode, SceneTelemetry};
+use crate::scene::{
+    DaemonTopologyViz, IsoSceneEngine, SceneMode, SceneTelemetry,
+};
 use crate::{DEFAULT_LIBRARY_JSON, DEFAULT_REDRAW_JSON};
 
 #[derive(Serialize)]
@@ -99,6 +101,15 @@ impl WasmIsoBridge {
         self.events.clear();
         self.cursor = 0;
         self.engine.reset_state();
+        self.render_bundle_json()
+    }
+
+    /// Update the live daemon cluster topology (role, term, peers) rendered as external off-grid
+    /// cables plugging into the Leader Intake Port. Pass `"null"` to clear (e.g. during replay).
+    pub fn set_daemon_topology_bundle_json(&mut self, topology_json: &str) -> Result<String, JsValue> {
+        let topology: Option<DaemonTopologyViz> =
+            serde_json::from_str(topology_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.engine.set_daemon_topology(topology);
         self.render_bundle_json()
     }
 

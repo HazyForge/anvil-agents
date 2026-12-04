@@ -53,7 +53,10 @@ pub use render_ir::{
     IsoInteraction, ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
 };
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};
-pub use scene::{IsoSceneEngine, SceneMode, SceneTelemetry, WORLD_ORIGIN, default_node_anchors};
+pub use scene::{
+    DaemonPeerViz, DaemonTopologyViz, IsoSceneEngine, SceneMode, SceneTelemetry, WORLD_ORIGIN,
+    default_node_anchors,
+};
 pub use sop::{IsoPalette, IsoSopBuilder, NodeTag};
 #[cfg(feature = "wasm")]
 pub use wasm::WasmIsoBridge;
