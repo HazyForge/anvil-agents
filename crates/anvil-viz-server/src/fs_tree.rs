@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
 use anvil_categorizer::{AdoptedRepoReport, WorkspaceAdopter};
-use anvil_iso::{FileDiffPreviewViz, FsTreeEntryViz};
+use anvil_iso::{FileDiffPreviewViz, FsTreeEntryViz, WorktreeViz};
 use anvil_projects::WorkspaceBinding;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -484,6 +484,306 @@ pub fn open_path_in_editor(
         path: abs.to_string_lossy().to_string(),
         is_dir,
     })
+}
+
+fn canonicalize_lossy(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Discover all real git worktrees belonging to `repo_or_wt_path` via `git worktree list --porcelain`.
+/// Marks the primary worktree (`is_main`), active bound workspace (`is_active_workspace`),
+/// branch, short HEAD commit, locked/prunable state, and dirty file count.
+pub fn list_git_worktrees(repo_or_wt_path: &Path, active_workspace_path: &str) -> Vec<WorktreeViz> {
+    if !repo_or_wt_path.exists() {
+        return Vec::new();
+    }
+    let Some(raw) = run_git_string(repo_or_wt_path, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+
+    let active_canon = if active_workspace_path.trim().is_empty() {
+        canonicalize_lossy(repo_or_wt_path)
+    } else {
+        canonicalize_lossy(Path::new(active_workspace_path.trim()))
+    };
+
+    #[derive(Default)]
+    struct RawStanza {
+        path: String,
+        head: Option<String>,
+        branch: Option<String>,
+        detached: bool,
+        bare: bool,
+        locked: bool,
+        prunable: bool,
+    }
+
+    let mut stanzas: Vec<RawStanza> = Vec::new();
+    let mut current: Option<RawStanza> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            if let Some(st) = current.take()
+                && !st.path.is_empty()
+            {
+                stanzas.push(st);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("worktree ") {
+            if let Some(st) = current.take()
+                && !st.path.is_empty()
+            {
+                stanzas.push(st);
+            }
+            current = Some(RawStanza {
+                path: rest.trim().to_string(),
+                ..Default::default()
+            });
+        } else if let Some(st) = current.as_mut() {
+            if let Some(sha) = trimmed.strip_prefix("HEAD ") {
+                let s = sha.trim();
+                if !s.is_empty() && !s.chars().all(|c| c == '0') {
+                    st.head = Some(s.chars().take(7).collect());
+                }
+            } else if let Some(bref) = trimmed.strip_prefix("branch ") {
+                let cleaned = bref.trim().strip_prefix("refs/heads/").unwrap_or(bref.trim());
+                if !cleaned.is_empty() {
+                    st.branch = Some(cleaned.to_string());
+                }
+            } else if trimmed == "detached" {
+                st.detached = true;
+            } else if trimmed == "bare" {
+                st.bare = true;
+            } else if trimmed == "locked" || trimmed.starts_with("locked ") {
+                st.locked = true;
+            } else if trimmed == "prunable" || trimmed.starts_with("prunable ") {
+                st.prunable = true;
+            }
+        }
+    }
+    if let Some(st) = current.take()
+        && !st.path.is_empty()
+    {
+        stanzas.push(st);
+    }
+
+    const MAX_WORKTREES_DIRTY_SCAN: usize = 24;
+    let mut non_bare = Vec::with_capacity(stanzas.len());
+    let mut first_non_bare_seen = false;
+    let mut target_branch: Option<String> = None;
+
+    for st in stanzas {
+        if st.bare {
+            continue;
+        }
+        let is_main = !first_non_bare_seen;
+        first_non_bare_seen = true;
+
+        let raw_pb = PathBuf::from(&st.path);
+        let exists_dir = raw_pb.is_dir();
+        let canon_path = if exists_dir {
+            canonicalize_lossy(&raw_pb)
+        } else {
+            st.path.clone()
+        };
+        let branch = if st.branch.is_some() {
+            st.branch.clone()
+        } else if exists_dir && !st.detached {
+            run_git_string(&raw_pb, &["symbolic-ref", "--short", "HEAD"])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if is_main {
+            target_branch = branch.clone();
+        }
+        non_bare.push((is_main, st, raw_pb, exists_dir, canon_path, branch));
+    }
+
+    let mut out = Vec::with_capacity(non_bare.len());
+    for (idx, (is_main, st, raw_pb, exists_dir, canon_path, branch)) in
+        non_bare.into_iter().enumerate()
+    {
+        let is_prunable = st.prunable || !exists_dir;
+        let name = Path::new(&canon_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("worktree")
+            .to_string();
+
+        let mut dirty_count = 0usize;
+        let mut ahead_count = 0usize;
+        let mut behind_count = 0usize;
+        let mut touched_files: Vec<String> = Vec::new();
+
+        if exists_dir && !is_prunable && idx < MAX_WORKTREES_DIRTY_SCAN {
+            let status_map = read_git_status_map(&raw_pb);
+            dirty_count = status_map.len();
+            touched_files.extend(status_map.into_keys());
+
+            if let Some(ref target_ref) = target_branch
+                && st.head.is_some()
+                && branch.as_deref() != Some(target_ref.as_str())
+            {
+                let rev_range = format!("{target_ref}...HEAD");
+                if let Some(counts_out) =
+                    run_git_string(&raw_pb, &["rev-list", "--left-right", "--count", &rev_range])
+                {
+                    let mut parts = counts_out.split_whitespace();
+                    if let (Some(behind_s), Some(ahead_s)) = (parts.next(), parts.next()) {
+                        behind_count = behind_s.parse::<usize>().unwrap_or(0);
+                        ahead_count = ahead_s.parse::<usize>().unwrap_or(0);
+                    }
+                }
+                if ahead_count > 0
+                    && let Some(diff_names) =
+                        run_git_string(&raw_pb, &["diff", "--name-only", &rev_range])
+                {
+                    touched_files.extend(
+                        diff_names
+                            .lines()
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty()),
+                    );
+                }
+            }
+        }
+
+        let touched_areas = anvil_workers::summarize_touched_areas(touched_files, 8);
+        let is_active_workspace =
+            canon_path == active_canon || st.path == active_workspace_path.trim();
+
+        out.push(WorktreeViz {
+            path: canon_path,
+            name,
+            branch,
+            head_commit: st.head,
+            is_main,
+            is_detached: st.detached,
+            is_locked: st.locked,
+            is_prunable,
+            dirty_count,
+            is_active_workspace,
+            ahead_count,
+            behind_count,
+            touched_areas,
+        });
+    }
+
+    out
+}
+
+/// Validate that `requested_worktree` belongs to `active_workspace`'s git repository (or is
+/// `active_workspace` itself) so callers can never read/diff/open arbitrary paths outside the repo.
+pub fn resolve_project_worktree_path(
+    active_workspace: &Path,
+    requested_worktree: Option<&str>,
+) -> Result<PathBuf, String> {
+    let active_canon = canonicalize_lossy(active_workspace);
+    let Some(req) = requested_worktree.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(PathBuf::from(active_canon));
+    };
+    let req_canon = canonicalize_lossy(Path::new(req));
+    if req_canon == active_canon || req == active_workspace.to_string_lossy() {
+        return Ok(PathBuf::from(active_canon));
+    }
+
+    let worktrees = list_git_worktrees(active_workspace, &active_canon);
+    let matched = worktrees
+        .into_iter()
+        .find(|wt| wt.path == req_canon || wt.path == req)
+        .ok_or_else(|| format!("worktree '{req}' does not belong to this project's git repository"))?;
+
+    if matched.is_prunable {
+        return Err(format!(
+            "worktree '{}' is missing on disk (prunable)",
+            matched.path
+        ));
+    }
+    Ok(PathBuf::from(matched.path))
+}
+
+/// Safely remove a linked git worktree belonging to `active_workspace`'s repository.
+/// Never removes the main/primary worktree. Returns `(main_worktree_path, was_active_workspace)`.
+pub fn remove_git_worktree(
+    active_workspace: &Path,
+    target_worktree_path: &str,
+    force: bool,
+) -> Result<(String, bool), String> {
+    let active_canon = canonicalize_lossy(active_workspace);
+    let req = target_worktree_path.trim();
+    if req.is_empty() {
+        return Err("worktree_path must not be empty".to_string());
+    }
+    let req_canon = canonicalize_lossy(Path::new(req));
+
+    let worktrees = list_git_worktrees(active_workspace, &active_canon);
+    let target = worktrees
+        .iter()
+        .find(|wt| wt.path == req_canon || wt.path == req)
+        .cloned()
+        .ok_or_else(|| format!("worktree '{req}' does not belong to this project's git repository"))?;
+
+    if target.is_main {
+        return Err("Cannot delete the primary (main) repository worktree.".to_string());
+    }
+
+    let main_path = worktrees
+        .iter()
+        .find(|wt| wt.is_main)
+        .map(|wt| wt.path.clone())
+        .unwrap_or_else(|| active_canon.clone());
+    let main_pb = PathBuf::from(&main_path);
+
+    if target.is_prunable {
+        let out = Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(&main_pb)
+            .output()
+            .map_err(|e| format!("failed to run git worktree prune: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "git worktree prune failed".to_string()
+            } else {
+                stderr
+            });
+        }
+        return Ok((main_path, target.is_active_workspace));
+    }
+
+    let mut args: Vec<&str> = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+        if target.is_locked {
+            // Git requires `-f -f` to remove a locked worktree.
+            args.push("--force");
+        }
+    }
+    args.push(&target.path);
+
+    let out = Command::new("git")
+        .args(&args)
+        .current_dir(&main_pb)
+        .output()
+        .map_err(|e| format!("failed to run git worktree remove: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "git worktree remove failed".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    Ok((main_path, target.is_active_workspace))
 }
 
 fn find_executable(bin: &str) -> Option<String> {
@@ -1236,5 +1536,98 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lists_validates_and_removes_real_git_worktrees_safely() {
+        let base = std::env::temp_dir().join(format!(
+            "anvil-wt-test-{}",
+            std::process::id()
+        ));
+        let main_dir = base.join("main-repo");
+        let wt_dir = base.join("wt-feature");
+        let outside_dir = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let _ = Command::new("git").args(["init", "-q"]).current_dir(&main_dir).status();
+        let _ = Command::new("git")
+            .args(["config", "user.email", "test@anvil.local"])
+            .current_dir(&main_dir)
+            .status();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "Anvil Test"])
+            .current_dir(&main_dir)
+            .status();
+        std::fs::write(main_dir.join("README.md"), "hello\n").unwrap();
+        let _ = Command::new("git").args(["add", "."]).current_dir(&main_dir).status();
+        let _ = Command::new("git")
+            .args(["commit", "-q", "-m", "initial"])
+            .current_dir(&main_dir)
+            .status();
+
+        let status = Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/worktree-ui",
+                wt_dir.to_str().unwrap(),
+            ])
+            .current_dir(&main_dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git worktree add should succeed");
+
+        // Make 1 commit in linked worktree + 1 dirty file to verify ahead_count & touched_areas
+        std::fs::create_dir_all(wt_dir.join("src/ui")).unwrap();
+        std::fs::write(wt_dir.join("src/ui/board.rs"), "pub fn draw() {}\n").unwrap();
+        let _ = Command::new("git").args(["add", "."]).current_dir(&wt_dir).status();
+        let _ = Command::new("git")
+            .args(["commit", "-q", "-m", "ui board"])
+            .current_dir(&wt_dir)
+            .status();
+        std::fs::write(wt_dir.join("notes.txt"), "wip change\n").unwrap();
+
+        let main_canon = canonicalize_lossy(&main_dir);
+        let wt_canon = canonicalize_lossy(&wt_dir);
+        let listed = list_git_worktrees(&main_dir, &main_canon);
+        assert_eq!(listed.len(), 2, "expected main + linked worktree, got {listed:?}");
+        assert!(listed[0].is_main);
+        assert!(listed[0].is_active_workspace);
+        assert_eq!(listed[0].dirty_count, 0);
+
+        let linked = listed.iter().find(|w| w.path == wt_canon).expect("linked worktree found");
+        assert!(!linked.is_main);
+        assert!(!linked.is_active_workspace);
+        assert_eq!(linked.branch.as_deref(), Some("feat/worktree-ui"));
+        assert_eq!(linked.dirty_count, 1);
+        assert_eq!(linked.ahead_count, 1);
+        assert_eq!(linked.behind_count, 0);
+        assert_eq!(linked.touched_areas, vec!["notes.txt", "src/ui"]);
+
+        // Security check: sibling worktree resolves cleanly, unrelated directory is rejected
+        assert_eq!(
+            resolve_project_worktree_path(&main_dir, Some(&wt_canon)).unwrap(),
+            PathBuf::from(&wt_canon)
+        );
+        assert!(resolve_project_worktree_path(&main_dir, Some(outside_dir.to_str().unwrap())).is_err());
+
+        // Refuses to delete main worktree
+        assert!(remove_git_worktree(&main_dir, &main_canon, true).is_err());
+
+        // Non-force removal refuses dirty worktree; force removal succeeds
+        assert!(remove_git_worktree(&main_dir, &wt_canon, false).is_err());
+        let (returned_main, was_active) = remove_git_worktree(&main_dir, &wt_canon, true).unwrap();
+        assert_eq!(returned_main, main_canon);
+        assert!(!was_active);
+
+        let after_delete = list_git_worktrees(&main_dir, &main_canon);
+        assert_eq!(after_delete.len(), 1);
+        assert!(after_delete[0].is_main);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

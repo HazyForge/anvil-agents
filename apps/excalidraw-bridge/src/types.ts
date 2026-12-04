@@ -28,7 +28,7 @@ export interface InspectInfo {
 export type IsoDir = "pos_x" | "neg_x" | "pos_y" | "neg_y";
 export type BeltRailStyle = "solid" | "dotted" | "dashed" | "chute";
 export type BeltChevronStyle = "single" | "double" | "bracketed";
-export type ParcelShape = "ticket" | "pill" | "parcel" | "chip" | "loupe";
+export type ParcelShape = "bundle" | "reply" | "ticket" | "pill" | "parcel" | "chip" | "loupe";
 
 export interface SplitterExit {
   id: string;
@@ -140,6 +140,7 @@ export type RenderPrimitive =
       id: string;
       node_id: string;
       project_id: string;
+      worktree_path?: string;
       path: string;
       name: string;
       is_dir: boolean;
@@ -149,6 +150,37 @@ export type RenderPrimitive =
       added_lines: number;
       removed_lines: number;
       last_edit_seq: number;
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      d: number;
+      h: number;
+      palette: IsoPalette;
+      inspect?: InspectInfo;
+    }
+  | {
+      kind: "worktree_node";
+      id: string;
+      node_id: string;
+      project_id: string;
+      path: string;
+      label: string;
+      branch?: string;
+      head_commit?: string;
+      index: number;
+      total_count: number;
+      is_main: boolean;
+      is_detached: boolean;
+      is_locked: boolean;
+      is_prunable: boolean;
+      dirty_count: number;
+      ahead_count?: number;
+      behind_count?: number;
+      touched_areas?: string[];
+      desired_worktree_limit?: number;
+      is_staged: boolean;
+      is_active_workspace: boolean;
       x: number;
       y: number;
       z: number;
@@ -327,6 +359,41 @@ export interface FsTreeEntryViz {
   removed_lines: number;
 }
 
+export interface WorktreeViz {
+  path: string;
+  name: string;
+  branch?: string;
+  head_commit?: string;
+  is_main: boolean;
+  is_detached: boolean;
+  is_locked: boolean;
+  is_prunable: boolean;
+  dirty_count: number;
+  is_active_workspace: boolean;
+  ahead_count?: number;
+  behind_count?: number;
+  touched_areas?: string[];
+}
+
+export interface WorktreeHoverMeta {
+  projectId: string;
+  path: string;
+  label: string;
+  branch?: string;
+  headCommit?: string;
+  isMain: boolean;
+  isDetached: boolean;
+  isLocked: boolean;
+  isPrunable: boolean;
+  dirtyCount: number;
+  aheadCount?: number;
+  behindCount?: number;
+  touchedAreas?: string[];
+  desiredWorktreeLimit?: number;
+  isStaged: boolean;
+  isActiveWorkspace: boolean;
+}
+
 export interface FileDiffPreviewViz {
   path: string;
   status: string;
@@ -382,6 +449,8 @@ export interface BurstConfigDto {
   quiet_window_ms: number;
   max_window_ms: number;
   max_messages: number;
+  /** Per-project debounced periodic checkpoint interval in seconds (`0` disables `scheduled_tick`). */
+  checkpoint_interval_secs?: number;
 }
 
 export interface BurstTimerViz {
@@ -492,6 +561,9 @@ export interface ProjectPropertiesSnapshot {
   preferred_harness: string;
   preferred_model: string;
   builder_paused: boolean;
+  desired_worktree_limit?: number;
+  consecutive_worktree_overrides?: number;
+  last_worktree_override_reason?: string | null;
 }
 
 export interface TrackedThreadSnapshot {
@@ -653,6 +725,7 @@ export interface ChatMessageItem {
   model?: string | null;
   requires_reply?: boolean;
   sources?: string[];
+  item_kinds?: string[];
   widgets?: ChatWidget[];
   telemetry?: OutboundDeliveryTelemetry | null;
 }

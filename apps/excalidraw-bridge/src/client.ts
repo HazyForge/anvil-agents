@@ -15,6 +15,7 @@ import type {
   TrackedThreadSnapshot,
   WorkspaceBindingSnapshot,
   WorkspaceEvidenceSnapshot,
+  WorktreeViz,
 } from "./types";
 
 export const SERVER_HTTP_BASE =
@@ -134,11 +135,17 @@ export const bridgeApi = {
     getJson<{ ok: boolean; listing: LocalDirBrowseListing }>(
       path ? `/api/fs/browse?path=${encodeURIComponent(path)}` : "/api/fs/browse"
     ),
-  openInEditor: (project_id: string, path: string, editor?: string) =>
+  openInEditor: (
+    project_id: string,
+    path: string,
+    editor?: string,
+    worktree_path?: string
+  ) =>
     postJson<{ ok: boolean; opened: OpenInEditorResult }>("/api/projects/open-in-editor", {
       project_id,
       path,
       editor: editor && editor !== "auto" ? editor : null,
+      worktree_path: worktree_path ?? null,
     }),
   abortBuilder: (project_id: string) =>
     postJson("/api/projects/builder/abort", { project_id }),
@@ -156,17 +163,78 @@ export const bridgeApi = {
     getJson<{ ok: boolean; evidence: WorkspaceEvidenceSnapshot | null }>(
       `/api/projects/evidence?project_id=${encodeURIComponent(project_id)}`
     ),
-  getProjectFsTree: (project_id: string) =>
+  getProjectFsTree: (project_id: string, worktree_path?: string) =>
     getJson<{
       ok: boolean;
       project_id: string;
       workspace_path: string;
       entries: FsTreeEntryViz[];
-    }>(`/api/projects/fs-tree?project_id=${encodeURIComponent(project_id)}`),
-  getProjectFileDiff: (project_id: string, path: string) =>
-    getJson<{ ok: boolean; diff: FileVisualDiff }>(
-      `/api/projects/file-diff?project_id=${encodeURIComponent(project_id)}&path=${encodeURIComponent(path)}`
+      worktrees?: WorktreeViz[];
+    }>(
+      worktree_path
+        ? `/api/projects/fs-tree?project_id=${encodeURIComponent(project_id)}&worktree_path=${encodeURIComponent(worktree_path)}`
+        : `/api/projects/fs-tree?project_id=${encodeURIComponent(project_id)}`
     ),
+  getProjectFileDiff: (project_id: string, path: string, worktree_path?: string) =>
+    getJson<{ ok: boolean; diff: FileVisualDiff }>(
+      worktree_path
+        ? `/api/projects/file-diff?project_id=${encodeURIComponent(project_id)}&path=${encodeURIComponent(path)}&worktree_path=${encodeURIComponent(worktree_path)}`
+        : `/api/projects/file-diff?project_id=${encodeURIComponent(project_id)}&path=${encodeURIComponent(path)}`
+    ),
+  getProjectWorktrees: (project_id: string) =>
+    getJson<{
+      ok: boolean;
+      project_id: string;
+      active_workspace_path: string;
+      desired_worktree_limit?: number;
+      worktrees: WorktreeViz[];
+    }>(`/api/projects/worktrees?project_id=${encodeURIComponent(project_id)}`),
+  checkoutWorktree: (project_id: string, worktree_path: string) =>
+    postJson<{
+      ok: boolean;
+      project_id: string;
+      binding: WorkspaceBindingSnapshot;
+      worktrees: WorktreeViz[];
+      entries: FsTreeEntryViz[];
+    }>("/api/projects/worktrees/checkout", {
+      project_id,
+      worktree_path,
+    }),
+  deleteWorktree: (project_id: string, worktree_path: string, force = false) =>
+    postJson<{
+      ok: boolean;
+      project_id: string;
+      deleted_path: string;
+      active_workspace_path: string;
+      worktrees: WorktreeViz[];
+      entries: FsTreeEntryViz[];
+    }>("/api/projects/worktrees/delete", {
+      project_id,
+      worktree_path,
+      force,
+    }),
+  setWorktreePolicy: (project_id: string, desired_worktree_limit: number) =>
+    postJson<{
+      ok: boolean;
+      project_id: string;
+      desired_worktree_limit: number;
+      properties: ProjectPropertiesSnapshot;
+      worktrees: WorktreeViz[];
+    }>("/api/projects/worktrees/policy", {
+      project_id,
+      desired_worktree_limit,
+    }),
+  consolidateWorktree: (project_id: string, worktree_path: string) =>
+    postJson<{
+      ok: boolean;
+      project_id: string;
+      work_id: string;
+      source_branch: string;
+      target_branch: string;
+    }>("/api/projects/worktrees/consolidate", {
+      project_id,
+      worktree_path,
+    }),
   getProjectLease: (project_id: string, limit = 12) =>
     getJson<{
       ok: boolean;

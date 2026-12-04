@@ -1,8 +1,10 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
+use anvil_projects::{
+    HarnessKind, LOCAL_WORKER_ID, ProjectId, TrackedThread, WorkerId, WorkspaceBinding,
+};
 use tokio::sync::{RwLock, broadcast};
 
 use crate::claude_local::ClaudeLocalAdapter;
@@ -12,8 +14,12 @@ use crate::pi_local::PiLocalAdapter;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::HarnessCapabilities;
 use crate::types::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
-    WorkspaceCheckResult, WorkspaceEvidence,
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,
+    RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
+};
+use crate::workspace::{
+    create_local_git_worktree, inspect_local_worktrees, remove_local_git_worktree,
+    sanitize_worktree_slug,
 };
 
 type AdapterKey = (WorkerId, HarnessKind);
@@ -123,6 +129,78 @@ impl WorkerRegistry {
             .join(project_id.as_str())
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Suggested path for an Anvil-managed linked git worktree, kept outside the repo tree so
+    /// untracked `.worktrees/` folders never pollute `git status` in user repositories.
+    pub fn worktree_checkout_path(
+        &self,
+        project_id: &ProjectId,
+        branch_or_label: &str,
+    ) -> PathBuf {
+        let base = self
+            .scratch_workspaces_root
+            .parent()
+            .unwrap_or(&self.scratch_workspaces_root);
+        let slug = sanitize_worktree_slug(branch_or_label);
+        base.join("worktrees")
+            .join(project_id.as_str())
+            .join(slug)
+    }
+
+    /// Inspect live git worktrees for a bound workspace (currently supported on `local` workers).
+    pub async fn inspect_worktrees(
+        &self,
+        worker_id: &WorkerId,
+        workspace_path: &str,
+        target_branch: Option<&str>,
+    ) -> Result<Vec<WorktreeInfo>> {
+        if worker_id.as_str() != LOCAL_WORKER_ID {
+            return Ok(Vec::new());
+        }
+        inspect_local_worktrees(workspace_path, target_branch).await
+    }
+
+    /// Create a linked git worktree on the worker host under `target_dir` (or Anvil's managed
+    /// `worktrees/<project_id>/<slug>` directory when `target_dir` is `None`).
+    pub async fn create_worktree(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        workspace_path: &str,
+        branch: &str,
+        base_ref: Option<&str>,
+        target_dir: Option<&Path>,
+    ) -> Result<WorktreeInfo> {
+        if worker_id.as_str() != LOCAL_WORKER_ID {
+            return Err(WorkerError::InvalidArgument(format!(
+                "worktree creation is not yet supported on remote worker '{}'",
+                worker_id
+            )));
+        }
+        let dir = match target_dir {
+            Some(p) => p.to_path_buf(),
+            None => self.worktree_checkout_path(project_id, branch),
+        };
+        create_local_git_worktree(workspace_path, &dir, branch, base_ref).await
+    }
+
+    /// Safely remove a linked git worktree (never the main checkout) on the worker host.
+    pub async fn remove_worktree(
+        &self,
+        worker_id: &WorkerId,
+        workspace_path: &str,
+        target_worktree_path: &str,
+        force: bool,
+        delete_branch: bool,
+    ) -> Result<RemovedWorktreeResult> {
+        if worker_id.as_str() != LOCAL_WORKER_ID {
+            return Err(WorkerError::InvalidArgument(format!(
+                "worktree removal is not yet supported on remote worker '{}'",
+                worker_id
+            )));
+        }
+        remove_local_git_worktree(workspace_path, target_worktree_path, force, delete_branch).await
     }
 
     pub async fn register(&self, adapter: Arc<dyn WorkerHarnessAdapter>) {

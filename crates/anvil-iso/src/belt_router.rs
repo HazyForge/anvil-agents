@@ -103,6 +103,22 @@ impl BeltNetwork {
         self.by_route_key.get(key).map(|&i| &self.belts[i])
     }
 
+    /// Build a continuous 3D surface path along a single routed belt (without a splitter hub),
+    /// seamlessly stitching source dock center, belt carry surface, corners, bridges, and destination dock.
+    pub fn direct_carry_path(
+        &self,
+        origin: IsoCoord,
+        belt_id: &str,
+        dock_center: IsoCoord,
+    ) -> Vec<IsoCoord> {
+        let mut pts: Vec<IsoCoord> = vec![origin];
+        if let Some(belt) = self.by_id(belt_id) {
+            pts.extend(belt.carry_surface.iter().copied());
+        }
+        pts.push(dock_center);
+        simplify_surface_path(pts)
+    }
+
     /// Build a continuous 3D surface path for an item riding across one or more routed belts,
     /// seamlessly stitching port anchors, splitter centers, corners, and overpass bridges.
     pub fn carry_path(

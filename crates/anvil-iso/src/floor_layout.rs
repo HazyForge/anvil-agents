@@ -16,7 +16,14 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::grid::IsoCoord;
 use crate::render_ir::{DraggableNodeInfo, IsoBounds, RenderPrimitive};
-use crate::scene::{ProjectVizState, ancestor_dirs};
+use crate::scene::{ProjectVizState, ancestor_dirs, effective_worktrees};
+
+/// Maximum number of worktree rows displayed simultaneously inside the 3D Worktrees Board window.
+pub const MAX_VISIBLE_WORKTREES: usize = 5;
+/// Isometric width (along `+x`) of the 3D Worktrees Board attached to the west edge of an FS Island.
+pub const WT_BOARD_W: f64 = 10.8;
+/// Bridge channel width between the 3D Worktrees Board and the staged FS Tree plinth.
+pub const WT_BOARD_GAP: f64 = 1.6;
 
 /// Compute the 3D bounding box of a single structural primitive, returning `(node_id, bounds)`.
 /// Cross-node edges (`Connector`, `BeltRun`, `ConveyorParcel`, `FileEditBeam`) and floating HUD
@@ -35,6 +42,16 @@ pub fn structural_primitive_bounds(prim: &RenderPrimitive) -> Option<(&str, IsoB
             ..
         }
         | RenderPrimitive::FsNode {
+            node_id,
+            x,
+            y,
+            z,
+            w,
+            d,
+            h,
+            ..
+        }
+        | RenderPrimitive::WorktreeNode {
             node_id,
             x,
             y,
@@ -143,12 +160,12 @@ pub fn sync_node_group_bounds(nodes: &mut [DraggableNodeInfo], primitives: &[Ren
 /// matching their base floor + protruding docks + attached mini-factory tool boards.
 pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
     match node_id {
-        "ingress" => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 8.0, 4.5),
-        // Categorizer base (15.6 x 8.2) + `cat_out_dock` (+1.6 east) + `ftool_deck_categorizer` (y=5.7..8.5)
-        "belt" => IsoBounds::new(0.0, 0.0, 0.0, 17.2, 8.5, 5.2),
+        // Categorizer base (10.6 x 7.6) + west `cat_in_dock` (-1.8) + east `cat_out_dock` (+1.6 -> 12.2) + `ftool_deck_categorizer` (y=7.9..10.3)
+        "belt" => IsoBounds::new(-1.8, 0.0, 0.0, 12.2, 10.3, 5.2),
         "router_splitter" => IsoBounds::new(0.0, 0.0, 0.0, 4.4, 4.4, 1.85),
-        "history" => IsoBounds::new(0.0, 0.0, 0.0, 10.0, 8.0, 5.0),
-        // Outbound Bus (14.5 x 11.2) + `ftool_deck_outbound` (y=8.6..11.4)
+        // Coupled History Stack + attached west Burst Crate wing (18.8 x 8.0) + north `history_chat_in_dock` (-1.8) + east `history_out_dock` (+1.8 -> 20.6)
+        "history" => IsoBounds::new(0.0, -1.8, 0.0, 20.6, 8.0, 5.0),
+        // Outbound Bus (14.5 x 11.2) + south `outbound_bus_out_dock` (y=8.0..9.8) + `ftool_deck_outbound` (y=8.6..11.4)
         "outbound_bus" => IsoBounds::new(0.0, 0.0, 0.0, 14.5, 11.4, 4.6),
         "global" => IsoBounds::new(0.0, 0.0, 0.0, 16.0, 8.0, 3.0),
         "fluff_bin" => IsoBounds::new(0.0, 0.0, 0.0, 9.0, 7.0, 3.5),
@@ -173,9 +190,21 @@ pub fn preferred_project_slot(pidx: usize) -> IsoCoord {
     IsoCoord::new(48.0 + col * 36.0, 2.0 + row * 35.0, 0.0)
 }
 
-/// Single-source-of-truth `(plinth_w, plinth_d)` calculation for a project's Filesystem Island,
-/// shared identically between `FloorPlacer` and `emit_project_fs_island`.
-pub fn fs_island_dimensions(
+/// Dimensions `(board_w, board_d)` of the 3D Worktrees Board attached to a project's FS Island.
+/// Returns `(0.0, 0.0)` only when no workspace/worktrees exist.
+pub fn worktree_board_dimensions(proj: &ProjectVizState) -> (f64, f64) {
+    let list = effective_worktrees(proj);
+    if list.is_empty() {
+        return (0.0, 0.0);
+    }
+    let visible_rows = list.len().clamp(1, MAX_VISIBLE_WORKTREES);
+    let slot_pitch = 2.08;
+    let board_d = (4.05 + (visible_rows as f64) * slot_pitch).max(9.0);
+    (WT_BOARD_W, board_d)
+}
+
+/// Dimensions `(tree_w, tree_d)` of the staged Filesystem Tree plinth itself (excluding the Worktrees Board).
+pub fn fs_tree_plinth_dimensions(
     proj: &ProjectVizState,
     folded_set: &BTreeSet<String>,
 ) -> (f64, f64) {
@@ -204,6 +233,22 @@ pub fn fs_island_dimensions(
     let row_pitch = 1.48;
     let plinth_d = (3.4 + (visible_count as f64) * row_pitch).max(6.2);
     (plinth_w, plinth_d)
+}
+
+/// Single-source-of-truth aggregate `(total_w, total_d)` calculation for a project's Filesystem Island
+/// (Worktrees Board + bridge channel + staged FS Tree plinth), shared identically between
+/// `FloorPlacer` and `emit_project_fs_island`.
+pub fn fs_island_dimensions(
+    proj: &ProjectVizState,
+    folded_set: &BTreeSet<String>,
+) -> (f64, f64) {
+    let (wt_w, wt_d) = worktree_board_dimensions(proj);
+    let (tree_w, tree_d) = fs_tree_plinth_dimensions(proj, folded_set);
+    if wt_w > 0.0 {
+        (wt_w + WT_BOARD_GAP + tree_w, wt_d.max(tree_d))
+    } else {
+        (tree_w, tree_d)
+    }
 }
 
 /// Local bounds of an FS Island relative to its anchor (`min_x = 0, min_y = 0`).

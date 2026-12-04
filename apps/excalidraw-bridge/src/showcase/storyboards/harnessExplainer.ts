@@ -125,15 +125,15 @@ const beats = composeBeats(
 
     {
       beat: history,
-      camera: { at: AS_CARD_LIFTS, move: 1.3, target: { kind: "node", node: "ingress", zoom: 1.22, fx: 0.63, fy: 0.56 }, drift: 0.01 },
+      camera: { at: AS_CARD_LIFTS, move: 1.3, target: { kind: "node", node: "history", zoom: 1.12, fx: 0.63, fy: 0.56 }, drift: 0.01 },
       captions: [
-        { at: 0.15, text: "Your message is saved in the history stack first, then waits in the burst crate in case you send more." },
+        { at: 0.15, text: "Your message is saved in the history stack first, while waiting in the attached burst crate in case you send more." },
       ],
-      spotlight: [{ at: UNDER_CARD, focus: [lit("history"), lit("ingress"), litBubble("m1")] }],
+      spotlight: [{ at: UNDER_CARD, focus: [lit("history"), litBubble("m1")] }],
       rail: [{ at: UNDER_CARD, active: ["history", "crate"] }],
       flows: [
-        { at: 0.15, from: bubble("m1"), to: node("history", 0.5, 0.32), label: "m1 saved" },
-        { at: 0.45, from: bubble("m1"), to: node("ingress"), label: "m1 waits", bend: -0.12 },
+        { at: 0.15, from: bubble("m1"), to: node("history", 0.72, 0.32), label: "m1 saved" },
+        { at: 0.45, from: bubble("m1"), to: node("history", 0.22, 0.48), label: "m1 waits", bend: -0.12 },
       ],
       card: {
         id: "history",
@@ -142,8 +142,8 @@ const beats = composeBeats(
         sections: [
           harness("anvil-messages/src/ingress.rs", [
             "// MessageIngress::ingest, for every message:",
-            linked("let stored = self.store.append(message).await?;", node("history", 0.5, 0.32), "History stack"),
-            linked("self.burst.push(stored.clone())?;", node("ingress"), "Burst crate"),
+            linked("let stored = self.store.append(message).await?;", node("history", 0.72, 0.32), "History stack"),
+            linked("self.burst.push(stored.clone())?;", node("history", 0.22, 0.48), "Burst crate"),
           ]),
           picture("anvil-iso/src/rules.rs", [
             "on MessageStored => [",
@@ -163,14 +163,14 @@ const beats = composeBeats(
         [0.3, 1],
         [2.0, 10], // flush → belt → categorizer → clauses
       ],
-      camera: { at: AS_CARD_LIFTS, move: 1.1, target: { kind: "node", node: "belt", zoom: 1.22, fx: 0.72, fy: 0.5 }, drift: 0.01 },
-      captions: [{ at: 0.15, text: "The crate rides the belt to an AI model that cuts it into clauses and labels each one." }],
-      spotlight: [{ at: UNDER_CARD, focus: [lit("ingress"), lit("belt")] }],
+      camera: { at: AS_CARD_LIFTS, move: 1.1, target: { kind: "node", node: "belt", zoom: 1.18, fx: 0.72, fy: 0.5 }, drift: 0.01 },
+      captions: [{ at: 0.15, text: "Sealed bursts leave the history stack along the belt into an AI model that cuts and labels each clause." }],
+      spotlight: [{ at: UNDER_CARD, focus: [lit("history"), lit("belt")] }],
       rail: [
         { at: UNDER_CARD, active: ["crate", "cat"] },
         { at: 1.6, active: ["cat"] },
       ],
-      flows: [{ at: 0.3, from: node("ingress"), to: LLM, label: "burst B1" }],
+      flows: [{ at: 0.3, from: node("history", 0.85, 0.5), to: LLM, label: "burst B1" }],
       card: {
         id: "categorizer",
         kicker: "Categorizer",
@@ -255,14 +255,14 @@ const beats = composeBeats(
         { slot: COMPOSER, text: { event: 19 }, start: 0.3, end: 1.4, sendAt: 1.7, mode: "type", submit: SEND_BUTTON },
         { slot: COMPOSER, text: { event: 20 }, start: 2.0, end: 2.0, sendAt: 2.4, mode: "paste", submit: SEND_BUTTON },
       ],
-      camera: { move: 1.2, target: { kind: "node", node: "ingress", zoom: 1.28, fx: 0.7, fy: 0.45 }, drift: 0.01 },
+      camera: { move: 1.2, target: { kind: "node", node: "history", zoom: 1.16, fx: 0.7, fy: 0.45 }, drift: 0.01 },
       captions: [
         { at: 0.15, text: "You answer, then change your mind a second later." },
-        { at: 2.85, text: "The crate waits for a pause, so both messages travel as one burst." },
+        { at: 2.85, text: "The attached crate waits for a pause, then cuts both messages together onto the belt as one burst." },
       ],
       spotlight: [
-        { at: 0.1, focus: [lit("ingress"), litBubble("m3"), litBubble("m4")] },
-        { at: 3.3, focus: [lit("ingress"), lit("belt")] },
+        { at: 0.1, focus: [lit("history"), litBubble("m3"), litBubble("m4")] },
+        { at: 3.3, focus: [lit("history"), lit("belt")] },
       ],
       rail: [
         { at: 0.1, active: ["chat"] },
@@ -270,9 +270,9 @@ const beats = composeBeats(
         { at: 3.4, active: ["cat"] },
       ],
       flows: [
-        { at: 1.8, from: bubble("m3"), to: node("ingress"), label: "m3" },
-        { at: 2.5, from: bubble("m4"), to: node("ingress"), label: "m4", bend: -0.1 },
-        { at: 3.4, from: node("ingress"), to: LLM, label: "B2 = m3 + m4" },
+        { at: 1.8, from: bubble("m3"), to: node("history", 0.22, 0.48), label: "m3" },
+        { at: 2.5, from: bubble("m4"), to: node("history", 0.22, 0.48), label: "m4", bend: -0.1 },
+        { at: 3.4, from: node("history", 0.85, 0.5), to: LLM, label: "B2 = m3 + m4" },
       ],
       card: {
         id: "burst",
@@ -281,7 +281,7 @@ const beats = composeBeats(
         sections: [
           harness("anvil-messages/src/burst.rs", [
             "pub struct BurstConfig {",
-            linked("    pub quiet_window: Duration,  // close after a pause", node("ingress"), "Burst crate"),
+            linked("    pub quiet_window: Duration,  // close after a pause", node("history", 0.22, 0.48), "Burst crate"),
             "    pub max_window: Duration,    // …or after this long",
             "    pub max_messages: usize,     // …or this many",
             "}",
@@ -289,7 +289,7 @@ const beats = composeBeats(
           picture("anvil-iso/src/rules.rs", [
             "on BurstFlushed => [",
             "    SlideOnBelt(BurstBelt, Bundle,",
-            linked('        label = "B{burst_seq} (m{first}..m{last})"),', node("belt", 0.4, 0.5), "Burst belt", "below"),
+            linked('        label = "B{burst_seq} (m{first}..m{last})"),', node("belt", 0.08, 0.45), "Burst belt", "below"),
             "],",
           ]),
         ],

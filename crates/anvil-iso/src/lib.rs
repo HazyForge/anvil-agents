@@ -37,11 +37,13 @@ pub use belt_router::{
 pub use events::{
     BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz,
     OutboundDeliveryTelemetryViz, OutboundItemViz, ProjectQueueReceiptViz, VizEvent, VizEventKind,
+    WorktreeViz,
 };
 pub use floor_layout::{
-    FloorPlacer, OccupiedGroup, PlacementBias, core_group_local_bounds, fs_island_dimensions,
-    fs_island_local_bounds, preferred_project_slot, project_group_local_bounds,
-    structural_primitive_bounds, sync_node_group_bounds,
+    FloorPlacer, OccupiedGroup, PlacementBias, WT_BOARD_GAP, WT_BOARD_W, core_group_local_bounds,
+    fs_island_dimensions, fs_island_local_bounds, fs_tree_plinth_dimensions,
+    preferred_project_slot, project_group_local_bounds, structural_primitive_bounds,
+    sync_node_group_bounds, worktree_board_dimensions,
 };
 pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};

@@ -19,10 +19,42 @@ async fn sqlite_persists_worker_workspace_properties_and_threads() {
         .await
         .unwrap();
 
-    // Initially git_repo property is Missing (Property Steward active).
+    // Initially git_repo property is Missing (Property Steward active) and desired worktree limit defaults to 2.
     let p0 = reg.get_project(&pid).await.unwrap().unwrap();
     assert!(p0.properties.git_repo.is_missing());
     assert!(!p0.properties.git_repo.is_resolved());
+    assert_eq!(
+        p0.properties.desired_worktree_limit,
+        anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT
+    );
+    assert_eq!(p0.properties.consecutive_worktree_overrides, 0);
+    assert!(p0.properties.last_worktree_override_reason.is_none());
+
+    // Desired worktree limit updates persist and clamp into 1..=12.
+    let p_lim = reg.set_desired_worktree_limit(&pid, 4).await.unwrap();
+    assert_eq!(p_lim.properties.desired_worktree_limit, 4);
+    let p_lim_clamped = reg.set_desired_worktree_limit(&pid, 0).await.unwrap();
+    assert_eq!(p_lim_clamped.properties.desired_worktree_limit, 1);
+    let p_lim_reset = reg.set_desired_worktree_limit(&pid, 2).await.unwrap();
+    assert_eq!(p_lim_reset.properties.desired_worktree_limit, 2);
+
+    // Override streak & reason persist via SQLite properties_json.
+    let p_ovr = reg
+        .set_worktree_override_state(
+            &pid,
+            1,
+            Some("Isolated parallel Pi & Codex runs on overlapping parser module".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_ovr.properties.consecutive_worktree_overrides, 1);
+    assert_eq!(
+        p_ovr.properties.last_worktree_override_reason.as_deref(),
+        Some("Isolated parallel Pi & Codex runs on overlapping parser module")
+    );
+    let p_reloaded = reg.get_project(&pid).await.unwrap().unwrap();
+    assert_eq!(p_reloaded.properties.desired_worktree_limit, 2);
+    assert_eq!(p_reloaded.properties.consecutive_worktree_overrides, 1);
 
     // Bind a worker-addressed remote workspace -> Acquired (Property Steward permanently off).
     let binding = WorkspaceBinding::on_worker("mac-studio-1", "/Users/austin/code/hazy-trade")

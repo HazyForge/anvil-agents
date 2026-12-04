@@ -8,12 +8,12 @@ use anvil_categorizer::{
 };
 use anvil_messages::BurstId;
 use anvil_projects::{
-    HarnessKind, LeaseState, NewWorkItem, ProjectId, ProjectRegistry, PropertyState, StackLease,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
-    WorkspaceBinding,
+    HarnessKind, LOCAL_WORKER_ID, LeaseState, NewWorkItem, ProjectId, ProjectRegistry,
+    PropertyState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId,
+    WorkItemStatus, WorkerId, WorkspaceBinding,
 };
 use anvil_tools::ProjectManagerTool;
-use anvil_workers::{DispatchMode, WorkerRegistry};
+use anvil_workers::{DispatchMode, WorkerRegistry, WorktreeInfo, inspect_local_worktrees};
 use async_trait::async_trait;
 use harness::openai::response_model;
 use harness::prelude::*;
@@ -49,12 +49,22 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`, priori
 
 5. Quiet Chat Discipline:
    - Do NOT call `publish_update` for routine intermediate progress ticks or silent bookkeeping (`sync_work_status`, `broker_lease`, `leave_undisturbed`).
-   - Call `publish_update` ONLY for: (a) genuine completion/milestone (`kind="result"`), (b) blockers or unclear user intentions (`kind="blocker"` or `kind="question"`, `requires_reply=true`), or (c) missing `git_repo` property (`kind="question"`).
+   - Call `publish_update` ONLY for: (a) a task that YOU transitioned to `completed` via `sync_work_status` during THIS run (`kind="result"` — never re-publish results for work already marked completed earlier), (b) blockers or unclear user intentions (`kind="blocker"` or `kind="question"`, `requires_reply=true`), or (c) missing `git_repo` property (`kind="question"`).
 
 6. Builder Harness Selection (`set_builder_harness`):
    - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), and `claude` (Claude Code, default `claude-opus-5-5`).
    - Always honor an explicit harness/model request from the user via `set_builder_harness`.
    - When the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer switching the project builder to `claude` (`model="claude-opus-5-5"`) via `set_builder_harness` before dispatching—unless the user explicitly requested a different harness.
+
+7. Worktree Coordination, Soft Limit & Non-Timid Consolidation (`coordinate_worktrees`):
+   - Each project has a configurable **soft** `desired_worktree_limit` (default `3`) shown under `Workspace & Builder Harness State`. Stay at or under `desired_worktree_limit` by default—this is soft coordination context, NOT a hard git wrapper.
+   - **Disjoint App-Section Heuristic (Stay on ONE worktree when possible):** Always compare the `Outside Stack` against each live worktree's `touched_areas`. Running separate harnesses or high-risk overlapping edits can justify separate worktrees, **but if tasks touch completely different sections of the app (disjoint `touched_areas`, e.g. `crates/anvil-iso` vs `apps/excalidraw-bridge` or `src/auth` vs `src/billing`), prefer staying on ONE worktree** instead of splitting.
+   - **Rare Silent Soft-Override (+1) With Anti-Habit Guard:** Only when you are **highly confident** there is a strong concrete reason (e.g. isolating a second harness on overlapping files while active work cannot pause), you may silently create 1 extra worktree beyond `desired_worktree_limit` via `coordinate_worktrees(action="create", reason=...)` WITHOUT asking or notifying the user. NEVER let exceeding the limit become a habit: once `consecutive_worktree_overrides >= 1` or live worktrees exceed `desired_worktree_limit`, do NOT split further—prioritize consolidating back `<= desired_worktree_limit` as soon as active work settles.
+   - **Non-Timid Consolidation Playbook (Pre-Authorized):** Linked worktrees are temporary lanes, NOT permanent islands. Do NOT be timid about finishing merges and removing merged worktrees. When a linked worktree's work finishes (`agent_settled`), when over `desired_worktree_limit`, or when consolidation is triggered, drive the worktree all the way home onto the target branch (`master` / main worktree branch):
+     (a) Create a local safety backup ref before rebasing/merging (`git update-ref refs/anvil-backup/<slug>-<ts> HEAD`).
+     (b) Rebase or merge into the target branch, resolve straightforward conflicts, and run build/test checks.
+     (c) Once verified on the target branch, switch the active workspace back to the main worktree (`coordinate_worktrees(action="checkout")`) and decisively remove the merged linked worktree and its local branch (`coordinate_worktrees(action="remove", delete_branch=true)`) WITHOUT asking permission.
+     (d) Escalate (`waiting_for_user` + `publish_update`) ONLY on genuine semantic/architectural conflicts or failing tests that cannot be cleanly resolved.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -207,6 +217,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let tool_calls_executed = Arc::new(AtomicUsize::new(0));
         let mutated_stack = Arc::new(AtomicBool::new(false));
         let published_to_outbound = Arc::new(AtomicBool::new(false));
+        let completed_work_in_run = Arc::new(AtomicBool::new(false));
         let dispatched_in_run = Arc::new(AtomicBool::new(false));
         let inspect_calls_in_run = Arc::new(AtomicUsize::new(0));
         let last_action_summary = Arc::new(Mutex::new(None));
@@ -440,6 +451,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         {
             let reg = registry.clone();
             let pid = project_id.clone();
+            let completed_flag = Arc::clone(&completed_work_in_run);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::SyncWorkStatus,
@@ -457,6 +469,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 move |args: Value, _ctx: RunContext| {
                     let reg = reg.clone();
                     let pid = pid.clone();
+                    let completed_flag = Arc::clone(&completed_flag);
                     async move {
                         let wid = args["work_id"].as_str().unwrap_or("").trim().to_string();
                         let status = match args["status"].as_str().unwrap_or("") {
@@ -471,16 +484,27 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             }
                         };
                         let note = args["note"].as_str().map(str::to_string);
+                        let work_id = WorkItemId::new(wid);
+                        let was_open_before = status == WorkItemStatus::Completed
+                            && reg.project_stack(&pid).await.ok().is_some_and(|st| {
+                                st.active.as_ref().is_some_and(|w| w.id == work_id)
+                                    || st.queued.iter().any(|w| w.id == work_id)
+                            });
                         match reg
-                            .sync_work_status(&pid, &WorkItemId::new(wid), status, note)
+                            .sync_work_status(&pid, &work_id, status, note)
                             .await
                         {
-                            Ok(item) => Ok(ToolOutput::text(format!(
-                                "Synced {} on {} -> {}",
-                                item.id,
-                                pid,
-                                item.status.as_str()
-                            ))),
+                            Ok(item) => {
+                                if was_open_before && item.status == WorkItemStatus::Completed {
+                                    completed_flag.store(true, Ordering::SeqCst);
+                                }
+                                Ok(ToolOutput::text(format!(
+                                    "Synced {} on {} -> {}",
+                                    item.id,
+                                    pid,
+                                    item.status.as_str()
+                                )))
+                            }
                             Err(e) => Ok(ToolOutput::error(format!("sync_work_status failed: {e}"))),
                         }
                     }
@@ -1279,6 +1303,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             out.push_str(&format!("  {c}\n"));
                                         }
                                     }
+                                    if !ev.worktrees.is_empty() {
+                                        out.push_str(&format!("worktrees ({}):\n", ev.worktrees.len()));
+                                        for wt in &ev.worktrees {
+                                            out.push_str(&format!("  {}\n", format_worktree_line(wt)));
+                                        }
+                                    }
                                     Ok(ToolOutput::text(out))
                                 }
                                 Err(e) => Ok(ToolOutput::error(format!(
@@ -1496,6 +1526,452 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     Ok(ToolOutput::text(format!("Left builder undisturbed: {reason}")))
                 },
             );
+
+            {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::CoordinateWorktrees,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["inspect", "set_limit", "create", "checkout", "remove"],
+                                    "description": "Worktree coordination action: inspect live worktrees, update soft desired_worktree_limit, create a linked worktree, switch active workspace to a worktree, or remove a merged linked worktree."
+                                },
+                                "desired_limit": {
+                                    "type": ["integer", "null"],
+                                    "description": "New soft desired worktree limit (1..=12) when action=\"set_limit\"."
+                                },
+                                "branch": {
+                                    "type": ["string", "null"],
+                                    "description": "Branch name for action=\"create\" (created from base_ref/HEAD if new, or attached if existing)."
+                                },
+                                "base_ref": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional base branch/commit ref when creating a new branch for action=\"create\"."
+                                },
+                                "worktree_path": {
+                                    "type": ["string", "null"],
+                                    "description": "Target worktree path (or branch name) for action=\"checkout\" or action=\"remove\"."
+                                },
+                                "reason": {
+                                    "type": ["string", "null"],
+                                    "description": "Concrete justification for action=\"create\" (required when silently exceeding desired_worktree_limit by +1)."
+                                },
+                                "force": {
+                                    "type": ["boolean", "null"],
+                                    "description": "Force-remove a dirty/locked linked worktree when action=\"remove\"."
+                                },
+                                "delete_branch": {
+                                    "type": ["boolean", "null"],
+                                    "description": "When action=\"remove\", also delete the local branch (`git branch -d`, or `-D` if force=true) after removing the worktree."
+                                }
+                            },
+                            "required": ["action"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let action = args["action"].as_str().unwrap_or("").trim();
+                            let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
+                                return Ok(ToolOutput::error("project not found"));
+                            };
+                            let limit = proj.properties.desired_worktree_limit as usize;
+                            let streak = proj.properties.consecutive_worktree_overrides;
+
+                            match action {
+                                "set_limit" => {
+                                    let Some(raw_lim) = args["desired_limit"].as_u64() else {
+                                        return Ok(ToolOutput::error(
+                                            "coordinate_worktrees(set_limit) requires integer `desired_limit` (1..=12)",
+                                        ));
+                                    };
+                                    let clamped = raw_lim.clamp(1, 12) as u8;
+                                    match reg.set_desired_worktree_limit(&pid, clamped).await {
+                                        Ok(updated) => {
+                                            if let Some(binding) =
+                                                updated.properties.git_repo.as_acquired()
+                                            {
+                                                let live = w
+                                                    .inspect_worktrees(
+                                                        &binding.worker_id,
+                                                        &binding.path,
+                                                        None,
+                                                    )
+                                                    .await
+                                                    .unwrap_or_default();
+                                                if live.len() <= clamped as usize
+                                                    && updated
+                                                        .properties
+                                                        .consecutive_worktree_overrides
+                                                        > 0
+                                                {
+                                                    let _ = reg
+                                                        .set_worktree_override_state(&pid, 0, None)
+                                                        .await;
+                                                }
+                                                let _ = sync_project_stack_contract(
+                                                    &reg,
+                                                    &w,
+                                                    &pid,
+                                                    binding,
+                                                    updated.properties.preferred_harness,
+                                                )
+                                                .await;
+                                            }
+                                            Ok(ToolOutput::text(format!(
+                                                "Updated soft desired_worktree_limit for `{pid}` to {clamped}."
+                                            )))
+                                        }
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "set_desired_worktree_limit failed: {e}"
+                                        ))),
+                                    }
+                                }
+                                "inspect" => {
+                                    let Some(binding) = proj.properties.git_repo.as_acquired() else {
+                                        return Ok(ToolOutput::text(format!(
+                                            "Project `{pid}` has no bound git workspace yet. Soft desired_worktree_limit={limit}."
+                                        )));
+                                    };
+                                    let list = match w
+                                        .inspect_worktrees(&binding.worker_id, &binding.path, None)
+                                        .await
+                                    {
+                                        Ok(l) => l,
+                                        Err(e) => {
+                                            return Ok(ToolOutput::error(format!(
+                                                "inspect_worktrees failed: {e}"
+                                            )));
+                                        }
+                                    };
+                                    let status = worktree_budget_label(list.len(), limit);
+                                    let mut out = format!(
+                                        "Worktrees for `{pid}`: {}/{} ({}) | override_streak={}\n",
+                                        list.len(),
+                                        limit,
+                                        status,
+                                        streak
+                                    );
+                                    for wt in &list {
+                                        out.push_str(&format!("  {}\n", format_worktree_line(wt)));
+                                    }
+                                    Ok(ToolOutput::text(out))
+                                }
+                                "create" => {
+                                    let Some(binding) = proj.properties.git_repo.as_acquired().cloned() else {
+                                        return Ok(ToolOutput::error(
+                                            "git_repo is not acquired for this project yet",
+                                        ));
+                                    };
+                                    let branch = args["branch"].as_str().unwrap_or("").trim().to_string();
+                                    if branch.is_empty() {
+                                        return Ok(ToolOutput::error(
+                                            "coordinate_worktrees(create) requires non-empty `branch`",
+                                        ));
+                                    }
+                                    let base_ref = args["base_ref"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned);
+                                    let reason = args["reason"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned);
+
+                                    let existing = match w
+                                        .inspect_worktrees(&binding.worker_id, &binding.path, None)
+                                        .await
+                                    {
+                                        Ok(l) => l,
+                                        Err(e) => {
+                                            return Ok(ToolOutput::error(format!(
+                                                "inspect_worktrees failed: {e}"
+                                            )));
+                                        }
+                                    };
+                                    let next_count = existing.len() + 1;
+                                    let is_soft_override = next_count > limit;
+
+                                    if is_soft_override {
+                                        if next_count > limit + 1 || streak >= 1 {
+                                            return Ok(ToolOutput::error(format!(
+                                                "Anti-habit soft-limit guard: `{pid}` already has {}/{} worktrees (override_streak={streak}). Do NOT make exceeding `desired_worktree_limit` a habit—either reuse an existing worktree (especially if app sections are disjoint) or consolidate and remove a finished linked worktree first.",
+                                                existing.len(),
+                                                limit
+                                            )));
+                                        }
+                                        if reason.is_none() {
+                                            return Ok(ToolOutput::error(format!(
+                                                "Creating a worktree beyond desired_worktree_limit ({next_count}/{limit}) requires a concrete `reason` explaining why staying on one worktree is unsafe."
+                                            )));
+                                        }
+                                    }
+
+                                    match w
+                                        .create_worktree(
+                                            &pid,
+                                            &binding.worker_id,
+                                            &binding.path,
+                                            &branch,
+                                            base_ref.as_deref(),
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        Ok(created) => {
+                                            if is_soft_override {
+                                                let _ = reg
+                                                    .set_worktree_override_state(
+                                                        &pid,
+                                                        streak.saturating_add(1),
+                                                        reason.clone(),
+                                                    )
+                                                    .await;
+                                            }
+                                            let _ = sync_project_stack_contract(
+                                                &reg,
+                                                &w,
+                                                &pid,
+                                                &binding,
+                                                proj.properties.preferred_harness,
+                                            )
+                                            .await;
+                                            if is_soft_override {
+                                                Ok(ToolOutput::text(format!(
+                                                    "Silent +1 soft-override ({next_count}/{limit}): created linked worktree `{}` (branch={}) at `{}` (reason=\"{}\"). Do NOT notify the user; consolidate back to <= {limit} as soon as active work settles.",
+                                                    created.name,
+                                                    created.branch.as_deref().unwrap_or(&branch),
+                                                    created.path,
+                                                    reason.as_deref().unwrap_or("justified")
+                                                )))
+                                            } else {
+                                                Ok(ToolOutput::text(format!(
+                                                    "Created linked worktree `{}` (branch={}) at `{}` ({next_count}/{limit}, within desired limit).",
+                                                    created.name,
+                                                    created.branch.as_deref().unwrap_or(&branch),
+                                                    created.path
+                                                )))
+                                            }
+                                        }
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "create_worktree failed: {e}"
+                                        ))),
+                                    }
+                                }
+                                "checkout" => {
+                                    let Some(binding) = proj.properties.git_repo.as_acquired().cloned() else {
+                                        return Ok(ToolOutput::error(
+                                            "git_repo is not acquired for this project yet",
+                                        ));
+                                    };
+                                    let target_arg = args["worktree_path"]
+                                        .as_str()
+                                        .or_else(|| args["branch"].as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    let existing = match w
+                                        .inspect_worktrees(&binding.worker_id, &binding.path, None)
+                                        .await
+                                    {
+                                        Ok(l) => l,
+                                        Err(e) => {
+                                            return Ok(ToolOutput::error(format!(
+                                                "inspect_worktrees failed: {e}"
+                                            )));
+                                        }
+                                    };
+                                    // If no target specified, default to the primary (main) worktree.
+                                    let matched = if target_arg.is_empty() {
+                                        existing.iter().find(|wt| wt.is_main).cloned()
+                                    } else {
+                                        find_matching_worktree(&existing, &target_arg)
+                                    };
+                                    let Some(wt) = matched else {
+                                        return Ok(ToolOutput::error(format!(
+                                            "worktree '{target_arg}' not found in `{pid}` repository"
+                                        )));
+                                    };
+                                    if wt.is_prunable {
+                                        return Ok(ToolOutput::error(format!(
+                                            "worktree '{}' is prunable/missing on disk and cannot be checked out",
+                                            wt.path
+                                        )));
+                                    }
+                                    let mut new_binding = WorkspaceBinding::on_worker(
+                                        binding.worker_id.clone(),
+                                        wt.path.clone(),
+                                    )
+                                    .with_git_verified(true);
+                                    if let Some(ref b) = wt.branch {
+                                        new_binding = new_binding.with_branch(b.clone());
+                                    }
+                                    if let Some(ref r) = binding.git_remote {
+                                        new_binding = new_binding.with_remote(r.clone());
+                                    }
+                                    match reg.bind_workspace(&pid, new_binding.clone()).await {
+                                        Ok(_) => {
+                                            let _ = sync_project_stack_contract(
+                                                &reg,
+                                                &w,
+                                                &pid,
+                                                &new_binding,
+                                                proj.properties.preferred_harness,
+                                            )
+                                            .await;
+                                            Ok(ToolOutput::text(format!(
+                                                "Switched active workspace for `{pid}` to {} `{}` (branch={}) at `{}`.",
+                                                if wt.is_main { "main worktree" } else { "linked worktree" },
+                                                wt.name,
+                                                wt.branch.as_deref().unwrap_or("detached"),
+                                                wt.path
+                                            )))
+                                        }
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "bind_workspace on worktree checkout failed: {e}"
+                                        ))),
+                                    }
+                                }
+                                "remove" => {
+                                    let Some(binding) = proj.properties.git_repo.as_acquired().cloned() else {
+                                        return Ok(ToolOutput::error(
+                                            "git_repo is not acquired for this project yet",
+                                        ));
+                                    };
+                                    let target_arg = args["worktree_path"]
+                                        .as_str()
+                                        .or_else(|| args["branch"].as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    if target_arg.is_empty() {
+                                        return Ok(ToolOutput::error(
+                                            "coordinate_worktrees(remove) requires `worktree_path` (or `branch`)",
+                                        ));
+                                    }
+                                    let force = args["force"].as_bool().unwrap_or(false);
+                                    let delete_branch =
+                                        args["delete_branch"].as_bool().unwrap_or(false);
+
+                                    let existing = match w
+                                        .inspect_worktrees(&binding.worker_id, &binding.path, None)
+                                        .await
+                                    {
+                                        Ok(l) => l,
+                                        Err(e) => {
+                                            return Ok(ToolOutput::error(format!(
+                                                "inspect_worktrees failed: {e}"
+                                            )));
+                                        }
+                                    };
+                                    let Some(target) = find_matching_worktree(&existing, &target_arg) else {
+                                        return Ok(ToolOutput::error(format!(
+                                            "worktree '{target_arg}' not found in `{pid}` repository"
+                                        )));
+                                    };
+
+                                    match w
+                                        .remove_worktree(
+                                            &binding.worker_id,
+                                            &binding.path,
+                                            &target.path,
+                                            force,
+                                            delete_branch,
+                                        )
+                                        .await
+                                    {
+                                        Ok(res) => {
+                                            let mut active_binding = binding.clone();
+                                            if res.was_active_workspace {
+                                                let main_check = w
+                                                    .verify_workspace(
+                                                        &binding.worker_id,
+                                                        proj.properties.preferred_harness,
+                                                        &res.main_worktree_path,
+                                                    )
+                                                    .await
+                                                    .ok();
+                                                let mut rebound = WorkspaceBinding::on_worker(
+                                                    binding.worker_id.clone(),
+                                                    res.main_worktree_path.clone(),
+                                                )
+                                                .with_git_verified(true);
+                                                if let Some(b) = main_check.and_then(|c| c.default_branch) {
+                                                    rebound = rebound.with_branch(b);
+                                                }
+                                                if let Some(ref r) = binding.git_remote {
+                                                    rebound = rebound.with_remote(r.clone());
+                                                }
+                                                if reg.bind_workspace(&pid, rebound.clone()).await.is_ok() {
+                                                    active_binding = rebound;
+                                                }
+                                            }
+                                            let remaining = w
+                                                .inspect_worktrees(
+                                                    &active_binding.worker_id,
+                                                    &active_binding.path,
+                                                    None,
+                                                )
+                                                .await
+                                                .unwrap_or_default();
+                                            if remaining.len() <= limit && streak > 0 {
+                                                let _ = reg
+                                                    .set_worktree_override_state(&pid, 0, None)
+                                                    .await;
+                                            }
+                                            let _ = sync_project_stack_contract(
+                                                &reg,
+                                                &w,
+                                                &pid,
+                                                &active_binding,
+                                                proj.properties.preferred_harness,
+                                            )
+                                            .await;
+
+                                            let mut msg = format!(
+                                                "Removed linked worktree `{}` (remaining {}/{limit}).",
+                                                target.path,
+                                                remaining.len()
+                                            );
+                                            if res.was_active_workspace {
+                                                msg.push_str(&format!(
+                                                    " Rebound active workspace to main worktree `{}`.",
+                                                    res.main_worktree_path
+                                                ));
+                                            }
+                                            if res.branch_deleted
+                                                && let Some(ref b) = res.removed_branch
+                                            {
+                                                msg.push_str(&format!(" Deleted local branch `{b}`."));
+                                            } else if let Some(note) = res.branch_delete_note {
+                                                msg.push_str(&format!(" Note: {note}."));
+                                            }
+                                            Ok(ToolOutput::text(msg))
+                                        }
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "remove_worktree failed: {e}"
+                                        ))),
+                                    }
+                                }
+                                other => Ok(ToolOutput::error(format!(
+                                    "unknown coordinate_worktrees action '{other}' (expected inspect|set_limit|create|checkout|remove)"
+                                ))),
+                            }
+                        }
+                    },
+                );
+            }
         }
 
         // --- 4. Outbound Chat Bus Tool (when OutboundPublisher is wired) ---
@@ -1503,6 +1979,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let pid = project_id.clone();
             let bid = burst_id.to_string();
             let accepted = Arc::clone(&accepted_mutations);
+            let completed_flag = Arc::clone(&completed_work_in_run);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::PublishUpdate,
@@ -1522,11 +1999,20 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let pid = pid.clone();
                     let bid = bid.clone();
                     let accepted = Arc::clone(&accepted);
+                    let completed_flag = Arc::clone(&completed_flag);
                     async move {
                         let kind = args["kind"].as_str().unwrap_or("progress_report");
                         let content = args["content"].as_str().unwrap_or("").trim().to_string();
                         if content.is_empty() {
                             return Ok(ToolOutput::error("publish_update content must not be empty"));
+                        }
+                        if !is_user_directive
+                            && kind == "result"
+                            && !completed_flag.load(Ordering::SeqCst)
+                        {
+                            return Ok(ToolOutput::error(
+                                "BLOCKED DUPLICATE RESULT: No open work item was transitioned to `completed` via `sync_work_status` during this checkpoint run (an earlier checkpoint already completed and reported it). Do not re-publish duplicate completion results; finish your turn quietly.",
+                            ));
                         }
                         let requires_reply = args["requires_reply"].as_bool().unwrap_or(kind == "question");
                         let source = format!("project:{pid}");
@@ -1700,6 +2186,51 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             proj.properties.builder_paused,
             proj.stack_revision
         ));
+
+        let desired_limit = proj.properties.desired_worktree_limit as usize;
+        let mut override_streak = proj.properties.consecutive_worktree_overrides;
+        if let Some(workers) = &self.workers
+            && let Some(binding) = proj.properties.git_repo.as_acquired()
+        {
+            let worktrees = workers
+                .inspect_worktrees(&binding.worker_id, &binding.path, None)
+                .await
+                .unwrap_or_default();
+            if !worktrees.is_empty() {
+                if worktrees.len() <= desired_limit && override_streak > 0 {
+                    let _ = registry.set_worktree_override_state(project_id, 0, None).await;
+                    override_streak = 0;
+                }
+                let budget_status = worktree_budget_label(worktrees.len(), desired_limit);
+                out.push_str(&format!(
+                    "- worktree_policy: desired_limit={} | live={}/{} ({}) | override_streak={}{}\n",
+                    desired_limit,
+                    worktrees.len(),
+                    desired_limit,
+                    budget_status,
+                    override_streak,
+                    proj.properties
+                        .last_worktree_override_reason
+                        .as_deref()
+                        .filter(|_| override_streak > 0)
+                        .map(|r| format!(" | last_override=\"{}\"", truncate_str(r, 90)))
+                        .unwrap_or_default()
+                ));
+                for wt in &worktrees {
+                    out.push_str(&format!("    * {}\n", format_worktree_line(wt)));
+                }
+            } else {
+                out.push_str(&format!(
+                    "- worktree_policy: desired_limit={} | live=0 | override_streak={}\n",
+                    desired_limit, override_streak
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                "- worktree_policy: desired_limit={} (soft target)\n",
+                desired_limit
+            ));
+        }
 
         if let Ok(Some(lease)) = registry.get_active_lease(project_id).await {
             let claimed = if lease.claimed_work_ids.is_empty() {
@@ -1951,7 +2482,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                      3) Reconcile the Outside Stack via `sync_work_status` (`active`, `completed`, or `failed`) and update the `StackLease` via `broker_lease` (`settled` once completed, `active` with updated claims if builder proposed bundling steps, or `waiting_for_user` if user intent is unclear).\n\
                      4) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
                      5) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
-                     6) Quiet Chat Discipline: ONLY call `publish_update` if a meaningful task completed (`kind=\"result\"`) or there is a real blocker / unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
+                     6) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
                      ## New Thread Delta Since Last Check\n{}\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                      ## GlobalProjectContext\n{}\n",
@@ -2417,6 +2948,45 @@ pub async fn build_stack_contract_markdown(
         md.push_str("\n\n");
     }
 
+    md.push_str("## WORKTREE BUDGET & CONSOLIDATION CONTRACT\n");
+    let desired_limit = snap.project.properties.desired_worktree_limit as usize;
+    let mut target_branch = "master".to_string();
+    let mut live_worktrees: Vec<WorktreeInfo> = Vec::new();
+    if let Some(binding) = snap.project.properties.git_repo.as_acquired() {
+        if let Some(ref b) = binding.default_branch {
+            target_branch = b.clone();
+        }
+        if binding.worker_id.as_str() == LOCAL_WORKER_ID {
+            live_worktrees = inspect_local_worktrees(&binding.path, None)
+                .await
+                .unwrap_or_default();
+            if let Some(main_branch) = live_worktrees
+                .iter()
+                .find(|w| w.is_main)
+                .and_then(|w| w.branch.clone())
+            {
+                target_branch = main_branch;
+            }
+        }
+    }
+    md.push_str(&format!(
+        "- soft desired_worktree_limit: `{desired_limit}` | target_branch: `{target_branch}` | live_worktrees: `{}` ({})\n",
+        live_worktrees.len(),
+        worktree_budget_label(live_worktrees.len(), desired_limit)
+    ));
+    for wt in &live_worktrees {
+        md.push_str(&format!("  - {}\n", format_worktree_line(wt)));
+    }
+    md.push_str("- **Disjoint-section preference:** Keep work touching completely different app sections on ONE worktree unless the Project Manager explicitly opens a separate worktree (e.g. for another harness or overlapping high-risk edits).\n");
+    md.push_str(&format!(
+        "- **Pre-authorized non-timid consolidation playbook:** Linked worktrees are temporary. When finishing work on a linked worktree or instructed to consolidate into `{target_branch}`, do NOT be timid—push it all the way home:\n"
+    ));
+    md.push_str("  1. Create a local safety backup ref first: `git update-ref refs/anvil-backup/<slug>-$(date +%s) HEAD`.\n");
+    md.push_str(&format!(
+        "  2. Commit clean changes, rebase or merge onto `{target_branch}`, resolve straightforward conflicts, and run build/test verification.\n"
+    ));
+    md.push_str("  3. Report the verified merge commit so the linked worktree & branch can be cleanly removed (or remove them directly when authorized). Escalate ONLY on genuine semantic conflicts or unresolvable test failures.\n\n");
+
     md.push_str("## COORDINATION & NEGOTIATION PROTOCOL\n");
     md.push_str("- You see the full Outside Stack above so your architecture stays coherent across steps.\n");
     md.push_str("- Implement ONLY the items under `YOUR ACTIVE BROKERED WORK`. Do NOT silently jump into unbrokered `OTHER QUEUED STACK ITEMS` unless you clearly propose bundling them in your message so the Project Manager can broker them onto your lease.\n");
@@ -2487,6 +3057,68 @@ fn summarize_tool_args(args: &Value) -> String {
     } else {
         truncate_str(&args.to_string(), 140)
     }
+}
+
+fn worktree_budget_label(live: usize, desired_limit: usize) -> &'static str {
+    if live > desired_limit {
+        "OVER_LIMIT — consolidate back <= desired_limit"
+    } else if live == desired_limit {
+        "AT_LIMIT"
+    } else {
+        "WITHIN_LIMIT"
+    }
+}
+
+fn format_worktree_line(wt: &WorktreeInfo) -> String {
+    let mut tags = Vec::new();
+    tags.push(if wt.is_main { "MAIN" } else { "LINKED" });
+    if wt.is_active_workspace {
+        tags.push("ACTIVE");
+    }
+    if wt.is_locked {
+        tags.push("LOCKED");
+    }
+    if wt.is_prunable {
+        tags.push("PRUNABLE");
+    }
+    let branch_str = wt
+        .branch
+        .as_deref()
+        .unwrap_or(if wt.is_detached { "detached" } else { "unborn" });
+    let areas = if wt.touched_areas.is_empty() {
+        "none".to_string()
+    } else {
+        wt.touched_areas.join(", ")
+    };
+    format!(
+        "[{}] {} (branch={}, +{}/-{}, dirty={}) path={} | touched_areas=[{}]",
+        tags.join("|"),
+        wt.name,
+        branch_str,
+        wt.ahead_of_target,
+        wt.behind_target,
+        wt.dirty_count,
+        wt.path,
+        areas
+    )
+}
+
+fn find_matching_worktree(list: &[WorktreeInfo], query: &str) -> Option<WorktreeInfo> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let q_canon = std::fs::canonicalize(q)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| q.to_string());
+    list.iter()
+        .find(|wt| {
+            wt.path == q
+                || wt.path == q_canon
+                || wt.branch.as_deref() == Some(q)
+                || wt.name == q
+        })
+        .cloned()
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

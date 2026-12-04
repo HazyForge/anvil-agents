@@ -149,6 +149,41 @@ pub struct WorkspaceCheckResult {
     pub git_remote: Option<String>,
 }
 
+/// Live snapshot of one git worktree belonging to a project's repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    pub is_main: bool,
+    pub is_active_workspace: bool,
+    pub is_detached: bool,
+    pub is_locked: bool,
+    pub is_prunable: bool,
+    pub dirty_count: usize,
+    #[serde(default)]
+    pub ahead_of_target: usize,
+    #[serde(default)]
+    pub behind_target: usize,
+    #[serde(default)]
+    pub touched_areas: Vec<String>,
+}
+
+/// Result returned when removing a linked git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedWorktreeResult {
+    pub main_worktree_path: String,
+    pub was_active_workspace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_branch: Option<String>,
+    pub branch_deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_delete_note: Option<String>,
+}
+
 /// Real git and filesystem evidence gathered directly from a bound workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceEvidence {
@@ -163,6 +198,8 @@ pub struct WorkspaceEvidence {
     pub diff_stat: String,
     pub changed_files: Vec<String>,
     pub recent_commits: Vec<String>,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeInfo>,
 }
 
 /// Verbatim structured record emitted by a builder harness subprocess (stored 100% durably).

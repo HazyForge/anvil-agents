@@ -172,12 +172,14 @@ impl BurstPipeline {
         let mut actions = Vec::with_capacity(cut_burst.clauses.len());
         for clause in &cut_burst.clauses {
             let clause_actions = self.route_clause(&burst.id, clause).await?;
-            for action in clause_actions {
-                let _ = self.events.send(CategorizerEvent::ClauseRouted {
-                    burst_id: burst.id.clone(),
-                    clause: Box::new(clause.clone()),
-                    action: Box::new(action.clone()),
-                });
+            for (action, already_emitted) in clause_actions {
+                if !already_emitted {
+                    let _ = self.events.send(CategorizerEvent::ClauseRouted {
+                        burst_id: burst.id.clone(),
+                        clause: Box::new(clause.clone()),
+                        action: Box::new(action.clone()),
+                    });
+                }
                 actions.push(action);
             }
         }
@@ -838,57 +840,77 @@ impl BurstPipeline {
         Ok(replies)
     }
 
+    /// Route a single clause deterministically.
+    ///
+    /// Returns `(action, already_emitted)` pairs. For `NewProject`, `ClauseRouted` is emitted
+    /// strictly BEFORE `ProjectRegistry::register_project` so `ProjectUpserted` can never
+    /// precede `BurstCategorized` / `ClauseRouted` on downstream event streams.
     async fn route_clause(
         &self,
         burst_id: &anvil_messages::BurstId,
         clause: &CutClause,
-    ) -> Result<Vec<RouteAction>> {
+    ) -> Result<Vec<(RouteAction, bool)>> {
         // 1. Ambiguous clauses NEVER guess or mutate a project stack — send straight to `?`
         //    and ask a clarifying question in chat!
         if clause.confidence == ClauseConfidence::Ambiguous {
-            return Ok(vec![RouteAction::RoutedUnsure {
-                reason: if clause.reasoning.is_empty() {
-                    "ambiguous target".to_string()
-                } else {
-                    clause.reasoning.clone()
+            return Ok(vec![(
+                RouteAction::RoutedUnsure {
+                    reason: if clause.reasoning.is_empty() {
+                        "ambiguous target".to_string()
+                    } else {
+                        clause.reasoning.clone()
+                    },
+                    directive: clause.directive.clone(),
+                    clarification_question: clause.clarification_question.clone(),
                 },
-                directive: clause.directive.clone(),
-                clarification_question: clause.clarification_question.clone(),
-            }]);
+                false,
+            )]);
         }
 
         // 2. Pure fluff drops cleanly into the fluff bin.
         if clause.intent == ClauseIntent::Fluff {
-            return Ok(vec![RouteAction::DroppedFluff {
-                text: clause.directive.clone(),
-            }]);
+            return Ok(vec![(
+                RouteAction::DroppedFluff {
+                    text: clause.directive.clone(),
+                },
+                false,
+            )]);
         }
 
         match &clause.subject {
-            ClauseSubject::General => Ok(vec![RouteAction::RoutedGeneral {
-                question: clause.directive.clone(),
-            }]),
+            ClauseSubject::General => Ok(vec![(
+                RouteAction::RoutedGeneral {
+                    question: clause.directive.clone(),
+                },
+                false,
+            )]),
 
-            ClauseSubject::Unsure { reason } => Ok(vec![RouteAction::RoutedUnsure {
-                reason: reason.clone(),
-                directive: clause.directive.clone(),
-                clarification_question: clause.clarification_question.clone(),
-            }]),
+            ClauseSubject::Unsure { reason } => Ok(vec![(
+                RouteAction::RoutedUnsure {
+                    reason: reason.clone(),
+                    directive: clause.directive.clone(),
+                    clarification_question: clause.clarification_question.clone(),
+                },
+                false,
+            )]),
 
             ClauseSubject::DiscoverProject { query } => {
                 // STRICT INVARIANT: Discovery is 100% read-only and NEVER auto-adopts or mutates
                 // `ProjectRegistry`. It only delegates to `ProjectDiscoverer` and returns minimal
                 // candidate metadata for explicit user confirmation.
                 let Some(discoverer) = self.project_discoverer.as_ref() else {
-                    return Ok(vec![RouteAction::RoutedUnsure {
-                        reason: format!(
-                            "No read-only ProjectDiscoverer is configured to search for '{query}'."
-                        ),
-                        directive: clause.directive.clone(),
-                        clarification_question: Some(format!(
-                            "I don't have local project discovery enabled on this runtime — could you share the exact local folder path for `{query}` so I can adopt it?"
-                        )),
-                    }]);
+                    return Ok(vec![(
+                        RouteAction::RoutedUnsure {
+                            reason: format!(
+                                "No read-only ProjectDiscoverer is configured to search for '{query}'."
+                            ),
+                            directive: clause.directive.clone(),
+                            clarification_question: Some(format!(
+                                "I don't have local project discovery enabled on this runtime — could you share the exact local folder path for `{query}` so I can adopt it?"
+                            )),
+                        },
+                        false,
+                    )]);
                 };
 
                 let (tracked_project_ids, tracked_repo_paths) = match self.registry.list_projects().await {
@@ -949,12 +971,15 @@ impl BurstPipeline {
                                 result.source
                             ),
                         });
-                        Ok(vec![RouteAction::DiscoveredProjectCandidates {
-                            query: result.query,
-                            source: result.source,
-                            candidates: result.candidates,
-                            summary: result.summary,
-                        }])
+                        Ok(vec![(
+                            RouteAction::DiscoveredProjectCandidates {
+                                query: result.query,
+                                source: result.source,
+                                candidates: result.candidates,
+                                summary: result.summary,
+                            },
+                            false,
+                        )])
                     }
                     Err(err) => {
                         let _ = self.events.send(CategorizerEvent::ResponderFailed {
@@ -965,13 +990,16 @@ impl BurstPipeline {
                             model: configured_model,
                             error: err.to_string(),
                         });
-                        Ok(vec![RouteAction::RoutedUnsure {
-                            reason: format!("Project discovery failed for '{query}': {err}"),
-                            directive: clause.directive.clone(),
-                            clarification_question: Some(format!(
-                                "I couldn't complete read-only discovery for `{query}` ({err}). Could you share the exact local folder path you'd like to adopt?"
-                            )),
-                        }])
+                        Ok(vec![(
+                            RouteAction::RoutedUnsure {
+                                reason: format!("Project discovery failed for '{query}': {err}"),
+                                directive: clause.directive.clone(),
+                                clarification_question: Some(format!(
+                                    "I couldn't complete read-only discovery for `{query}` ({err}). Could you share the exact local folder path you'd like to adopt?"
+                                )),
+                            },
+                            false,
+                        )])
                     }
                 }
             }
@@ -983,46 +1011,55 @@ impl BurstPipeline {
             } => {
                 // Hard safety guard: never blindly register placeholder project names!
                 if is_placeholder_project_name(suggested_name) {
-                    return Ok(vec![RouteAction::RoutedUnsure {
-                        reason: "User asked to create a new project without providing a name."
-                            .to_string(),
-                        directive: clause.directive.clone(),
-                        clarification_question: clause.clarification_question.clone().or_else(
-                            || {
-                                Some(
-                                    "Sure — what would you like to name the new project, and what will it be about?"
-                                        .to_string(),
-                                )
-                            },
-                        ),
-                    }]);
+                    return Ok(vec![(
+                        RouteAction::RoutedUnsure {
+                            reason: "User asked to create a new project without providing a name."
+                                .to_string(),
+                            directive: clause.directive.clone(),
+                            clarification_question: clause.clarification_question.clone().or_else(
+                                || {
+                                    Some(
+                                        "Sure — what would you like to name the new project, and what will it be about?"
+                                            .to_string(),
+                                    )
+                                },
+                            ),
+                        },
+                        false,
+                    )]);
                 }
 
                 // If an existing local repo/folder path was provided on the Burst Belt, verify & adopt it read-only!
                 if let Some(raw_repo) = repo_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
                     let Some(adopter) = self.workspace_adopter.as_ref() else {
-                        return Ok(vec![RouteAction::RoutedUnsure {
-                            reason: format!(
-                                "No local WorkspaceAdopter is configured to verify '{raw_repo}'."
-                            ),
-                            directive: clause.directive.clone(),
-                            clarification_question: Some(format!(
-                                "I see you want to adopt `{raw_repo}`, but local filesystem adoption isn't enabled on this runtime yet."
-                            )),
-                        }]);
+                        return Ok(vec![(
+                            RouteAction::RoutedUnsure {
+                                reason: format!(
+                                    "No local WorkspaceAdopter is configured to verify '{raw_repo}'."
+                                ),
+                                directive: clause.directive.clone(),
+                                clarification_question: Some(format!(
+                                    "I see you want to adopt `{raw_repo}`, but local filesystem adoption isn't enabled on this runtime yet."
+                                )),
+                            },
+                            false,
+                        )]);
                     };
 
                     let report = match adopter.adopt_existing_repo(raw_repo).await {
                         Ok(r) => r,
                         Err(err) => {
-                            return Ok(vec![RouteAction::RoutedUnsure {
-                                reason: format!("Failed to adopt local folder '{raw_repo}': {err}"),
-                                directive: clause.directive.clone(),
-                                clarification_question: Some(format!(
-                                    "I couldn't adopt `{raw_repo}` ({err}). Could you double-check the folder path?"
-                                )),
-                            }]);
+                            return Ok(vec![(
+                                RouteAction::RoutedUnsure {
+                                    reason: format!("Failed to adopt local folder '{raw_repo}': {err}"),
+                                    directive: clause.directive.clone(),
+                                    clarification_question: Some(format!(
+                                        "I couldn't adopt `{raw_repo}` ({err}). Could you double-check the folder path?"
+                                    )),
+                                },
+                                false,
+                            )]);
                         }
                     };
 
@@ -1053,48 +1090,67 @@ impl BurstPipeline {
                     {
                         proj = proj.with_aliases([base]);
                     }
+                    let action = RouteAction::RegisteredProject {
+                        project_id: proj.id.clone(),
+                        name: proj.name.clone(),
+                        summary: proj.summary.clone(),
+                        adopted_repo_path: Some(report.canonical_path),
+                        verified_git: report.verified_git,
+                        branch: report.branch,
+                    };
+                    // Emit `ClauseRouted` BEFORE mutating `ProjectRegistry` so downstream logs
+                    // always record `BurstCategorized` -> `ClauseRouted(new_project)` -> `ProjectUpserted`.
+                    let _ = self.events.send(CategorizerEvent::ClauseRouted {
+                        burst_id: burst_id.clone(),
+                        clause: Box::new(clause.clone()),
+                        action: Box::new(action.clone()),
+                    });
                     let registered = self.registry.register_project(proj).await?;
                     self.registry
                         .bind_workspace(&registered.id, report.binding)
                         .await?;
-                    return Ok(vec![RouteAction::RegisteredProject {
-                        project_id: registered.id,
-                        name: registered.name,
-                        summary: registered.summary,
-                        adopted_repo_path: Some(report.canonical_path),
-                        verified_git: report.verified_git,
-                        branch: report.branch,
-                    }]);
+                    return Ok(vec![(action, true)]);
                 }
 
                 let proj = Project::new(suggested_name.as_str(), suggested_name.as_str())
                     .with_summary(summary.as_str());
-                let registered = self.registry.register_project(proj).await?;
-                Ok(vec![RouteAction::RegisteredProject {
-                    project_id: registered.id,
-                    name: registered.name,
-                    summary: registered.summary,
+                let action = RouteAction::RegisteredProject {
+                    project_id: proj.id.clone(),
+                    name: proj.name.clone(),
+                    summary: proj.summary.clone(),
                     adopted_repo_path: None,
                     verified_git: false,
                     branch: None,
-                }])
+                };
+                // Emit `ClauseRouted` BEFORE mutating `ProjectRegistry` so downstream logs
+                // always record `BurstCategorized` -> `ClauseRouted(new_project)` -> `ProjectUpserted`.
+                let _ = self.events.send(CategorizerEvent::ClauseRouted {
+                    burst_id: burst_id.clone(),
+                    clause: Box::new(clause.clone()),
+                    action: Box::new(action.clone()),
+                });
+                let _ = self.registry.register_project(proj).await?;
+                Ok(vec![(action, true)])
             }
 
             ClauseSubject::Project { label } => {
                 let Some(project) = self.registry.resolve_by_label(label).await? else {
-                    return Ok(vec![RouteAction::RoutedUnsure {
-                        reason: format!(
-                            "categorizer referenced unknown project '{label}' not present in ProjectRegistry"
-                        ),
-                        directive: clause.directive.clone(),
-                        clarification_question: clause.clarification_question.clone().or_else(
-                            || {
-                                Some(format!(
-                                    "I don't see a tracked project named `{label}` yet — should I create it as a new project, or did you mean an existing one?"
-                                ))
-                            },
-                        ),
-                    }]);
+                    return Ok(vec![(
+                        RouteAction::RoutedUnsure {
+                            reason: format!(
+                                "categorizer referenced unknown project '{label}' not present in ProjectRegistry"
+                            ),
+                            directive: clause.directive.clone(),
+                            clarification_question: clause.clarification_question.clone().or_else(
+                                || {
+                                    Some(format!(
+                                        "I don't see a tracked project named `{label}` yet — should I create it as a new project, or did you mean an existing one?"
+                                    ))
+                                },
+                            ),
+                        },
+                        false,
+                    )]);
                 };
 
                 let target_id = clause.target_work_id.as_deref().map(WorkItemId::new);
@@ -1108,15 +1164,18 @@ impl BurstPipeline {
                             | ClauseIntent::Cancel
                     )
                 {
-                    return Ok(vec![RouteAction::DelegatedToProjectAgent {
-                        project_id: project.id,
-                        intent: clause.intent,
-                        title: clause.title.clone(),
-                        directive: clause.directive.clone(),
-                        priority: clause.priority,
-                        source_message_ids: clause.source_message_ids.clone(),
-                        target_work_id: clause.target_work_id.clone(),
-                    }]);
+                    return Ok(vec![(
+                        RouteAction::DelegatedToProjectAgent {
+                            project_id: project.id,
+                            intent: clause.intent,
+                            title: clause.title.clone(),
+                            directive: clause.directive.clone(),
+                            priority: clause.priority,
+                            source_message_ids: clause.source_message_ids.clone(),
+                            target_work_id: clause.target_work_id.clone(),
+                        },
+                        false,
+                    )]);
                 }
 
                 match clause.intent {
@@ -1130,10 +1189,13 @@ impl BurstPipeline {
                                     .with_source_messages(clause.source_message_ids.clone()),
                             )
                             .await?;
-                        Ok(vec![RouteAction::QueuedWork {
-                            project_id: project.id,
-                            work_item: item,
-                        }])
+                        Ok(vec![(
+                            RouteAction::QueuedWork {
+                                project_id: project.id,
+                                work_item: item,
+                            },
+                            false,
+                        )])
                     }
 
                     ClauseIntent::Steer => {
@@ -1149,10 +1211,13 @@ impl BurstPipeline {
                                         .with_source_messages(clause.source_message_ids.clone()),
                                 )
                                 .await?;
-                            Ok(vec![RouteAction::QueuedWork {
-                                project_id: project.id,
-                                work_item: item,
-                            }])
+                            Ok(vec![(
+                                RouteAction::QueuedWork {
+                                    project_id: project.id,
+                                    work_item: item,
+                                },
+                                false,
+                            )])
                         } else {
                             let steered = self
                                 .registry
@@ -1163,11 +1228,14 @@ impl BurstPipeline {
                                     clause.source_message_ids.clone(),
                                 )
                                 .await?;
-                            Ok(vec![RouteAction::SteeredWork {
-                                project_id: project.id,
-                                work_item: steered,
-                                directive: clause.directive.clone(),
-                            }])
+                            Ok(vec![(
+                                RouteAction::SteeredWork {
+                                    project_id: project.id,
+                                    work_item: steered,
+                                    directive: clause.directive.clone(),
+                                },
+                                false,
+                            )])
                         }
                     }
 
@@ -1187,10 +1255,13 @@ impl BurstPipeline {
                                     Some(clause.title.clone()),
                                 )
                                 .await?;
-                            Ok(vec![RouteAction::AmendedWork {
-                                project_id: project.id,
-                                work_item: amended,
-                            }])
+                            Ok(vec![(
+                                RouteAction::AmendedWork {
+                                    project_id: project.id,
+                                    work_item: amended,
+                                },
+                                false,
+                            )])
                         } else if stack.active.is_some() {
                             let steered = self
                                 .registry
@@ -1201,11 +1272,14 @@ impl BurstPipeline {
                                     clause.source_message_ids.clone(),
                                 )
                                 .await?;
-                            Ok(vec![RouteAction::SteeredWork {
-                                project_id: project.id,
-                                work_item: steered,
-                                directive: clause.directive.clone(),
-                            }])
+                            Ok(vec![(
+                                RouteAction::SteeredWork {
+                                    project_id: project.id,
+                                    work_item: steered,
+                                    directive: clause.directive.clone(),
+                                },
+                                false,
+                            )])
                         } else {
                             let item = self
                                 .registry
@@ -1216,37 +1290,46 @@ impl BurstPipeline {
                                         .with_source_messages(clause.source_message_ids.clone()),
                                 )
                                 .await?;
-                            Ok(vec![RouteAction::QueuedWork {
-                                project_id: project.id,
-                                work_item: item,
-                            }])
+                            Ok(vec![(
+                                RouteAction::QueuedWork {
+                                    project_id: project.id,
+                                    work_item: item,
+                                },
+                                false,
+                            )])
                         }
                     }
 
                     ClauseIntent::Cancel => {
                         let stack = self.registry.project_stack(&project.id).await?;
                         if stack.is_idle() {
-                            Ok(vec![RouteAction::RoutedUnsure {
-                                reason: format!(
-                                    "project '{}' has no active or queued work item to cancel",
-                                    project.id
-                                ),
-                                directive: clause.directive.clone(),
-                                clarification_question: Some(format!(
-                                    "`{}` currently has no active or queued tasks to cancel — did you mean a different project?",
-                                    project.id
-                                )),
-                            }])
+                            Ok(vec![(
+                                RouteAction::RoutedUnsure {
+                                    reason: format!(
+                                        "project '{}' has no active or queued work item to cancel",
+                                        project.id
+                                    ),
+                                    directive: clause.directive.clone(),
+                                    clarification_question: Some(format!(
+                                        "`{}` currently has no active or queued tasks to cancel — did you mean a different project?",
+                                        project.id
+                                    )),
+                                },
+                                false,
+                            )])
                         } else {
                             let cancelled = self
                                 .registry
                                 .cancel(&project.id, target_id.as_ref(), &clause.directive)
                                 .await?;
-                            Ok(vec![RouteAction::CancelledWork {
-                                project_id: project.id,
-                                work_item: cancelled,
-                                reason: clause.directive.clone(),
-                            }])
+                            Ok(vec![(
+                                RouteAction::CancelledWork {
+                                    project_id: project.id,
+                                    work_item: cancelled,
+                                    reason: clause.directive.clone(),
+                                },
+                                false,
+                            )])
                         }
                     }
 
@@ -1255,20 +1338,29 @@ impl BurstPipeline {
                         let summary = snap
                             .map(|s| s.render_compact())
                             .unwrap_or_else(|| format!("project '{}' idle", project.id));
-                        Ok(vec![RouteAction::StatusAnswered {
-                            project_id: project.id,
-                            summary,
-                        }])
+                        Ok(vec![(
+                            RouteAction::StatusAnswered {
+                                project_id: project.id,
+                                summary,
+                            },
+                            false,
+                        )])
                     }
 
-                    ClauseIntent::Question => Ok(vec![RouteAction::RoutedProjectQuestion {
-                        project_id: project.id,
-                        question: clause.directive.clone(),
-                    }]),
+                    ClauseIntent::Question => Ok(vec![(
+                        RouteAction::RoutedProjectQuestion {
+                            project_id: project.id,
+                            question: clause.directive.clone(),
+                        },
+                        false,
+                    )]),
 
-                    ClauseIntent::Fluff => Ok(vec![RouteAction::DroppedFluff {
-                        text: clause.directive.clone(),
-                    }]),
+                    ClauseIntent::Fluff => Ok(vec![(
+                        RouteAction::DroppedFluff {
+                            text: clause.directive.clone(),
+                        },
+                        false,
+                    )]),
                 }
             }
         }

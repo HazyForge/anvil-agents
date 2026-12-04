@@ -190,6 +190,28 @@ impl WasmIsoBridge {
         self.render_scene_json()
     }
 
+    /// Stage a specific git worktree onto the project's FS Island 3D stage and return updated scene JSON.
+    pub fn select_worktree(
+        &mut self,
+        project_id: &str,
+        worktree_path: &str,
+    ) -> Result<String, JsValue> {
+        let _ = self.engine.select_worktree(project_id, worktree_path);
+        self.render_scene_json()
+    }
+
+    /// Step the project's 3D Worktrees Board selection up (`delta < 0`) or down (`delta > 0`),
+    /// changing the staged worktree on the FS Island, and return updated scene JSON.
+    pub fn step_worktree(&mut self, project_id: &str, delta: i32) -> Result<String, JsValue> {
+        let _ = self.engine.step_worktree(project_id, delta);
+        self.render_scene_json()
+    }
+
+    /// Return the currently staged git worktree path for `project_id` (or `undefined`).
+    pub fn staged_worktree_path(&self, project_id: &str) -> Option<String> {
+        self.engine.staged_worktree_path(project_id)
+    }
+
     /// Return the latest recorded diff preview JSON (if any) for `(project_id, path)` for offline/replay Visual Diff.
     pub fn fs_diff_preview_json(
         &self,

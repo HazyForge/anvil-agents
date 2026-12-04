@@ -43,10 +43,12 @@ pub use ports::WorkerHarnessAdapter;
 pub use registry::WorkerRegistry;
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState};
 pub use types::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
-    WorkspaceCheckResult, WorkspaceEvidence,
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,
+    RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
 };
 pub use workspace::{
-    init_local_git_workspace, inspect_local_workspace_diff, parse_git_status_changed_files,
-    resolve_cli_binary, verify_local_workspace,
+    create_local_git_worktree, init_local_git_workspace, inspect_local_workspace_diff,
+    inspect_local_worktrees, parse_git_status_changed_files, remove_local_git_worktree,
+    resolve_cli_binary, sanitize_worktree_slug, summarize_touched_areas, validate_git_branch_name,
+    verify_local_workspace,
 };

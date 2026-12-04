@@ -30,6 +30,8 @@ export interface ShowcaseConveyorState {
   t: number;
   /** Deterministic per-parcel launch times in script seconds (keyed by parcel.id). */
   parcelLaunchSec: Record<string, number>;
+  /** Deterministic per-parcel consume times in script seconds (e.g. burst bundle entering Cutter on BurstCategorized). */
+  parcelConsumeSec?: Record<string, number>;
   /** Constant travel speed along belts (iso cells / script second). */
   beltCellsPerSec: number;
   /** Pause duration at destination `in` dock before entering factory (script seconds). */
@@ -54,6 +56,10 @@ export interface EvaluatedParcel {
   atSplitter: boolean;
   /** Distance from splitter center along polyline (smaller = closer to center). */
   splitterDist: number;
+  /** True while burst bundle is riding the History Stack -> Categorizer intake conveyor. */
+  onBurstIn: boolean;
+  /** True while outgoing chat reply box is riding Outbound Chat Bus -> History Stack conveyor. */
+  onOutboundChat: boolean;
   /** True while parcel is on the mixed trunk (before splitter). */
   onTrunk: boolean;
   /** True while parcel is on its destination branch belt (after splitter). */
@@ -444,21 +450,255 @@ export function evaluateParcelMotion(
     mode: ConveyorMotionMode;
     nowMs: number;
     liveLaunchMs: number;
+    liveConsumedMs?: number;
     showcase: ShowcaseConveyorState | null;
   }
 ): EvaluatedParcel {
   const path = parcel.path;
-  const parcelHalfW =
-    parcel.lane === "fluff"
-      ? 0.525
-      : parcel.lane === "project" || parcel.lane === "new_project"
-        ? 0.825
-        : 0.775;
+  const isBurstIn = parcel.lane === "burst_in";
+  const isOutboundChat = parcel.lane === "outbound_chat";
+  const parcelHalfW = isBurstIn
+    ? 1.025
+    : isOutboundChat
+      ? 0.875
+      : parcel.lane === "fluff"
+        ? 0.525
+        : parcel.lane === "project" || parcel.lane === "new_project"
+          ? 0.825
+          : 0.775;
   const splitIdx = Math.max(0, Math.min(path.length - 1, parcel.splitter_waypoint_index));
   const smoothed = buildSmoothedBeltPath(path, beltFilletRadius(parcelHalfW), splitIdx);
   const total = smoothed.totalLen;
   const splitDist = smoothed.splitDist;
   const dockPt = path[path.length - 1] ?? parcel.entry_target;
+
+  // Dedicated lifecycle for chopped-together Burst Bundles riding History Stack -> Categorizer:
+  // Glides along `belt_history_to_cat`, holds visibly at `cat_in_dock` (or queues cleanly behind
+  // earlier bursts) until Categorizer consumes it (`factory_claimed`), then slides into the Cutter!
+  if (isBurstIn) {
+    const stopDist = Math.max(0.8, total - parcel.batch_slot * 2.45);
+    const holdSample = sampleSmoothedBelt(smoothed.samples, stopDist);
+    const holdPt: IsoCoord =
+      parcel.batch_slot === 0
+        ? dockPt
+        : { x: holdSample.x, y: holdSample.y, z: holdSample.z };
+
+    if (!opts.showcase && opts.mode === "off") {
+      if (parcel.factory_claimed) {
+        return {
+          parcel,
+          phase: "entered",
+          pos: parcel.entry_target,
+          phaseProgress: 1,
+          scale: 0,
+          opacity: 0,
+          atSplitter: false,
+          splitterDist: Infinity,
+          onBurstIn: false,
+          onOutboundChat: false,
+          onTrunk: false,
+          onBranch: false,
+          atDock: false,
+        };
+      }
+      return {
+        parcel,
+        phase: "dock",
+        pos: holdPt,
+        phaseProgress: 1,
+        scale: 1,
+        opacity: 1,
+        atSplitter: false,
+        splitterDist: Infinity,
+        onBurstIn: true,
+        onOutboundChat: false,
+        onTrunk: false,
+        onBranch: false,
+        atDock: parcel.batch_slot === 0,
+      };
+    }
+
+    let elapsedSec: number;
+    let beltDurSec: number;
+    let entrySec: number;
+    let afterConsumeSec: number | null = null;
+
+    if (opts.showcase) {
+      const launch = opts.showcase.parcelLaunchSec[parcel.id];
+      if (launch === undefined) {
+        if (!parcel.factory_claimed) {
+          return {
+            parcel,
+            phase: "dock",
+            pos: holdPt,
+            phaseProgress: 1,
+            scale: 1,
+            opacity: 1,
+            atSplitter: false,
+            splitterDist: Infinity,
+            onBurstIn: true,
+            onOutboundChat: false,
+            onTrunk: false,
+            onBranch: false,
+            atDock: parcel.batch_slot === 0,
+          };
+        }
+        return {
+          parcel,
+          phase: "entered",
+          pos: parcel.entry_target,
+          phaseProgress: 1,
+          scale: 0,
+          opacity: 0,
+          atSplitter: false,
+          splitterDist: Infinity,
+          onBurstIn: false,
+          onOutboundChat: false,
+          onTrunk: false,
+          onBranch: false,
+          atDock: false,
+        };
+      }
+      elapsedSec = opts.showcase.t - launch;
+      const speed = Math.max(4, opts.showcase.beltCellsPerSec);
+      beltDurSec = Math.max(0.55, stopDist / speed);
+      entrySec = opts.showcase.entrySec;
+      if (parcel.factory_claimed) {
+        const consumeSec = opts.showcase.parcelConsumeSec?.[parcel.id] ?? launch + beltDurSec;
+        const enterStart = Math.max(consumeSec, launch + beltDurSec);
+        afterConsumeSec = opts.showcase.t - enterStart;
+      }
+    } else {
+      const isFast = opts.mode === "fast";
+      elapsedSec = (opts.nowMs - opts.liveLaunchMs) / 1000;
+      const speed = isFast ? 48 : 20;
+      beltDurSec = Math.max(isFast ? 0.2 : 0.48, Math.min(isFast ? 0.55 : 1.25, stopDist / speed));
+      entrySec = isFast ? 0.14 : 0.34;
+      if (parcel.factory_claimed) {
+        const consumeMs = opts.liveConsumedMs ?? opts.liveLaunchMs + beltDurSec * 1000;
+        const enterStartMs = Math.max(consumeMs, opts.liveLaunchMs + beltDurSec * 1000);
+        afterConsumeSec = (opts.nowMs - enterStartMs) / 1000;
+      }
+    }
+
+    if (elapsedSec < 0) {
+      // If a burst parcel is already present in the scene while a held showcase clock hasn't
+      // reached its scripted launch time (e.g. manual timeline scrubbing in `?showcase=hold`),
+      // render it visibly parked at its belt/dock slot rather than hiding it!
+      if (opts.showcase && !parcel.factory_claimed) {
+        return {
+          parcel,
+          phase: "dock",
+          pos: holdPt,
+          phaseProgress: 1,
+          scale: 1,
+          opacity: 1,
+          atSplitter: false,
+          splitterDist: Infinity,
+          onBurstIn: true,
+          onOutboundChat: false,
+          onTrunk: false,
+          onBranch: false,
+          atDock: parcel.batch_slot === 0,
+        };
+      }
+      const startPt = path[0] ?? holdPt;
+      return {
+        parcel,
+        phase: "waiting",
+        pos: startPt,
+        phaseProgress: 0,
+        scale: 0.88,
+        opacity: elapsedSec > -0.25 ? 0.85 : 0,
+        atSplitter: false,
+        splitterDist: Infinity,
+        onBurstIn: true,
+        onOutboundChat: false,
+        onTrunk: false,
+        onBranch: false,
+        atDock: false,
+      };
+    }
+
+    if (elapsedSec < beltDurSec) {
+      const u = elapsedSec / Math.max(1e-6, beltDurSec);
+      const dist = u * stopDist;
+      const s = sampleSmoothedBelt(smoothed.samples, dist);
+      return {
+        parcel,
+        phase: "belt",
+        pos: { x: s.x, y: s.y, z: s.z },
+        phaseProgress: u,
+        scale: 1,
+        opacity: 1,
+        atSplitter: false,
+        splitterDist: Infinity,
+        onBurstIn: true,
+        onOutboundChat: false,
+        onTrunk: false,
+        onBranch: false,
+        atDock: parcel.batch_slot === 0 && stopDist - dist < 1.6,
+      };
+    }
+
+    if (!parcel.factory_claimed || afterConsumeSec === null || afterConsumeSec < 0) {
+      return {
+        parcel,
+        phase: "dock",
+        pos: holdPt,
+        phaseProgress: 1,
+        scale: 1,
+        opacity: 1,
+        atSplitter: false,
+        splitterDist: Infinity,
+        onBurstIn: true,
+        onOutboundChat: false,
+        onTrunk: false,
+        onBranch: false,
+        atDock: parcel.batch_slot === 0,
+      };
+    }
+
+    if (afterConsumeSec < entrySec) {
+      const u = easeInOutCubic(afterConsumeSec / Math.max(1e-6, entrySec));
+      const pos: IsoCoord = {
+        x: dockPt.x + (parcel.entry_target.x - dockPt.x) * u,
+        y: dockPt.y + (parcel.entry_target.y - dockPt.y) * u,
+        z: dockPt.z + (parcel.entry_target.z - dockPt.z) * u,
+      };
+      return {
+        parcel,
+        phase: "entering",
+        pos,
+        phaseProgress: u,
+        scale: 1 - u * 0.42,
+        opacity: u < 0.72 ? 1 : Math.max(0, 1 - (u - 0.72) / 0.28),
+        atSplitter: false,
+        splitterDist: Infinity,
+        onBurstIn: true,
+        onOutboundChat: false,
+        onTrunk: false,
+        onBranch: false,
+        atDock: true,
+      };
+    }
+
+    return {
+      parcel,
+      phase: "entered",
+      pos: parcel.entry_target,
+      phaseProgress: 1,
+      scale: 0,
+      opacity: 0,
+      atSplitter: false,
+      splitterDist: Infinity,
+      onBurstIn: false,
+      onOutboundChat: false,
+      onTrunk: false,
+      onBranch: false,
+      atDock: false,
+    };
+  }
 
   if (!opts.showcase && opts.mode === "off") {
     return {
@@ -470,6 +710,8 @@ export function evaluateParcelMotion(
       opacity: 0,
       atSplitter: false,
       splitterDist: Infinity,
+      onBurstIn: false,
+      onOutboundChat: false,
       onTrunk: false,
       onBranch: false,
       atDock: false,
@@ -494,6 +736,8 @@ export function evaluateParcelMotion(
         opacity: 0,
         atSplitter: false,
         splitterDist: Infinity,
+        onBurstIn: false,
+        onOutboundChat: false,
         onTrunk: false,
         onBranch: false,
         atDock: false,
@@ -524,6 +768,8 @@ export function evaluateParcelMotion(
       opacity: elapsedSec > -0.25 ? 0.8 : 0,
       atSplitter: false,
       splitterDist: Infinity,
+      onBurstIn: false,
+      onOutboundChat: false,
       onTrunk: false,
       onBranch: false,
       atDock: false,
@@ -535,7 +781,7 @@ export function evaluateParcelMotion(
     const dist = u * total;
     const s = sampleSmoothedBelt(smoothed.samples, dist);
     const pos: IsoCoord = { x: s.x, y: s.y, z: s.z };
-    const sDist = Math.abs(dist - splitDist);
+    const sDist = isOutboundChat ? Infinity : Math.abs(dist - splitDist);
     return {
       parcel,
       phase: "belt",
@@ -543,10 +789,12 @@ export function evaluateParcelMotion(
       phaseProgress: u,
       scale: 1,
       opacity: 1,
-      atSplitter: sDist < 3.4,
+      atSplitter: !isOutboundChat && sDist < 3.4,
       splitterDist: sDist,
-      onTrunk: dist <= splitDist + 0.8,
-      onBranch: dist >= splitDist - 0.8,
+      onBurstIn: false,
+      onOutboundChat: isOutboundChat,
+      onTrunk: !isOutboundChat && dist <= splitDist + 0.8,
+      onBranch: !isOutboundChat && dist >= splitDist - 0.8,
       atDock: total - dist < 1.8,
     };
   }
@@ -563,6 +811,8 @@ export function evaluateParcelMotion(
       opacity: 1,
       atSplitter: false,
       splitterDist: Infinity,
+      onBurstIn: false,
+      onOutboundChat: isOutboundChat,
       onTrunk: false,
       onBranch: false,
       atDock: true,
@@ -588,6 +838,8 @@ export function evaluateParcelMotion(
       opacity: u < 0.72 ? 1 : Math.max(0, 1 - (u - 0.72) / 0.28),
       atSplitter: false,
       splitterDist: Infinity,
+      onBurstIn: false,
+      onOutboundChat: isOutboundChat,
       onTrunk: false,
       onBranch: false,
       atDock: true,
@@ -603,6 +855,8 @@ export function evaluateParcelMotion(
     opacity: 0,
     atSplitter: false,
     splitterDist: Infinity,
+    onBurstIn: false,
+    onOutboundChat: false,
     onTrunk: false,
     onBranch: false,
     atDock: false,
@@ -1404,6 +1658,8 @@ export function drawConveyorParcel(
 
   // Distinct 3D proportions per ParcelShape (sized boldly to read cleanly at wide fit zoom)
   const dims: Record<ParcelShape, { w: number; d: number; h: number }> = {
+    bundle: { w: 1.96, d: 1.74, h: 1.18 },
+    reply: { w: 1.78, d: 1.56, h: 1.02 },
     ticket: { w: 1.72, d: 1.46, h: 1.05 },
     pill: { w: 1.56, d: 1.56, h: 0.96 },
     parcel: { w: 1.64, d: 1.64, h: 1.02 },
@@ -1430,7 +1686,153 @@ export function drawConveyorParcel(
 
   const stroke = isHovered || isSelected ? "#1d4ed8" : pal.stroke;
   const lw = isHovered || isSelected ? 2.1 : 1.35;
-  const poly = drawSlab3D(ctx, toScreen, x, y, z, w, d, h, pal.top, pal.left, pal.right, stroke, lw);
+
+  let poly: Pt[];
+  if (parcel.shape === "bundle") {
+    // Stacked multi-message bundle silhouette: lower history-blue message layer + upper burst layer
+    // bound together with a crimson cutoff strap echoing the `✂` History Stack cutoff plane!
+    const hBot = h * 0.48;
+    const hTop = h - hBot;
+    drawSlab3D(
+      ctx,
+      toScreen,
+      x,
+      y,
+      z,
+      w,
+      d,
+      hBot,
+      "#dbeafe",
+      "#60a5fa",
+      "#93c5fd",
+      "#1d4ed8",
+      lw * 0.9
+    );
+    poly = drawSlab3D(
+      ctx,
+      toScreen,
+      x,
+      y,
+      z + hBot,
+      w,
+      d,
+      hTop,
+      pal.top,
+      pal.left,
+      pal.right,
+      stroke,
+      lw
+    );
+
+    // Bold crimson/amber cutoff binding strap wrapped over top & front faces
+    const strapFill = parcel.palette === "red" ? "#991b1b" : "#dc2626";
+    const s0 = x + w * 0.37;
+    const s1 = x + w * 0.63;
+    const topZStrap = z + h + 0.015;
+    // Top strap ribbon
+    drawQuad(
+      ctx,
+      [
+        toScreen(s0, y, topZStrap),
+        toScreen(s1, y, topZStrap),
+        toScreen(s1, y + d, topZStrap),
+        toScreen(s0, y + d, topZStrap),
+      ],
+      strapFill
+    );
+    // Front-left (+y) vertical strap wrap locking both stacked layers together
+    drawQuad(
+      ctx,
+      [
+        toScreen(s0, y + d, z),
+        toScreen(s1, y + d, z),
+        toScreen(s1, y + d, z + h),
+        toScreen(s0, y + d, z + h),
+      ],
+      strapFill
+    );
+    // Perpendicular side strap accent on front-right (+x) wall
+    const r0 = y + d * 0.38;
+    const r1 = y + d * 0.62;
+    drawQuad(
+      ctx,
+      [
+        toScreen(x + w, r0, z),
+        toScreen(x + w, r1, z),
+        toScreen(x + w, r1, z + h),
+        toScreen(x + w, r0, z + h),
+      ],
+      strapFill
+    );
+
+    const centerTop = toScreen(pos.x, pos.y, topZStrap + 0.06);
+    const labelText = parcel.sub_glyph ? `${parcel.glyph} ${parcel.sub_glyph}` : parcel.glyph;
+    drawRoundedPill(
+      ctx,
+      centerTop.x,
+      centerTop.y,
+      labelText,
+      "#ffffff",
+      pal.text,
+      stroke,
+      zoom * 0.88 * scale
+    );
+
+    ctx.restore();
+    return poly;
+  }
+
+  if (parcel.shape === "reply") {
+    // Outgoing Chat Reply box from Shared Outbound Chat Bus -> History Stack:
+    // Clean emerald message prism + raised envelope flap lip + crisp white `a{seq}` chat pill!
+    poly = drawSlab3D(ctx, toScreen, x, y, z, w, d, h, pal.top, pal.left, pal.right, stroke, lw);
+    const topZReply = z + h + 0.015;
+    // Envelope V-flap lines across top face (legible chat-message cue even in monochrome!)
+    const fL = toScreen(x + 0.14 * scale, y + 0.14 * scale, topZReply);
+    const fR = toScreen(x + w - 0.14 * scale, y + 0.14 * scale, topZReply);
+    const fMid = toScreen(pos.x, pos.y + 0.16 * scale, topZReply);
+    ctx.beginPath();
+    ctx.moveTo(fL.x, fL.y);
+    ctx.lineTo(fMid.x, fMid.y);
+    ctx.lineTo(fR.x, fR.y);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.35;
+    ctx.stroke();
+
+    // Raised speech-bubble badge strip along front edge
+    drawSlab3D(
+      ctx,
+      toScreen,
+      x + 0.16 * scale,
+      y + d - 0.34 * scale,
+      z + h,
+      w - 0.32 * scale,
+      0.22 * scale,
+      0.16 * scale,
+      stroke,
+      stroke,
+      stroke,
+      stroke,
+      0.8
+    );
+
+    const centerTop = toScreen(pos.x, pos.y - 0.04 * scale, topZReply + 0.08);
+    const labelText = parcel.sub_glyph ? `${parcel.glyph} ${parcel.sub_glyph}` : parcel.glyph;
+    drawRoundedPill(
+      ctx,
+      centerTop.x,
+      centerTop.y,
+      labelText,
+      "#ffffff",
+      pal.text,
+      stroke,
+      zoom * 0.88 * scale
+    );
+    ctx.restore();
+    return poly;
+  }
+
+  poly = drawSlab3D(ctx, toScreen, x, y, z, w, d, h, pal.top, pal.left, pal.right, stroke, lw);
 
   const topZ = z + h + 0.02;
 

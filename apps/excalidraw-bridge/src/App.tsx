@@ -6,6 +6,7 @@ import { IsoViewport, type IsoViewportHandle } from "./IsoViewport";
 import type { ConveyorMotionMode } from "./conveyorRender";
 import { FileDiffModal } from "./FileDiffModal";
 import { AdoptRepoModal } from "./AdoptRepoModal";
+import { DeleteWorktreeModal } from "./DeleteWorktreeModal";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
 import { IsoMotionOverlay, useIsoMotion } from "./iso-motion";
@@ -34,6 +35,7 @@ import type {
   TrackedThreadSnapshot,
   VizEvent,
   WorkspaceEvidenceSnapshot,
+  WorktreeHoverMeta,
 } from "./types";
 
 type StudioTab = "chat" | "stacks" | "builder" | "behaviors" | "events";
@@ -371,12 +373,23 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         detail: `${s("project_id")} LLM chose tool ${s("tool_name")}(${s("arguments_summary").slice(0, 52)})`,
         color: "#ea580c",
       };
-    case "project_tool_call_completed":
+    case "project_tool_call_completed": {
+      const toolName = s("tool_name");
+      const summary = s("result_summary");
+      const isBlockedDupResult =
+        !ev.success &&
+        toolName === "publish_update" &&
+        summary.toUpperCase().includes("BLOCKED DUPLICATE RESULT");
       return {
-        badge: `AI TOOL ${ev.success ? "✓" : "!"} · ${s("tool_name")}`,
-        detail: `${s("project_id")} tool result: ${s("result_summary").slice(0, 62)}`,
-        color: ev.success ? "#15803d" : "#dc2626",
+        badge: isBlockedDupResult
+          ? "RESULT BLOCKED · publish_update"
+          : `AI TOOL ${ev.success ? "✓" : "!"} · ${toolName}`,
+        detail: isBlockedDupResult
+          ? `${s("project_id")}: ${summary.slice(0, 76)}`
+          : `${s("project_id")} tool result: ${summary.slice(0, 62)}`,
+        color: ev.success ? "#15803d" : isBlockedDupResult ? "#b45309" : "#dc2626",
       };
+    }
     case "factory_capability_started": {
       const kind = s("capability_kind").toLowerCase();
       const tag = kind === "tool" ? "AI TOOL" : kind === "contract" ? "CTX" : "HOOK";
@@ -405,10 +418,28 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
       };
     case "outbound_queued": {
       const item = ev.item as { source_component?: string; kind?: string } | undefined;
+      const rawKind = (item?.kind ?? "item").toLowerCase();
+      const kindLabel =
+        rawKind === "progress_report"
+          ? "PROGRESS"
+          : rawKind === "result"
+            ? "RESULT"
+            : rawKind === "blocker"
+              ? "BLOCKER"
+              : rawKind === "question"
+                ? "QUESTION"
+                : rawKind.toUpperCase();
       return {
-        badge: "BUS IN",
-        detail: `${item?.source_component ?? "component"} published ${item?.kind ?? "item"} (${n("pending_count")} queued)`,
-        color: "#0f766e",
+        badge: `BUS IN · ${kindLabel}`,
+        detail: `${item?.source_component ?? "component"} published ${rawKind} (${n("pending_count")} queued)`,
+        color:
+          rawKind === "result"
+            ? "#15803d"
+            : rawKind === "blocker"
+              ? "#dc2626"
+              : rawKind === "question"
+                ? "#d97706"
+                : "#0f766e",
       };
     }
     case "outbound_compose_started":
@@ -423,14 +454,27 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         detail: `${s("model") || "unknown"} grouped ${n("item_count")}→1 (${n("output_tokens")} out)`,
         color: "#15803d",
       };
-    case "outbound_delivered":
+    case "outbound_delivered": {
+      const items = Array.isArray(ev.items) ? (ev.items as { kind?: string }[]) : [];
+      const kinds = Array.from(
+        new Set(
+          items
+            .map((it) => (it.kind ?? "").toLowerCase())
+            .filter(Boolean)
+            .map((k) => (k === "progress_report" ? "PROGRESS" : k.toUpperCase()))
+        )
+      );
+      const kindSuffix = kinds.length > 0 ? ` · ${kinds.join("+")}` : "";
       return {
-        badge: ev.composed ? `CHAT a${n("seq")} (COMPOSED)` : `CHAT a${n("seq")} (DIRECT)`,
+        badge: ev.composed
+          ? `CHAT a${n("seq")} (COMPOSED${kindSuffix})`
+          : `CHAT a${n("seq")} (DIRECT${kindSuffix})`,
         detail: ev.composed
           ? `Delivered grouped update on ${s("model") || "unknown"} → local Chat`
           : `Delivered unchanged passthrough (0 composer LLM calls) → local Chat`,
         color: ev.composed ? "#15803d" : "#0e7490",
       };
+    }
     case "assistant_replied":
       return {
         badge: `CHAT a${n("seq")}`,
@@ -473,12 +517,20 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         detail: `${s("project_id")} AI → ${s("harness")} (${s("worker_id")}): ${s("prompt_preview").slice(0, 64)}`,
         color: s("mode") === "steer" ? "#dc2626" : "#0e7490",
       };
-    case "builder_checkpoint_received":
+    case "builder_checkpoint_received": {
+      const reason = s("reason");
+      const shortReason =
+        reason === "scheduled_tick"
+          ? "TICK"
+          : reason === "agent_settled"
+            ? "SETTLED"
+            : reason.toUpperCase();
       return {
-        badge: `CHECKPOINT`,
-        detail: `${s("project_id")} ${s("harness")} (${s("reason")}) → Project Floor AI`,
-        color: "#15803d",
+        badge: shortReason ? `CHECKPOINT · ${shortReason}` : "CHECKPOINT",
+        detail: `${s("project_id")} ${s("harness")} (${reason}) → Project Floor AI`,
+        color: reason === "scheduled_tick" ? "#0e7490" : "#15803d",
       };
+    }
     case "lease_updated": {
       const state = s("state") || "active";
       const claimed = Array.isArray(ev.claimed_work_ids)
@@ -507,6 +559,14 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         badge: "FS TREE",
         detail: `${s("project_id")} workspace synced (${count} entries)`,
         color: "#0f766e",
+      };
+    }
+    case "workspace_worktrees_snapshot": {
+      const count = Array.isArray(ev.worktrees) ? ev.worktrees.length : 0;
+      return {
+        badge: "WORKTREES",
+        detail: `${s("project_id")} (${count} git worktree${count === 1 ? "" : "s"})`,
+        color: "#1d4ed8",
       };
     }
     case "workspace_file_edited": {
@@ -572,11 +632,18 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
     const delivery_mode = typeof ev.mode === "string" ? ev.mode : undefined;
     const model = typeof ev.model === "string" ? ev.model : null;
     const items = Array.isArray(ev.items)
-      ? (ev.items as { source_component?: string; requires_reply?: boolean }[])
+      ? (ev.items as { source_component?: string; requires_reply?: boolean; kind?: string }[])
       : [];
     const sources = items
       .map((i) => i.source_component)
       .filter((s): s is string => typeof s === "string" && s.length > 0);
+    const item_kinds = Array.from(
+      new Set(
+        items
+          .map((i) => (typeof i.kind === "string" ? i.kind.toLowerCase() : ""))
+          .filter((k) => k.length > 0)
+      )
+    );
     const requires_reply =
       items.some((i) => Boolean(i.requires_reply)) ||
       lane === "unsure" ||
@@ -600,6 +667,7 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
       model,
       requires_reply,
       sources,
+      item_kinds: item_kinds.length > 0 ? item_kinds : undefined,
       widgets: widgets.length > 0 ? widgets : undefined,
       telemetry,
     };
@@ -627,7 +695,8 @@ function isStackableBuilderEvent(ev: VizEvent): boolean {
   return (
     ev.type === "builder_tool_activity" ||
     ev.type === "builder_thread_updated" ||
-    ev.type === "workspace_tree_snapshot"
+    ev.type === "workspace_tree_snapshot" ||
+    ev.type === "workspace_worktrees_snapshot"
   );
 }
 
@@ -1009,11 +1078,13 @@ export default function App() {
   const [diffModal, setDiffModal] = useState<{
     projectId: string;
     path: string;
+    worktreePath?: string;
     diff: FileVisualDiff | null;
     loading: boolean;
     error: string | null;
     sourceNote?: string;
   } | null>(null);
+  const [deleteWorktreeModal, setDeleteWorktreeModal] = useState<WorktreeHoverMeta | null>(null);
   const [snapStep, setSnapStep] = useState<number>(1);
   const [studioOpen, setStudioOpen] = useState(true);
   const [tab, setTab] = useState<StudioTab>("chat");
@@ -1129,6 +1200,7 @@ export default function App() {
     quiet_window_ms: 1800,
     max_window_ms: 6000,
     max_messages: 4,
+    checkpoint_interval_secs: 90,
   });
   const [msgInput, setMsgInput] = useState("");
   const [projId, setProjId] = useState("hazy-trade");
@@ -1798,10 +1870,10 @@ export default function App() {
   };
 
   const openFileVisualDiff = useCallback(
-    async (projectId: string, path: string) => {
+    async (projectId: string, path: string, worktreePath?: string) => {
       const b = bridgeRef.current;
       let recordedPreview: FileDiffPreviewViz | null = null;
-      if (b) {
+      if (b && !worktreePath) {
         try {
           recordedPreview = JSON.parse(
             b.fs_diff_preview_json(projectId, path)
@@ -1829,6 +1901,7 @@ export default function App() {
         setDiffModal({
           projectId,
           path,
+          worktreePath,
           diff: toRecordedVisualDiff(recordedPreview),
           loading: false,
           error: null,
@@ -1840,6 +1913,7 @@ export default function App() {
       setDiffModal({
         projectId,
         path,
+        worktreePath,
         diff: recordedPreview ? toRecordedVisualDiff(recordedPreview) : null,
         loading: connectedToRustServer,
         error: null,
@@ -1851,6 +1925,7 @@ export default function App() {
           setDiffModal({
             projectId,
             path,
+            worktreePath,
             diff: null,
             loading: false,
             error: "anvil-viz-server (:4177) is offline and no recorded diff snapshot was stored for this file.",
@@ -1860,20 +1935,22 @@ export default function App() {
       }
 
       try {
-        const res = await bridgeApi.getProjectFileDiff(projectId, path);
+        const res = await bridgeApi.getProjectFileDiff(projectId, path, worktreePath);
         setDiffModal({
           projectId,
           path,
+          worktreePath,
           diff: res.diff,
           loading: false,
           error: null,
-          sourceNote: "Live git workspace",
+          sourceNote: worktreePath ? `Live git worktree (${worktreePath})` : "Live git workspace",
         });
       } catch (err) {
         if (recordedPreview) {
           setDiffModal({
             projectId,
             path,
+            worktreePath,
             diff: toRecordedVisualDiff(recordedPreview),
             loading: false,
             error: null,
@@ -1883,6 +1960,7 @@ export default function App() {
           setDiffModal({
             projectId,
             path,
+            worktreePath,
             diff: null,
             loading: false,
             error: err instanceof Error ? err.message : String(err),
@@ -1919,7 +1997,12 @@ export default function App() {
   }, [connectedToRustServer]);
 
   const openPathInEditor = useCallback(
-    async (projectId: string, path: string, editorOverride?: string) => {
+    async (
+      projectId: string,
+      path: string,
+      editorOverride?: string,
+      worktreePath?: string
+    ) => {
       const targetEditor = editorOverride ?? preferredEditor;
       setActionError(null);
       if (!connectedToRustServer) {
@@ -1927,9 +2010,9 @@ export default function App() {
         return;
       }
       try {
-        const res = await bridgeApi.openInEditor(projectId, path, targetEditor);
+        const res = await bridgeApi.openInEditor(projectId, path, targetEditor, worktreePath);
         showToast(
-          `Opened ${path || `${projectId}/`} in ${res.opened.editor_label}`
+          `Opened ${path || worktreePath || `${projectId}/`} in ${res.opened.editor_label}`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1940,8 +2023,82 @@ export default function App() {
     [connectedToRustServer, preferredEditor, showToast]
   );
 
+  const stageProjectWorktree = useCallback(
+    (projectId: string, nextPath: string | undefined) => {
+      if (!nextPath) return;
+      const shortName = nextPath.split("/").filter(Boolean).pop() ?? nextPath;
+      showToast(`Staged worktree ${shortName} on ${projectId} FS Island`);
+      if (connectedToRustServer && !activeRecordingRef.current) {
+        void bridgeApi.getProjectFsTree(projectId, nextPath).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setActionError(msg);
+          showToast(`Failed to load worktree tree: ${msg}`);
+        });
+      }
+    },
+    [connectedToRustServer, showToast]
+  );
+
+  const checkoutProjectWorktree = useCallback(
+    async (projectId: string, worktreePath: string, label?: string) => {
+      setActionError(null);
+      if (!connectedToRustServer) {
+        setActionError("anvil-viz-server (:4177) is offline — cannot checkout worktree.");
+        return;
+      }
+      try {
+        await bridgeApi.checkoutWorktree(projectId, worktreePath);
+        showToast(`Checked out ${label ?? worktreePath} on ${projectId}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(msg);
+        showToast(`Checkout worktree failed: ${msg}`);
+      }
+    },
+    [connectedToRustServer, showToast]
+  );
+
+  const consolidateProjectWorktree = useCallback(
+    async (projectId: string, worktreePath: string, label?: string) => {
+      setActionError(null);
+      if (!connectedToRustServer) {
+        setActionError("anvil-viz-server (:4177) is offline — cannot trigger consolidation.");
+        return;
+      }
+      try {
+        const res = await bridgeApi.consolidateWorktree(projectId, worktreePath);
+        showToast(
+          `Queued ${res.work_id}: consolidating ${res.source_branch ?? label ?? worktreePath} → ${res.target_branch} on ${projectId}`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(msg);
+        showToast(`Consolidate worktree failed: ${msg}`);
+      }
+    },
+    [connectedToRustServer, showToast]
+  );
+
+  const handleConfirmDeleteWorktree = useCallback(
+    async (wt: WorktreeHoverMeta, force: boolean) => {
+      setActionError(null);
+      await bridgeApi.deleteWorktree(wt.projectId, wt.path, force);
+      showToast(
+        `${wt.isPrunable ? "Pruned" : "Deleted"} worktree ${wt.branch ?? wt.label} from ${wt.projectId}`
+      );
+    },
+    [showToast]
+  );
+
   const handleIsoAction = useCallback(
-    (act: { action: string; projectId: string; path?: string; editor?: string }) => {
+    (act: {
+      action: string;
+      projectId: string;
+      path?: string;
+      worktreePath?: string;
+      editor?: string;
+      wtMeta?: WorktreeHoverMeta;
+    }) => {
       const b = bridgeRef.current;
       if (!b) return;
       if (act.action === "belt_adopt_repo") {
@@ -1958,12 +2115,47 @@ export default function App() {
         setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
         showToast(`Folded folders in ${act.projectId}/`);
       } else if (act.action === "fs_open_diff" && act.path) {
-        void openFileVisualDiff(act.projectId, act.path);
+        void openFileVisualDiff(act.projectId, act.path, act.worktreePath);
       } else if (act.action === "fs_open_editor") {
-        void openPathInEditor(act.projectId, act.path ?? "", act.editor);
+        void openPathInEditor(act.projectId, act.path ?? "", act.editor, act.worktreePath);
+      } else if (act.action === "wt_nav_up") {
+        const nextSceneJson = b.step_worktree(act.projectId, -1);
+        setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+        stageProjectWorktree(act.projectId, b.staged_worktree_path(act.projectId) ?? undefined);
+      } else if (act.action === "wt_nav_down") {
+        const nextSceneJson = b.step_worktree(act.projectId, 1);
+        setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+        stageProjectWorktree(act.projectId, b.staged_worktree_path(act.projectId) ?? undefined);
+      } else if (act.action === "wt_stage" && act.worktreePath) {
+        const nextSceneJson = b.select_worktree(act.projectId, act.worktreePath);
+        setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+        stageProjectWorktree(act.projectId, act.worktreePath);
+      } else if (act.action === "wt_checkout" && act.worktreePath) {
+        void checkoutProjectWorktree(
+          act.projectId,
+          act.worktreePath,
+          act.wtMeta?.branch ?? act.wtMeta?.label
+        );
+      } else if (act.action === "wt_consolidate" && act.worktreePath) {
+        void consolidateProjectWorktree(
+          act.projectId,
+          act.worktreePath,
+          act.wtMeta?.branch ?? act.wtMeta?.label
+        );
+      } else if (act.action === "wt_open_editor" && act.worktreePath) {
+        void openPathInEditor(act.projectId, "", act.editor, act.worktreePath);
+      } else if (act.action === "wt_delete_prompt" && act.wtMeta) {
+        setDeleteWorktreeModal(act.wtMeta);
       }
     },
-    [openFileVisualDiff, openPathInEditor, showToast]
+    [
+      checkoutProjectWorktree,
+      consolidateProjectWorktree,
+      openFileVisualDiff,
+      openPathInEditor,
+      showToast,
+      stageProjectWorktree,
+    ]
   );
 
   const changeSnapStep = (step: number) => {
@@ -2343,7 +2535,7 @@ export default function App() {
   const handleUpdateBurstConfig = async () => {
     await runServerAction(() => bridgeApi.updateBurstConfig(burstConfig));
     showToast(
-      `BurstConfig: quiet=${burstConfig.quiet_window_ms}ms, max=${burstConfig.max_window_ms}ms, cap=${burstConfig.max_messages}`
+      `BurstConfig: quiet=${burstConfig.quiet_window_ms}ms, max=${burstConfig.max_window_ms}ms, cap=${burstConfig.max_messages}, chk=${burstConfig.checkpoint_interval_secs ?? 90}s`
     );
   };
 
@@ -2947,6 +3139,11 @@ export default function App() {
                   <span className={`chat-lane-tag ${floatingReply.lane ?? ""}`}>
                     {formatLaneTag(floatingReply)}
                   </span>
+                  {floatingReply.item_kinds?.map((kind) => (
+                    <span key={kind} className={`chat-kind-tag ${kind}`}>
+                      {kind === "progress_report" ? "PROGRESS" : kind.toUpperCase()}
+                    </span>
+                  ))}
                   <span>System Output</span>
                 </div>
                 <div className="row" style={{ gap: 4 }}>
@@ -3690,6 +3887,15 @@ export default function App() {
                                 <span className={`chat-lane-tag ${m.lane ?? ""}`}>
                                   {formatLaneTag(m)}
                                 </span>
+                                {m.item_kinds?.map((kind) => (
+                                  <span
+                                    key={kind}
+                                    className={`chat-kind-tag ${kind}`}
+                                    title={`Outbound item kind: ${kind}`}
+                                  >
+                                    {kind === "progress_report" ? "PROGRESS" : kind.toUpperCase()}
+                                  </span>
+                                ))}
                                 <span>a{m.seq}</span>
                                 {m.telemetry && (
                                   <span
@@ -4311,7 +4517,7 @@ export default function App() {
                     <details className="collapsible-card">
                       <summary>Burst Coalescer Config &amp; Direct Crate API</summary>
                       <div className="collapsible-body">
-                        <div className="grid-3">
+                        <div className="grid-2">
                           <label className="field-label">
                             quiet_ms
                             <input
@@ -4352,13 +4558,30 @@ export default function App() {
                               }
                             />
                           </label>
+                          <label
+                            className="field-label"
+                            title="Per-project debounced periodic checkpoint interval in seconds (0 disables scheduled_tick)"
+                          >
+                            checkpoint_s
+                            <input
+                              type="number"
+                              min={0}
+                              value={burstConfig.checkpoint_interval_secs ?? 90}
+                              onChange={(e) =>
+                                setBurstConfig({
+                                  ...burstConfig,
+                                  checkpoint_interval_secs: Math.max(0, Number(e.target.value)),
+                                })
+                              }
+                            />
+                          </label>
                         </div>
                         <button
                           className="btn"
                           disabled={!connectedToRustServer}
                           onClick={handleUpdateBurstConfig}
                         >
-                          Apply BurstConfig
+                          Apply Runtime Config
                         </button>
 
                         <div className="grid-2">
@@ -4597,6 +4820,8 @@ export default function App() {
                       leaseRev?: number;
                       leaseRound?: number;
                       leaseNote?: string;
+                      desiredWorktreeLimit?: number;
+                      worktreeCount?: number;
                     }
                   >();
                   for (const ev of pastEvents) {
@@ -4618,8 +4843,18 @@ export default function App() {
                       curr.harness = String(ev.preferred_harness ?? curr.harness);
                       curr.model = String(ev.preferred_model ?? curr.model).split("/").pop() ?? curr.model;
                       curr.paused = Boolean(ev.builder_paused);
+                      if (typeof ev.desired_worktree_limit === "number" && ev.desired_worktree_limit > 0) {
+                        curr.desiredWorktreeLimit = ev.desired_worktree_limit;
+                      }
                       if (curr.gitState === "acquired" && curr.status === "unbound") {
                         curr.status = "idle";
+                      }
+                    } else if (ev.type === "workspace_worktrees_snapshot") {
+                      if (Array.isArray(ev.worktrees)) {
+                        curr.worktreeCount = ev.worktrees.length;
+                      }
+                      if (typeof ev.desired_worktree_limit === "number" && ev.desired_worktree_limit > 0) {
+                        curr.desiredWorktreeLimit = ev.desired_worktree_limit;
                       }
                     } else if (ev.type === "feeder_dispatched") {
                       curr.status = "busy";
@@ -4808,8 +5043,65 @@ export default function App() {
                                 {ts?.lastNote && (
                                   <div className="stack-project-summary">{ts.lastNote}</div>
                                 )}
-                                <div className="row" style={{ gap: 4, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
-                                  <span style={{ fontSize: 10, color: "#64748b", fontWeight: 600 }}>Harness:</span>
+                                  <div className="row" style={{ gap: 4, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
+                                    <span style={{ fontSize: 10, color: "#64748b", fontWeight: 600 }}>
+                                      WT Soft Limit:
+                                    </span>
+                                    {[1, 2, 3, 4, 6].map((cap) => {
+                                      const currentLimit =
+                                        liveProps?.desired_worktree_limit ??
+                                        ts?.desiredWorktreeLimit ??
+                                        3;
+                                      const isCurrentCap = currentLimit === cap;
+                                      return (
+                                        <button
+                                          key={`${project.id}-wtcap-${cap}`}
+                                          className={`mini-btn ${isCurrentCap ? "green" : ""}`}
+                                          disabled={!connectedToRustServer || isCurrentCap}
+                                          title={`Set soft desired worktree limit for ${project.name} to ${cap} (Project Manager LLM stays <= ${cap}, rare silent +1 only when highly justified)`}
+                                          onClick={() =>
+                                            runServerAction(async () => {
+                                              await bridgeApi.setWorktreePolicy(project.id, cap);
+                                              showToast(
+                                                `Set soft worktree limit for ${project.name} → ${cap}`
+                                              );
+                                            })
+                                          }
+                                        >
+                                          {cap}
+                                        </button>
+                                      );
+                                    })}
+                                    {typeof ts?.worktreeCount === "number" && (
+                                      <span
+                                        style={{
+                                          fontSize: 10,
+                                          fontWeight: 600,
+                                          color:
+                                            ts.worktreeCount >
+                                            (liveProps?.desired_worktree_limit ??
+                                              ts.desiredWorktreeLimit ??
+                                              3)
+                                              ? "#c2410c"
+                                              : "#475569",
+                                        }}
+                                      >
+                                        ({ts.worktreeCount}/
+                                        {liveProps?.desired_worktree_limit ??
+                                          ts.desiredWorktreeLimit ??
+                                          3}
+                                        {ts.worktreeCount >
+                                        (liveProps?.desired_worktree_limit ??
+                                          ts.desiredWorktreeLimit ??
+                                          3)
+                                          ? " OVER"
+                                          : " live"}
+                                        )
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="row" style={{ gap: 4, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
+                                    <span style={{ fontSize: 10, color: "#64748b", fontWeight: 600 }}>Harness:</span>
                                   {(registeredHarnesses.length > 0
                                     ? registeredHarnesses.map((h) => h.harness_kind)
                                     : ["pi", "codex", "claude"]
@@ -5310,12 +5602,23 @@ export default function App() {
           sourceNote={diffModal.sourceNote}
           onOpenInEditor={
             connectedToRustServer
-              ? () => void openPathInEditor(diffModal.projectId, diffModal.path)
+              ? () =>
+                  void openPathInEditor(
+                    diffModal.projectId,
+                    diffModal.path,
+                    undefined,
+                    diffModal.worktreePath
+                  )
               : undefined
           }
           onRefresh={
             connectedToRustServer
-              ? () => void openFileVisualDiff(diffModal.projectId, diffModal.path)
+              ? () =>
+                  void openFileVisualDiff(
+                    diffModal.projectId,
+                    diffModal.path,
+                    diffModal.worktreePath
+                  )
               : undefined
           }
           onClose={() => setDiffModal(null)}
@@ -5327,6 +5630,14 @@ export default function App() {
           connected={connectedToRustServer}
           onAdoptViaBelt={handleAdoptRepoViaBelt}
           onClose={() => setAdoptModalOpen(false)}
+        />
+      )}
+      {deleteWorktreeModal && (
+        <DeleteWorktreeModal
+          worktree={deleteWorktreeModal}
+          connected={connectedToRustServer}
+          onConfirmDelete={(force) => handleConfirmDeleteWorktree(deleteWorktreeModal, force)}
+          onClose={() => setDeleteWorktreeModal(null)}
         />
       )}
       {showcaseMode && <IsoMotionOverlay store={showcaseStore} />}

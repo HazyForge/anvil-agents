@@ -7,6 +7,7 @@ use super::id::{ProjectId, WorkItemId};
 
 pub const LOCAL_WORKER_ID: &str = "local";
 pub const DEFAULT_BUILDER_MODEL: &str = "openai-codex/gpt-6.2-sol";
+pub const DEFAULT_DESIRED_WORKTREE_LIMIT: u8 = 3;
 
 /// Identifier for the host / worker machine where a workspace or builder thread lives.
 ///
@@ -226,6 +227,10 @@ fn default_builder_model() -> String {
     DEFAULT_BUILDER_MODEL.to_string()
 }
 
+fn default_desired_worktree_limit() -> u8 {
+    DEFAULT_DESIRED_WORKTREE_LIMIT
+}
+
 /// Dedicated structured properties tracked on each project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectProperties {
@@ -238,6 +243,17 @@ pub struct ProjectProperties {
     /// When `true`, the Project Floor Agent will not dispatch new prompts to the builder until resumed.
     #[serde(default)]
     pub builder_paused: bool,
+    /// Soft desired maximum number of git worktrees (main + linked) the Project Manager aims to stay
+    /// at or under. Coordinated by the Project Manager LLM rather than a hard binary error.
+    #[serde(default = "default_desired_worktree_limit")]
+    pub desired_worktree_limit: u8,
+    /// Anti-habit streak: count of soft overrides taken above `desired_worktree_limit` since the repo
+    /// last returned at or under budget (resets to `0` once consolidated back `<= desired_worktree_limit`).
+    #[serde(default)]
+    pub consecutive_worktree_overrides: u8,
+    /// Internal rationale recorded if the Project Manager took a rare silent +1 soft override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_worktree_override_reason: Option<String>,
 }
 
 impl Default for ProjectProperties {
@@ -247,6 +263,9 @@ impl Default for ProjectProperties {
             preferred_harness: HarnessKind::Pi,
             preferred_model: default_builder_model(),
             builder_paused: false,
+            desired_worktree_limit: default_desired_worktree_limit(),
+            consecutive_worktree_overrides: 0,
+            last_worktree_override_reason: None,
         }
     }
 }

@@ -16,19 +16,25 @@ async fn main() {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
 
+    let mut burst_cfg = BurstConfigDto::default();
+    if let Ok(raw) = std::env::var("ANVIL_CHECKPOINT_INTERVAL_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        burst_cfg.checkpoint_interval_secs = secs;
+    }
+
     let (bridge, attached_desc) = if let Some(attach) = DaemonAttachConfig::from_env() {
         let desc = attach.describe();
-        let b = LiveBridge::start_attached(attach.into_client(), BurstConfigDto::default())
+        let b = LiveBridge::start_attached(attach.into_client(), burst_cfg)
             .await
             .expect("attach anvil-viz-server to anvil-agentd");
         (b, Some(desc))
     } else {
-        let b = LiveBridge::start(data_dir.clone(), BurstConfigDto::default())
+        let b = LiveBridge::start(data_dir.clone(), burst_cfg)
             .await
             .expect("start anvil-viz-server live bridge");
         (b, None)
     };
-
     let llm = bridge.llm_status().clone();
     let app = build_router(bridge);
 

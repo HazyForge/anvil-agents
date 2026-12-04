@@ -4,7 +4,10 @@ use anvil_tools::{CapabilityKind, HarnessFactoryId, ProjectManagerTool, ToolGrou
 
 use crate::belt_router::{BeltRouter, BeltSpec, BeltTerminal, ObstacleRect};
 use crate::events::VizEventKind;
-use crate::floor_layout::{fs_island_dimensions, preferred_project_slot, sync_node_group_bounds};
+use crate::floor_layout::{
+    MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, fs_island_dimensions, fs_tree_plinth_dimensions,
+    preferred_project_slot, sync_node_group_bounds, worktree_board_dimensions,
+};
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
 use crate::render_ir::{
@@ -14,7 +17,8 @@ use crate::render_ir::{
 use crate::rules::BehaviorOp;
 use crate::scene::{
     BurstBeltStatus, FactoryCapabilityCallViz, IsoSceneEngine, LlmCallSiteState, ProjectVizState,
-    ancestor_dirs, palette_for_part, project_palette, render_template,
+    ancestor_dirs, effective_staged_worktree_index, effective_worktrees, keep_worktree_in_view,
+    palette_for_part, project_palette, render_template,
 };
 use crate::sop::IsoPalette;
 
@@ -69,27 +73,15 @@ impl IsoSceneEngine {
         let mut nodes: Vec<DraggableNodeInfo> = Vec::new();
         let mut primitives: Vec<RenderPrimitive> = Vec::new();
 
-        let ingress_cell = self.anchor("ingress", IsoCoord::new(0.0, 0.0, 0.0));
-        let belt_cell = self.anchor("belt", IsoCoord::new(14.0, 2.0, 0.0));
+        let history_cell = self.anchor("history", IsoCoord::new(-13.0, 0.0, 0.0));
+        let belt_cell = self.anchor("belt", IsoCoord::new(19.0, 0.0, 0.0));
         let splitter_cell = self.anchor("router_splitter", IsoCoord::new(35.0, 6.0, 0.0));
-        let history_cell = self.anchor("history", IsoCoord::new(-2.0, -26.0, 0.0));
-        let outbound_bus_cell = self.anchor("outbound_bus", IsoCoord::new(18.0, -21.0, 0.0));
+        let outbound_bus_cell = self.anchor("outbound_bus", IsoCoord::new(18.0, -24.0, 0.0));
         let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
         let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
         let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 21.0, 0.0));
         let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
 
-        // -------------------------------------------------------------------
-        // Dynamic world connectors that follow dragged/snapped nodes
-        // -------------------------------------------------------------------
-        primitives.push(RenderPrimitive::Connector {
-            id: "conn_ingress_history".into(),
-            from: ingress_cell.add(6.0, 0.0, 0.9),
-            to: history_cell.add(5.0, 8.0, 0.8),
-            color: "#228be6".into(),
-            dashed: true,
-            animated: !self.open_crate_seqs.is_empty(),
-        });
         let on_belt_bursts: Vec<_> = self
             .flushed_bursts
             .iter()
@@ -97,45 +89,56 @@ impl IsoSceneEngine {
             .collect();
         let processed_bursts = self.flushed_bursts.len().saturating_sub(on_belt_bursts.len());
 
-        primitives.push(RenderPrimitive::Connector {
-            id: "conn_ingress_belt".into(),
-            from: ingress_cell.add(12.0, 4.0, 0.8),
-            to: belt_cell.add(0.0, 1.75, 0.8),
-            color: "#e8590c".into(),
-            dashed: false,
-            animated: !on_belt_bursts.is_empty() || self.categorizer_inflight.is_some(),
-        });
+        // -------------------------------------------------------------------
+        // Dynamic world connectors that follow dragged/snapped nodes
+        // -------------------------------------------------------------------
         primitives.push(RenderPrimitive::Connector {
             id: "conn_global_cutter".into(),
             from: global_cell.add(4.0, 8.0, 0.8),
-            to: belt_cell.add(12.5, 0.0, 2.2),
+            to: belt_cell.add(6.6, 1.4, 2.2),
             color: "#3b5bdb".into(),
             dashed: true,
             animated: false,
         });
 
         // -------------------------------------------------------------------
-        // NODE 1: INGRESS BURST CRATE (hollow 4-wall crate + radial timer dial)
+        // NODE 1: COUPLED HISTORY STACK + ATTACHED BURST CRATE + OUTPUT DOCK
+        // Messages persist durably to the History Stack while buffering inside the attached
+        // orange Burst Crate. When the cutoff timer slices the stack, the chopped-together
+        // burst bundle leaves `history_out_dock` onto the procedural `belt_history_to_cat`!
         // -------------------------------------------------------------------
+        let history_out_center = history_cell.add(19.7, 4.0, 0.56);
+        let history_out_edge = history_cell.add(20.6, 4.0, 0.0);
+        let history_chat_in_center = history_cell.add(14.3, -0.9, 0.56);
+        let history_chat_in_edge = history_cell.add(14.3, -1.8, 0.0);
+
         nodes.push(DraggableNodeInfo {
-            node_id: "ingress".into(),
-            label: "INGRESS CRATE".into(),
-            anchor: ingress_cell,
-            width: 12.0,
+            node_id: "history".into(),
+            label: "HISTORY + BURST CRATE".into(),
+            anchor: history_cell,
+            width: 18.8,
             depth: 8.0,
-            bounds: IsoBounds::from_box(ingress_cell.x, ingress_cell.y, ingress_cell.z, 12.0, 8.0, 0.5),
-            accent: "#e8590c".into(),
+            bounds: IsoBounds::from_box(
+                history_cell.x,
+                history_cell.y,
+                history_cell.z,
+                18.8,
+                8.0,
+                0.5,
+            ),
+            accent: "#1971c2".into(),
         });
 
+        // 1a. Attached West Wing: Orange Burst Crate Intake Pad + Hollow 4-Wall Crate
         primitives.push(RenderPrimitive::Box {
             id: "ingress_floor".into(),
-            node_id: "ingress".into(),
-            x: ingress_cell.x,
-            y: ingress_cell.y,
+            node_id: "history".into(),
+            x: history_cell.x,
+            y: history_cell.y + 0.4,
             z: 0.0,
-            w: 12.0,
-            d: 8.0,
-            h: 0.6,
+            w: 8.4,
+            d: 7.2,
+            h: 0.50,
             palette: IsoPalette::Orange,
             opacity: 0.96,
             dashed: false,
@@ -143,39 +146,30 @@ impl IsoSceneEngine {
             face_label: None,
             anim: AnimHint::Static,
             inspect: Some(InspectInfo {
-                title: "Message Ingress Burst Crate".into(),
+                title: "Message Ingress Burst Crate (Attached to History Stack)".into(),
                 badge: format!("{} buffered", self.open_crate_seqs.len()),
                 accent: "#e8590c".into(),
                 subtitle: Some("anvil_messages::MessageIngress + BurstHandle".into()),
                 body: Some(
-                    "Rapid messages drop into this crate after being durably persisted to HistoryStore. Cutoff triggers on quiet_window, max_window, max_messages, or manual flush.".into(),
+                    "Physically coupled to the History Stack: rapid incoming messages persist immediately to HistoryStore while coalescing here until quiet_window, max_window, max_messages, or manual flush chops them into a bundle.".into(),
                 ),
                 fields: vec![
-                    ("Node Cell".into(), format!("({:.0}, {:.0})", ingress_cell.x, ingress_cell.y)),
+                    ("Node Cell".into(), format!("({:.0}, {:.0})", history_cell.x, history_cell.y)),
                     ("Buffered Now".into(), self.open_crate_seqs.len().to_string()),
                     ("Bursts Sealed".into(), self.flushed_bursts.len().to_string()),
                 ],
             }),
         });
 
-        primitives.push(RenderPrimitive::FloorCaption {
-            id: "cap_ingress".into(),
-            node_id: "ingress".into(),
-            at: ingress_cell.add(0.4, 8.6, 0.0),
-            title: "BURST CRATE".into(),
-            metric: Some(format!("{} open", self.open_crate_seqs.len())),
-            color: "#d9480f".into(),
-        });
-
         // Hollow crate BACK walls (drawn before messages inside)
         push_hollow_crate_back(
             &mut primitives,
-            "ingress",
+            "history",
             "crate",
-            ingress_cell.add(1.6, 1.0, 0.6),
-            8.8,
-            6.0,
-            3.1,
+            history_cell.add(0.7, 1.0, 0.50),
+            7.0,
+            5.2,
+            2.6,
             IsoPalette::Orange,
         );
 
@@ -188,18 +182,18 @@ impl IsoSceneEngine {
             for (i, seq) in self.open_crate_seqs.iter().enumerate() {
                 let col = (i % 2) as f64;
                 let layer = (i / 2) as f64;
-                let pos = ingress_cell.add(2.35 + col * 3.7, 1.9, 1.05 + layer * 1.05);
+                let pos = history_cell.add(1.40 + col * 2.85, 1.90, 0.96 + layer * 0.96);
                 let msg_opt = self.history_messages.iter().find(|m| m.seq == *seq);
                 let label = render_template(&crate_rule.label_template, &[("seq", &seq.to_string())]);
                 primitives.push(RenderPrimitive::Box {
                     id: format!("crate_msg_{seq}"),
-                    node_id: "ingress".into(),
+                    node_id: "history".into(),
                     x: pos.x,
                     y: pos.y,
                     z: pos.z,
-                    w: 3.1,
-                    d: 4.0,
-                    h: 0.85,
+                    w: 2.45,
+                    d: 3.2,
+                    h: 0.80,
                     palette: pal,
                     opacity: 1.0,
                     dashed: false,
@@ -213,7 +207,7 @@ impl IsoSceneEngine {
                         subtitle: Some(format!("id={} · sender={}", m.id, m.sender)),
                         body: Some(m.content.clone()),
                         fields: vec![
-                            ("Status".into(), "Persisted & waiting for burst cutoff".into()),
+                            ("Status".into(), "Persisted to History Stack & awaiting burst cutoff".into()),
                             ("Slot".into(), format!("#{} in current crate", i + 1)),
                         ],
                     }),
@@ -224,16 +218,35 @@ impl IsoSceneEngine {
         // Hollow crate FRONT lip walls (drawn over messages!)
         push_hollow_crate_front(
             &mut primitives,
-            "ingress",
+            "history",
             "crate",
-            ingress_cell.add(1.6, 1.0, 0.6),
-            8.8,
-            6.0,
-            3.1,
+            history_cell.add(0.7, 1.0, 0.50),
+            7.0,
+            5.2,
+            2.6,
             IsoPalette::Orange,
         );
 
-        // Radial countdown clock beside the crate
+        // Machined nameplate bezel on the Burst Crate front rim
+        primitives.push(RenderPrimitive::Box {
+            id: "crate_header_rail".into(),
+            node_id: "history".into(),
+            x: history_cell.x + 0.7,
+            y: history_cell.y + 6.35,
+            z: 0.50,
+            w: 7.0,
+            d: 1.0,
+            h: 0.22,
+            palette: IsoPalette::Dark,
+            opacity: 0.94,
+            dashed: false,
+            struck: false,
+            face_label: Some("CRATE".into()),
+            anim: AnimHint::Static,
+            inspect: None,
+        });
+
+        // Radial countdown clock mounted on the Burst Crate wing
         if self
             .rules
             .find(VizEventKind::BurstWindowTick, BehaviorOp::PulseCountdown)
@@ -267,8 +280,8 @@ impl IsoSceneEngine {
                 .map(|b| b.flush_reason.as_str().to_string());
             primitives.push(RenderPrimitive::TimerDial {
                 id: "ingress_timer_dial".into(),
-                node_id: "ingress".into(),
-                at: ingress_cell.add(1.5, -1.8, 3.6),
+                node_id: "history".into(),
+                at: history_cell.add(1.2, -0.5, 3.5),
                 is_open,
                 buffered_count: buffered,
                 max_messages: max_m,
@@ -296,277 +309,107 @@ impl IsoSceneEngine {
             });
         }
 
-        // -------------------------------------------------------------------
-        // NODE 2: OUTGOING BELT + CUTTER/CATEGORIZER + SEALED BURST BUNDLES
-        // -------------------------------------------------------------------
-        nodes.push(DraggableNodeInfo {
-            node_id: "belt".into(),
-            label: "BURST BELT".into(),
-            anchor: belt_cell,
-            width: 15.6,
-            depth: 8.2,
-            bounds: IsoBounds::from_box(belt_cell.x, belt_cell.y, belt_cell.z, 15.6, 8.2, 0.5),
-            accent: "#343a40".into(),
-        });
-
-        primitives.push(RenderPrimitive::Belt {
-            id: "main_belt".into(),
-            node_id: "belt".into(),
-            x: belt_cell.x,
-            y: belt_cell.y,
-            z: 0.0,
-            length: 11.5,
-            width: 3.5,
-            palette: IsoPalette::Dark,
-            active_flow: !on_belt_bursts.is_empty() || self.categorizer_inflight.is_some(),
-            inspect: Some(InspectInfo {
-                title: "MessageBurst Conveyor".into(),
-                badge: format!(
-                    "{} on belt · {} consumed",
-                    on_belt_bursts.len(),
-                    processed_bursts
-                ),
-                accent: "#343a40".into(),
-                subtitle: Some("mpsc::UnboundedReceiver<MessageBurst>".into()),
-                body: Some(
-                    "Delivers unconsumed sealed burst crates into the Cutter & Categorizer. Once processed, bursts clear off the belt and emerge downstream as routed clauses.".into(),
-                ),
-                fields: vec![
-                    ("On Conveyor".into(), on_belt_bursts.len().to_string()),
-                    ("Consumed".into(), processed_bursts.to_string()),
-                    ("Node Cell".into(), format!("({:.0}, {:.0})", belt_cell.x, belt_cell.y)),
-                ],
-            }),
-        });
-
-        // Cutter + Categorizer machine + live LLM gem cube + routed clause trays
+        // 1b. Physical Coupler Bridge bolting Burst Crate directly onto the History Stack
+        let crate_active = !self.open_crate_seqs.is_empty();
         primitives.push(RenderPrimitive::Box {
-            id: "machine_cutter".into(),
-            node_id: "belt".into(),
-            x: belt_cell.x + 10.0,
-            y: belt_cell.y - 0.5,
-            z: 0.65,
-            w: 2.1,
-            d: 4.5,
-            h: 2.5,
-            palette: IsoPalette::Orange,
-            opacity: 0.96,
+            id: "history_crate_bridge".into(),
+            node_id: "history".into(),
+            x: history_cell.x + 8.3,
+            y: history_cell.y + 1.2,
+            z: 0.0,
+            w: 1.6,
+            d: 5.6,
+            h: 0.38,
+            palette: IsoPalette::Dark,
+            opacity: 0.90,
             dashed: false,
             struck: false,
-            face_label: Some("cut".into()),
-            anim: if self.categorizer_inflight.is_some() {
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Store-Before-Burst Coupler".into(),
+                badge: if crate_active {
+                    "BUFFERING".into()
+                } else {
+                    "COUPLED".into()
+                },
+                accent: if crate_active { "#e8590c".into() } else { "#1971c2".into() },
+                subtitle: Some("Invariant #1: persist to HistoryStore before entering BurstHandle".into()),
+                body: Some(
+                    "Locks the Burst Crate directly onto the History Stack so raw messages are durably stored first and sliced into coalesced bundles at cutoff.".into(),
+                ),
+                fields: vec![],
+            }),
+        });
+        primitives.push(RenderPrimitive::Box {
+            id: "history_crate_gate".into(),
+            node_id: "history".into(),
+            x: history_cell.x + 8.55,
+            y: history_cell.y + 2.8,
+            z: 0.38,
+            w: 1.1,
+            d: 2.4,
+            h: 0.26,
+            palette: if crate_active {
+                IsoPalette::Orange
+            } else {
+                IsoPalette::Blue
+            },
+            opacity: if crate_active { 1.0 } else { 0.82 },
+            dashed: false,
+            struck: false,
+            face_label: Some("⇄".into()),
+            anim: if crate_active {
                 AnimHint::PulseActive
             } else {
                 AnimHint::Static
             },
-            inspect: Some(InspectInfo {
-                title: "Cutter (anvil-categorizer)".into(),
-                badge: if self.categorizer_inflight.is_some() {
-                    "CUTTING…".into()
-                } else {
-                    format!("{} clauses", self.routed_clauses.len())
-                },
-                accent: "#e8590c".into(),
-                subtitle: Some("Splits multi-intent MessageBursts via schemars strict JSON".into()),
-                body: None,
-                fields: vec![],
-            }),
+            inspect: None,
         });
-        // Dedicated Categorizer AI Building (architectural housing + dark pedestal + distinct green Model Box + ModelTag)
-        let cat_detail = match self.categorizer_call.status.as_str() {
-            "calling" => Some("calling…".to_string()),
-            "failed" => Some("failed".to_string()),
-            "completed" => self
-                .last_categorizer
-                .as_ref()
-                .map(|c| format!("{}c · {} out", c.clause_count, c.output_tokens)),
-            _ => Some("idle".to_string()),
-        };
-        emit_llm_building(
-            &mut primitives,
-            LlmBuildingSpec {
-                prefix: "machine_categorizer",
-                node_id: "belt",
-                origin: belt_cell.add(11.9, -1.0, 0.65),
-                w: 3.7,
-                d: 5.5,
-                housing_h: 2.35,
-                building_title: "Categorizer AI Building (Cutter & Router)",
-                building_subtitle: "Reads GlobalProjectContext + History tail -> strict JSON clauses",
-                accent: "#15803d",
-                state: &self.categorizer_call,
-                detail_override: cat_detail,
-                context_fallback: "Reads GlobalProjectContext + recent History Stack",
-            },
-        );
-        emit_mini_factory_tool_board(
-            &mut primitives,
-            MiniFactoryToolBoardSpec {
-                factory: HarnessFactoryId::Categorizer,
-                node_id: "belt",
-                deck_origin: belt_cell.add(5.0, 5.7, 0.0),
-                llm_anchor: belt_cell.add(13.75, 1.75, 4.65),
-                accent: "#15803d",
-                llm_state: &self.categorizer_call,
-                history: &self.factory_capability_calls,
-            },
-        );
 
-        // Categorizer Output Dock (`out`): physical egress port feeding the mixed-stream trunk belt.
-        let cat_out_center = belt_cell.add(16.4, 1.75, 0.56);
+        // 1c. North Chat Reply Input Dock (`history_chat_in_dock`) receiving ONLY from Outbound Chat Bus!
+        // Mounted exclusively on the History Stack (never into the Burst Crate — enforces no-feedback invariant).
         primitives.push(RenderPrimitive::PortDock {
-            id: "cat_out_dock".into(),
-            node_id: "belt".into(),
-            role: "output".into(),
-            x: belt_cell.x + 15.6,
-            y: belt_cell.y + 0.55,
+            id: "history_chat_in_dock".into(),
+            node_id: "history".into(),
+            role: "input".into(),
+            x: history_cell.x + 13.1,
+            y: history_cell.y - 1.8,
             z: 0.0,
-            w: 1.6,
-            d: 2.4,
-            facing: IsoDir::PosX,
-            stencil: "OUT".into(),
-            palette: IsoPalette::Dark,
-            active: !self.routed_clauses.is_empty() || self.categorizer_inflight.is_some(),
-            queued_count: self.routed_clauses.len(),
+            w: 2.4,
+            d: 1.8,
+            facing: IsoDir::NegY,
+            stencil: "CHAT".into(),
+            palette: IsoPalette::Green,
+            active: !self.outbound_deliveries.is_empty()
+                || !self.outbound_pending.is_empty()
+                || self.outbound_composer_call.is_calling(),
+            queued_count: self.outbound_deliveries.len(),
             inspect: Some(InspectInfo {
-                title: "Categorizer Output Dock (out)".into(),
-                badge: format!("{} emitted", self.routed_clauses.len()),
-                accent: "#334155".into(),
-                subtitle: Some("Emits mixed stream of small resolved batch blocks onto the trunk conveyor".into()),
+                title: "History Stack Chat Reply Intake (in)".into(),
+                badge: format!("{} delivered", self.outbound_deliveries.len()),
+                accent: "#15803d".into(),
+                subtitle: Some("Single mandatory intake from Shared Outbound Chat Bus -> HistoryStore".into()),
                 body: Some(
-                    "Each cut clause leaves here as a typed block and rides the trunk conveyor to the deterministic Router Splitter.".into(),
+                    "All outgoing assistant messages enter the History Stack strictly through this conveyor dock from the Outbound Chat Bus (never feeding back into the Burst Crate).".into(),
                 ),
-                fields: vec![],
+                fields: vec![
+                    ("Direct Passthroughs".into(), self.outbound_total_passthrough.to_string()),
+                    ("Composed Batches".into(), self.outbound_total_composed.to_string()),
+                ],
             }),
         });
 
-        let belt_metric = if !on_belt_bursts.is_empty() {
-            format!("{} in flight · {} done", on_belt_bursts.len(), processed_bursts)
-        } else if processed_bursts > 0 {
-            format!("clear · {processed_bursts} consumed")
-        } else {
-            "idle".to_string()
-        };
-        primitives.push(RenderPrimitive::FloorCaption {
-            id: "cap_belt".into(),
-            node_id: "belt".into(),
-            at: belt_cell.add(0.4, 4.3, 0.0),
-            title: "BURST BELT".into(),
-            metric: Some(belt_metric),
-            color: "#495057".into(),
-        });
-
-        // On-Iso action button mounted directly on the Burst Belt to adopt an existing local folder/git repo!
-        primitives.push(RenderPrimitive::IsoActionChip {
-            id: "belt_btn_adopt_repo".into(),
-            node_id: "belt".into(),
-            at: belt_cell.add(4.2, -1.05, 0.85),
-            label: "+ Adopt Repo".into(),
-            action: "belt_adopt_repo".into(),
-            project_id: String::new(),
-            target_path: None,
-            accent: "#0f766e".into(),
-            disabled: false,
-        });
-
-        // Only UNCONSUMED bursts stay on the input conveyor belt!
-        // Frontmost burst sits right at the Cutter mouth; consumed bursts clear off the belt.
-        if let Some(belt_rule) = self
-            .rules
-            .find(VizEventKind::BurstFlushed, BehaviorOp::SlideOnBelt)
-        {
-            let default_pal = palette_for_part(belt_rule.part, IsoPalette::Orange);
-            for (slot, burst) in on_belt_bursts.iter().take(3).enumerate() {
-                let is_processing = burst.status == BurstBeltStatus::Processing;
-                let is_failed = burst.status == BurstBeltStatus::Failed;
-                let bx = if slot == 0 && (is_processing || is_failed) {
-                    belt_cell.x + 7.55
-                } else {
-                    (belt_cell.x + 7.1 - (slot as f64) * 3.0).max(belt_cell.x + 0.6)
-                };
-                let pal = if is_failed {
-                    IsoPalette::Red
-                } else if is_processing {
-                    IsoPalette::Yellow
-                } else {
-                    default_pal
-                };
-                let face = if is_processing {
-                    format!("B{}…", burst.burst_seq)
-                } else if is_failed {
-                    format!("B{}!", burst.burst_seq)
-                } else {
-                    format!("B{}", burst.burst_seq)
-                };
-                let status_label = match burst.status {
-                    BurstBeltStatus::Queued => "QUEUED ON BELT",
-                    BurstBeltStatus::Processing => "CUTTING (LLM…)",
-                    BurstBeltStatus::Failed => "FAILED",
-                    BurstBeltStatus::Consumed => "CONSUMED",
-                };
-                primitives.push(RenderPrimitive::Box {
-                    id: format!("belt_burst_{}", burst.burst_seq),
-                    node_id: "belt".into(),
-                    x: bx,
-                    y: belt_cell.y + 0.55,
-                    z: 0.68,
-                    w: 2.2,
-                    d: 2.4,
-                    h: 1.45,
-                    palette: pal,
-                    opacity: if slot == 0 { 1.0 } else { 0.88 },
-                    dashed: false,
-                    struck: is_failed,
-                    face_label: Some(face),
-                    anim: if is_processing {
-                        AnimHint::PulseActive
-                    } else {
-                        AnimHint::BeltFlow
-                    },
-                    inspect: Some(InspectInfo {
-                        title: format!("Burst B{} ({status_label})", burst.burst_seq),
-                        badge: burst.flush_reason.as_str().to_string(),
-                        accent: if is_failed { "#dc2626".into() } else { "#e8590c".into() },
-                        subtitle: Some(format!(
-                            "m{}..m{} ({} message{})",
-                            burst.first_seq,
-                            burst.last_seq,
-                            burst.count,
-                            if burst.count == 1 { "" } else { "s" }
-                        )),
-                        body: Some(burst.preview.clone()),
-                        fields: vec![
-                            ("Burst ID".into(), burst.burst_id.clone()),
-                            ("Conveyor State".into(), status_label.into()),
-                            ("Cutoff Trigger".into(), burst.flush_reason.as_str().into()),
-                        ],
-                    }),
-                });
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // NODE 3: DURABLE HISTORY STACK WITH GROWTH + CRIMSON CUTOFF PLANES
-        // -------------------------------------------------------------------
-        nodes.push(DraggableNodeInfo {
-            node_id: "history".into(),
-            label: "HISTORY STACK".into(),
-            anchor: history_cell,
-            width: 10.0,
-            depth: 8.0,
-            bounds: IsoBounds::from_box(history_cell.x, history_cell.y, history_cell.z, 10.0, 8.0, 0.5),
-            accent: "#1971c2".into(),
-        });
-
+        // 1d. Durable History Stack Plinth + Machined Cradle + Vertical Slabs + Crimson Cutoff Planes
         primitives.push(RenderPrimitive::Box {
             id: "history_floor".into(),
             node_id: "history".into(),
-            x: history_cell.x,
+            x: history_cell.x + 9.8,
             y: history_cell.y,
             z: 0.0,
-            w: 10.0,
+            w: 9.0,
             d: 8.0,
-            h: 0.6,
+            h: 0.55,
             palette: IsoPalette::Blue,
             opacity: 0.94,
             dashed: false,
@@ -579,22 +422,32 @@ impl IsoSceneEngine {
                 accent: "#1971c2".into(),
                 subtitle: Some("anvil_messages::HistoryStore (store-before-burst)".into()),
                 body: Some(
-                    "Every message is written verbatim here BEFORE entering the burst window. Hover any slab or crimson slice plane to inspect burst boundaries.".into(),
+                    "Every message is written verbatim here BEFORE entering the attached burst crate. Crimson cutoff planes mark where rapid messages were chopped together and sent out onto the Categorizer belt.".into(),
                 ),
                 fields: vec![
                     ("Node Cell".into(), format!("({:.0}, {:.0})", history_cell.x, history_cell.y)),
                     ("Total Stored".into(), self.history_messages.len().to_string()),
+                    ("Bursts Cut".into(), self.flushed_bursts.len().to_string()),
                 ],
             }),
         });
 
-        primitives.push(RenderPrimitive::FloorCaption {
-            id: "cap_history".into(),
+        primitives.push(RenderPrimitive::Box {
+            id: "history_cradle".into(),
             node_id: "history".into(),
-            at: history_cell.add(0.4, 8.6, 0.0),
-            title: "HISTORY STACK".into(),
-            metric: Some(format!("{} msgs", self.history_messages.len())),
-            color: "#1971c2".into(),
+            x: history_cell.x + 10.5,
+            y: history_cell.y + 0.65,
+            z: 0.55,
+            w: 7.6,
+            d: 5.7,
+            h: 0.16,
+            palette: IsoPalette::Dark,
+            opacity: 0.90,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: None,
         });
 
         let stack_rule = self
@@ -605,7 +458,7 @@ impl IsoSceneEngine {
             .find(VizEventKind::BurstFlushed, BehaviorOp::MarkCutoff);
 
         let visible_start = self.history_messages.len().saturating_sub(12);
-        let mut z = 0.72;
+        let mut z = 0.74;
         for msg in &self.history_messages[visible_start..] {
             let is_assistant = msg.sender == "assistant";
             let is_open = !is_assistant && msg.burst_seq.is_none();
@@ -625,12 +478,12 @@ impl IsoSceneEngine {
                 primitives.push(RenderPrimitive::Box {
                     id: format!("hist_msg_{}", msg.seq),
                     node_id: "history".into(),
-                    x: history_cell.x + 1.8,
-                    y: history_cell.y + 1.4,
+                    x: history_cell.x + 11.3,
+                    y: history_cell.y + 1.25,
                     z,
-                    w: 6.4,
-                    d: 5.2,
-                    h: 0.95,
+                    w: 6.0,
+                    d: 4.5,
+                    h: 0.88,
                     palette: pal,
                     opacity: if is_open || is_assistant { 0.96 } else { 0.88 },
                     dashed: false,
@@ -677,55 +530,388 @@ impl IsoSceneEngine {
                     }),
                 });
             }
-            z += 1.18;
+            z += 1.10;
 
             if let Some(reason) = msg.cutoff_after
                 && cutoff_rule.is_some()
             {
                 let bnum = msg.burst_seq.unwrap_or(0);
+                let burst_count = self
+                    .flushed_bursts
+                    .iter()
+                    .find(|b| b.burst_seq == bnum)
+                    .map(|b| b.count)
+                    .unwrap_or(1);
+                let badge = if burst_count > 1 {
+                    format!("✂ B{bnum} ×{burst_count}")
+                } else {
+                    format!("✂ B{bnum}")
+                };
                 primitives.push(RenderPrimitive::CutoffPlane {
                     id: format!("hist_cutoff_{}", msg.seq),
                     node_id: "history".into(),
-                    x: history_cell.x + 1.2,
-                    y: history_cell.y + 0.8,
-                    z: z + 0.08,
-                    w: 7.6,
-                    d: 6.4,
-                    badge: format!("✂ B{bnum}"),
+                    x: history_cell.x + 10.7,
+                    y: history_cell.y + 0.75,
+                    z: z + 0.06,
+                    w: 7.2,
+                    d: 5.5,
+                    badge,
                     inspect: Some(InspectInfo {
                         title: format!("Burst B{bnum} Cutoff Seam"),
                         badge: reason.as_str().to_string(),
                         accent: "#e03131".into(),
-                        subtitle: Some(format!("Sliced immediately after m{}", msg.seq)),
+                        subtitle: Some(format!(
+                            "Sliced after m{} ({burst_count} message{} chopped together)",
+                            msg.seq,
+                            if burst_count == 1 { "" } else { "s" }
+                        )),
                         body: Some(
-                            "Messages below this crimson plane were sealed into this burst; messages arriving after it open the next burst crate.".into(),
+                            "Messages below this crimson plane were bundled together and dispatched out of the History Stack onto the Categorizer belt.".into(),
                         ),
                         fields: vec![
                             ("Last Message".into(), format!("m{}", msg.seq)),
+                            ("Bundled Messages".into(), burst_count.to_string()),
                             ("Flush Reason".into(), reason.as_str().into()),
                         ],
                     }),
                 });
-                z += 0.72;
+                z += 0.68;
             }
         }
+
+        // Front nameplate bezel on the History Stack plinth
+        primitives.push(RenderPrimitive::Box {
+            id: "history_header_rail".into(),
+            node_id: "history".into(),
+            x: history_cell.x + 10.5,
+            y: history_cell.y + 6.65,
+            z: 0.55,
+            w: 7.6,
+            d: 1.0,
+            h: 0.22,
+            palette: IsoPalette::Dark,
+            opacity: 0.94,
+            dashed: false,
+            struck: false,
+            face_label: Some("HISTORY".into()),
+            anim: AnimHint::Static,
+            inspect: None,
+        });
+
+        // 1d. History Stack Output Port Dock (`history_out_dock`) -> feeds procedural Burst Belt!
+        primitives.push(RenderPrimitive::PortDock {
+            id: "history_out_dock".into(),
+            node_id: "history".into(),
+            role: "output".into(),
+            x: history_cell.x + 18.8,
+            y: history_cell.y + 2.8,
+            z: 0.0,
+            w: 1.8,
+            d: 2.4,
+            facing: IsoDir::PosX,
+            stencil: "OUT".into(),
+            palette: IsoPalette::Orange,
+            active: !on_belt_bursts.is_empty() || self.categorizer_inflight.is_some(),
+            queued_count: on_belt_bursts.len(),
+            inspect: Some(InspectInfo {
+                title: "History Stack Burst Output Dock (out)".into(),
+                badge: format!("{} sealed", self.flushed_bursts.len()),
+                accent: "#c2410c".into(),
+                subtitle: Some("Ejects chopped/cut-together MessageBursts onto the procedural Categorizer belt".into()),
+                body: Some(
+                    "Each sealed burst bundle leaves here with its cutoff strap and rides the procedural conveyor into the Categorizer input dock.".into(),
+                ),
+                fields: vec![
+                    ("In Flight".into(), on_belt_bursts.len().to_string()),
+                    ("Consumed".into(), processed_bursts.to_string()),
+                ],
+            }),
+        });
+
+        let history_metric = if !self.open_crate_seqs.is_empty() {
+            format!(
+                "{} msgs · {} open",
+                self.history_messages.len(),
+                self.open_crate_seqs.len()
+            )
+        } else if !self.flushed_bursts.is_empty() {
+            format!(
+                "{} msgs · {} cut",
+                self.history_messages.len(),
+                self.flushed_bursts.len()
+            )
+        } else {
+            format!("{} msgs", self.history_messages.len())
+        };
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_history".into(),
+            node_id: "history".into(),
+            at: history_cell.add(0.4, 8.6, 0.0),
+            title: "HISTORY + BURST CRATE".into(),
+            metric: Some(history_metric),
+            color: "#1971c2".into(),
+        });
+
+        // -------------------------------------------------------------------
+        // NODE 2: CUTTER / CATEGORIZER AI BUILDING (with procedural IN & OUT PortDocks)
+        // Receives sealed burst bundles via `belt_history_to_cat` (`cat_in_dock`) and emits
+        // typed cut clauses via `belt_cat_out` (`cat_out_dock`) -> Router Splitter.
+        // -------------------------------------------------------------------
+        let cat_in_edge = belt_cell.add(-1.8, 4.0, 0.0);
+        let cat_in_center = belt_cell.add(-0.9, 4.0, 0.56);
+        let cat_out_center = belt_cell.add(11.4, 4.0, 0.56);
+        let cat_out_edge = belt_cell.add(12.2, 4.0, 0.0);
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "belt".into(),
+            label: "CATEGORIZER".into(),
+            anchor: belt_cell,
+            width: 10.6,
+            depth: 10.3,
+            bounds: IsoBounds::from_box(belt_cell.x, belt_cell.y, belt_cell.z, 10.6, 10.3, 0.5),
+            accent: "#343a40".into(),
+        });
+
+        // Categorizer Input Port Dock (`cat_in_dock`): receives burst bundles off `belt_history_to_cat`
+        primitives.push(RenderPrimitive::PortDock {
+            id: "cat_in_dock".into(),
+            node_id: "belt".into(),
+            role: "input".into(),
+            x: belt_cell.x - 1.8,
+            y: belt_cell.y + 2.8,
+            z: 0.0,
+            w: 1.8,
+            d: 2.4,
+            facing: IsoDir::NegX,
+            stencil: "IN".into(),
+            palette: IsoPalette::Orange,
+            active: !on_belt_bursts.is_empty() || self.categorizer_inflight.is_some(),
+            queued_count: on_belt_bursts.len(),
+            inspect: Some(InspectInfo {
+                title: "Categorizer Input Dock (in)".into(),
+                badge: format!(
+                    "{} incoming · {} cut",
+                    on_belt_bursts.len(),
+                    processed_bursts
+                ),
+                accent: "#c2410c".into(),
+                subtitle: Some("Receives chopped/bundled MessageBursts from the History Stack conveyor".into()),
+                body: Some(
+                    "Bundled bursts ride the procedural orange conveyor from the History Stack into this dock, then enter the Cutter & Categorizer AI.".into(),
+                ),
+                fields: vec![
+                    ("Waiting / Cutting".into(), on_belt_bursts.len().to_string()),
+                    ("Consumed".into(), processed_bursts.to_string()),
+                ],
+            }),
+        });
+
+        // Categorizer Base Floor Plinth
+        primitives.push(RenderPrimitive::Box {
+            id: "categorizer_floor".into(),
+            node_id: "belt".into(),
+            x: belt_cell.x,
+            y: belt_cell.y,
+            z: 0.0,
+            w: 10.6,
+            d: 7.6,
+            h: 0.55,
+            palette: IsoPalette::Grey,
+            opacity: 0.94,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Cutter & Categorizer Factory".into(),
+                badge: if self.categorizer_inflight.is_some() {
+                    "CUTTING…".into()
+                } else {
+                    format!("{} clauses", self.routed_clauses.len())
+                },
+                accent: "#334155".into(),
+                subtitle: Some("anvil-categorizer: cuts coalesced bursts into typed clauses".into()),
+                body: Some(
+                    "Receives sealed multi-message burst bundles via its west input dock, slices them with strict JSON schema guidance, and emits typed clause blocks out its east dock into the deterministic Router Splitter.".into(),
+                ),
+                fields: vec![
+                    ("Node Cell".into(), format!("({:.0}, {:.0})", belt_cell.x, belt_cell.y)),
+                    ("Bursts Consumed".into(), processed_bursts.to_string()),
+                    ("Clauses Emitted".into(), self.routed_clauses.len().to_string()),
+                ],
+            }),
+        });
+
+        // Cutter machine mounted right behind `cat_in_dock`
+        primitives.push(RenderPrimitive::Box {
+            id: "machine_cutter".into(),
+            node_id: "belt".into(),
+            x: belt_cell.x + 0.5,
+            y: belt_cell.y + 1.7,
+            z: 0.55,
+            w: 2.3,
+            d: 4.6,
+            h: 2.45,
+            palette: IsoPalette::Orange,
+            opacity: 0.96,
+            dashed: false,
+            struck: false,
+            face_label: Some("cut".into()),
+            anim: if self.categorizer_inflight.is_some() {
+                AnimHint::PulseActive
+            } else {
+                AnimHint::Static
+            },
+            inspect: Some(InspectInfo {
+                title: "Cutter (anvil-categorizer)".into(),
+                badge: if self.categorizer_inflight.is_some() {
+                    "CUTTING…".into()
+                } else {
+                    format!("{} clauses", self.routed_clauses.len())
+                },
+                accent: "#e8590c".into(),
+                subtitle: Some("Splits multi-intent MessageBursts via schemars strict JSON".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // Internal feed bridge from Cutter into Categorizer AI housing
+        primitives.push(RenderPrimitive::Box {
+            id: "cat_cutter_feed".into(),
+            node_id: "belt".into(),
+            x: belt_cell.x + 2.8,
+            y: belt_cell.y + 3.1,
+            z: 0.55,
+            w: 1.0,
+            d: 1.8,
+            h: 0.62,
+            palette: if self.categorizer_inflight.is_some() {
+                IsoPalette::Yellow
+            } else {
+                IsoPalette::Dark
+            },
+            opacity: 0.96,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: if self.categorizer_inflight.is_some() {
+                AnimHint::PulseActive
+            } else {
+                AnimHint::Static
+            },
+            inspect: None,
+        });
+
+        // Dedicated Categorizer AI Building (architectural housing + dark pedestal + distinct green Model Box + ModelTag)
+        let cat_detail = match self.categorizer_call.status.as_str() {
+            "calling" => Some("calling…".to_string()),
+            "failed" => Some("failed".to_string()),
+            "completed" => self
+                .last_categorizer
+                .as_ref()
+                .map(|c| format!("{}c · {} out", c.clause_count, c.output_tokens)),
+            _ => Some("idle".to_string()),
+        };
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "machine_categorizer",
+                node_id: "belt",
+                origin: belt_cell.add(3.8, 1.4, 0.55),
+                w: 5.6,
+                d: 5.2,
+                housing_h: 2.0,
+                building_title: "Categorizer AI Building (Cutter & Router)",
+                building_subtitle: "Reads GlobalProjectContext + History tail -> strict JSON clauses",
+                accent: "#15803d",
+                state: &self.categorizer_call,
+                detail_override: cat_detail,
+                context_fallback: "Reads GlobalProjectContext + recent History Stack",
+            },
+        );
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::Categorizer,
+                node_id: "belt",
+                deck_origin: belt_cell.add(0.27, 7.9, 0.0),
+                llm_anchor: belt_cell.add(6.6, 4.0, 4.4),
+                accent: "#15803d",
+                llm_state: &self.categorizer_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+
+        // Categorizer Output Dock (`out`): physical egress port feeding the mixed-stream trunk belt.
+        primitives.push(RenderPrimitive::PortDock {
+            id: "cat_out_dock".into(),
+            node_id: "belt".into(),
+            role: "output".into(),
+            x: belt_cell.x + 10.6,
+            y: belt_cell.y + 2.8,
+            z: 0.0,
+            w: 1.6,
+            d: 2.4,
+            facing: IsoDir::PosX,
+            stencil: "OUT".into(),
+            palette: IsoPalette::Dark,
+            active: !self.routed_clauses.is_empty() || self.categorizer_inflight.is_some(),
+            queued_count: self.routed_clauses.len(),
+            inspect: Some(InspectInfo {
+                title: "Categorizer Output Dock (out)".into(),
+                badge: format!("{} emitted", self.routed_clauses.len()),
+                accent: "#334155".into(),
+                subtitle: Some("Emits mixed stream of small resolved batch blocks onto the trunk conveyor".into()),
+                body: Some(
+                    "Each cut clause leaves here as a typed block and rides the trunk conveyor to the deterministic Router Splitter.".into(),
+                ),
+                fields: vec![],
+            }),
+        });
+
+        let belt_metric = if self.categorizer_inflight.is_some() {
+            "CUTTING…".to_string()
+        } else if !on_belt_bursts.is_empty() {
+            format!("{} incoming · {} cut", on_belt_bursts.len(), processed_bursts)
+        } else if processed_bursts > 0 {
+            format!("{processed_bursts} cut · {}c", self.routed_clauses.len())
+        } else {
+            "idle".to_string()
+        };
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_belt".into(),
+            node_id: "belt".into(),
+            at: belt_cell.add(0.4, 10.5, 0.0),
+            title: "CATEGORIZER".into(),
+            metric: Some(belt_metric),
+            color: "#334155".into(),
+        });
+
+        // On-Iso action button mounted cleanly to the east-north shoulder of Categorizer (clear of green LLM box!)
+        primitives.push(RenderPrimitive::IsoActionChip {
+            id: "belt_btn_adopt_repo".into(),
+            node_id: "belt".into(),
+            at: belt_cell.add(10.8, -0.6, 0.85),
+            label: "+ Adopt Repo".into(),
+            action: "belt_adopt_repo".into(),
+            project_id: String::new(),
+            target_path: None,
+            accent: "#0f766e".into(),
+            disabled: false,
+        });
 
         // -------------------------------------------------------------------
         // NODE 4: BLUE GLOBAL PROJECT CONTEXT PLATFORM (most-recently-active first)
         // -------------------------------------------------------------------
         // -------------------------------------------------------------------
         // NODE 3b: SHARED OUTBOUND CHAT BUS + OUTBOUND COMPOSER AI BUILDING
+        // Single mandatory path for outgoing chat messages -> green conveyor belt into History Stack!
         // -------------------------------------------------------------------
         let outbound_composing = self.outbound_composer_call.is_calling();
         let latest_delivery = self.outbound_deliveries.last();
-        primitives.push(RenderPrimitive::Connector {
-            id: "conn_outbound_history".into(),
-            from: outbound_bus_cell.add(12.2, 4.0, 1.3),
-            to: history_cell.add(8.5, 4.0, 1.4),
-            color: "#15803d".into(),
-            dashed: true,
-            animated: !self.outbound_pending.is_empty() || outbound_composing,
-        });
+        let outbound_out_center = outbound_bus_cell.add(12.35, 8.9, 0.56);
+        let outbound_out_edge = outbound_bus_cell.add(12.35, 9.8, 0.0);
 
         nodes.push(DraggableNodeInfo {
             node_id: "outbound_bus".into(),
@@ -955,7 +1141,7 @@ impl IsoSceneEngine {
             MiniFactoryToolBoardSpec {
                 factory: HarnessFactoryId::OutboundComposer,
                 node_id: "outbound_bus",
-                deck_origin: outbound_bus_cell.add(3.8, 8.6, 0.0),
+                deck_origin: outbound_bus_cell.add(1.8, 8.6, 0.0),
                 llm_anchor: outbound_bus_cell.add(7.75, 3.75, 4.1),
                 accent: "#15803d",
                 llm_state: &self.outbound_composer_call,
@@ -1006,6 +1192,36 @@ impl IsoSceneEngine {
                 fields: vec![
                     ("Direct Passthroughs".into(), self.outbound_total_passthrough.to_string()),
                     ("Fallback Originals".into(), self.outbound_total_fallback.to_string()),
+                ],
+            }),
+        });
+
+        // South Conveyor Output Dock (`outbound_bus_out_dock`) -> feeds `belt_outbound_to_history`!
+        primitives.push(RenderPrimitive::PortDock {
+            id: "outbound_bus_out_dock".into(),
+            node_id: "outbound_bus".into(),
+            role: "output".into(),
+            x: outbound_bus_cell.x + 11.15,
+            y: outbound_bus_cell.y + 8.0,
+            z: 0.0,
+            w: 2.4,
+            d: 1.8,
+            facing: IsoDir::PosY,
+            stencil: "OUT".into(),
+            palette: IsoPalette::Green,
+            active: !self.outbound_deliveries.is_empty() || outbound_composing,
+            queued_count: self.outbound_deliveries.len(),
+            inspect: Some(InspectInfo {
+                title: "Outbound Chat Bus Conveyor Output Dock (out)".into(),
+                badge: format!("{} sent", self.outbound_deliveries.len()),
+                accent: "#15803d".into(),
+                subtitle: Some("Dispatches outgoing chat reply boxes onto the green conveyor into History Stack".into()),
+                body: Some(
+                    "The single mandatory exit for all outgoing assistant chat messages — feeds directly into the History Stack's green CHAT dock and never back into the Burst Crate.".into(),
+                ),
+                fields: vec![
+                    ("Direct Passthroughs".into(), self.outbound_total_passthrough.to_string()),
+                    ("Composed Batches".into(), self.outbound_total_composed.to_string()),
                 ],
             }),
         });
@@ -2458,7 +2674,22 @@ impl IsoSceneEngine {
                         "Inspected read-only by Stage 2 tools (`inspect_workspace_diff`, `consult_side_thread`) without disturbing the active builder."
                             .into(),
                     ),
-                    fields: vec![("Verified Git".into(), if proj.verified_git { "yes" } else { "no" }.into())],
+                    fields: {
+                        let mut ws_fields = vec![(
+                            "Verified Git".into(),
+                            if proj.verified_git { "yes" } else { "no" }.into(),
+                        )];
+                        let wts = effective_worktrees(proj);
+                        if !wts.is_empty() {
+                            ws_fields.push(("Worktrees".into(), wts.len().to_string()));
+                            if let Some(active_wt) = wts.iter().find(|w| w.is_active_workspace)
+                                && let Some(ref br) = active_wt.branch
+                            {
+                                ws_fields.push(("Active Branch".into(), br.clone()));
+                            }
+                        }
+                        ws_fields
+                    },
                 }),
             });
 
@@ -3365,7 +3596,7 @@ impl IsoSceneEngine {
         for node in &nodes {
             let pad = match node.node_id.as_str() {
                 "router_splitter" => 0.35,
-                "belt" | "lane_q" | "lane_unsure" => 0.50,
+                "history" | "belt" | "outbound_bus" | "lane_q" | "lane_unsure" => 0.50,
                 _ => 0.65,
             };
             belt_router.add_obstacle(ObstacleRect {
@@ -3377,6 +3608,88 @@ impl IsoSceneEngine {
                 pad,
             });
         }
+
+        // 0. Burst Bundle Intake Belt: History Stack `out` dock -> Categorizer `in` dock
+        //    Carries sealed messages chopped/cut together at the History Stack cutoff seam!
+        belt_router.add_belt(BeltSpec {
+            id: "belt_history_to_cat".into(),
+            node_id: "belt".into(),
+            route_key: "burst_in".into(),
+            shared_group: None,
+            width: 2.05,
+            palette: IsoPalette::Orange,
+            rail_style: BeltRailStyle::Solid,
+            chevron_style: BeltChevronStyle::Double,
+            active_flow: !on_belt_bursts.is_empty() || self.categorizer_inflight.is_some(),
+            label: Some("BURST".into()),
+            start: BeltTerminal {
+                anchor: history_out_edge,
+                dir: IsoDir::PosX,
+                stub_len: 1.5,
+            },
+            end: BeltTerminal {
+                anchor: cat_in_edge,
+                dir: IsoDir::NegX,
+                stub_len: 1.5,
+            },
+            inspect: Some(InspectInfo {
+                title: "MessageBurst Conveyor (History Stack → Categorizer)".into(),
+                badge: format!(
+                    "{} on belt · {} cut",
+                    on_belt_bursts.len(),
+                    processed_bursts
+                ),
+                accent: "#c2410c".into(),
+                subtitle: Some("mpsc::UnboundedReceiver<MessageBurst> — procedural BeltRun".into()),
+                body: Some(
+                    "Delivers sealed burst bundles chopped together at the History Stack cutoff seam into the Categorizer input dock. Dynamically re-routes around buildings when dragged.".into(),
+                ),
+                fields: vec![
+                    ("In Flight".into(), on_belt_bursts.len().to_string()),
+                    ("Consumed".into(), processed_bursts.to_string()),
+                ],
+            }),
+        });
+
+        // 0b. Outbound Chat Bus -> History Stack Conveyor Belt (ONLY outgoing path to Chat / History!)
+        //     Carries delivered assistant reply boxes (`a{seq}`) from the mandatory Outbound Chat Bus
+        //     straight into the History Stack's north `CHAT` dock (never into the Burst Crate).
+        belt_router.add_belt(BeltSpec {
+            id: "belt_outbound_to_history".into(),
+            node_id: "outbound_bus".into(),
+            route_key: "outbound_chat".into(),
+            shared_group: None,
+            width: 1.75,
+            palette: IsoPalette::Green,
+            rail_style: BeltRailStyle::Solid,
+            chevron_style: BeltChevronStyle::Single,
+            active_flow: !self.outbound_pending.is_empty() || outbound_composing,
+            label: Some("CHAT".into()),
+            start: BeltTerminal {
+                anchor: outbound_out_edge,
+                dir: IsoDir::PosY,
+                stub_len: 3.0,
+            },
+            end: BeltTerminal {
+                anchor: history_chat_in_edge,
+                dir: IsoDir::NegY,
+                stub_len: 2.2,
+            },
+            inspect: Some(InspectInfo {
+                title: "Outbound Chat Bus Conveyor (Outbound Bus → History Stack)".into(),
+                badge: format!("{} delivered", self.outbound_deliveries.len()),
+                accent: "#15803d".into(),
+                subtitle: Some("Single mandatory outgoing Chat delivery conveyor — procedural BeltRun".into()),
+                body: Some(
+                    "Every outgoing assistant reply leaves the Shared Outbound Chat Bus here as a green chat box and lands on the History Stack without re-entering input ingress.".into(),
+                ),
+                fields: vec![
+                    ("Direct Passthroughs".into(), self.outbound_total_passthrough.to_string()),
+                    ("Composed Batches".into(), self.outbound_total_composed.to_string()),
+                    ("Fallback Originals".into(), self.outbound_total_fallback.to_string()),
+                ],
+            }),
+        });
 
         // 1. Mixed-stream Output Trunk: Categorizer `out` dock -> Splitter Hub north intake
         belt_router.add_belt(BeltSpec {
@@ -3391,7 +3704,7 @@ impl IsoSceneEngine {
             active_flow: !self.routed_clauses.is_empty() || self.categorizer_inflight.is_some(),
             label: Some("MIXED".into()),
             start: BeltTerminal {
-                anchor: belt_cell.add(17.2, 1.75, 0.0),
+                anchor: cat_out_edge,
                 dir: IsoDir::PosX,
                 stub_len: 1.5,
             },
@@ -3656,6 +3969,182 @@ impl IsoSceneEngine {
 
         let belt_network = belt_router.route_all();
         primitives.extend(belt_network.into_primitives());
+
+        // -------------------------------------------------------------------
+        // CHOPPED-TOGETHER BURST BUNDLE PARCELS (History Stack `out` -> `belt_history_to_cat` -> Categorizer `in`)
+        // Sealed multi-message bursts ride the procedural orange conveyor straight into the Cutter!
+        // -------------------------------------------------------------------
+        if let Some(belt_rule) = self
+            .rules
+            .find(VizEventKind::BurstFlushed, BehaviorOp::SlideOnBelt)
+        {
+            let default_pal = palette_for_part(belt_rule.part, IsoPalette::Orange);
+            let burst_in_path = belt_network.direct_carry_path(
+                history_out_center,
+                "belt_history_to_cat",
+                cat_in_center,
+            );
+            let cat_cutter_intake = belt_cell.add(1.6, 4.0, 1.15);
+            let active_burst_count = on_belt_bursts.len().max(1);
+            let mut active_slot = 0usize;
+
+            for burst in &self.flushed_bursts {
+                let is_processing = burst.status == BurstBeltStatus::Processing;
+                let is_failed = burst.status == BurstBeltStatus::Failed;
+                let is_consumed = burst.status == BurstBeltStatus::Consumed;
+                let slot = if is_consumed {
+                    0
+                } else {
+                    let s = active_slot;
+                    active_slot += 1;
+                    s
+                };
+                let pal = if is_failed {
+                    IsoPalette::Red
+                } else if is_processing {
+                    IsoPalette::Yellow
+                } else {
+                    default_pal
+                };
+                let glyph = if is_processing {
+                    format!("B{}…", burst.burst_seq)
+                } else if is_failed {
+                    format!("B{}!", burst.burst_seq)
+                } else {
+                    format!("B{}", burst.burst_seq)
+                };
+                let sub_glyph = if burst.count > 1 {
+                    Some(format!("×{}", burst.count))
+                } else {
+                    None
+                };
+                let status_label = match burst.status {
+                    BurstBeltStatus::Queued => "QUEUED ON BELT",
+                    BurstBeltStatus::Processing => "CUTTING (LLM…)",
+                    BurstBeltStatus::Failed => "FAILED",
+                    BurstBeltStatus::Consumed => "CONSUMED",
+                };
+                primitives.push(RenderPrimitive::ConveyorParcel {
+                    id: format!("burst_parcel_{}", burst.burst_seq),
+                    route_id: format!("burst_route_{}", burst.burst_seq),
+                    burst_id: burst.burst_id.clone(),
+                    clause_index: 0,
+                    route_seq: burst.burst_seq,
+                    batch_slot: slot,
+                    batch_size: active_burst_count,
+                    lane: "burst_in".to_string(),
+                    target_node_id: "belt".to_string(),
+                    exit_id: String::new(),
+                    shape: ParcelShape::Bundle,
+                    glyph,
+                    sub_glyph,
+                    palette: pal,
+                    path: burst_in_path.clone(),
+                    splitter_waypoint_index: 0,
+                    entry_target: cat_cutter_intake,
+                    factory_claimed: is_consumed,
+                    inspect: Some(InspectInfo {
+                        title: format!("Burst Bundle B{} ({status_label})", burst.burst_seq),
+                        badge: burst.flush_reason.as_str().to_string(),
+                        accent: if is_failed { "#dc2626".into() } else { "#e8590c".into() },
+                        subtitle: Some(format!(
+                            "m{}..m{} ({} message{} chopped together)",
+                            burst.first_seq,
+                            burst.last_seq,
+                            burst.count,
+                            if burst.count == 1 { "" } else { "s" }
+                        )),
+                        body: Some(burst.preview.clone()),
+                        fields: vec![
+                            ("Burst ID".into(), burst.burst_id.clone()),
+                            ("Conveyor State".into(), status_label.into()),
+                            ("Cutoff Trigger".into(), burst.flush_reason.as_str().into()),
+                        ],
+                    }),
+                });
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // OUTGOING CHAT REPLY PARCELS (ONLY from Shared Outbound Chat Bus -> History Stack)
+        // Delivered assistant messages ride `belt_outbound_to_history` as physical green reply boxes!
+        // -------------------------------------------------------------------
+        if !self.outbound_deliveries.is_empty() {
+            let outbound_chat_path = belt_network.direct_carry_path(
+                outbound_out_center,
+                "belt_outbound_to_history",
+                history_chat_in_center,
+            );
+            let history_entry_target = history_cell.add(14.3, 3.5, 1.35);
+            for (didx, deliv) in self.outbound_deliveries.iter().enumerate() {
+                let pal = if deliv.fallback_used {
+                    IsoPalette::Yellow
+                } else {
+                    IsoPalette::Green
+                };
+                let sub_glyph = if deliv.composed {
+                    Some(format!("{}→1", deliv.items.len()))
+                } else if deliv.fallback_used {
+                    Some("!".to_string())
+                } else {
+                    None
+                };
+                let mode_badge = if deliv.composed {
+                    format!("COMPOSED {}→1", deliv.items.len())
+                } else if deliv.fallback_used {
+                    "FALLBACK".to_string()
+                } else {
+                    "DIRECT (1)".to_string()
+                };
+                primitives.push(RenderPrimitive::ConveyorParcel {
+                    id: format!("outbound_parcel_{}", deliv.batch_id),
+                    route_id: format!("bus_out_{}", deliv.batch_id),
+                    burst_id: deliv
+                        .burst_id
+                        .clone()
+                        .unwrap_or_else(|| deliv.batch_id.clone()),
+                    clause_index: didx,
+                    route_seq: deliv.seq,
+                    batch_slot: 0,
+                    batch_size: 1,
+                    lane: "outbound_chat".to_string(),
+                    target_node_id: "history".to_string(),
+                    exit_id: String::new(),
+                    shape: ParcelShape::Reply,
+                    glyph: format!("a{}", deliv.seq),
+                    sub_glyph,
+                    palette: pal,
+                    path: outbound_chat_path.clone(),
+                    splitter_waypoint_index: 0,
+                    entry_target: history_entry_target,
+                    factory_claimed: true,
+                    inspect: Some(InspectInfo {
+                        title: format!("Chat Reply a{} (Outbound Chat Bus → History)", deliv.seq),
+                        badge: mode_badge,
+                        accent: if deliv.fallback_used {
+                            "#b45309".into()
+                        } else {
+                            "#15803d".into()
+                        },
+                        subtitle: Some(
+                            deliv
+                                .model
+                                .as_deref()
+                                .map(|m| format!("Composed on `{m}` · {} item(s)", deliv.items.len()))
+                                .unwrap_or_else(|| {
+                                    format!("Direct passthrough · {} item(s)", deliv.items.len())
+                                }),
+                        ),
+                        body: Some(deliv.content.clone()),
+                        fields: vec![
+                            ("Batch ID".into(), deliv.batch_id.clone()),
+                            ("Message Seq".into(), format!("a{}", deliv.seq)),
+                            ("Delivery Mode".into(), deliv.mode.clone()),
+                        ],
+                    }),
+                });
+            }
+        }
 
         // -------------------------------------------------------------------
         // INTERACTIVE ROUTING DECISIONS & PHYSICAL CONVEYOR PARCELS
@@ -4164,8 +4653,8 @@ impl IsoSceneEngine {
         // -------------------------------------------------------------------
         // OUTGOING ANSWER FLOWS (Legacy direct AI Building -> History Stack when bus wasn't used)
         // -------------------------------------------------------------------
-        let history_top_z = (0.72 + (self.history_messages.len().min(12) as f64) * 1.05).min(13.5);
-        let history_target = history_cell.add(5.0, 4.0, history_top_z);
+        let history_top_z = (0.74 + (self.history_messages.len().min(12) as f64) * 1.05).min(13.5);
+        let history_target = history_cell.add(14.3, 4.0, history_top_z);
 
         let bus_covered_burst = |bid: &str| -> bool {
             self.outbound_pending
@@ -4275,7 +4764,7 @@ impl IsoSceneEngine {
         // SHARED OUTBOUND CHAT BUS FLOWS (Any Component -> Outbound Bus -> Local Chat `a{seq}`)
         // -------------------------------------------------------------------
         let bus_in_target = outbound_bus_cell.add(2.7, 4.0, 1.55);
-        let bus_out_origin = outbound_bus_cell.add(12.35, 4.05, 1.9);
+        let bus_out_origin = outbound_out_center;
 
         let resolve_bus_source = |item: &crate::events::OutboundItemViz| -> (String, IsoCoord, String) {
             if item.source_component == "general_q" || item.lane == "general" {
@@ -4469,6 +4958,7 @@ impl IsoSceneEngine {
             };
 
             let mut linked = vec![
+                format!("outbound_parcel_{}", deliv.batch_id),
                 format!("outbound_bus_out_packet_{}", deliv.batch_id),
                 format!("hist_msg_{}", deliv.seq),
             ];
@@ -4534,8 +5024,10 @@ impl IsoSceneEngine {
     }
 
     /// Emit the draggable 3D Isometric Filesystem Island (`fs:<project_id>`) attached beside a project's
-    /// bound `git ws` station, complete with foldable folders, folded notification badges, on-iso
-    /// `Unfold All` / `Fold All` controls, and live animated `FileEditBeam`s on harness edits.
+    /// bound `git ws` station, complete with:
+    /// - A 3D Worktrees Board mounted on the west edge with clickable ▲ / ▼ arrows to navigate & stage worktrees
+    /// - A live staged 3D Filesystem Tree plinth with foldable folders, folded notification badges,
+    ///   on-iso `Unfold All` / `Fold All` controls, and animated `FileEditBeam`s on harness edits.
     fn emit_project_fs_island(
         &self,
         pidx: usize,
@@ -4565,12 +5057,41 @@ impl IsoSceneEngine {
             .unwrap_or(&empty_folded);
         let root_folded = folded_set.contains("");
 
-        // Count total files and changed files across the entire workspace
+        let worktrees = effective_worktrees(proj);
+        let has_wt_board = !worktrees.is_empty();
+        let staged_idx = effective_staged_worktree_index(proj, &worktrees);
+        let staged_wt = worktrees.get(staged_idx);
+        let staged_path = staged_wt
+            .map(|w| w.path.clone())
+            .or_else(|| proj.workspace_path.clone());
+        let staged_is_active = staged_wt.is_none_or(|w| w.is_active_workspace);
+        let staged_branch_label = staged_wt.map(|w| {
+            w.branch
+                .clone()
+                .or_else(|| w.head_commit.as_ref().map(|h| format!("@{h}")))
+                .unwrap_or_else(|| w.name.clone())
+        });
+
+        let (wt_board_w, wt_board_d) = worktree_board_dimensions(proj);
+        let (plinth_w, plinth_d) = fs_tree_plinth_dimensions(proj, folded_set);
+        let (total_w, total_d) = fs_island_dimensions(proj, folded_set);
+        let tree_origin_x = if has_wt_board {
+            fs_cell.x + wt_board_w + WT_BOARD_GAP
+        } else {
+            fs_cell.x
+        };
+        let row_pitch = 1.48;
+
+        // Count total files and changed files across the currently staged worktree
         let total_files = proj.fs_entries.iter().filter(|e| !e.is_dir).count();
         let total_changed_files = proj
             .fs_entries
             .iter()
-            .filter(|e| !e.is_dir && (e.status != "clean" || proj.fs_file_edit_seq.contains_key(&e.path)))
+            .filter(|e| {
+                !e.is_dir
+                    && (e.status != "clean"
+                        || (staged_is_active && proj.fs_file_edit_seq.contains_key(&e.path)))
+            })
             .count();
 
         // Build visible hierarchical rows respecting folded directories
@@ -4625,20 +5146,17 @@ impl IsoSceneEngine {
             }
         }
 
-        let (plinth_w, plinth_d) = fs_island_dimensions(proj, folded_set);
-        let row_pitch = 1.48;
-
         nodes.push(DraggableNodeInfo {
             node_id: fs_node_id.clone(),
             label: format!("FS · {}", proj.id),
             anchor: fs_cell,
-            width: plinth_w,
-            depth: plinth_d,
-            bounds: IsoBounds::from_box(fs_cell.x, fs_cell.y, fs_cell.z, plinth_w, plinth_d, 0.5),
+            width: total_w,
+            depth: total_d,
+            bounds: IsoBounds::from_box(fs_cell.x, fs_cell.y, fs_cell.z, total_w, total_d, 0.5),
             accent: "#0f766e".into(),
         });
 
-        // Dashed green bridge connector from the Builder `git ws` cube to this FS Island
+        // Dashed bridge connector from the Builder `git ws` cube to this FS Island (landing on the Worktrees Board)
         let recently_edited = proj.fs_last_edit_seq > 0
             && self.event_count.saturating_sub(proj.fs_last_edit_seq) <= 3;
         primitives.push(RenderPrimitive::Connector {
@@ -4654,11 +5172,459 @@ impl IsoSceneEngine {
             animated: recently_edited,
         });
 
-        // Grounded FS Plinth Floor + Top Control Rail
+        // -----------------------------------------------------------------
+        // 3D WORKTREES BOARD (west wing of FS Island, with ▲ / ▼ navigation)
+        // -----------------------------------------------------------------
+        if has_wt_board {
+            let mut scroll = self
+                .worktree_scroll_by_project
+                .get(&proj.id)
+                .copied()
+                .unwrap_or(0);
+            keep_worktree_in_view(&mut scroll, staged_idx, worktrees.len(), MAX_VISIBLE_WORKTREES);
+            let visible_end = (scroll + MAX_VISIBLE_WORKTREES).min(worktrees.len());
+
+            // Physical coupler bridge linking the Worktrees Board to the staged FS Tree plinth
+            primitives.push(RenderPrimitive::Box {
+                id: format!("wt_bridge_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                x: fs_cell.x + wt_board_w - 0.1,
+                y: fs_cell.y + 1.1,
+                z: 0.0,
+                w: WT_BOARD_GAP + 0.2,
+                d: (wt_board_d.min(plinth_d) - 2.2).max(2.4),
+                h: 0.28,
+                palette: IsoPalette::Dark,
+                opacity: 0.84,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            let desired_limit = proj.desired_worktree_limit.max(1) as usize;
+            let is_over_limit = worktrees.len() > desired_limit;
+
+            // Grounded Blue (or Orange when over soft limit) Worktrees Board Base Plinth
+            primitives.push(RenderPrimitive::Box {
+                id: format!("wt_board_base_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                x: fs_cell.x,
+                y: fs_cell.y,
+                z: 0.0,
+                w: wt_board_w,
+                d: wt_board_d,
+                h: 0.42,
+                palette: if is_over_limit {
+                    IsoPalette::Orange
+                } else {
+                    IsoPalette::Blue
+                },
+                opacity: 0.92,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Git Worktrees Board — {}", proj.id),
+                    badge: if is_over_limit {
+                        format!("{}/{} OVER", worktrees.len(), desired_limit)
+                    } else {
+                        format!(
+                            "{}/{} WT · CAP {}",
+                            staged_idx + 1,
+                            worktrees.len(),
+                            desired_limit
+                        )
+                    },
+                    accent: if is_over_limit { "#ea580c" } else { "#1d4ed8" }.into(),
+                    subtitle: staged_branch_label
+                        .as_ref()
+                        .map(|b| format!("Staged: {b}")),
+                    body: Some(if is_over_limit {
+                        "Over soft desired worktree limit — hover a linked worktree to Consolidate into main or Delete with confirmation."
+                            .into()
+                    } else {
+                        "Use ▲ / ▼ or click any worktree slab to change the FS Tree stage. Hover a worktree for Checkout, Consolidate, Open in Editor, or Delete."
+                            .into()
+                    }),
+                    fields: vec![
+                        ("Worktrees".into(), worktrees.len().to_string()),
+                        (
+                            "Soft Limit".into(),
+                            format!(
+                                "{} / {} desired{}",
+                                worktrees.len(),
+                                desired_limit,
+                                if is_over_limit {
+                                    " (OVER — consolidate)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        ),
+                        (
+                            "Staged".into(),
+                            staged_branch_label
+                                .clone()
+                                .unwrap_or_else(|| "default".into()),
+                        ),
+                        (
+                            "Active Builder WS".into(),
+                            proj.workspace_path
+                                .clone()
+                                .unwrap_or_else(|| "(unbound)".into()),
+                        ),
+                    ],
+                }),
+            });
+
+            // Sculpted dark backing deck recessed on the Worktrees Board
+            primitives.push(RenderPrimitive::Box {
+                id: format!("wt_board_frame_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                x: fs_cell.x + 0.28,
+                y: fs_cell.y + 0.28,
+                z: 0.42,
+                w: wt_board_w - 0.56,
+                d: wt_board_d - 0.56,
+                h: 0.20,
+                palette: IsoPalette::Dark,
+                opacity: 0.92,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            // Header bezel displaying worktree counter + soft desired limit (`WT 1/2 · CAP 2` or `WT 3/2 OVER`)
+            primitives.push(RenderPrimitive::Box {
+                id: format!("wt_header_rail_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                x: fs_cell.x + 0.45,
+                y: fs_cell.y + 0.42,
+                z: 0.62,
+                w: wt_board_w - 0.90,
+                d: 1.75,
+                h: 0.44,
+                palette: if is_over_limit {
+                    IsoPalette::Orange
+                } else {
+                    IsoPalette::Dark
+                },
+                opacity: 0.98,
+                dashed: false,
+                struck: false,
+                face_label: Some(if is_over_limit {
+                    format!("WT {}/{} OVER", worktrees.len(), desired_limit)
+                } else {
+                    format!(
+                        "WT {}/{} · CAP {}",
+                        staged_idx + 1,
+                        worktrees.len(),
+                        desired_limit
+                    )
+                }),
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            // Dedicated right arrow track housing the clickable ▲ / ▼ 3D controls
+            primitives.push(RenderPrimitive::Box {
+                id: format!("wt_nav_rail_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                x: fs_cell.x + 8.55,
+                y: fs_cell.y + 3.05,
+                z: 0.62,
+                w: 1.72,
+                d: (wt_board_d - 3.55).max(4.4),
+                h: 0.16,
+                palette: IsoPalette::Grey,
+                opacity: 0.88,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            // Clickable Up (▲) & Down (▼) 3D navigation arrows on the Worktrees Board
+            primitives.push(RenderPrimitive::IsoActionChip {
+                id: format!("wt_btn_up_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                at: fs_cell.add(9.42, 3.85, 1.08),
+                label: "▲".into(),
+                action: "wt_nav_up".into(),
+                project_id: proj.id.clone(),
+                target_path: None,
+                accent: "#1d4ed8".into(),
+                disabled: staged_idx == 0,
+            });
+            primitives.push(RenderPrimitive::IsoActionChip {
+                id: format!("wt_btn_down_{}", proj.id),
+                node_id: fs_node_id.clone(),
+                at: fs_cell.add(9.42, wt_board_d - 1.25, 1.08),
+                label: "▼".into(),
+                action: "wt_nav_down".into(),
+                project_id: proj.id.clone(),
+                target_path: None,
+                accent: "#1d4ed8".into(),
+                disabled: staged_idx + 1 >= worktrees.len(),
+            });
+
+            // Worktree rows inside the visible window
+            let slot_pitch = 2.08;
+            let mut staged_connector_from: Option<(IsoCoord, f64)> = None;
+
+            for (vis_idx, wt) in worktrees[scroll..visible_end].iter().enumerate() {
+                let abs_idx = scroll + vis_idx;
+                let is_staged = abs_idx == staged_idx;
+                let row_y = fs_cell.y + 3.25 + (vis_idx as f64) * slot_pitch;
+                let slab_x = fs_cell.x + 0.62 + if is_staged { 0.30 } else { 0.0 };
+                let slab_w = 7.25;
+                let slab_d = 1.34;
+                let slab_z = 0.64;
+                let slab_h = if is_staged { 0.66 } else { 0.38 };
+
+                if is_staged {
+                    staged_connector_from = Some((
+                        IsoCoord::new(
+                            slab_x + slab_w,
+                            row_y + slab_d * 0.5,
+                            slab_z + 0.38,
+                        ),
+                        row_y + slab_d * 0.5,
+                    ));
+                }
+
+                let palette = if wt.is_prunable {
+                    IsoPalette::Red
+                } else if wt.is_active_workspace {
+                    IsoPalette::Green
+                } else if is_staged {
+                    IsoPalette::Cyan
+                } else if wt.dirty_count > 0 {
+                    IsoPalette::Orange
+                } else {
+                    IsoPalette::Grey
+                };
+
+                let raw_label = wt
+                    .branch
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| wt.head_commit.as_ref().map(|h| format!("@{h}")))
+                    .unwrap_or_else(|| wt.name.clone());
+                let short_label = shorten_wt_label(&raw_label, 14);
+
+                let status_badge = if wt.is_prunable {
+                    "PRUNABLE".to_string()
+                } else if wt.is_active_workspace && is_staged {
+                    "ACTIVE · STAGED".to_string()
+                } else if wt.is_active_workspace {
+                    "CHECKED OUT".to_string()
+                } else if is_staged {
+                    "STAGED".to_string()
+                } else if wt.is_locked {
+                    "LOCKED".to_string()
+                } else if wt.is_main {
+                    "MAIN".to_string()
+                } else {
+                    "LINKED".to_string()
+                };
+
+                let mut wt_fields = vec![
+                    (
+                        "Branch".into(),
+                        wt.branch
+                            .clone()
+                            .unwrap_or_else(|| {
+                                if wt.is_detached {
+                                    "detached HEAD".into()
+                                } else {
+                                    wt.name.clone()
+                                }
+                            }),
+                    ),
+                    (
+                        "Role".into(),
+                        if wt.is_main {
+                            "Primary (main) worktree".into()
+                        } else {
+                            "Linked git worktree".into()
+                        },
+                    ),
+                    (
+                        "Builder WS".into(),
+                        if wt.is_active_workspace {
+                            "Checked out (git ws)".into()
+                        } else {
+                            "Not checked out".into()
+                        },
+                    ),
+                    (
+                        "FS Stage".into(),
+                        if is_staged {
+                            "Staged on FS Tree".into()
+                        } else {
+                            "Click slab or ▲/▼ to stage".into()
+                        },
+                    ),
+                    (
+                        "Changes".into(),
+                        if wt.dirty_count > 0 {
+                            format!("{} dirty file(s)", wt.dirty_count)
+                        } else {
+                            "Clean".into()
+                        },
+                    ),
+                ];
+                if let Some(ref commit) = wt.head_commit {
+                    wt_fields.insert(1, ("HEAD".into(), commit.clone()));
+                }
+                if !wt.is_main && (wt.ahead_count > 0 || wt.behind_count > 0) {
+                    wt_fields.push((
+                        "vs Target".into(),
+                        format!("+{} / -{}", wt.ahead_count, wt.behind_count),
+                    ));
+                }
+                if !wt.touched_areas.is_empty() {
+                    wt_fields.push(("Touched Areas".into(), wt.touched_areas.join(", ")));
+                }
+                wt_fields.push((
+                    "Soft Limit".into(),
+                    format!("{} / {} desired", worktrees.len(), desired_limit),
+                ));
+                if wt.is_locked {
+                    wt_fields.push(("Lock".into(), "Locked".into()));
+                }
+                if wt.is_prunable {
+                    wt_fields.push(("Directory".into(), "Missing (prunable)".into()));
+                }
+
+                let body_text = if wt.is_prunable {
+                    "Worktree directory is missing on disk. Delete/prune to clean up git metadata."
+                } else if wt.is_main {
+                    "Primary repository checkout. Cannot be deleted via git worktree remove; click to stage or checkout."
+                } else if wt.is_active_workspace {
+                    "Currently checked out as the project's active git ws. Hover actions let you consolidate into main, open in editor, or delete with confirmation."
+                } else {
+                    "Linked git worktree. Click to stage its filesystem tree, or hover to Checkout, Consolidate into main, Open in Editor, or Delete."
+                };
+
+                primitives.push(RenderPrimitive::WorktreeNode {
+                    id: format!("wt_node_{}_{}", proj.id, abs_idx),
+                    node_id: fs_node_id.clone(),
+                    project_id: proj.id.clone(),
+                    path: wt.path.clone(),
+                    label: short_label,
+                    branch: wt.branch.clone(),
+                    head_commit: wt.head_commit.clone(),
+                    index: abs_idx,
+                    total_count: worktrees.len(),
+                    is_main: wt.is_main,
+                    is_detached: wt.is_detached,
+                    is_locked: wt.is_locked,
+                    is_prunable: wt.is_prunable,
+                    dirty_count: wt.dirty_count,
+                    ahead_count: wt.ahead_count,
+                    behind_count: wt.behind_count,
+                    touched_areas: wt.touched_areas.clone(),
+                    desired_worktree_limit: proj.desired_worktree_limit.max(1),
+                    is_staged,
+                    is_active_workspace: wt.is_active_workspace,
+                    x: slab_x,
+                    y: row_y,
+                    z: slab_z,
+                    w: slab_w,
+                    d: slab_d,
+                    h: slab_h,
+                    palette,
+                    inspect: Some(InspectInfo {
+                        title: format!("Worktree · {raw_label}"),
+                        badge: status_badge,
+                        accent: palette.colors().stroke.into(),
+                        subtitle: Some(wt.path.clone()),
+                        body: Some(body_text.into()),
+                        fields: wt_fields,
+                    }),
+                });
+
+                if wt.dirty_count > 0 {
+                    primitives.push(RenderPrimitive::IsoBadge {
+                        id: format!("wt_dirty_badge_{}_{}", proj.id, abs_idx),
+                        node_id: fs_node_id.clone(),
+                        at: IsoCoord::new(
+                            slab_x - 0.55,
+                            row_y + slab_d * 0.68,
+                            slab_z + 0.25,
+                        ),
+                        text: format!("{} Δ", wt.dirty_count),
+                        bg: "#ea580c".into(),
+                        fg: "#ffffff".into(),
+                        pulse: false,
+                        inspect: None,
+                    });
+                }
+            }
+
+            // Overflow scroll cues when > MAX_VISIBLE_WORKTREES exist
+            if scroll > 0 {
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("wt_scroll_up_{}", proj.id),
+                    node_id: fs_node_id.clone(),
+                    at: fs_cell.add(4.3, 2.75, 1.05),
+                    text: format!("↑ {scroll}"),
+                    bg: "#334155".into(),
+                    fg: "#f8fafc".into(),
+                    pulse: false,
+                    inspect: None,
+                });
+            }
+            if visible_end < worktrees.len() {
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("wt_scroll_down_{}", proj.id),
+                    node_id: fs_node_id.clone(),
+                    at: fs_cell.add(4.3, wt_board_d - 0.35, 1.02),
+                    text: format!("↓ {}", worktrees.len() - visible_end),
+                    bg: "#334155".into(),
+                    fg: "#f8fafc".into(),
+                    pulse: false,
+                    inspect: None,
+                });
+            }
+
+            // Animated conduit from the staged worktree slab straight across into the FS Tree Stage!
+            if let Some((from_pt, from_y)) = staged_connector_from {
+                let target_y = from_y.clamp(fs_cell.y + 2.2, fs_cell.y + plinth_d - 1.0);
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_wt_stage_{}", proj.id),
+                    from: from_pt,
+                    to: IsoCoord::new(tree_origin_x + 0.22, target_y, 0.52),
+                    color: if staged_is_active {
+                        "#15803d".into()
+                    } else {
+                        "#0891b2".into()
+                    },
+                    dashed: false,
+                    animated: true,
+                });
+            }
+        }
+
+        // Grounded FS Tree Stage Plinth Floor + Top Control Rail
+        let stage_header_label = staged_branch_label
+            .as_deref()
+            .map(|b| format!("FS · {}", shorten_wt_label(b, 14)))
+            .unwrap_or_else(|| "FS TREE".to_string());
+
         primitives.push(RenderPrimitive::Box {
             id: format!("fs_plinth_{}", proj.id),
             node_id: fs_node_id.clone(),
-            x: fs_cell.x,
+            x: tree_origin_x,
             y: fs_cell.y,
             z: 0.0,
             w: plinth_w,
@@ -4678,12 +5644,26 @@ impl IsoSceneEngine {
                     format!("{total_files} FILES")
                 },
                 accent: "#0f766e".into(),
-                subtitle: proj.workspace_path.clone(),
+                subtitle: staged_path.clone().or_else(|| proj.workspace_path.clone()),
                 body: Some(
-                    "Live isometric view of the bound git workspace. Click any folder prism to fold/unfold (folded folders display change badges); click any file slab to open a Visual Diff."
+                    "Live isometric view of the staged git worktree. Use the Worktrees Board to switch stages, click folders to fold/unfold, or click files for Visual Diff."
                         .into(),
                 ),
                 fields: vec![
+                    (
+                        "Staged Worktree".into(),
+                        staged_branch_label
+                            .clone()
+                            .unwrap_or_else(|| "default".into()),
+                    ),
+                    (
+                        "Stage Mode".into(),
+                        if staged_is_active {
+                            "Checked out (active git ws)".into()
+                        } else {
+                            "Preview stage (not checked out)".into()
+                        },
+                    ),
                     ("Files".into(), total_files.to_string()),
                     ("Changed".into(), total_changed_files.to_string()),
                     ("Folded Dirs".into(), folded_set.len().to_string()),
@@ -4694,7 +5674,7 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::Box {
             id: format!("fs_header_rail_{}", proj.id),
             node_id: fs_node_id.clone(),
-            x: fs_cell.x + 0.35,
+            x: tree_origin_x + 0.35,
             y: fs_cell.y + 0.35,
             z: 0.42,
             w: plinth_w - 0.7,
@@ -4704,7 +5684,7 @@ impl IsoSceneEngine {
             opacity: 0.92,
             dashed: false,
             struck: false,
-            face_label: Some("FS TREE".into()),
+            face_label: Some(stage_header_label),
             anim: AnimHint::Static,
             inspect: None,
         });
@@ -4722,7 +5702,7 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::IsoActionChip {
             id: format!("fs_btn_unfold_{}", proj.id),
             node_id: fs_node_id.clone(),
-            at: fs_cell.add(plinth_w - 5.4, 1.05, 0.82),
+            at: IsoCoord::new(tree_origin_x + plinth_w - 5.4, fs_cell.y + 1.05, 0.82),
             label: "Unfold All".into(),
             action: "fs_unfold_all".into(),
             project_id: proj.id.clone(),
@@ -4733,7 +5713,7 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::IsoActionChip {
             id: format!("fs_btn_fold_{}", proj.id),
             node_id: fs_node_id.clone(),
-            at: fs_cell.add(plinth_w - 1.65, 1.05, 0.82),
+            at: IsoCoord::new(tree_origin_x + plinth_w - 1.65, fs_cell.y + 1.05, 0.82),
             label: "Fold All".into(),
             action: "fs_fold_all".into(),
             project_id: proj.id.clone(),
@@ -4743,17 +5723,25 @@ impl IsoSceneEngine {
         });
 
         // Floor caption below the FS Island
-        let metric = if total_files == 0 {
-            "empty repo".to_string()
+        let mut metric_parts: Vec<String> = Vec::new();
+        if let Some(ref br) = staged_branch_label {
+            metric_parts.push(br.clone());
+        }
+        if total_files == 0 {
+            metric_parts.push("empty".to_string());
         } else if total_changed_files > 0 {
-            format!("{total_files} files · {total_changed_files} Δ")
+            metric_parts.push(format!("{total_files} files · {total_changed_files} Δ"));
         } else {
-            format!("{total_files} files")
-        };
+            metric_parts.push(format!("{total_files} files"));
+        }
+        if worktrees.len() > 1 {
+            metric_parts.push(format!("{} wt", worktrees.len()));
+        }
+        let metric = metric_parts.join(" · ");
         primitives.push(RenderPrimitive::FloorCaption {
             id: format!("cap_fs_{}", proj.id),
             node_id: fs_node_id.clone(),
-            at: fs_cell.add(plinth_w * 0.5, plinth_d + 0.8, 0.0),
+            at: fs_cell.add(total_w * 0.5, total_d + 0.8, 0.0),
             title: format!("FS · {}/", proj.id),
             metric: Some(metric),
             color: "#0f766e".into(),
@@ -4772,9 +5760,9 @@ impl IsoSceneEngine {
         }
 
         for (row_idx, row) in visible.iter().enumerate() {
-            let indent_x = fs_cell.x + 0.85 + (row.depth as f64) * 1.45;
+            let indent_x = tree_origin_x + 0.85 + (row.depth as f64) * 1.45;
             let row_y = fs_cell.y + 2.35 + (row_idx as f64) * row_pitch;
-            let slab_w = (plinth_w - (indent_x - fs_cell.x) - 1.35).clamp(3.6, 8.6);
+            let slab_w = (plinth_w - (indent_x - tree_origin_x) - 1.35).clamp(3.6, 8.6);
             let slab_d = 1.04;
             let slab_h = if row.is_dir { 0.64 } else { 0.42 };
             let slab_z = 0.44;
@@ -4826,7 +5814,11 @@ impl IsoSceneEngine {
                         if !prefix.is_empty() && !e.path.starts_with(&prefix) {
                             continue;
                         }
-                        let seq = proj.fs_file_edit_seq.get(&e.path).copied().unwrap_or(0);
+                        let seq = if staged_is_active {
+                            proj.fs_file_edit_seq.get(&e.path).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
                         let is_changed = e.status != "clean" || seq > 0;
                         if is_changed {
                             changed += 1;
@@ -4840,7 +5832,11 @@ impl IsoSceneEngine {
                     }
                     (changed, add_sum, rem_sum, changed_names, max_seq)
                 } else {
-                    let seq = proj.fs_file_edit_seq.get(&row.path).copied().unwrap_or(0);
+                    let seq = if staged_is_active {
+                        proj.fs_file_edit_seq.get(&row.path).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
                     (0, row.added_lines, row.removed_lines, Vec::new(), seq)
                 };
 
@@ -4876,6 +5872,9 @@ impl IsoSceneEngine {
                     },
                 ),
             ];
+            if let Some(ref br) = staged_branch_label {
+                fields.push(("Worktree".into(), br.clone()));
+            }
             if row.is_dir {
                 fields.push(("Changed Files Inside".into(), changed_descendants.to_string()));
                 if dir_added > 0 || dir_removed > 0 {
@@ -4893,7 +5892,7 @@ impl IsoSceneEngine {
 
             let inspect_body = if row.is_dir && !hidden_changed_list.is_empty() {
                 Some(format!("Changed files:\n{}", hidden_changed_list.join("\n")))
-            } else if !row.is_dir && row.entry_ref.is_some() {
+            } else if !row.is_dir && row.entry_ref.is_some() && staged_is_active {
                 proj.fs_diff_previews
                     .get(&row.path)
                     .map(|p| {
@@ -4909,6 +5908,7 @@ impl IsoSceneEngine {
                 id: format!("fs_node_{}_{}", proj.id, row_idx),
                 node_id: fs_node_id.clone(),
                 project_id: proj.id.clone(),
+                worktree_path: staged_path.clone(),
                 path: row.path.clone(),
                 name: row.name.clone(),
                 is_dir: row.is_dir,
@@ -4945,7 +5945,10 @@ impl IsoSceneEngine {
                         row.status.to_uppercase()
                     },
                     accent: palette.colors().stroke.into(),
-                    subtitle: Some(format!("{} · {}", proj.id, row.path)),
+                    subtitle: Some(match &staged_branch_label {
+                        Some(br) => format!("{} [{}] · {}", proj.id, br, row.path),
+                        None => format!("{} · {}", proj.id, row.path),
+                    }),
                     body: inspect_body,
                     fields,
                 }),
@@ -5013,7 +6016,11 @@ impl IsoSceneEngine {
             primitives.push(RenderPrimitive::IsoBadge {
                 id: format!("fs_overflow_{}", proj.id),
                 node_id: fs_node_id.clone(),
-                at: fs_cell.add(plinth_w * 0.5, plinth_d - 0.55, 0.72),
+                at: IsoCoord::new(
+                    tree_origin_x + plinth_w * 0.5,
+                    fs_cell.y + plinth_d - 0.55,
+                    0.72,
+                ),
                 text: format!("+{overflow_hidden} more files"),
                 bg: "#334155".into(),
                 fg: "#f8fafc".into(),
@@ -5022,8 +6029,8 @@ impl IsoSceneEngine {
             });
         }
 
-        // Animated 3D FileEditBeam(s) from the Builder Cube -> edited File slab (or nearest visible folded folder!)
-        if proj.fs_last_edit_seq > 0 && !proj.fs_last_edit_paths.is_empty() {
+        // Animated 3D FileEditBeam(s) from the Builder Cube -> edited File slab (when staging the active workspace!)
+        if staged_is_active && proj.fs_last_edit_seq > 0 && !proj.fs_last_edit_paths.is_empty() {
             let builder_origin = pcell.add(3.05, 27.55, 2.65);
             let builder_node_id = format!("project:{pidx}");
             for (beam_idx, edited_path) in proj.fs_last_edit_paths.iter().take(4).enumerate() {
@@ -5071,6 +6078,16 @@ impl IsoSceneEngine {
             }
         }
     }
+}
+
+fn shorten_wt_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{prefix}…")
 }
 
 fn fs_file_palette(path: &str, status: &str) -> IsoPalette {

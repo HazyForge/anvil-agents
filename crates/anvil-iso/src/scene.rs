@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::events::{
     BurstFlushReason, FileDiffPreviewViz, FsTreeEntryViz, OutboundItemViz, VizEvent, VizEventKind,
+    WorktreeViz,
 };
 use crate::grid::{IsoCoord, ScreenPoint};
 use crate::iso_graph;
@@ -166,6 +167,19 @@ pub struct ProjectVizState {
     pub fs_last_edit_tool: Option<String>,
     #[serde(default)]
     pub fs_last_edit_harness: Option<String>,
+    // Git Worktrees 3D Board + per-worktree staged FS trees + soft worktree budget
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeViz>,
+    #[serde(default)]
+    pub staged_worktree_path: Option<String>,
+    #[serde(default)]
+    pub fs_entries_by_worktree: BTreeMap<String, Vec<FsTreeEntryViz>>,
+    #[serde(default = "default_desired_worktree_limit")]
+    pub desired_worktree_limit: u8,
+}
+
+fn default_desired_worktree_limit() -> u8 {
+    3
 }
 
 fn default_missing_state() -> String {
@@ -394,11 +408,10 @@ pub struct SceneTelemetry {
 /// so newly spawned groups never start overlapped with existing or user-dragged buildings.
 pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
     iso_graph! {
-        node "ingress"         @ (  0,   0, 0),
-        node "belt"            @ ( 14,   2, 0),
+        node "history"         @ (-13,   0, 0),
+        node "belt"            @ ( 19,   0, 0),
         node "router_splitter" @ ( 35,   6, 0),
-        node "history"         @ ( -2, -26, 0),
-        node "outbound_bus"    @ ( 18, -21, 0),
+        node "outbound_bus"    @ ( 19, -28, 0),
         node "global"          @ ( 48, -17, 0),
         node "fluff_bin"       @ ( -6,  16, 0),
         node "lane_q"          @ ( 10,  21, 0),
@@ -415,6 +428,7 @@ pub struct IsoSceneEngine {
     pub(crate) show_grid: bool,
     pub(crate) show_fs_tree: bool,
     pub(crate) fs_folded_by_project: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) worktree_scroll_by_project: BTreeMap<String, usize>,
     pub(crate) snap_step: f64,
     pub(crate) node_anchors: BTreeMap<String, IsoCoord>,
     /// Nodes explicitly moved by the user via `snap_node_delta` (never auto-nudged on growth).
@@ -468,6 +482,7 @@ impl IsoSceneEngine {
             show_grid: true,
             show_fs_tree: true,
             fs_folded_by_project: BTreeMap::new(),
+            worktree_scroll_by_project: BTreeMap::new(),
             snap_step: 1.0,
             node_anchors: default_node_anchors(),
             manually_dragged_nodes: BTreeSet::new(),
@@ -586,6 +601,70 @@ impl IsoSceneEngine {
             .and_then(|p| p.fs_diff_previews.get(&norm))
     }
 
+    /// Return the currently staged git worktree path for `project_id`, if any.
+    pub fn staged_worktree_path(&self, project_id: &str) -> Option<String> {
+        let proj = self.projects.iter().find(|p| p.id == project_id)?;
+        let list = effective_worktrees(proj);
+        if list.is_empty() {
+            return proj.staged_worktree_path.clone().or_else(|| proj.workspace_path.clone());
+        }
+        let idx = effective_staged_worktree_index(proj, &list);
+        Some(list[idx].path.clone())
+    }
+
+    /// Select and stage a specific git worktree onto `project_id`'s FS Island stage.
+    /// Returns the newly staged canonical worktree path if found.
+    pub fn select_worktree(&mut self, project_id: &str, worktree_path: &str) -> Option<String> {
+        let slot_idx = self.projects.iter().position(|p| p.id == project_id)?;
+        let (target_path, target_idx, total) = {
+            let proj = &self.projects[slot_idx];
+            let list = effective_worktrees(proj);
+            let idx = list.iter().position(|w| w.path == worktree_path)?;
+            (list[idx].path.clone(), idx, list.len())
+        };
+
+        {
+            let proj = &mut self.projects[slot_idx];
+            let changed = proj.staged_worktree_path.as_deref() != Some(target_path.as_str());
+            proj.staged_worktree_path = Some(target_path.clone());
+            if let Some(cached) = proj.fs_entries_by_worktree.get(&target_path).cloned() {
+                proj.fs_entries = cached;
+            } else if changed && proj.workspace_path.as_deref() != Some(target_path.as_str()) {
+                proj.fs_entries.clear();
+            }
+        }
+
+        let scroll = self
+            .worktree_scroll_by_project
+            .entry(project_id.to_string())
+            .or_insert(0);
+        keep_worktree_in_view(
+            scroll,
+            target_idx,
+            total,
+            crate::floor_layout::MAX_VISIBLE_WORKTREES,
+        );
+        self.ensure_fs_anchor(slot_idx, project_id);
+        Some(target_path)
+    }
+
+    /// Step the staged git worktree selection up (`delta < 0`) or down (`delta > 0`) on the 3D board.
+    /// Returns the newly staged worktree path.
+    pub fn step_worktree(&mut self, project_id: &str, delta: i32) -> Option<String> {
+        let slot_idx = self.projects.iter().position(|p| p.id == project_id)?;
+        let target_path = {
+            let proj = &self.projects[slot_idx];
+            let list = effective_worktrees(proj);
+            if list.is_empty() {
+                return None;
+            }
+            let cur = effective_staged_worktree_index(proj, &list);
+            let next = (cur as i64 + delta as i64).clamp(0, (list.len() - 1) as i64) as usize;
+            list[next].path.clone()
+        };
+        self.select_worktree(project_id, &target_path)
+    }
+
     /// Build a [`crate::FloorPlacer`] populated with the true aggregate [`crate::IsoBounds`] of
     /// every currently active grouped object on the floor (core stations, registered/pending
     /// projects, and active filesystem islands).
@@ -596,12 +675,11 @@ impl IsoSceneEngine {
     ) -> crate::floor_layout::FloorPlacer {
         let mut placer = crate::floor_layout::FloorPlacer::new();
 
-        // 1. Always-present core stations (base pad + docks + tool decks)
-        const CORE_IDS: [&str; 9] = [
-            "ingress",
+        // 1. Always-present core stations (base pad + attached wings + docks + tool decks)
+        const CORE_IDS: [&str; 8] = [
+            "history",
             "belt",
             "router_splitter",
-            "history",
             "outbound_bus",
             "global",
             "fluff_bin",
@@ -816,6 +894,8 @@ impl IsoSceneEngine {
     /// snaps to `self.snap_step`, and persists the updated anchor so all live stacks, crates,
     /// cutoffs, and connectors stay locked to the moved node.
     pub fn snap_node_delta(&mut self, node_id: &str, screen_dx: f64, screen_dy: f64) -> Option<IsoCoord> {
+        // Burst Crate is physically attached to `history`, so legacy `"ingress"` snaps move `"history"`.
+        let node_id = if node_id == "ingress" { "history" } else { node_id };
         let current = if let Some(c) = self.node_anchors.get(node_id).copied() {
             c
         } else if let Some(pid) = node_id.strip_prefix("fs:") {
@@ -881,6 +961,8 @@ impl IsoSceneEngine {
         self.pending_project_slots.clear();
         self.projects.clear();
         self.bin_entries.clear();
+        self.fs_folded_by_project.clear();
+        self.worktree_scroll_by_project.clear();
         // Clear dynamic anchors for projects & FS islands so fresh replays place cleanly against
         // current core station bounds (while preserving any user-dragged core station positions).
         self.node_anchors
@@ -1698,6 +1780,10 @@ impl IsoSceneEngine {
                         fs_last_edit_seq: 0,
                         fs_last_edit_tool: None,
                         fs_last_edit_harness: None,
+                        worktrees: Vec::new(),
+                        staged_worktree_path: None,
+                        fs_entries_by_worktree: BTreeMap::new(),
+                        desired_worktree_limit: default_desired_worktree_limit(),
                     });
                     let slot = self.projects.len() - 1;
                     self.ensure_project_anchor(slot);
@@ -1934,15 +2020,31 @@ impl IsoSceneEngine {
                 preferred_harness,
                 preferred_model,
                 builder_paused,
+                desired_worktree_limit,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
+                let prev_ws = proj.workspace_path.clone();
                 proj.git_repo_state = git_repo_state.clone();
                 proj.worker_id = worker_id;
-                proj.workspace_path = workspace_path;
+                proj.workspace_path = workspace_path.clone();
                 proj.verified_git = verified_git;
                 proj.builder_harness = preferred_harness;
                 proj.builder_model = preferred_model;
                 proj.builder_paused = builder_paused;
+                if desired_worktree_limit > 0 {
+                    proj.desired_worktree_limit = desired_worktree_limit;
+                }
+                if let Some(ref new_ws) = workspace_path {
+                    for wt in &mut proj.worktrees {
+                        wt.is_active_workspace = wt.path == *new_ws;
+                    }
+                    if proj.staged_worktree_path.is_none() || proj.staged_worktree_path == prev_ws {
+                        proj.staged_worktree_path = Some(new_ws.clone());
+                        if let Some(cached) = proj.fs_entries_by_worktree.get(new_ws).cloned() {
+                            proj.fs_entries = cached;
+                        }
+                    }
+                }
                 if git_repo_state == "acquired" && proj.builder_status == "unbound" {
                     proj.builder_status = "idle".to_string();
                 } else if git_repo_state != "acquired" && proj.builder_status == "idle" {
@@ -2153,17 +2255,24 @@ impl IsoSceneEngine {
                 entries,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
-                if !workspace_path.trim().is_empty() {
-                    proj.workspace_path = Some(workspace_path);
+                let ws_key = workspace_path.trim().to_string();
+                if !ws_key.is_empty() {
+                    if proj.workspace_path.is_none() {
+                        proj.workspace_path = Some(ws_key.clone());
+                    }
                     if proj.git_repo_state == "missing" {
                         proj.git_repo_state = "acquired".to_string();
                     }
                 }
+                let base_hint = if !ws_key.is_empty() {
+                    Some(ws_key.as_str())
+                } else {
+                    proj.workspace_path.as_deref()
+                };
                 let mut normalized: Vec<FsTreeEntryViz> = Vec::with_capacity(entries.len());
                 let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
                 for mut e in entries {
-                    let Some(norm) = normalize_rel_path(&e.path, proj.workspace_path.as_deref())
-                    else {
+                    let Some(norm) = normalize_rel_path(&e.path, base_hint) else {
                         continue;
                     };
                     if norm.is_empty() {
@@ -2188,7 +2297,26 @@ impl IsoSceneEngine {
                     normalized.push(e);
                 }
                 sort_fs_entries(&mut normalized);
-                proj.fs_entries = normalized;
+                let dirty_count = normalized
+                    .iter()
+                    .filter(|e| !e.is_dir && e.status != "clean")
+                    .count();
+                if !ws_key.is_empty() {
+                    proj.fs_entries_by_worktree
+                        .insert(ws_key.clone(), normalized.clone());
+                    if let Some(wt) = proj.worktrees.iter_mut().find(|w| w.path == ws_key) {
+                        wt.dirty_count = dirty_count;
+                    }
+                }
+                let matches_stage = proj.staged_worktree_path.is_none()
+                    || ws_key.is_empty()
+                    || proj.staged_worktree_path.as_deref() == Some(ws_key.as_str());
+                if matches_stage {
+                    if proj.staged_worktree_path.is_none() && !ws_key.is_empty() {
+                        proj.staged_worktree_path = Some(ws_key);
+                    }
+                    proj.fs_entries = normalized;
+                }
                 proj.last_touched_tick = tick;
                 if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
                     self.ensure_fs_anchor(slot_idx, &project_id);
@@ -2220,6 +2348,13 @@ impl IsoSceneEngine {
                         &diff_previews,
                         tick,
                     );
+                    if let Some(active_ws) = proj.workspace_path.clone()
+                        && (proj.staged_worktree_path.is_none()
+                            || proj.staged_worktree_path.as_deref() == Some(active_ws.as_str()))
+                    {
+                        proj.fs_entries_by_worktree
+                            .insert(active_ws, proj.fs_entries.clone());
+                    }
                     let delta = if added_lines > 0 || removed_lines > 0 {
                         format!(" (+{added_lines} -{removed_lines})")
                     } else {
@@ -2232,6 +2367,84 @@ impl IsoSceneEngine {
                     ));
                 }
                 proj.last_touched_tick = tick;
+            }
+            VizEvent::WorkspaceWorktreesSnapshot {
+                project_id,
+                active_workspace_path,
+                staged_worktree_path,
+                mut worktrees,
+                desired_worktree_limit,
+            } => {
+                let active_key = active_workspace_path.trim().to_string();
+                let (selected_idx, total_wt) = {
+                    let proj = self.ensure_project(&project_id, tick);
+                    if desired_worktree_limit > 0 {
+                        proj.desired_worktree_limit = desired_worktree_limit;
+                    }
+                    if !active_key.is_empty() {
+                        if proj.workspace_path.is_none() {
+                            proj.workspace_path = Some(active_key.clone());
+                        }
+                        if proj.git_repo_state == "missing" {
+                            proj.git_repo_state = "acquired".to_string();
+                        }
+                        for wt in &mut worktrees {
+                            wt.is_active_workspace = wt.path == active_key;
+                        }
+                    }
+                    // Retain cached FS trees only for surviving worktrees
+                    let valid_paths: BTreeSet<&str> =
+                        worktrees.iter().map(|w| w.path.as_str()).collect();
+                    proj.fs_entries_by_worktree
+                        .retain(|k, _| valid_paths.contains(k.as_str()));
+
+                    proj.worktrees = worktrees;
+                    if let Some(req_stage) = staged_worktree_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && proj.worktrees.iter().any(|w| w.path == req_stage)
+                    {
+                        proj.staged_worktree_path = Some(req_stage.to_string());
+                    } else {
+                        let still_valid = proj
+                            .staged_worktree_path
+                            .as_deref()
+                            .is_some_and(|sp| proj.worktrees.iter().any(|w| w.path == sp));
+                        if !still_valid {
+                            let next_stage = proj
+                                .worktrees
+                                .iter()
+                                .find(|w| w.is_active_workspace)
+                                .or_else(|| proj.worktrees.first())
+                                .map(|w| w.path.clone());
+                            proj.staged_worktree_path = next_stage;
+                        }
+                    }
+
+                    if let Some(ref sp) = proj.staged_worktree_path
+                        && let Some(cached) = proj.fs_entries_by_worktree.get(sp).cloned()
+                    {
+                        proj.fs_entries = cached;
+                    }
+                    proj.last_touched_tick = tick;
+                    let list = effective_worktrees(proj);
+                    let idx = effective_staged_worktree_index(proj, &list);
+                    (idx, list.len())
+                };
+                let scroll = self
+                    .worktree_scroll_by_project
+                    .entry(project_id.clone())
+                    .or_insert(0);
+                keep_worktree_in_view(
+                    scroll,
+                    selected_idx,
+                    total_wt,
+                    crate::floor_layout::MAX_VISIBLE_WORKTREES,
+                );
+                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
+                    self.ensure_fs_anchor(slot_idx, &project_id);
+                }
             }
         }
     }
@@ -3648,11 +3861,95 @@ impl IsoSceneEngine {
                 fs_last_edit_seq: 0,
                 fs_last_edit_tool: None,
                 fs_last_edit_harness: None,
+                worktrees: Vec::new(),
+                staged_worktree_path: None,
+                fs_entries_by_worktree: BTreeMap::new(),
+                desired_worktree_limit: default_desired_worktree_limit(),
             });
             let idx = self.projects.len() - 1;
             self.ensure_project_anchor(idx);
             &mut self.projects[idx]
         }
+    }
+}
+
+pub(crate) fn effective_worktrees(proj: &ProjectVizState) -> Vec<WorktreeViz> {
+    if !proj.worktrees.is_empty() {
+        return proj.worktrees.clone();
+    }
+    if let Some(ws) = proj
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let name = ws
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&proj.id)
+            .to_string();
+        let dirty_count = proj
+            .fs_entries
+            .iter()
+            .filter(|e| !e.is_dir && e.status != "clean")
+            .count();
+        return vec![WorktreeViz {
+            path: ws.to_string(),
+            name,
+            branch: None,
+            head_commit: None,
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count,
+            is_active_workspace: true,
+            ahead_count: 0,
+            behind_count: 0,
+            touched_areas: Vec::new(),
+        }];
+    }
+    Vec::new()
+}
+
+pub(crate) fn effective_staged_worktree_index(
+    proj: &ProjectVizState,
+    list: &[WorktreeViz],
+) -> usize {
+    if list.is_empty() {
+        return 0;
+    }
+    if let Some(sp) = proj.staged_worktree_path.as_deref()
+        && let Some(idx) = list.iter().position(|w| w.path == sp)
+    {
+        return idx;
+    }
+    if let Some(idx) = list.iter().position(|w| w.is_active_workspace) {
+        return idx;
+    }
+    0
+}
+
+pub(crate) fn keep_worktree_in_view(
+    scroll: &mut usize,
+    selected_idx: usize,
+    total: usize,
+    window: usize,
+) {
+    if total <= window {
+        *scroll = 0;
+        return;
+    }
+    if selected_idx < *scroll {
+        *scroll = selected_idx;
+    } else if selected_idx >= *scroll + window {
+        *scroll = selected_idx + 1 - window;
+    }
+    let max_scroll = total.saturating_sub(window);
+    if *scroll > max_scroll {
+        *scroll = max_scroll;
     }
 }
 

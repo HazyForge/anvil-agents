@@ -575,3 +575,403 @@ async fn anti_polling_guard_and_graceful_max_turns_recovery_prevent_false_failur
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn coordinate_worktrees_enforces_soft_override_anti_habit_guard_and_renders_contract() {
+    let base = std::env::temp_dir().join(format!(
+        "anvil-pm-wt-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let runtime_dir = base.join("runtime");
+    let main_repo = base.join("repo");
+    std::fs::create_dir_all(&main_repo).unwrap();
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&main_repo, &["init", "-b", "master"]);
+    git(&main_repo, &["config", "user.email", "pm@anvil.local"]);
+    git(&main_repo, &["config", "user.name", "Anvil PM"]);
+    std::fs::create_dir_all(main_repo.join("src/core")).unwrap();
+    std::fs::write(main_repo.join("src/core/lib.rs"), "pub fn ok() {}\n").unwrap();
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-m", "init"]);
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("wt-policy-demo");
+    registry
+        .register_project(Project::new("wt-policy-demo", "WT Policy Demo"))
+        .await
+        .unwrap();
+    let canon_main = std::fs::canonicalize(&main_repo)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    registry
+        .bind_workspace(
+            &pid,
+            WorkspaceBinding::on_worker("local", &canon_main)
+                .with_git_verified(true)
+                .with_branch("master"),
+        )
+        .await
+        .unwrap();
+    registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Parallel UI + Core Pass", "Coordinate worktrees cleanly"),
+        )
+        .await
+        .unwrap();
+
+    let workers = WorkerRegistry::with_local_defaults(runtime_dir).await;
+    let outbound = Arc::new(
+        OutboundChatBus::spawn(
+            Arc::new(InMemoryHistoryStore::new()),
+            None,
+            OutboundBatchConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    // Scripted PM turns exercising default desired_worktree_limit = 3:
+    // 1) create feat/one (2/3 within default limit 3)
+    // 2) create feat/two (3/3 at default limit 3)
+    // 3) create feat/three (4/3 silent +1 soft-override with concrete reason -> succeeds, streak=1)
+    // 4) attempt create feat/four (5/3 -> refused by anti-habit guard!)
+    // 5) checkout feat/one -> active workspace updates
+    // 6) remove feat/three (delete_branch=true) -> count drops to 3/3, streak resets to 0!
+    // 7) final summary
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "wt-1",
+            "coordinate_worktrees",
+            json!({ "action": "create", "branch": "feat/one", "base_ref": "master" }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "wt-2",
+            "coordinate_worktrees",
+            json!({ "action": "create", "branch": "feat/two", "base_ref": "master" }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "wt-3",
+            "coordinate_worktrees",
+            json!({
+                "action": "create",
+                "branch": "feat/three",
+                "base_ref": "master",
+                "reason": "Isolate Claude UI pass overlapping src/core while Codex finishes refactor"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "wt-4",
+            "coordinate_worktrees",
+            json!({
+                "action": "create",
+                "branch": "feat/four",
+                "base_ref": "master",
+                "reason": "Want another one"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "wt-5",
+            "coordinate_worktrees",
+            json!({ "action": "checkout", "worktree_path": "feat/one" }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "wt-6",
+            "coordinate_worktrees",
+            json!({
+                "action": "remove",
+                "worktree_path": "feat/three",
+                "delete_branch": true
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text(
+        "Coordinated worktrees on wt-policy-demo and consolidated back within desired limit 3.",
+    ));
+
+    let organizer = HarnessProjectOrganizer::new(mock)
+        .with_workers(workers.clone())
+        .with_outbound(outbound);
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+
+    let out = organizer
+        .handle_trigger(
+            ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: "coordinate_worktrees_test".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("floor run ok")
+        .expect("organizer output");
+    assert_eq!(out.tool_calls_executed, 6);
+
+    // Check hook results: wt-1 ok (2/3), wt-2 ok (3/3), wt-3 ok (4/3 silent +1), wt-4 failed (anti-habit guard), wt-5 ok, wt-6 ok.
+    let mut results = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            tool_name,
+            success,
+            result_summary,
+            ..
+        } = ev
+            && tool_name == "coordinate_worktrees"
+        {
+            results.push((tool_call_id, success, result_summary));
+        }
+    }
+    assert_eq!(results.len(), 6);
+    assert!(results[0].1, "wt-1 within limit should succeed: {}", results[0].2);
+    assert!(results[1].1, "wt-2 at limit should succeed: {}", results[1].2);
+    assert!(results[2].1, "wt-3 silent +1 should succeed: {}", results[2].2);
+    assert!(
+        results[2].2.contains("Silent +1 soft-override"),
+        "expected soft-override summary, got: {}",
+        results[2].2
+    );
+    assert!(!results[3].1, "wt-4 must be blocked by anti-habit guard");
+    assert!(results[3].2.contains("Anti-habit soft-limit guard"));
+    assert!(results[4].1, "wt-5 checkout should succeed: {}", results[4].2);
+    assert!(results[5].1, "wt-6 remove should succeed: {}", results[5].2);
+
+    // After removing feat/three, active workspace is feat/one, total worktrees == 3, streak reset to 0.
+    let proj = registry.get_project(&pid).await.unwrap().unwrap();
+    assert_eq!(proj.properties.desired_worktree_limit, 3);
+    assert_eq!(proj.properties.consecutive_worktree_overrides, 0);
+    let active_ws = proj.properties.git_repo.as_acquired().unwrap();
+    assert_eq!(active_ws.default_branch.as_deref(), Some("feat/one"));
+
+    // Contract markdown contains worktree budget & non-timid consolidation playbook.
+    let contract = build_stack_contract_markdown(&registry, &pid).await;
+    assert!(contract.contains("## WORKTREE BUDGET & CONSOLIDATION CONTRACT"));
+    assert!(contract.contains("desired_worktree_limit: `3`"));
+    assert!(contract.contains("refs/anvil-backup/"));
+    assert!(contract.contains("feat/one"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn checkpoint_blocks_duplicate_result_publish_unless_run_completed_open_work() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("bobba");
+    registry
+        .register_project(Project::new("bobba", "Bobba"))
+        .await
+        .unwrap();
+    let wi1 = registry
+        .enqueue(&pid, NewWorkItem::new("Scaffold CLI", "Build scaffold"))
+        .await
+        .unwrap();
+    registry.claim_next(&pid).await.unwrap();
+    // Simulate an earlier `scheduled_tick` that already transitioned wi-1 -> completed.
+    registry
+        .sync_work_status(
+            &pid,
+            &wi1.id,
+            WorkItemStatus::Completed,
+            Some("Already completed in scheduled_tick".into()),
+        )
+        .await
+        .unwrap();
+
+    let history = Arc::new(InMemoryHistoryStore::new());
+    let outbound = Arc::new(
+        OutboundChatBus::spawn(
+            Arc::clone(&history) as Arc<dyn anvil_messages::HistoryStore>,
+            None,
+            OutboundBatchConfig {
+                quiet_window_ms: 10,
+                max_window_ms: 40,
+                max_items: 4,
+                ..OutboundBatchConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    // Run 1: stale `agent_settled` checkpoint tries `keep_stack_unchanged` + `publish_update(result)`.
+    // It MUST be visibly blocked with `BLOCKED DUPLICATE RESULT` and publish zero items!
+    let mock1 = MockModel::new();
+    mock1
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![
+                ToolCall::new(
+                    "dup-1",
+                    "keep_stack_unchanged",
+                    json!({ "reason": "wi-1 is already completed" }),
+                ),
+                ToolCall::new(
+                    "dup-2",
+                    "publish_update",
+                    json!({
+                        "kind": "result",
+                        "content": "Completed wi-1: Bobba CLI scaffold is complete.",
+                        "requires_reply": false
+                    }),
+                ),
+            ],
+        ))
+        .push_response(ModelResponse::text(
+            "wi-1 was already completed; skipped duplicate publish.",
+        ));
+
+    let organizer1 = HarnessProjectOrganizer::new(mock1).with_outbound(Arc::clone(&outbound) as Arc<dyn anvil_categorizer::OutboundPublisher>);
+    let (ev_tx1, mut ev_rx1) = broadcast::channel(32);
+    let out1 = organizer1
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled".into(),
+                delta_text: "codex settled (idle)".into(),
+            },
+            &registry,
+            &ev_tx1,
+        )
+        .await
+        .expect("checkpoint 1 ok")
+        .expect("output 1");
+    assert!(!out1.published_to_outbound);
+
+    let mut blocked_event_seen = false;
+    while let Ok(ev) = ev_rx1.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_name,
+            success,
+            result_summary,
+            ..
+        } = ev
+            && tool_name == "publish_update"
+        {
+            assert!(!success, "duplicate result publish must fail visibly");
+            assert!(
+                result_summary.contains("BLOCKED DUPLICATE RESULT"),
+                "expected BLOCKED DUPLICATE RESULT in summary, got: {result_summary}"
+            );
+            blocked_event_seen = true;
+        }
+    }
+    assert!(blocked_event_seen, "expected visible ProjectToolCallCompleted for blocked result");
+    let deliveries1 = outbound.flush_now().await;
+    assert!(
+        deliveries1.is_empty(),
+        "blocked duplicate result must NOT reach OutboundChatBus: {deliveries1:?}"
+    );
+
+    // Run 2: legitimate checkpoint transitions open wi-2 -> completed, THEN calls publish_update(result).
+    // That MUST succeed and deliver 1 `result` update onto OutboundChatBus!
+    let wi2 = registry
+        .enqueue(&pid, NewWorkItem::new("Circle sim", "Add circle sim"))
+        .await
+        .unwrap();
+    registry.claim_next(&pid).await.unwrap();
+
+    let mock2 = MockModel::new();
+    mock2
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "ok-1",
+                "sync_work_status",
+                json!({
+                    "work_id": wi2.id.as_str(),
+                    "status": "completed",
+                    "note": "Circle sim tests pass"
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "ok-2",
+                "publish_update",
+                json!({
+                    "kind": "result",
+                    "content": "Completed wi-2: circle simulation implemented and tested.",
+                    "requires_reply": false
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Marked wi-2 complete and published result."));
+
+    let organizer2 = HarnessProjectOrganizer::new(mock2).with_outbound(Arc::clone(&outbound) as Arc<dyn anvil_categorizer::OutboundPublisher>);
+    let (ev_tx2, mut ev_rx2) = broadcast::channel(32);
+    let out2 = organizer2
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled".into(),
+                delta_text: "codex settled (idle)".into(),
+            },
+            &registry,
+            &ev_tx2,
+        )
+        .await
+        .expect("checkpoint 2 ok")
+        .expect("output 2");
+    assert!(out2.published_to_outbound);
+
+    let mut allowed_event_seen = false;
+    while let Ok(ev) = ev_rx2.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_name,
+            success,
+            ..
+        } = ev
+            && tool_name == "publish_update"
+        {
+            assert!(success, "legitimate completion result publish must succeed");
+            allowed_event_seen = true;
+        }
+    }
+    assert!(allowed_event_seen);
+    let deliveries2 = outbound.flush_now().await;
+    assert_eq!(deliveries2.len(), 1);
+    assert!(deliveries2[0].content.contains("circle simulation"));
+}

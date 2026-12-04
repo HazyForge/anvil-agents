@@ -184,11 +184,21 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
     assert!(has_yeet_in_bin, "reassigned Yeet part should render in fluff_bin");
     assert!(engine.rules().render_macro_source().contains("Yeet"));
 
-    // 4. Houdini RenderScene IR carries draggable footprints, cutoff planes, and hover inspect metadata!
+    // 4. Houdini RenderScene IR carries coupled History + Burst Crate, procedural belt, cutoff planes, and hover inspect metadata!
     let rs = engine.render_scene();
-    assert!(rs.nodes.iter().any(|n| n.node_id == "ingress"));
     assert!(rs.nodes.iter().any(|n| n.node_id == "history"));
+    assert!(rs.nodes.iter().any(|n| n.node_id == "belt"));
     assert!(rs.nodes.iter().any(|n| n.node_id == "project:0"));
+    assert!(rs.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+            if id == "ingress_floor" && node_id == "history"
+    )));
+    assert!(rs.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::BeltRun { id, route_key, .. }
+            if id == "belt_history_to_cat" && route_key == "burst_in"
+    )));
     assert!(rs.primitives.iter().any(|p| matches!(p, anvil_iso::RenderPrimitive::CutoffPlane { .. })));
 
     // 5. Standalone `.excalidraw` v2 export is valid JSON.
@@ -677,6 +687,7 @@ fn builder_station_property_steward_and_unsure_ask_factory_render_cleanly() {
             preferred_harness: "pi".into(),
             preferred_model: "openai-codex/gpt-6.2-sol".into(),
             builder_paused: false,
+            desired_worktree_limit: 2,
         }
     );
     iso_emit!(
@@ -985,6 +996,7 @@ fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
             preferred_harness: "codex".into(),
             preferred_model: "gpt-6.2-sol".into(),
             builder_paused: false,
+            desired_worktree_limit: 2,
         }
     );
     iso_emit!(
@@ -1542,11 +1554,19 @@ fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overla
         }
     }
 
-    // Specifically verify `belt` encloses `cat_out_dock` (+17.2) and `project:0` encloses `p_in_dock` (-2.1)!
+    // Specifically verify `history` encloses its attached Burst Crate + east `history_out_dock` (+20.6),
+    // `belt` encloses west `cat_in_dock` (-1.8) + east `cat_out_dock` (+12.2), and `project:0` encloses `p_in_dock` (-2.1)!
+    let hist_node = scene.nodes.iter().find(|n| n.node_id == "history").unwrap();
+    assert!(
+        hist_node.bounds.max_x >= hist_node.anchor.x + 20.5,
+        "history bounds must include attached Burst Crate and east history_out_dock, got {:?}",
+        hist_node.bounds
+    );
     let belt_node = scene.nodes.iter().find(|n| n.node_id == "belt").unwrap();
     assert!(
-        belt_node.bounds.max_x >= belt_node.anchor.x + 17.1,
-        "belt bounds must include cat_out_dock, got {:?}",
+        belt_node.bounds.min_x <= belt_node.anchor.x - 1.7
+            && belt_node.bounds.max_x >= belt_node.anchor.x + 12.1,
+        "belt bounds must include west cat_in_dock and east cat_out_dock, got {:?}",
         belt_node.bounds
     );
     let p0_node = scene.nodes.iter().find(|n| n.node_id == "project:0").unwrap();
@@ -1606,6 +1626,780 @@ fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overla
         "newly spawned project:0 ({:?}) must not start overlapped with dragged global ({:?})",
         fresh_proj.bounds,
         moved_global.bounds
+    );
+}
+
+#[test]
+fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "anvil".into(),
+            name: "Anvil".into(),
+            summary: "Rust agent harness".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ProjectPropertiesUpdated {
+            project_id: "anvil".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "local".into(),
+            workspace_path: Some("/repo/anvil".into()),
+            verified_git: true,
+            preferred_harness: "codex".into(),
+            preferred_model: "gpt-6.2-sol".into(),
+            builder_paused: false,
+            desired_worktree_limit: 2,
+        }
+    );
+
+    // Emit 6 worktrees (> MAX_VISIBLE_WORKTREES=5 and > desired_worktree_limit=2) so scrolling, ▲/▼, and OVER limit indicator are tested!
+    let worktrees = vec![
+        anvil_iso::WorktreeViz {
+            path: "/repo/anvil".into(),
+            name: "anvil".into(),
+            branch: Some("master".into()),
+            head_commit: Some("857c30e".into()),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count: 0,
+            is_active_workspace: true,
+            ahead_count: 0,
+            behind_count: 0,
+            touched_areas: Vec::new(),
+        },
+        anvil_iso::WorktreeViz {
+            path: "/repo/anvil-wt-ui".into(),
+            name: "anvil-wt-ui".into(),
+            branch: Some("feat/worktrees-3d".into()),
+            head_commit: Some("a4ffd72".into()),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count: 2,
+            is_active_workspace: false,
+            ahead_count: 3,
+            behind_count: 1,
+            touched_areas: vec!["apps/excalidraw-bridge".into(), "crates/anvil-iso".into()],
+        },
+        anvil_iso::WorktreeViz {
+            path: "/repo/anvil-wt-api".into(),
+            name: "anvil-wt-api".into(),
+            branch: Some("feat/api".into()),
+            head_commit: Some("fd1cfe8".into()),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count: 0,
+            is_active_workspace: false,
+            ahead_count: 1,
+            behind_count: 0,
+            touched_areas: vec!["crates/anvil-viz-server".into()],
+        },
+        anvil_iso::WorktreeViz {
+            path: "/repo/anvil-wt-bench".into(),
+            name: "anvil-wt-bench".into(),
+            branch: Some("perf/bench".into()),
+            head_commit: Some("9d96c57".into()),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count: 0,
+            is_active_workspace: false,
+            ahead_count: 0,
+            behind_count: 2,
+            touched_areas: Vec::new(),
+        },
+        anvil_iso::WorktreeViz {
+            path: "/repo/anvil-wt-docs".into(),
+            name: "anvil-wt-docs".into(),
+            branch: Some("docs/guide".into()),
+            head_commit: Some("b23c9a6".into()),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count: 0,
+            is_active_workspace: false,
+            ahead_count: 0,
+            behind_count: 0,
+            touched_areas: vec!["docs".into()],
+        },
+        anvil_iso::WorktreeViz {
+            path: "/repo/anvil-wt-exp".into(),
+            name: "anvil-wt-exp".into(),
+            branch: Some("exp/shader".into()),
+            head_commit: Some("c4fabcd".into()),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count: 1,
+            is_active_workspace: false,
+            ahead_count: 2,
+            behind_count: 0,
+            touched_areas: vec!["shaders".into()],
+        },
+    ];
+    iso_emit!(
+        engine,
+        WorkspaceWorktreesSnapshot {
+            project_id: "anvil".into(),
+            active_workspace_path: "/repo/anvil".into(),
+            staged_worktree_path: None,
+            worktrees: worktrees.clone(),
+            desired_worktree_limit: 2,
+        }
+    );
+
+    // Populate distinct FS trees for master and feat/worktrees-3d
+    iso_emit!(
+        engine,
+        WorkspaceTreeSnapshot {
+            project_id: "anvil".into(),
+            workspace_path: "/repo/anvil".into(),
+            entries: vec![anvil_iso::FsTreeEntryViz {
+                path: "Cargo.toml".into(),
+                is_dir: false,
+                status: "clean".into(),
+                added_lines: 0,
+                removed_lines: 0,
+            }],
+        }
+    );
+    iso_emit!(
+        engine,
+        WorkspaceTreeSnapshot {
+            project_id: "anvil".into(),
+            workspace_path: "/repo/anvil-wt-ui".into(),
+            entries: vec![anvil_iso::FsTreeEntryViz {
+                path: "src/worktree_board.rs".into(),
+                is_dir: false,
+                status: "added".into(),
+                added_lines: 42,
+                removed_lines: 0,
+            }],
+        }
+    );
+
+    // Initially staged on index 0 (/repo/anvil): Up disabled, Down enabled, 5 visible rows + ↓ 1 badge
+    let s0 = engine.render_scene();
+    assert_eq!(
+        engine.staged_worktree_path("anvil").as_deref(),
+        Some("/repo/anvil")
+    );
+    let wt_nodes_0: Vec<_> = s0
+        .primitives
+        .iter()
+        .filter(|p| matches!(p, anvil_iso::RenderPrimitive::WorktreeNode { .. }))
+        .collect();
+    assert_eq!(wt_nodes_0.len(), 5, "window should show 5 of 6 worktrees");
+    assert!(s0.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoActionChip { action, disabled: true, .. }
+            if action == "wt_nav_up"
+    )));
+    assert!(s0.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoActionChip { action, disabled: false, .. }
+            if action == "wt_nav_down"
+    )));
+    assert!(s0.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
+            if id == "wt_scroll_down_anvil" && text == "↓ 1"
+    )));
+    assert!(s0.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::FsNode { path, worktree_path, .. }
+            if path == "Cargo.toml" && worktree_path.as_deref() == Some("/repo/anvil")
+    )));
+
+    // Step Down (▼): stage changes immediately to /repo/anvil-wt-ui and swaps FS tree stage!
+    assert_eq!(
+        engine.step_worktree("anvil", 1).as_deref(),
+        Some("/repo/anvil-wt-ui")
+    );
+    let s1 = engine.render_scene();
+    assert!(s1.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::WorktreeNode { path, is_staged: true, is_active_workspace: false, .. }
+            if path == "/repo/anvil-wt-ui"
+    )));
+    assert!(s1.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::FsNode { path, worktree_path, status, .. }
+            if path == "src/worktree_board.rs"
+                && worktree_path.as_deref() == Some("/repo/anvil-wt-ui")
+                && status == "added"
+    )));
+    assert!(s1.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoActionChip { action, disabled: false, .. }
+            if action == "wt_nav_up"
+    )));
+
+    // Jump straight to last worktree (index 5): scroll window slides to show index 5 + ↑ 1 badge, Down disabled!
+    assert_eq!(
+        engine.select_worktree("anvil", "/repo/anvil-wt-exp").as_deref(),
+        Some("/repo/anvil-wt-exp")
+    );
+    let s5 = engine.render_scene();
+    assert!(s5.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::WorktreeNode { path, is_staged: true, .. }
+            if path == "/repo/anvil-wt-exp"
+    )));
+    assert!(s5.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
+            if id == "wt_scroll_up_anvil" && text == "↑ 1"
+    )));
+    assert!(s5.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoActionChip { action, disabled: true, .. }
+            if action == "wt_nav_down"
+    )));
+
+    // Verify all structural primitives (including WorktreeNode!) fit inside fs:anvil aggregate bounds
+    let fs_node = s5.nodes.iter().find(|n| n.node_id == "fs:anvil").unwrap();
+    for prim in &s5.primitives {
+        if let Some((nid, pb)) = anvil_iso::structural_primitive_bounds(prim)
+            && nid == "fs:anvil"
+        {
+            assert!(
+                pb.min_x >= fs_node.bounds.min_x - 1e-4
+                    && pb.max_x <= fs_node.bounds.max_x + 1e-4
+                    && pb.min_y >= fs_node.bounds.min_y - 1e-4
+                    && pb.max_y <= fs_node.bounds.max_y + 1e-4,
+                "fs:anvil bounds {:?} failed to enclose {:?}",
+                fs_node.bounds,
+                pb
+            );
+        }
+    }
+
+    // Deleting currently staged worktree (/repo/anvil-wt-exp) cleanly falls back to active workspace (/repo/anvil)
+    iso_emit!(
+        engine,
+        WorkspaceWorktreesSnapshot {
+            project_id: "anvil".into(),
+            active_workspace_path: "/repo/anvil".into(),
+            staged_worktree_path: None,
+            worktrees: worktrees[..5].to_vec(),
+            desired_worktree_limit: 2,
+        }
+    );
+    assert_eq!(
+        engine.staged_worktree_path("anvil").as_deref(),
+        Some("/repo/anvil")
+    );
+
+    // Over-limit state (5 > desired_limit 2) renders orange OVER header; raising limit to 6 switches back to CAP 6!
+    let over_scene = engine.render_scene();
+    let over_header = over_scene
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::Box {
+                id,
+                face_label,
+                palette,
+                ..
+            } if id == "wt_header_rail_anvil" => Some((face_label.clone(), *palette)),
+            _ => None,
+        })
+        .expect("wt header rail");
+    assert_eq!(over_header.0.as_deref(), Some("WT 5/2 OVER"));
+    assert_eq!(over_header.1, anvil_iso::IsoPalette::Orange);
+
+    iso_emit!(
+        engine,
+        WorkspaceWorktreesSnapshot {
+            project_id: "anvil".into(),
+            active_workspace_path: "/repo/anvil".into(),
+            staged_worktree_path: None,
+            worktrees: worktrees[..5].to_vec(),
+            desired_worktree_limit: 6,
+        }
+    );
+    let ok_scene = engine.render_scene();
+    let ok_header = ok_scene
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::Box {
+                id,
+                face_label,
+                palette,
+                ..
+            } if id == "wt_header_rail_anvil" => Some((face_label.clone(), *palette)),
+            _ => None,
+        })
+        .expect("wt header rail");
+    assert_eq!(ok_header.0.as_deref(), Some("WT 1/5 · CAP 6"));
+    assert_eq!(ok_header.1, anvil_iso::IsoPalette::Dark);
+}
+
+#[test]
+fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_procedural_belt() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    // 1. At idle: Burst Crate is physically attached to `history` (no detached `ingress` node),
+    //    legacy `RenderPrimitive::Belt` (`main_belt`) is gone, and `belt_history_to_cat` connects
+    //    `history_out_dock` -> `cat_in_dock` using the new procedural BeltRun system!
+    let idle = engine.render_scene();
+    assert!(
+        !idle.nodes.iter().any(|n| n.node_id == "ingress"),
+        "Burst Crate must be physically attached to `history`, not a separate floating node"
+    );
+    assert!(
+        !idle
+            .primitives
+            .iter()
+            .any(|p| matches!(p, anvil_iso::RenderPrimitive::Belt { .. })),
+        "legacy RenderPrimitive::Belt must be replaced by procedural BeltRun"
+    );
+    assert!(idle.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+            if id == "history_crate_bridge" && node_id == "history"
+    )));
+    assert!(idle.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::PortDock { id, node_id, role, .. }
+            if id == "history_out_dock" && node_id == "history" && role == "output"
+    )));
+    assert!(idle.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::PortDock { id, node_id, role, .. }
+            if id == "cat_in_dock" && node_id == "belt" && role == "input"
+    )));
+    let idle_belt = idle
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::BeltRun {
+                id,
+                route_key,
+                waypoints,
+                ..
+            } if id == "belt_history_to_cat" => Some((route_key.as_str(), waypoints.clone())),
+            _ => None,
+        })
+        .expect("expected procedural BeltRun `belt_history_to_cat` at idle");
+    assert_eq!(idle_belt.0, "burst_in");
+    assert!(idle_belt.1.len() >= 2);
+
+    // 2. Two rapid messages buffer in the attached Burst Crate & History Stack, then flush together!
+    iso_emit!(
+        engine,
+        MessageStored {
+            seq: 1,
+            id: "m-1".into(),
+            sender: "user".into(),
+            content: "make a script for this repo".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        MessageStored {
+            seq: 2,
+            id: "m-2".into(),
+            sender: "user".into(),
+            content: "actually more like a skill".into(),
+        }
+    );
+    let buffered = engine.render_scene();
+    assert!(buffered.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+            if id == "crate_msg_1" && node_id == "history"
+    )));
+    assert!(buffered.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+            if id == "crate_msg_2" && node_id == "history"
+    )));
+
+    iso_emit!(
+        engine,
+        BurstFlushed {
+            burst_id: "b-1".into(),
+            burst_seq: 1,
+            first_seq: 1,
+            last_seq: 2,
+            message_seqs: vec![1, 2],
+            flush_reason: BurstFlushReason::QuietWindow,
+            coalesced_preview: "make a script for this repo / actually more like a skill".into(),
+        }
+    );
+    let flushed = engine.render_scene();
+    assert!(
+        flushed.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::CutoffPlane { id, badge, .. }
+                if id == "hist_cutoff_2" && badge == "✂ B1 ×2"
+        )),
+        "expected multi-message cutoff badge `✂ B1 ×2` on History Stack"
+    );
+    let bundle_queued = flushed
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::ConveyorParcel {
+                id,
+                lane,
+                shape,
+                glyph,
+                sub_glyph,
+                path,
+                factory_claimed,
+                ..
+            } if id == "burst_parcel_1" => Some((
+                lane.as_str(),
+                *shape,
+                glyph.as_str(),
+                sub_glyph.clone(),
+                path.clone(),
+                *factory_claimed,
+            )),
+            _ => None,
+        })
+        .expect("expected ConveyorParcel `burst_parcel_1` riding `belt_history_to_cat`");
+    assert_eq!(bundle_queued.0, "burst_in");
+    assert_eq!(bundle_queued.1, anvil_iso::ParcelShape::Bundle);
+    assert_eq!(bundle_queued.2, "B1");
+    assert_eq!(bundle_queued.3.as_deref(), Some("×2"));
+    assert!(!bundle_queued.5, "queued burst must stay unconsumed on belt");
+    assert!(
+        bundle_queued
+            .4
+            .iter()
+            .all(|pt| pt.z >= anvil_iso::BELT_SURFACE_Z_OFFSET - 1e-4),
+        "bundle parcel must ride strictly on top of belt_history_to_cat carry surface"
+    );
+
+    // 3. Categorizer starts processing -> bundle turns active (`B1…`) still unconsumed, then completes -> `factory_claimed = true`!
+    iso_emit!(
+        engine,
+        CategorizationStarted {
+            burst_id: "b-1".into(),
+            model: Some("gpt-6.2-sol".into()),
+            message_count: 2,
+            preview: "skill".into(),
+        }
+    );
+    let processing = engine.render_scene();
+    assert!(processing.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::ConveyorParcel {
+            id,
+            glyph,
+            palette: anvil_iso::IsoPalette::Yellow,
+            factory_claimed: false,
+            ..
+        } if id == "burst_parcel_1" && glyph == "B1…"
+    )));
+
+    iso_emit!(
+        engine,
+        BurstCategorized {
+            burst_id: "b-1".into(),
+            model: "gpt-6.2-sol".into(),
+            clause_count: 1,
+            input_tokens: 180,
+            output_tokens: 45,
+        }
+    );
+    let consumed = engine.render_scene();
+    assert!(consumed.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::ConveyorParcel {
+            id,
+            factory_claimed: true,
+            ..
+        } if id == "burst_parcel_1"
+    )));
+
+    // 4. Dragging `history` moves the attached Burst Crate together AND dynamically re-routes `belt_history_to_cat`!
+    let before_start = idle_belt.1.first().copied().unwrap();
+    let drag_delta = IsoCoord::new(-4.0, -8.0, 0.0).to_screen_delta();
+    engine
+        .snap_node_delta("history", drag_delta.x, drag_delta.y)
+        .expect("history snaps");
+    let moved = engine.render_scene();
+    let moved_belt_start = moved
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::BeltRun { id, waypoints, .. }
+                if id == "belt_history_to_cat" =>
+            {
+                waypoints.first().copied()
+            }
+            _ => None,
+        })
+        .expect("belt_history_to_cat exists after dragging history");
+    assert!(
+        (moved_belt_start.x - (before_start.x - 4.0)).abs() < 1e-4
+            && (moved_belt_start.y - (before_start.y - 8.0)).abs() < 1e-4,
+        "belt_history_to_cat must stay locked to moved history_out_dock: before={before_start:?}, after={moved_belt_start:?}"
+    );
+    let crate_floor_x = moved
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::Box { id, x, .. } if id == "ingress_floor" => Some(*x),
+            _ => None,
+        })
+        .unwrap();
+    let moved_hist_anchor = moved
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "history")
+        .unwrap()
+        .anchor;
+    assert!(
+        (crate_floor_x - moved_hist_anchor.x).abs() < 1e-4,
+        "attached Burst Crate must move rigidly with History Stack"
+    );
+}
+
+#[test]
+fn outbound_chat_bus_delivers_reply_boxes_exclusively_via_procedural_conveyor_to_history_stack() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    // 1. At idle: green procedural conveyor `belt_outbound_to_history` links `outbound_bus_out_dock`
+    //    -> `history_chat_in_dock` (on the History Stack, never into the Burst Crate), and legacy
+    //    `conn_outbound_history` connector is gone!
+    let idle = engine.render_scene();
+    assert!(
+        !idle.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, .. } if id == "conn_outbound_history"
+        )),
+        "legacy dashed conn_outbound_history must be replaced by procedural belt_outbound_to_history"
+    );
+    assert!(idle.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::PortDock { id, node_id, role, .. }
+            if id == "outbound_bus_out_dock" && node_id == "outbound_bus" && role == "output"
+    )));
+    assert!(idle.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::PortDock { id, node_id, role, .. }
+            if id == "history_chat_in_dock" && node_id == "history" && role == "input"
+    )));
+    let idle_chat_belt = idle
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::BeltRun {
+                id,
+                route_key,
+                palette: anvil_iso::IsoPalette::Green,
+                waypoints,
+                ..
+            } if id == "belt_outbound_to_history" => Some((route_key.as_str(), waypoints.clone())),
+            _ => None,
+        })
+        .expect("expected green procedural BeltRun `belt_outbound_to_history` at idle");
+    assert_eq!(idle_chat_belt.0, "outbound_chat");
+    assert!(idle_chat_belt.1.len() >= 2);
+    assert!(
+        idle_chat_belt.1.iter().all(|w| w.z <= 0.1),
+        "default belt_outbound_to_history should be planar with 0 crossings"
+    );
+
+    // Verify `history` aggregate bounds enclose its north-protruding `history_chat_in_dock` (`min_y = anchor.y - 1.8`)!
+    let hist_node = idle.nodes.iter().find(|n| n.node_id == "history").unwrap();
+    assert!(
+        hist_node.bounds.min_y <= hist_node.anchor.y - 1.7,
+        "history bounds must include north history_chat_in_dock, got {:?}",
+        hist_node.bounds
+    );
+
+    // 2. Non-bus ResponderCompleted / AssistantReplied MUST NOT spawn an `outbound_chat` conveyor parcel
+    //    (only the mandatory Outbound Chat Bus feeds the conveyor into History Stack).
+    iso_emit!(
+        engine,
+        ResponderCompleted {
+            call_id: "direct-call".into(),
+            burst_id: "b-direct".into(),
+            lane: "general".into(),
+            project_id: None,
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 100,
+            output_tokens: 20,
+            output_preview: "Direct answer".into(),
+        }
+    );
+    let no_bus_scene = engine.render_scene();
+    assert!(
+        !no_bus_scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ConveyorParcel { lane, .. } if lane == "outbound_chat"
+        )),
+        "only OutboundDelivered from the Outbound Chat Bus may emit outbound_chat reply boxes"
+    );
+
+    // 3. Emit both a single-item direct passthrough (`a2`) and a 2->1 composed delivery (`a5`) from Outbound Chat Bus!
+    let item_1 = anvil_iso::OutboundItemViz {
+        id: "out-1".into(),
+        source_component: "general_q".into(),
+        lane: "general".into(),
+        project_id: None,
+        burst_id: Some("b-1".into()),
+        work_id: None,
+        kind: "result".into(),
+        title: Some("Stack Summary".into()),
+        content: "1 project queued.".into(),
+        requires_reply: false,
+    };
+    let item_2 = anvil_iso::OutboundItemViz {
+        id: "out-2".into(),
+        source_component: "worker:pulsecheck".into(),
+        lane: "project".into(),
+        project_id: Some("pulsecheck".into()),
+        burst_id: Some("b-2".into()),
+        work_id: Some("wi-1".into()),
+        kind: "progress_report".into(),
+        title: Some("Build Done".into()),
+        content: "Tests passed.".into(),
+        requires_reply: false,
+    };
+    iso_emit!(
+        engine,
+        OutboundDelivered {
+            batch_id: "batch-direct".into(),
+            mode: "passthrough".into(),
+            items: vec![item_1.clone()],
+            composed: false,
+            fallback_used: false,
+            fallback_error: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            message_id: "msg-a2".into(),
+            seq: 2,
+            lane: "general".into(),
+            project_id: None,
+            burst_id: Some("b-1".into()),
+            content: "1 project queued.".into(),
+            widgets: Vec::new(),
+            telemetry: None,
+        }
+    );
+    iso_emit!(
+        engine,
+        OutboundDelivered {
+            batch_id: "batch-composed".into(),
+            mode: "composed".into(),
+            items: vec![item_1, item_2],
+            composed: true,
+            fallback_used: false,
+            fallback_error: None,
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 220,
+            output_tokens: 60,
+            message_id: "msg-a5".into(),
+            seq: 5,
+            lane: "bus_composed".into(),
+            project_id: None,
+            burst_id: Some("b-2".into()),
+            content: "Combined update for pulsecheck and stacks.".into(),
+            widgets: Vec::new(),
+            telemetry: None,
+        }
+    );
+
+    let delivered = engine.render_scene();
+    let direct_parcel = delivered
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::ConveyorParcel {
+                id,
+                lane,
+                target_node_id,
+                shape,
+                glyph,
+                sub_glyph,
+                path,
+                ..
+            } if id == "outbound_parcel_batch-direct" => Some((
+                lane.as_str(),
+                target_node_id.as_str(),
+                *shape,
+                glyph.as_str(),
+                sub_glyph.clone(),
+                path.clone(),
+            )),
+            _ => None,
+        })
+        .expect("expected direct outbound reply parcel `outbound_parcel_batch-direct`");
+    assert_eq!(direct_parcel.0, "outbound_chat");
+    assert_eq!(direct_parcel.1, "history");
+    assert_eq!(direct_parcel.2, anvil_iso::ParcelShape::Reply);
+    assert_eq!(direct_parcel.3, "a2");
+    assert_eq!(direct_parcel.4, None);
+    assert!(
+        direct_parcel
+            .5
+            .iter()
+            .all(|pt| pt.z >= anvil_iso::BELT_SURFACE_Z_OFFSET - 1e-4),
+        "chat reply box must ride strictly on top of belt_outbound_to_history carry surface"
+    );
+
+    assert!(delivered.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::ConveyorParcel {
+            id,
+            shape: anvil_iso::ParcelShape::Reply,
+            glyph,
+            sub_glyph,
+            ..
+        } if id == "outbound_parcel_batch-composed"
+            && glyph == "a5"
+            && sub_glyph.as_deref() == Some("2→1")
+    )));
+
+    // 4. Dragging `outbound_bus` dynamically re-routes `belt_outbound_to_history` cleanly!
+    let before_start = idle_chat_belt.1.first().copied().unwrap();
+    let drag_delta = IsoCoord::new(-6.0, 2.0, 0.0).to_screen_delta();
+    engine
+        .snap_node_delta("outbound_bus", drag_delta.x, drag_delta.y)
+        .expect("outbound_bus snaps");
+    let moved = engine.render_scene();
+    let moved_start = moved
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::BeltRun { id, waypoints, .. }
+                if id == "belt_outbound_to_history" =>
+            {
+                waypoints.first().copied()
+            }
+            _ => None,
+        })
+        .expect("belt_outbound_to_history exists after dragging outbound_bus");
+    assert!(
+        (moved_start.x - (before_start.x - 6.0)).abs() < 1e-4
+            && (moved_start.y - (before_start.y + 2.0)).abs() < 1e-4,
+        "belt_outbound_to_history must stay locked to moved outbound_bus_out_dock: before={before_start:?}, after={moved_start:?}"
     );
 }
 

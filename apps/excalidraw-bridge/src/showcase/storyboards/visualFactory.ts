@@ -74,7 +74,7 @@ const spec: MotionSpec = {
 
   camera: [
     { at: 0, move: 0, target: { kind: "fit", zoomMul: 0.97 }, drift: 0.018 },
-    { at: 3.75, move: 1.15, target: { kind: "node", node: "ingress", zoom: 1.27, fx: 0.6, fy: 0.62 }, drift: 0.012 },
+    { at: 3.75, move: 1.15, target: { kind: "node", node: "history", zoom: 1.15, fx: 0.6, fy: 0.62 }, drift: 0.012 },
     { at: 8.75, move: 1.35, target: { kind: "node", node: "project:0", zoom: 1.32, fx: 0.67, fy: 0.5 }, drift: 0.012 },
     {
       at: 12.1,
@@ -111,8 +111,8 @@ const spec: MotionSpec = {
     codeCard("parts", 2.95, 5.45, "crates/anvil-iso/src/parts.rs", [
       { code: "// each drawn Excalidraw part is a typed Rust value" },
       { code: "iso_part_catalog! {" },
-      { code: '    Message => ("anvil-part-26", "message", "moving"),', link: { to: node("history", 0.5, 0.3) } },
-      { code: '    Crate   => ("anvil-part-32", "crate", "moving"),', link: { to: node("ingress", 0.5, 0.42) } },
+      { code: '    Message => ("anvil-part-26", "message", "moving"),', link: { to: node("history", 0.72, 0.3) } },
+      { code: '    Crate   => ("anvil-part-32", "crate", "moving"),', link: { to: node("history", 0.22, 0.48) } },
       { code: '    LlmGem  => ("anvil-part-36", "LLM", "machines"),', link: { to: node("belt", 0.62, 0.42) } },
       { code: "    // … 82 parts from anvil-agents-parts.excalidrawlib" },
       { code: "}" },
@@ -120,11 +120,11 @@ const spec: MotionSpec = {
     codeCard("rules-message", 5.55, 7.4, "crates/anvil-iso/src/rules.rs", [
       { code: "iso_behaviors! {" },
       { code: "    on MessageStored => [" },
-      { code: '        StackZ(HistoryStack, Message, label = "m{seq}"),', link: { to: node("history", 0.5, 0.3) } },
-      { code: '        FillCrate(BurstCrate, Message, label = "m{seq}"),', link: { to: node("ingress", 0.5, 0.42) } },
+      { code: '        StackZ(HistoryStack, Message, label = "m{seq}"),', link: { to: node("history", 0.72, 0.3) } },
+      { code: '        FillCrate(BurstCrate, Message, label = "m{seq}"),', link: { to: node("history", 0.22, 0.48) } },
       { code: "    ]," },
       { code: "    on BurstFlushed => [" },
-      { code: '        SlideOnBelt(BurstBelt, Bundle, label = "B{burst_seq} …"),', link: { to: node("belt", 0.45, 0.5) } },
+      { code: '        SlideOnBelt(BurstBelt, Bundle, label = "B{burst_seq} …"),', link: { to: node("belt", 0.12, 0.45) } },
       { code: "    ]," },
       { code: "}" },
     ]),

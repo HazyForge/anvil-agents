@@ -15,7 +15,7 @@ pub use project::{Project, default_agent_name};
 pub use stack::ProjectStack;
 pub use work_item::{NewWorkItem, SteeringNote, WorkItem, WorkItemStatus};
 pub use worker::{
-    DEFAULT_BUILDER_MODEL, HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseState,
-    NewHarnessEvent, ProjectProperties, PropertyState, StackLease, ThreadOwnership, ThreadStatus,
-    TrackedThread, WorkerId, WorkspaceBinding,
+    DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, HarnessEventRecord, HarnessKind,
+    LOCAL_WORKER_ID, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState, StackLease,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
 };

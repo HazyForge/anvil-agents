@@ -68,6 +68,7 @@ pub enum VizEventKind {
     LeaseUpdated,
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
+    WorkspaceWorktreesSnapshot,
 }
 
 impl VizEventKind {
@@ -113,6 +114,7 @@ impl VizEventKind {
             Self::LeaseUpdated => "lease_updated",
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
+            Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
         }
     }
 }
@@ -134,6 +136,52 @@ pub struct FsTreeEntryViz {
 
 fn default_fs_status() -> String {
     "clean".to_string()
+}
+
+fn default_desired_worktree_limit() -> u8 {
+    3
+}
+
+/// Single git worktree entry attached to a project's bound repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeViz {
+    /// Canonical filesystem path of this worktree checkout.
+    pub path: String,
+    /// Short display name (directory basename).
+    pub name: String,
+    /// Checked-out branch name (e.g. `"master"`, `"feat/auth"`), or `None` when detached HEAD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Short commit hash at HEAD (e.g. `"857c30e"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    /// `true` for the repository's primary/main worktree (cannot be removed via `git worktree remove`).
+    #[serde(default)]
+    pub is_main: bool,
+    /// `true` when HEAD is detached.
+    #[serde(default)]
+    pub is_detached: bool,
+    /// `true` when `git worktree lock` is active on this worktree.
+    #[serde(default)]
+    pub is_locked: bool,
+    /// `true` when the worktree directory is missing / prunable.
+    #[serde(default)]
+    pub is_prunable: bool,
+    /// Number of modified, staged, or untracked files reported by `git status --porcelain`.
+    #[serde(default)]
+    pub dirty_count: usize,
+    /// `true` when this worktree is the currently active/checked-out workspace bound to the builder (`git ws`).
+    #[serde(default)]
+    pub is_active_workspace: bool,
+    /// Commits ahead of the repository's target/main branch.
+    #[serde(default)]
+    pub ahead_count: usize,
+    /// Commits behind the repository's target/main branch.
+    #[serde(default)]
+    pub behind_count: usize,
+    /// Compact app sections / directories touched by commits or dirty files in this worktree.
+    #[serde(default)]
+    pub touched_areas: Vec<String>,
 }
 
 /// Compact unified diff snapshot captured when a harness modifies a file (enables Visual Diff even in recorded replay).
@@ -537,6 +585,8 @@ pub enum VizEvent {
         preferred_harness: String,
         preferred_model: String,
         builder_paused: bool,
+        #[serde(default = "default_desired_worktree_limit")]
+        desired_worktree_limit: u8,
     },
     /// Managed or read-only external builder thread state updated on a project floor.
     BuilderThreadUpdated {
@@ -615,6 +665,17 @@ pub enum VizEvent {
         #[serde(default)]
         diff_previews: Vec<FileDiffPreviewViz>,
     },
+    /// Refreshed list of git worktrees discovered for a project's bound repository.
+    WorkspaceWorktreesSnapshot {
+        project_id: String,
+        active_workspace_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staged_worktree_path: Option<String>,
+        #[serde(default)]
+        worktrees: Vec<WorktreeViz>,
+        #[serde(default = "default_desired_worktree_limit")]
+        desired_worktree_limit: u8,
+    },
 }
 
 impl VizEvent {
@@ -660,6 +721,7 @@ impl VizEvent {
             Self::LeaseUpdated { .. } => VizEventKind::LeaseUpdated,
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
+            Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,
         }
     }
 }

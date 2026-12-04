@@ -251,6 +251,40 @@ impl ProjectRegistry {
         self.update_properties(project_id, props).await
     }
 
+    /// Configure the project's soft desired maximum worktree count (`1..=12`).
+    pub async fn set_desired_worktree_limit(
+        &self,
+        project_id: &ProjectId,
+        limit: u8,
+    ) -> Result<Project> {
+        let proj = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = proj.properties;
+        props.desired_worktree_limit = limit.clamp(1, 12);
+        self.update_properties(project_id, props).await
+    }
+
+    /// Update anti-habit soft-override tracking on the project's worktree policy.
+    pub async fn set_worktree_override_state(
+        &self,
+        project_id: &ProjectId,
+        consecutive_overrides: u8,
+        last_reason: Option<String>,
+    ) -> Result<Project> {
+        let proj = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = proj.properties;
+        props.consecutive_worktree_overrides = consecutive_overrides;
+        props.last_worktree_override_reason = last_reason.filter(|s| !s.trim().is_empty());
+        self.update_properties(project_id, props).await
+    }
+
     /// Persist updated project properties and emit [`ProjectEvent::ProjectPropertiesUpdated`].
     pub async fn update_properties(
         &self,

@@ -7,6 +7,7 @@ import type {
   RenderPrimitive,
   RenderScene,
   RouteDecisionViz,
+  WorktreeHoverMeta,
 } from "./types";
 import {
   drawConveyorParcel,
@@ -149,15 +150,18 @@ interface HitRegion {
     action: string;
     projectId: string;
     path?: string;
+    worktreePath?: string;
     disabled?: boolean;
     noDrag?: boolean;
   };
   fsMeta?: {
     projectId: string;
     path: string;
+    worktreePath?: string;
     isDir: boolean;
     folded: boolean;
   };
+  wtMeta?: WorktreeHoverMeta;
 }
 
 interface DragState {
@@ -216,7 +220,14 @@ interface IsoViewportProps {
   replayNonce?: number;
   conveyorMotion?: ConveyorMotionMode;
   onSelectRoute?: (routeId: string | null) => void;
-  onIsoAction?: (action: { action: string; projectId: string; path?: string; editor?: string }) => void;
+  onIsoAction?: (action: {
+    action: string;
+    projectId: string;
+    path?: string;
+    worktreePath?: string;
+    editor?: string;
+    wtMeta?: WorktreeHoverMeta;
+  }) => void;
   editors?: EditorOption[];
   preferredEditor?: string;
   onChangePreferredEditor?: (editorId: string) => void;
@@ -315,6 +326,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     conveyorMotionRef.current = conveyorMotion;
     const showcaseConveyorRef = useRef<ShowcaseConveyorState | null>(null);
     const parcelLaunchAtRef = useRef<Map<string, number>>(new Map());
+    const parcelConsumedAtRef = useRef<Map<string, number>>(new Map());
     const initialParcelHydratedRef = useRef(false);
 
     const sceneRef = useRef<RenderScene | null>(scene);
@@ -377,9 +389,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       fsMeta?: {
         projectId: string;
         path: string;
+        worktreePath?: string;
         isDir: boolean;
         folded: boolean;
       };
+      wtMeta?: WorktreeHoverMeta;
     } | null>(null);
     const hoveredRef = useRef(hovered);
     hoveredRef.current = hovered;
@@ -841,11 +855,17 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         for (const p of conveyorParcels) currentParcelIds.add(p.id);
         if (conveyorParcels.length === 0) {
           parcelLaunchAtRef.current.clear();
+          parcelConsumedAtRef.current.clear();
           initialParcelHydratedRef.current = false;
         } else {
           for (const id of Array.from(parcelLaunchAtRef.current.keys())) {
             if (!currentParcelIds.has(id)) {
               parcelLaunchAtRef.current.delete(id);
+            }
+          }
+          for (const id of Array.from(parcelConsumedAtRef.current.keys())) {
+            if (!currentParcelIds.has(id)) {
+              parcelConsumedAtRef.current.delete(id);
             }
           }
         }
@@ -865,32 +885,58 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const arrivingDockNodes = new Set<string>();
         const inTransitReceiptIds = new Set<string>();
         let anyParcelMoving = false;
+        let burstInActiveByParcel = false;
+        let outboundChatActiveByParcel = false;
         let trunkActiveByParcel = false;
         let activeSplitterExitId: string | null = null;
         let bestSplitterDist = Infinity;
 
         for (const parcel of conveyorParcels) {
+          const isBurstIn = parcel.lane === "burst_in";
+          const hadLaunch = parcelLaunchAtRef.current.has(parcel.id);
           let launchMs = parcelLaunchAtRef.current.get(parcel.id);
           if (launchMs === undefined) {
-            if (isBulkHistoricalSnapshot || motionMode === "off") {
+            if (isBulkHistoricalSnapshot || motionMode === "off" || (isBurstIn && parcel.factory_claimed)) {
               launchMs = -1e9;
             } else {
-              const staggerMs = parcel.batch_slot * (motionMode === "fast" ? 55 : 220);
+              const staggerMs = isBurstIn
+                ? 0
+                : parcel.batch_slot * (motionMode === "fast" ? 55 : 220);
               launchMs = now + staggerMs;
             }
             parcelLaunchAtRef.current.set(parcel.id, launchMs);
+          }
+
+          let liveConsumedMs: number | undefined;
+          if (isBurstIn) {
+            if (!parcel.factory_claimed) {
+              parcelConsumedAtRef.current.delete(parcel.id);
+            } else {
+              liveConsumedMs = parcelConsumedAtRef.current.get(parcel.id);
+              if (liveConsumedMs === undefined) {
+                liveConsumedMs = hadLaunch && motionMode !== "off" ? now : -1e9;
+                parcelConsumedAtRef.current.set(parcel.id, liveConsumedMs);
+              }
+            }
           }
 
           const ev = evaluateParcelMotion(parcel, {
             mode: motionMode,
             nowMs: now,
             liveLaunchMs: launchMs,
+            liveConsumedMs,
             showcase: showcaseState,
           });
           evaluatedParcels.push(ev);
 
           if (ev.phase !== "entered") {
             anyParcelMoving = true;
+          }
+          if (ev.onBurstIn) {
+            burstInActiveByParcel = true;
+          }
+          if (ev.onOutboundChat) {
+            outboundChatActiveByParcel = true;
           }
           if (ev.onTrunk) {
             trunkActiveByParcel = true;
@@ -917,6 +963,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             } else if (parcel.lane === "unsure") {
               inTransitReceiptIds.add(`lane_unsure_item_${parcel.burst_id}_${parcel.clause_index}`);
             }
+          }
+          if (parcel.lane === "outbound_chat" && ev.phase === "belt") {
+            inTransitReceiptIds.add(`hist_msg_${parcel.route_seq}`);
           }
         }
 
@@ -977,7 +1026,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
         const paintBatchedGrid = (gctx: CanvasRenderingContext2D) => {
           if (!sc.show_grid) return;
-          const minX = -14;
+          const minX = -22;
           const maxX = 96;
           const minY = -28;
           const maxY = 68;
@@ -1123,7 +1172,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           } else if (prim.kind === "port_dock") {
             const arriving =
               (prim.role === "input" && arrivingDockNodes.has(prim.node_id)) ||
-              (prim.role === "output" && trunkActiveByParcel);
+              (prim.id === "cat_out_dock" && trunkActiveByParcel) ||
+              (prim.id === "history_out_dock" && burstInActiveByParcel) ||
+              (prim.id === "outbound_bus_out_dock" && outboundChatActiveByParcel);
             const poly = drawPortDock(
               pctx,
               toScreen,
@@ -1258,12 +1309,57 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 action: prim.is_dir ? "fs_toggle_folder" : "fs_open_diff",
                 projectId: prim.project_id,
                 path: prim.path,
+                worktreePath: prim.worktree_path,
               },
               fsMeta: {
                 projectId: prim.project_id,
                 path: prim.path,
+                worktreePath: prim.worktree_path,
                 isDir: prim.is_dir,
                 folded: prim.folded,
+              },
+            });
+          } else if (prim.kind === "worktree_node") {
+            const poly = drawWorktreeNode(
+              pctx,
+              toScreen,
+              prim,
+              ox,
+              oy,
+              isDragged ? 0.5 : 0,
+              isHovered,
+              now,
+              cam.zoom
+            );
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: PALETTES[prim.palette].stroke,
+              isoAction: {
+                action: "wt_stage",
+                projectId: prim.project_id,
+                worktreePath: prim.path,
+                disabled: prim.is_prunable,
+              },
+              wtMeta: {
+                projectId: prim.project_id,
+                path: prim.path,
+                label: prim.label,
+                branch: prim.branch,
+                headCommit: prim.head_commit,
+                isMain: prim.is_main,
+                isDetached: prim.is_detached,
+                isLocked: prim.is_locked,
+                isPrunable: prim.is_prunable,
+                dirtyCount: prim.dirty_count,
+                aheadCount: prim.ahead_count ?? 0,
+                behindCount: prim.behind_count ?? 0,
+                touchedAreas: prim.touched_areas ?? [],
+                desiredWorktreeLimit: prim.desired_worktree_limit ?? 3,
+                isStaged: prim.is_staged,
+                isActiveWorkspace: prim.is_active_workspace,
               },
             });
           }
@@ -1281,7 +1377,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               node.anchor.y + oy + node.depth,
               isDragged ? 0.5 : 0
             );
-            const cy = bottomCorner.y + 15;
+            const isOutboundBus = cap.node_id === "outbound_bus";
+            const cy = bottomCorner.y + (isOutboundBus ? 14 : 15);
             const fs = Math.max(9, Math.min(11, 9.5 * cam.zoom));
             const titleFont = `800 ${fs}px ui-sans-serif, system-ui, sans-serif`;
             const metricFont = `600 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
@@ -1291,7 +1388,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const padX = 8;
             const pillW = titleW + metricW + padX * 2;
             const pillH = fs + 8;
-            const left = bottomCorner.x - pillW * 0.5;
+            // Outbound Chat Bus exits its south `OUT` dock down-left onto `belt_outbound_to_history`;
+            // anchor its floor caption slightly east of the corner so it sits cleanly clear of the green belt.
+            const left = isOutboundBus
+              ? bottomCorner.x - 8 * cam.zoom
+              : bottomCorner.x - pillW * 0.5;
             const top = cy - pillH * 0.5;
 
             cctx.save();
@@ -1447,9 +1548,16 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const isHovered = hoveredIdRef.current === belt.id;
             const liveActive =
               (belt.route_key === "mixed_trunk" && trunkActiveByParcel) ||
+              (belt.route_key === "burst_in" && burstInActiveByParcel) ||
+              (belt.route_key === "outbound_chat" && outboundChatActiveByParcel) ||
               activeBranchKeys.has(belt.route_key);
             const activeFlow =
-              motionMode !== "off" && (liveActive || (belt.active_flow && anyParcelMoving));
+              motionMode !== "off" &&
+              (liveActive ||
+                (belt.active_flow &&
+                  (belt.route_key === "burst_in" ||
+                    belt.route_key === "outbound_chat" ||
+                    anyParcelMoving)));
             const poly = drawIsoBeltRun(
               bctx,
               toScreen,
@@ -1496,7 +1604,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 polygon: poly,
                 inspect: p.inspect,
                 accent: PALETTES[p.palette].stroke,
-                routeId: p.route_id,
+                routeId: p.lane === "burst_in" ? undefined : p.route_id,
               });
             }
           }
@@ -1505,9 +1613,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const canUseStaticLayer = !activeDrag && !anySpringActive && !anyParcelMoving;
         const hitRegions: HitRegion[] = [];
 
+        const isBeltBackedFlow = (flowKind?: string) =>
+          (flowKind ?? "route") === "route" || flowKind === "bus_out";
         const showActiveRouteArc =
           activeRoute !== null &&
-          ((activeRoute.flow_kind ?? "route") !== "route" ||
+          (!isBeltBackedFlow(activeRoute.flow_kind) ||
             hoveredRouteIdRef.current === activeRoute.id ||
             previewRouteIdRef.current === activeRoute.id);
 
@@ -1580,10 +1690,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
               renderFloorCaptions(sctx);
 
-              // Inactive/grayed-out route trails (physical belts replace floating route arches unless hovered/selected)
+              // Inactive/grayed-out route trails (physical belts replace floating route/bus_out arches unless hovered/selected)
               for (const route of visibleRoutes) {
                 if (route.id === activeRouteId) continue;
-                if ((route.flow_kind ?? "route") === "route") continue;
+                if (isBeltBackedFlow(route.flow_kind)) continue;
                 renderOneRoute(sctx, route, false, staticHits);
               }
 
@@ -1869,7 +1979,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
           for (const route of visibleRoutes) {
             if (route.id === activeRouteId) continue;
-            if ((route.flow_kind ?? "route") === "route") continue;
+            if (isBeltBackedFlow(route.flow_kind)) continue;
             renderOneRoute(ctx, route, false, hitRegions);
           }
           if (activeRoute && showActiveRouteArc) {
@@ -1948,7 +2058,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           anySpringActive ||
           anyBeamAnimating ||
           anyRouteTraveling ||
-          (anyParcelMoving && !showcaseState);
+          (anyParcelMoving && !showcaseState && motionMode !== "off");
         lastThrottleMs = hasBriskMotion ? 16 : 48;
         const keepAnimating =
           hasBriskMotion || cache.hasAnimatedPrimitives || activeRoute !== null;
@@ -1991,6 +2101,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             action: hit.isoAction.action,
             projectId: hit.isoAction.projectId,
             path: hit.isoAction.path,
+            worktreePath: hit.isoAction.worktreePath,
+            wtMeta: hit.wtMeta,
           });
         }
         return;
@@ -2058,10 +2170,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       if (hoveredIdRef.current !== prevHoverId || hoveredRouteIdRef.current !== prevRouteId) {
         requestRenderRef.current();
       }
-      if (hit?.fsMeta && hit.inspect) {
+      if ((hit?.fsMeta || hit?.wtMeta) && hit.inspect) {
         cancelHoverClose();
         setCursorStyle((c) => (c === "pointer" ? c : "pointer"));
-        // Anchor steady next to the FS prism's right edge so the card never runs away from the cursor!
+        // Anchor steady next to the FS/Worktree prism's right edge so the card never runs away from the cursor!
         let maxX = -Infinity;
         let minY = Infinity;
         for (const pt of hit.polygon) {
@@ -2078,6 +2190,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             anchorX: maxX + 10,
             anchorY: minY - 8,
             fsMeta: hit.fsMeta,
+            wtMeta: hit.wtMeta,
           });
         }
       } else if (hit?.isoAction && !hit.isoAction.disabled) {
@@ -2090,14 +2203,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             clientX: e.clientX,
             clientY: e.clientY,
           });
-        } else if (hoveredRef.current?.fsMeta) {
+        } else if (hoveredRef.current?.fsMeta || hoveredRef.current?.wtMeta) {
           scheduleHoverClose();
         } else {
           setHovered(null);
         }
       } else if (hit?.inspect) {
         // If user is moving across the FS plinth toward the interactive hover card, give the grace period
-        if (hoveredRef.current?.fsMeta && hit.nodeId.startsWith("fs:")) {
+        if ((hoveredRef.current?.fsMeta || hoveredRef.current?.wtMeta) && hit.nodeId.startsWith("fs:")) {
           setCursorStyle((c) => (c === "grab" ? c : "grab"));
           scheduleHoverClose();
         } else {
@@ -2112,14 +2225,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
       } else if (hit) {
         setCursorStyle((c) => (c === "grab" ? c : "grab"));
-        if (hoveredRef.current?.fsMeta) {
+        if (hoveredRef.current?.fsMeta || hoveredRef.current?.wtMeta) {
           scheduleHoverClose();
         } else {
           setHovered(null);
         }
       } else {
         setCursorStyle((c) => (c === "default" ? c : "default"));
-        if (hoveredRef.current?.fsMeta) {
+        if (hoveredRef.current?.fsMeta || hoveredRef.current?.wtMeta) {
           scheduleHoverClose();
         } else {
           setHovered(null);
@@ -2138,13 +2251,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         if (drag.moved && (Math.abs(drag.worldDx) > 2 || Math.abs(drag.worldDy) > 2)) {
           onSnapNode(drag.nodeId, drag.worldDx, drag.worldDy);
         } else {
-          // Click without drag -> fire isoAction (fold folder / open diff) or select route, else pin hovered item!
+          // Click without drag -> fire isoAction (stage worktree / fold folder / open diff) or select route, else pin hovered item!
           const hit = hitTest(e.clientX, e.clientY);
           if (hit?.isoAction && !hit.isoAction.disabled && onIsoAction) {
             onIsoAction({
               action: hit.isoAction.action,
               projectId: hit.isoAction.projectId,
               path: hit.isoAction.path,
+              worktreePath: hit.isoAction.worktreePath,
+              wtMeta: hit.wtMeta,
             });
             setPinned(null);
           } else if (hit?.routeId && onSelectRoute) {
@@ -2188,13 +2303,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     };
 
     // Position floating tooltip cleanly inside the viewport pane
+    const isInteractiveHover = Boolean(hovered?.fsMeta || hovered?.wtMeta);
     const tooltipPos = (() => {
       if (!hovered || !containerRef.current) return null;
       const rect = containerRef.current.getBoundingClientRect();
       const rx = hovered.anchorX !== undefined ? hovered.anchorX : hovered.clientX - rect.left + 16;
       const ry = hovered.anchorY !== undefined ? hovered.anchorY : hovered.clientY - rect.top - 12;
-      const cardW = hovered.fsMeta ? 316 : 296;
-      const cardH = hovered.fsMeta ? 235 : 190;
+      const cardW = isInteractiveHover ? 326 : 296;
+      const cardH = hovered.wtMeta ? 285 : hovered.fsMeta ? 235 : 190;
       const left = Math.min(Math.max(12, rx), Math.max(12, rect.width - cardW - 12));
       const top = Math.min(Math.max(12, ry), Math.max(12, rect.height - cardH));
       return { left, top };
@@ -2236,35 +2352,35 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           </div>
         </div>
 
-        {/* Floating Hover Inspector Tooltip (interactive when hovering an FS folder or file!) */}
+        {/* Floating Hover Inspector Tooltip (interactive when hovering an FS node or Worktree slab!) */}
         {hovered && tooltipPos && (
           <div
-            className={`iso-tooltip ${hovered.fsMeta ? "interactive" : ""}`}
+            className={`iso-tooltip ${isInteractiveHover ? "interactive" : ""}`}
             style={{
               left: tooltipPos.left,
               top: tooltipPos.top,
               borderTopColor: hovered.info.accent,
             }}
             onPointerEnter={() => {
-              if (hovered.fsMeta) {
+              if (isInteractiveHover) {
                 hoverCardEnteredRef.current = true;
                 cancelHoverClose();
               }
             }}
             onPointerLeave={() => {
-              if (hovered.fsMeta) {
+              if (isInteractiveHover) {
                 hoverCardEnteredRef.current = false;
                 scheduleHoverClose(140);
               }
             }}
             onPointerDown={(e) => {
-              if (hovered.fsMeta) e.stopPropagation();
+              if (isInteractiveHover) e.stopPropagation();
             }}
             onPointerUp={(e) => {
-              if (hovered.fsMeta) e.stopPropagation();
+              if (isInteractiveHover) e.stopPropagation();
             }}
             onWheel={(e) => {
-              if (hovered.fsMeta) e.stopPropagation();
+              if (isInteractiveHover) e.stopPropagation();
             }}
           >
             <div className="iso-tooltip-head">
@@ -2301,6 +2417,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                       action: "fs_open_editor",
                       projectId: hovered.fsMeta!.projectId,
                       path: hovered.fsMeta!.path,
+                      worktreePath: hovered.fsMeta!.worktreePath,
                       editor: preferredEditor,
                     });
                     hoverCardEnteredRef.current = false;
@@ -2334,6 +2451,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                         action: "fs_toggle_folder",
                         projectId: hovered.fsMeta!.projectId,
                         path: hovered.fsMeta!.path,
+                        worktreePath: hovered.fsMeta!.worktreePath,
                       });
                       hoverCardEnteredRef.current = false;
                       setHovered(null);
@@ -2349,6 +2467,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                         action: "fs_open_diff",
                         projectId: hovered.fsMeta!.projectId,
                         path: hovered.fsMeta!.path,
+                        worktreePath: hovered.fsMeta!.worktreePath,
                       });
                       hoverCardEnteredRef.current = false;
                       setHovered(null);
@@ -2357,6 +2476,128 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     Visual Diff
                   </button>
                 )}
+              </div>
+            )}
+            {hovered.wtMeta && onIsoAction && (
+              <div className="iso-tooltip-actions">
+                <button
+                  className="iso-tooltip-btn primary"
+                  disabled={hovered.wtMeta.isActiveWorkspace || hovered.wtMeta.isPrunable}
+                  onClick={() => {
+                    onIsoAction({
+                      action: "wt_checkout",
+                      projectId: hovered.wtMeta!.projectId,
+                      worktreePath: hovered.wtMeta!.path,
+                      wtMeta: hovered.wtMeta,
+                    });
+                    hoverCardEnteredRef.current = false;
+                    setHovered(null);
+                  }}
+                  title={
+                    hovered.wtMeta.isActiveWorkspace
+                      ? "This worktree is already checked out as the active git ws"
+                      : hovered.wtMeta.isPrunable
+                        ? "Worktree directory is missing on disk"
+                        : `Switch ${hovered.wtMeta.projectId}'s active workspace to ${hovered.wtMeta.branch ?? hovered.wtMeta.label}`
+                  }
+                >
+                  {hovered.wtMeta.isActiveWorkspace ? "Checked Out ✓" : "Checkout"}
+                </button>
+                {!hovered.wtMeta.isStaged && !hovered.wtMeta.isPrunable && (
+                  <button
+                    className="iso-tooltip-btn"
+                    onClick={() => {
+                      onIsoAction({
+                        action: "wt_stage",
+                        projectId: hovered.wtMeta!.projectId,
+                        worktreePath: hovered.wtMeta!.path,
+                        wtMeta: hovered.wtMeta,
+                      });
+                      hoverCardEnteredRef.current = false;
+                      setHovered(null);
+                    }}
+                    title="Display this worktree's filesystem tree on the FS Island stage"
+                  >
+                    Stage Tree
+                  </button>
+                )}
+                {!hovered.wtMeta.isMain && !hovered.wtMeta.isPrunable && (
+                  <button
+                    className="iso-tooltip-btn"
+                    onClick={() => {
+                      onIsoAction({
+                        action: "wt_consolidate",
+                        projectId: hovered.wtMeta!.projectId,
+                        worktreePath: hovered.wtMeta!.path,
+                        wtMeta: hovered.wtMeta,
+                      });
+                      hoverCardEnteredRef.current = false;
+                      setHovered(null);
+                    }}
+                    title={`Ask Project Manager to safely backup, merge/rebase ${hovered.wtMeta.branch ?? hovered.wtMeta.label} into main, verify tests, and remove this linked worktree`}
+                  >
+                    Consolidate → main
+                  </button>
+                )}
+                {!hovered.wtMeta.isPrunable && (
+                  <button
+                    className="iso-tooltip-btn"
+                    onClick={() => {
+                      onIsoAction({
+                        action: "wt_open_editor",
+                        projectId: hovered.wtMeta!.projectId,
+                        path: "",
+                        worktreePath: hovered.wtMeta!.path,
+                        editor: preferredEditor,
+                        wtMeta: hovered.wtMeta,
+                      });
+                      hoverCardEnteredRef.current = false;
+                      setHovered(null);
+                    }}
+                    title={`Open worktree ${hovered.wtMeta.path} in editor`}
+                  >
+                    Open in Editor
+                  </button>
+                )}
+                {editors.length > 0 && onChangePreferredEditor && !hovered.wtMeta.isPrunable && (
+                  <select
+                    className="iso-tooltip-editor-select"
+                    value={preferredEditor}
+                    onChange={(e) => onChangePreferredEditor(e.target.value)}
+                    title="Choose editor to open worktree in"
+                    aria-label="Choose editor"
+                  >
+                    <option value="auto">Auto ({editors[0].label})</option>
+                    {editors.map((ed) => (
+                      <option key={ed.id} value={ed.id}>
+                        {ed.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  className="iso-tooltip-btn danger"
+                  disabled={hovered.wtMeta.isMain}
+                  onClick={() => {
+                    onIsoAction({
+                      action: "wt_delete_prompt",
+                      projectId: hovered.wtMeta!.projectId,
+                      worktreePath: hovered.wtMeta!.path,
+                      wtMeta: hovered.wtMeta,
+                    });
+                    hoverCardEnteredRef.current = false;
+                    setHovered(null);
+                  }}
+                  title={
+                    hovered.wtMeta.isMain
+                      ? "Primary (main) worktree cannot be deleted"
+                      : hovered.wtMeta.isPrunable
+                        ? "Prune missing worktree metadata (asks confirmation)"
+                        : "Delete this git worktree (asks confirmation)"
+                  }
+                >
+                  {hovered.wtMeta.isPrunable ? "Prune…" : "Delete…"}
+                </button>
               </div>
             )}
           </div>
@@ -3107,6 +3348,122 @@ function drawFsNode(
   return poly;
 }
 
+function drawWorktreeNode(
+  ctx: CanvasRenderingContext2D,
+  toScreen: (x: number, y: number, z: number) => Pt,
+  prim: Extract<RenderPrimitive, { kind: "worktree_node" }>,
+  ox: number,
+  oy: number,
+  dragZ: number,
+  isHovered: boolean,
+  _now: number,
+  zoom: number
+): Pt[] {
+  const pal = PALETTES[prim.palette];
+  const x = prim.x + ox;
+  const y = prim.y + oy;
+  const z = prim.z + dragZ;
+
+  const prefix = prim.is_active_workspace
+    ? "● "
+    : prim.is_staged
+      ? "▸ "
+      : prim.is_prunable
+        ? "× "
+        : "⎇ ";
+  const faceText = `${prefix}${prim.label}`;
+
+  const poly = drawIsoBox(
+    ctx,
+    toScreen,
+    x,
+    y,
+    z,
+    prim.w,
+    prim.d,
+    prim.h,
+    pal,
+    prim.is_prunable ? 0.62 : prim.is_staged || prim.is_active_workspace ? 1.0 : 0.90,
+    prim.is_prunable || prim.is_locked,
+    prim.is_prunable,
+    faceText,
+    isHovered,
+    zoom
+  );
+
+  // Left status stripe across the top face indicating active checkout / staged / dirty / prunable
+  const stripeColor = prim.is_prunable
+    ? "#dc2626"
+    : prim.is_active_workspace
+      ? "#15803d"
+      : prim.is_staged
+        ? "#0891b2"
+        : prim.dirty_count > 0
+          ? "#ea580c"
+          : "#64748b";
+  const s0 = toScreen(x, y, z + prim.h + 0.015);
+  const s1 = toScreen(x + 0.42, y, z + prim.h + 0.015);
+  const s2 = toScreen(x + 0.42, y + prim.d, z + prim.h + 0.015);
+  const s3 = toScreen(x, y + prim.d, z + prim.h + 0.015);
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(s0.x, s0.y);
+  ctx.lineTo(s1.x, s1.y);
+  ctx.lineTo(s2.x, s2.y);
+  ctx.lineTo(s3.x, s3.y);
+  ctx.closePath();
+  ctx.fillStyle = stripeColor;
+  ctx.globalAlpha = 0.92;
+  ctx.fill();
+  ctx.restore();
+
+  // Raised 3D pin/tab on top-left corner for the checked-out workspace (or primary main worktree)
+  if (prim.is_active_workspace || prim.is_main) {
+    const tabPal = prim.is_active_workspace ? PALETTES.green : PALETTES.blue;
+    drawIsoBox(
+      ctx,
+      toScreen,
+      x + 0.14,
+      y + 0.08,
+      z + prim.h,
+      prim.is_active_workspace ? 1.45 : 1.15,
+      0.34,
+      0.20,
+      tabPal,
+      0.98,
+      false,
+      false,
+      undefined,
+      isHovered,
+      zoom
+    );
+  }
+
+  // Luminous stage engagement rim + east pointer tick when this worktree is staged on the FS Tree
+  if (prim.is_staged) {
+    const t0 = toScreen(x, y, z + prim.h + 0.02);
+    const t1 = toScreen(x + prim.w, y, z + prim.h + 0.02);
+    const t2 = toScreen(x + prim.w, y + prim.d, z + prim.h + 0.02);
+    const t3 = toScreen(x, y + prim.d, z + prim.h + 0.02);
+    const rimColor = prim.is_active_workspace ? "#15803d" : "#0891b2";
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(t0.x, t0.y);
+    ctx.lineTo(t1.x, t1.y);
+    ctx.lineTo(t2.x, t2.y);
+    ctx.lineTo(t3.x, t3.y);
+    ctx.closePath();
+    ctx.strokeStyle = rimColor;
+    ctx.lineWidth = 2.2;
+    ctx.shadowColor = rimColor;
+    ctx.shadowBlur = 8;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  return poly;
+}
+
 function drawIsoActionChip(
   ctx: CanvasRenderingContext2D,
   anchor: Pt,
@@ -3114,36 +3471,39 @@ function drawIsoActionChip(
   isHovered: boolean,
   zoom: number
 ): Pt[] {
-  const fs = Math.max(8.5, Math.min(11, 9.4 * zoom));
+  const isWtArrow = chip.action === "wt_nav_up" || chip.action === "wt_nav_down";
+  const fs = isWtArrow
+    ? Math.max(9.5, Math.min(13, 10.8 * zoom))
+    : Math.max(8.5, Math.min(11, 9.4 * zoom));
   ctx.save();
   const chipFont = `700 ${fs}px ui-sans-serif, system-ui, sans-serif`;
   const icon = chip.action === "fs_unfold_all" ? "▾ " : chip.action === "fs_fold_all" ? "▸ " : "";
   const fullLabel = `${icon}${chip.label}`;
   const tw = measureTextCached(ctx, chipFont, fullLabel);
   ctx.font = chipFont;
-  const padX = 7;
-  const pw = tw + padX * 2;
-  const ph = fs + 8;
+  const padX = isWtArrow ? 7.5 : 7;
+  const pw = isWtArrow ? Math.max(24, tw + padX * 2) : tw + padX * 2;
+  const ph = isWtArrow ? Math.max(20, fs + 9) : fs + 8;
   const left = anchor.x - pw * 0.5;
   const top = anchor.y - ph * 0.5;
 
-  ctx.globalAlpha = chip.disabled ? 0.45 : 1;
-  ctx.fillStyle = isHovered && !chip.disabled ? chip.accent : "rgba(255, 255, 255, 0.94)";
+  ctx.globalAlpha = chip.disabled ? 0.38 : 1;
+  ctx.fillStyle = isHovered && !chip.disabled ? chip.accent : "rgba(255, 255, 255, 0.96)";
   ctx.strokeStyle = chip.disabled ? "#cbd5e1" : chip.accent;
-  ctx.lineWidth = isHovered && !chip.disabled ? 1.8 : 1.2;
-  ctx.shadowColor = "rgba(15, 23, 42, 0.16)";
+  ctx.lineWidth = isHovered && !chip.disabled ? 1.9 : 1.3;
+  ctx.shadowColor = "rgba(15, 23, 42, 0.18)";
   ctx.shadowBlur = 6;
   ctx.shadowOffsetY = 2;
-  roundRect(ctx, left, top, pw, ph, 99);
+  roundRect(ctx, left, top, pw, ph, isWtArrow ? 7 : 99);
   ctx.fill();
   ctx.shadowBlur = 0;
   ctx.shadowOffsetY = 0;
   ctx.stroke();
 
   ctx.textBaseline = "middle";
-  ctx.textAlign = "left";
-  ctx.fillStyle = isHovered && !chip.disabled ? "#ffffff" : "#0f172a";
-  ctx.fillText(fullLabel, left + padX, top + ph * 0.5 + 0.5);
+  ctx.textAlign = "center";
+  ctx.fillStyle = isHovered && !chip.disabled ? "#ffffff" : isWtArrow ? chip.accent : "#0f172a";
+  ctx.fillText(fullLabel, left + pw * 0.5, top + ph * 0.5 + 0.5);
   ctx.restore();
 
   return [

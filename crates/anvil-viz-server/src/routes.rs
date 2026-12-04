@@ -61,6 +61,11 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/projects/fs-tree", get(project_fs_tree))
         .route("/api/projects/file-diff", get(project_file_diff))
         .route("/api/projects/open-in-editor", post(project_open_in_editor))
+        .route("/api/projects/worktrees", get(project_worktrees))
+        .route("/api/projects/worktrees/checkout", post(checkout_project_worktree))
+        .route("/api/projects/worktrees/delete", post(delete_project_worktree))
+        .route("/api/projects/worktrees/policy", post(set_worktree_policy))
+        .route("/api/projects/worktrees/consolidate", post(consolidate_project_worktree))
         .route("/api/outbound/publish", post(publish_outbound))
         .route("/api/outbound/flush", post(flush_outbound))
         .route("/api/demos/queue-receipts", post(run_queue_receipts_demo))
@@ -785,20 +790,26 @@ async fn run_queue_receipts_demo(State(bridge): State<LiveBridge>) -> impl IntoR
 #[derive(Deserialize)]
 struct FsTreeQuery {
     project_id: String,
+    #[serde(default)]
+    worktree_path: Option<String>,
 }
 
 async fn project_fs_tree(
     State(bridge): State<LiveBridge>,
     Query(q): Query<FsTreeQuery>,
 ) -> impl IntoResponse {
-    match bridge.refresh_project_fs_tree(&q.project_id).await {
-        Ok((workspace_path, entries)) => (
+    match bridge
+        .refresh_project_fs_tree(&q.project_id, q.worktree_path.as_deref())
+        .await
+    {
+        Ok((workspace_path, entries, worktrees)) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
                 "project_id": q.project_id,
                 "workspace_path": workspace_path,
                 "entries": entries,
+                "worktrees": worktrees,
             })),
         ),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
@@ -809,13 +820,18 @@ async fn project_fs_tree(
 struct FileDiffQuery {
     project_id: String,
     path: String,
+    #[serde(default)]
+    worktree_path: Option<String>,
 }
 
 async fn project_file_diff(
     State(bridge): State<LiveBridge>,
     Query(q): Query<FileDiffQuery>,
 ) -> impl IntoResponse {
-    match bridge.file_visual_diff(&q.project_id, &q.path).await {
+    match bridge
+        .file_visual_diff(&q.project_id, &q.path, q.worktree_path.as_deref())
+        .await
+    {
         Ok(diff) => (StatusCode::OK, Json(json!({ "ok": true, "diff": diff }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
@@ -828,6 +844,8 @@ struct OpenInEditorReq {
     path: String,
     #[serde(default)]
     editor: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
 }
 
 async fn project_open_in_editor(
@@ -835,7 +853,12 @@ async fn project_open_in_editor(
     Json(req): Json<OpenInEditorReq>,
 ) -> impl IntoResponse {
     match bridge
-        .open_in_editor(&req.project_id, &req.path, req.editor)
+        .open_in_editor(
+            &req.project_id,
+            &req.path,
+            req.editor,
+            req.worktree_path.as_deref(),
+        )
         .await
     {
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "opened": result }))),
@@ -843,10 +866,156 @@ async fn project_open_in_editor(
     }
 }
 
+#[derive(Deserialize)]
+struct WorktreesQuery {
+    project_id: String,
+}
+
+async fn project_worktrees(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<WorktreesQuery>,
+) -> impl IntoResponse {
+    match bridge.list_project_worktrees(&q.project_id).await {
+        Ok((active_workspace_path, worktrees, desired_worktree_limit)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "project_id": q.project_id,
+                "active_workspace_path": active_workspace_path,
+                "desired_worktree_limit": desired_worktree_limit,
+                "worktrees": worktrees,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckoutWorktreeReq {
+    project_id: String,
+    worktree_path: String,
+}
+
+async fn checkout_project_worktree(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<CheckoutWorktreeReq>,
+) -> impl IntoResponse {
+    match bridge
+        .checkout_project_worktree(&req.project_id, &req.worktree_path)
+        .await
+    {
+        Ok((binding, worktrees, entries)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "project_id": req.project_id,
+                "binding": binding,
+                "worktrees": worktrees,
+                "entries": entries,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteWorktreeReq {
+    project_id: String,
+    worktree_path: String,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn delete_project_worktree(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<DeleteWorktreeReq>,
+) -> impl IntoResponse {
+    match bridge
+        .delete_project_worktree(&req.project_id, &req.worktree_path, req.force)
+        .await
+    {
+        Ok((active_workspace_path, worktrees, entries)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "project_id": req.project_id,
+                "deleted_path": req.worktree_path,
+                "active_workspace_path": active_workspace_path,
+                "worktrees": worktrees,
+                "entries": entries,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorktreePolicyReq {
+    project_id: String,
+    desired_worktree_limit: u8,
+}
+
+async fn set_worktree_policy(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<WorktreePolicyReq>,
+) -> impl IntoResponse {
+    match bridge
+        .set_worktree_policy(&req.project_id, req.desired_worktree_limit)
+        .await
+    {
+        Ok((properties, worktrees)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "project_id": req.project_id,
+                "desired_worktree_limit": properties.desired_worktree_limit,
+                "properties": properties,
+                "worktrees": worktrees,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConsolidateWorktreeReq {
+    project_id: String,
+    worktree_path: String,
+}
+
+async fn consolidate_project_worktree(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ConsolidateWorktreeReq>,
+) -> impl IntoResponse {
+    match bridge
+        .consolidate_project_worktree(&req.project_id, &req.worktree_path)
+        .await
+    {
+        Ok((work_id, source_branch, target_branch)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "project_id": req.project_id,
+                "work_id": work_id,
+                "source_branch": source_branch,
+                "target_branch": target_branch,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
 async fn reset_all(State(bridge): State<LiveBridge>) -> impl IntoResponse {
     match bridge.reset().await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))),
+        Err(err) => {
+            let status = if bridge.is_daemon_attached() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({ "error": err })))
+        }
     }
 }
 

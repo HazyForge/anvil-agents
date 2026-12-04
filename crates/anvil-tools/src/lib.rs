@@ -448,6 +448,17 @@ pub enum ProjectManagerTool {
         desc = "Explicitly record that the project's Outside Stack is already organized and no stack mutation is needed."
     )]
     KeepStackUnchanged,
+    #[tool(
+        name = "coordinate_worktrees",
+        label = "wt",
+        group = Steward,
+        target = BuilderWorkspace,
+        row = 3,
+        col = 5,
+        mutates_stack = true,
+        desc = "Inspect or coordinate git worktrees against the project's soft `desired_worktree_limit`: list live worktrees with ahead/behind & touched app sections, update the soft limit, create/checkout a linked worktree when justified, or decisively remove a merged worktree & branch."
+    )]
+    CoordinateWorktrees,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -605,7 +616,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 23);
+        assert_eq!(ProjectManagerTool::ALL.len(), 24);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

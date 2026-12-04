@@ -238,6 +238,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 preferred_harness: preferred_harness.clone(),
                 preferred_model: preferred_model.clone(),
                 builder_paused: *builder_paused || host_status.is_offline(),
+                desired_worktree_limit: anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
             });
             out
         }

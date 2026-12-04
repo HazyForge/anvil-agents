@@ -14,6 +14,9 @@ pub enum WorkerError {
     #[error("no active managed builder thread for project '{0}'")]
     ThreadNotRunning(String),
 
+    #[error("invalid worker argument: {0}")]
+    InvalidArgument(String),
+
     #[error("failed to spawn or communicate with harness process: {0}")]
     Process(String),
 

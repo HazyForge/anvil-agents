@@ -580,3 +580,135 @@ async fn adopting_existing_repo_from_burst_belt_registers_and_binds_workspace() 
     );
     assert!(processed.replies[0].content.contains("Adopted existing local repo"));
 }
+
+#[tokio::test]
+async fn new_project_emits_burst_categorized_and_clause_routed_before_project_upserted() {
+    use anvil_categorizer::{
+        BurstCategorizer, CategorizerError, ClauseConfidence, ClauseIntent, ClauseSubject,
+        CutBurst, CutClause,
+    };
+    use anvil_messages::{FlushReason, MessageBurst};
+    use anvil_projects::GlobalProjectContext;
+    use async_trait::async_trait;
+    use tokio::sync::broadcast;
+
+    struct StubNewProjectCategorizer;
+    #[async_trait]
+    impl BurstCategorizer for StubNewProjectCategorizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-model")
+        }
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[anvil_messages::StoredMessage],
+            _global_context: &GlobalProjectContext,
+        ) -> Result<CutBurst, CategorizerError> {
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                model: "stub-model".to_string(),
+                input_tokens: 10,
+                output_tokens: 10,
+                clauses: vec![CutClause {
+                    index: 0,
+                    subject: ClauseSubject::NewProject {
+                        suggested_name: "notes-cli".to_string(),
+                        summary: "Local markdown notes CLI".to_string(),
+                        repo_path: None,
+                    },
+                    intent: ClauseIntent::NewWork,
+                    confidence: ClauseConfidence::Clear,
+                    title: "Create notes-cli".to_string(),
+                    directive: "Create a new project called notes-cli".to_string(),
+                    priority: 0,
+                    target_work_id: None,
+                    source_message_ids: vec![burst.messages[0].id.to_string()],
+                    clarification_question: None,
+                    reasoning: "explicit new project name".to_string(),
+                }],
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let stored = history
+        .append(anvil_messages::InboundMessage::user(
+            "Create a new project called notes-cli",
+        ))
+        .await
+        .unwrap();
+    let burst = MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored],
+        flush_reason: FlushReason::ManualFlush,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let pipe = BurstPipeline::new(Arc::new(StubNewProjectCategorizer), history, registry.clone());
+
+    let mut cat_rx = pipe.subscribe();
+    let mut proj_rx = registry.subscribe();
+
+    // Observe the EXACT instant `ProjectUpserted` arrives on `proj_rx`:
+    // both `BurstCategorized` and `ClauseRouted(RegisteredProject)` MUST already be queued on `cat_rx`!
+    let observer = tokio::spawn(async move {
+        let mut saw_cat_done = false;
+        let mut saw_route_new_project = false;
+        loop {
+            match proj_rx.recv().await {
+                Ok(anvil_projects::ProjectEvent::ProjectUpserted { project })
+                    if project.id.as_str() == "notes-cli" =>
+                {
+                    loop {
+                        match cat_rx.try_recv() {
+                            Ok(CategorizerEvent::BurstCategorized { .. }) => {
+                                saw_cat_done = true;
+                            }
+                            Ok(CategorizerEvent::ClauseRouted { action, .. })
+                                if matches!(
+                                    action.as_ref(),
+                                    RouteAction::RegisteredProject { project_id, .. }
+                                        if project_id.as_str() == "notes-cli"
+                                ) =>
+                            {
+                                assert!(
+                                    saw_cat_done,
+                                    "BurstCategorized must precede ClauseRouted"
+                                );
+                                saw_route_new_project = true;
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::TryRecvError::Empty)
+                            | Err(broadcast::error::TryRecvError::Closed) => break,
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        }
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        (saw_cat_done, saw_route_new_project)
+    });
+
+    let _ = pipe
+        .process_burst(&burst)
+        .await
+        .expect("process new_project burst");
+    let (saw_cat_done, saw_route_new_project) = observer.await.unwrap();
+    assert!(
+        saw_cat_done,
+        "BurstCategorized (CAT DONE) must already be emitted before ProjectUpserted"
+    );
+    assert!(
+        saw_route_new_project,
+        "ClauseRouted (ROUTE NEW_PROJECT) must already be emitted before ProjectUpserted"
+    );
+}

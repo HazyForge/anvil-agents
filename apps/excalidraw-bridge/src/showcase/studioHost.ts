@@ -64,6 +64,7 @@ export function createStudioHost(deps: StudioHostDeps): IsoMotionHost {
   const rowSeenAt = new WeakMap<Element, number>();
   let cachedEventsRef: VizEvent[] | null = null;
   let cachedLaunchMap: Record<string, number> = {};
+  let cachedConsumeMap: Record<string, number> = {};
 
   const timing: StoryboardConveyorTiming = deps.conveyorTiming ?? {
     beltCellsPerSec: 12.0,
@@ -72,17 +73,51 @@ export function createStudioHost(deps: StudioHostDeps): IsoMotionHost {
     burstStaggerSec: 0.32,
   };
 
-  const getParcelLaunchMap = (): Record<string, number> => {
+  const getParcelSchedule = (): {
+    launch: Record<string, number>;
+    consume: Record<string, number>;
+  } => {
     const evs = deps.events();
-    if (evs === cachedEventsRef) return cachedLaunchMap;
+    if (evs === cachedEventsRef) {
+      return { launch: cachedLaunchMap, consume: cachedConsumeMap };
+    }
     cachedEventsRef = evs;
     const keys = deps.spec.events?.keys ?? [];
     const easeAbove = deps.spec.events?.easeAbove ?? 100;
-    const out: Record<string, number> = {};
+    const launchOut: Record<string, number> = {};
+    const consumeOut: Record<string, number> = {};
     const lastByBurst = new Map<string, number>();
+    const burstSeqById = new Map<string, number>();
 
     for (let i = 0; i < evs.length; i++) {
       const ev = evs[i];
+      if (ev.type === "burst_flushed") {
+        const burstId = typeof ev.burst_id === "string" ? ev.burst_id : "";
+        const burstSeq = typeof ev.burst_seq === "number" ? ev.burst_seq : 0;
+        if (burstId) burstSeqById.set(burstId, burstSeq);
+        const firstT = firstScriptTimeForCursor(keys, i + 1, easeAbove);
+        if (firstT !== null) {
+          launchOut[`burst_parcel_${burstSeq}`] = firstT;
+        }
+        continue;
+      }
+      if (ev.type === "burst_categorized") {
+        const burstId = typeof ev.burst_id === "string" ? ev.burst_id : "";
+        const burstSeq = burstSeqById.get(burstId);
+        const firstT = firstScriptTimeForCursor(keys, i + 1, easeAbove);
+        if (burstSeq !== undefined && firstT !== null) {
+          consumeOut[`burst_parcel_${burstSeq}`] = firstT;
+        }
+        continue;
+      }
+      if (ev.type === "outbound_delivered") {
+        const batchId = typeof ev.batch_id === "string" ? ev.batch_id : "";
+        const firstT = firstScriptTimeForCursor(keys, i + 1, easeAbove);
+        if (batchId && firstT !== null) {
+          launchOut[`outbound_parcel_${batchId}`] = firstT;
+        }
+        continue;
+      }
       if (ev.type !== "clause_routed") continue;
       const burstId = typeof ev.burst_id === "string" ? ev.burst_id : "";
       const clauseIndex = typeof ev.clause_index === "number" ? ev.clause_index : 0;
@@ -92,10 +127,11 @@ export function createStudioHost(deps: StudioHostDeps): IsoMotionHost {
       const launchT =
         prevT !== undefined ? Math.max(firstT, prevT + timing.burstStaggerSec) : firstT;
       lastByBurst.set(burstId, launchT);
-      out[`parcel_${burstId}_${clauseIndex}`] = launchT;
+      launchOut[`parcel_${burstId}_${clauseIndex}`] = launchT;
     }
-    cachedLaunchMap = out;
-    return out;
+    cachedLaunchMap = launchOut;
+    cachedConsumeMap = consumeOut;
+    return { launch: launchOut, consume: consumeOut };
   };
 
   return {
@@ -133,9 +169,11 @@ export function createStudioHost(deps: StudioHostDeps): IsoMotionHost {
     onFrame: ({ t, dt, continuous }) => {
       const vp = deps.viewport();
       if (vp) {
+        const sched = getParcelSchedule();
         const state: ShowcaseConveyorState = {
           t,
-          parcelLaunchSec: getParcelLaunchMap(),
+          parcelLaunchSec: sched.launch,
+          parcelConsumeSec: sched.consume,
           beltCellsPerSec: timing.beltCellsPerSec,
           dockHoldSec: timing.dockHoldSec,
           entrySec: timing.entrySec,

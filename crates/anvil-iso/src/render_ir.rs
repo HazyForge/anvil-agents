@@ -55,10 +55,14 @@ pub enum BeltChevronStyle {
     Bracketed,
 }
 
-/// Distinct 3D silhouette for routed clause blocks so type is legible without color.
+/// Distinct 3D silhouette for routed clause blocks & burst bundles so type is legible without color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParcelShape {
+    /// Stacked multi-message burst bundle strapped with a crimson cutoff band (`burst_in`: History Stack -> Categorizer).
+    Bundle,
+    /// Outgoing assistant chat reply box delivered exclusively from the Outbound Chat Bus (`outbound_chat`: Outbound Bus -> History Stack).
+    Reply,
     /// Stepped work-ticket crate with raised header lip (`project` / `new_project`).
     Ticket,
     /// Bevelled pill/tile with double-ring corner notch (`general` / Q AI).
@@ -180,7 +184,7 @@ pub enum RenderPrimitive {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inspect: Option<InspectInfo>,
     },
-    /// Radial burst countdown clock anchored beside the ingress crate.
+    /// Radial burst countdown clock mounted on the Burst Crate wing attached to the History Stack.
     TimerDial {
         id: String,
         node_id: String,
@@ -202,6 +206,9 @@ pub enum RenderPrimitive {
         id: String,
         node_id: String,
         project_id: String,
+        /// Canonical path of the staged worktree this file/folder belongs to (if known).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
         /// Relative POSIX path from workspace root (`""` for the root folder).
         path: String,
         /// Short display name (e.g. `"src"`, `"main.rs"`, `"pulsecheck/"`).
@@ -216,6 +223,52 @@ pub enum RenderPrimitive {
         removed_lines: u32,
         /// Monotonic event seq of the latest harness edit touching this file (or a hidden descendant when folded).
         last_edit_seq: u64,
+        x: f64,
+        y: f64,
+        z: f64,
+        w: f64,
+        d: f64,
+        h: f64,
+        palette: IsoPalette,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspect: Option<InspectInfo>,
+    },
+    /// Interactive 3D isometric worktree slab mounted on a project's FS Island Worktrees Board.
+    WorktreeNode {
+        id: String,
+        node_id: String,
+        project_id: String,
+        /// Canonical filesystem path of this git worktree checkout.
+        path: String,
+        /// Short display label stamped on the 3D slab (e.g. `"master"`, `"feat/auth"`).
+        label: String,
+        /// Checked-out branch name (`None` when detached HEAD).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// Short commit hash at HEAD.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_commit: Option<String>,
+        /// Zero-based index inside the project's full worktrees list.
+        index: usize,
+        /// Total number of worktrees in the project's list.
+        total_count: usize,
+        is_main: bool,
+        is_detached: bool,
+        is_locked: bool,
+        is_prunable: bool,
+        dirty_count: usize,
+        #[serde(default)]
+        ahead_count: usize,
+        #[serde(default)]
+        behind_count: usize,
+        #[serde(default)]
+        touched_areas: Vec<String>,
+        #[serde(default)]
+        desired_worktree_limit: u8,
+        /// `true` when this worktree is currently staged/displayed on the FS Tree Stage beside the board.
+        is_staged: bool,
+        /// `true` when this worktree is currently checked out as the project's active bound workspace (`git ws`).
+        is_active_workspace: bool,
         x: f64,
         y: f64,
         z: f64,

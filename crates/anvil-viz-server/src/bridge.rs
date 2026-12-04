@@ -14,7 +14,7 @@ use anvil_categorizer::{
 };
 use anvil_iso::{
     BurstFlushReason, ChatWidgetViz, FsTreeEntryViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
-    ProjectQueueReceiptViz, VizEvent,
+    ProjectQueueReceiptViz, VizEvent, WorktreeViz,
 };
 use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
@@ -35,11 +35,20 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 90;
+
+fn default_checkpoint_interval_secs() -> u64 {
+    DEFAULT_CHECKPOINT_INTERVAL_SECS
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct BurstConfigDto {
     pub quiet_window_ms: u64,
     pub max_window_ms: u64,
     pub max_messages: usize,
+    /// Per-project debounced periodic checkpoint interval in seconds (`0` disables `scheduled_tick`).
+    #[serde(default = "default_checkpoint_interval_secs")]
+    pub checkpoint_interval_secs: u64,
 }
 
 impl Default for BurstConfigDto {
@@ -48,6 +57,7 @@ impl Default for BurstConfigDto {
             quiet_window_ms: 1800,
             max_window_ms: 6000,
             max_messages: 4,
+            checkpoint_interval_secs: DEFAULT_CHECKPOINT_INTERVAL_SECS,
         }
     }
 }
@@ -3494,12 +3504,14 @@ impl LiveBridge {
         Ok((active, history, stack_revision))
     }
 
-    /// Rescan a project's bound workspace directory, update cached fingerprint, emit `WorkspaceTreeSnapshot`,
-    /// and return `(workspace_path, entries)`.
+    /// Rescan a project's bound workspace (or an explicitly requested sibling git worktree),
+    /// emit `WorkspaceTreeSnapshot` + `WorkspaceWorktreesSnapshot`, and return
+    /// `(resolved_workspace_path, entries, worktrees)`.
     pub async fn refresh_project_fs_tree(
         &self,
         project_id: &str,
-    ) -> Result<(String, Vec<FsTreeEntryViz>), String> {
+        worktree_path: Option<&str>,
+    ) -> Result<(String, Vec<FsTreeEntryViz>, Vec<WorktreeViz>), String> {
         let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
         let proj = reg
@@ -3512,38 +3524,475 @@ impl LiveBridge {
             .git_repo
             .as_acquired()
             .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
-        let ws_path = binding.path.clone();
-        let ws_path_bg = PathBuf::from(&ws_path);
-        let (entries, fp) =
-            tokio::task::spawn_blocking(move || crate::fs_tree::scan_workspace_tree(&ws_path_bg))
+        let active_ws = binding.path.clone();
+        let active_ws_bg = PathBuf::from(&active_ws);
+        let req_wt = worktree_path.map(str::to_string);
+        let active_ws_str_bg = active_ws.clone();
+
+        let (resolved_str, entries, fp, worktrees, is_active_target) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let target_pb = crate::fs_tree::resolve_project_worktree_path(
+                    &active_ws_bg,
+                    req_wt.as_deref(),
+                )?;
+                let target_str = target_pb.to_string_lossy().to_string();
+                let active_canon = std::fs::canonicalize(&active_ws_bg)
+                    .unwrap_or_else(|_| active_ws_bg.clone())
+                    .to_string_lossy()
+                    .to_string();
+                let (entries, fp) = crate::fs_tree::scan_workspace_tree(&target_pb);
+                let worktrees =
+                    crate::fs_tree::list_git_worktrees(&active_ws_bg, &active_ws_str_bg);
+                Ok((target_str.clone(), entries, fp, worktrees, target_str == active_canon))
+            })
+            .await
+            .map_err(|e| format!("scan workspace task failed: {e}"))??;
+
+        if is_active_target {
+            self.fs_fingerprints
+                .lock()
                 .await
-                .map_err(|e| format!("scan workspace task failed: {e}"))?;
+                .insert(project_id.to_string(), fp);
+        }
+
+        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+            project_id: project_id.to_string(),
+            workspace_path: resolved_str.clone(),
+            entries: entries.clone(),
+        };
+        self.event_log.write().await.push(snap_viz.clone());
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: snap_viz,
+            global_context_prompt: global_context_prompt.clone(),
+            global_context: global_context.clone(),
+        });
+
+        if !worktrees.is_empty() {
+            let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                project_id: project_id.to_string(),
+                active_workspace_path: active_ws,
+                staged_worktree_path: worktree_path.map(|_| resolved_str.clone()),
+                worktrees: worktrees.clone(),
+                desired_worktree_limit: proj.properties.desired_worktree_limit,
+            };
+            self.event_log.write().await.push(wt_viz.clone());
+            let _ = self.wire_tx.send(ServerWireMsg::Event {
+                event: wt_viz,
+                global_context_prompt,
+                global_context,
+            });
+        }
+
+        Ok((resolved_str, entries, worktrees))
+    }
+
+    /// List and broadcast all real git worktrees belonging to a project's bound repository.
+    pub async fn list_project_worktrees(
+        &self,
+        project_id: &str,
+    ) -> Result<(String, Vec<WorktreeViz>, u8), String> {
+        let reg = self.registry().await;
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project '{project_id}' not found"))?;
+        let binding = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
+        let desired_limit = proj.properties.desired_worktree_limit;
+        let active_ws = binding.path.clone();
+        let active_ws_bg = PathBuf::from(&active_ws);
+        let active_str_bg = active_ws.clone();
+        let worktrees = tokio::task::spawn_blocking(move || {
+            crate::fs_tree::list_git_worktrees(&active_ws_bg, &active_str_bg)
+        })
+        .await
+        .map_err(|e| format!("list worktrees task failed: {e}"))?;
+
+        if !worktrees.is_empty() {
+            let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                project_id: project_id.to_string(),
+                active_workspace_path: active_ws.clone(),
+                staged_worktree_path: None,
+                worktrees: worktrees.clone(),
+                desired_worktree_limit: desired_limit,
+            };
+            self.event_log.write().await.push(wt_viz.clone());
+            let (global_context, global_context_prompt) = read_global(&reg).await;
+            let _ = self.wire_tx.send(ServerWireMsg::Event {
+                event: wt_viz,
+                global_context_prompt,
+                global_context,
+            });
+        }
+
+        Ok((active_ws, worktrees, desired_limit))
+    }
+
+    /// Update a project's soft `desired_worktree_limit` (`1..=12`), broadcast updated properties
+    /// + worktrees snapshot, and return `(updated_properties, live_worktrees)`.
+    pub async fn set_worktree_policy(
+        &self,
+        project_id: &str,
+        desired_worktree_limit: u8,
+    ) -> Result<(ProjectProperties, Vec<WorktreeViz>), String> {
+        let reg = self.registry().await;
+        let pid = ProjectId::new(project_id);
+        let updated = reg
+            .set_desired_worktree_limit(&pid, desired_worktree_limit)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut worktrees = Vec::new();
+        if let Some(binding) = updated.properties.git_repo.as_acquired() {
+            let active_ws = binding.path.clone();
+            let active_ws_bg = PathBuf::from(&active_ws);
+            let active_str_bg = active_ws.clone();
+            worktrees = tokio::task::spawn_blocking(move || {
+                crate::fs_tree::list_git_worktrees(&active_ws_bg, &active_str_bg)
+            })
+            .await
+            .map_err(|e| format!("list worktrees task failed: {e}"))?;
+
+            if worktrees.len() <= updated.properties.desired_worktree_limit as usize
+                && updated.properties.consecutive_worktree_overrides > 0
+            {
+                let _ = reg.set_worktree_override_state(&pid, 0, None).await;
+            }
+        }
+
+        Ok((updated.properties, worktrees))
+    }
+
+    /// Enqueue a high-priority consolidation task and immediately wake the Project Manager LLM
+    /// to land a linked worktree back onto the repository's target branch (`master` / main) using
+    /// the pre-authorized backup-ref -> merge/rebase -> verify -> remove playbook.
+    pub async fn consolidate_project_worktree(
+        &self,
+        project_id: &str,
+        worktree_path: &str,
+    ) -> Result<(String, String, String), String> {
+        let (reg, floor_tx) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.floor_tx.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project '{project_id}' not found"))?;
+        let binding = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
+        let active_ws = binding.path.clone();
+        let active_ws_bg = PathBuf::from(&active_ws);
+        let active_str_bg = active_ws.clone();
+        let req_wt = worktree_path.trim().to_string();
+        if req_wt.is_empty() {
+            return Err("worktree_path must not be empty".to_string());
+        }
+
+        let worktrees = tokio::task::spawn_blocking(move || {
+            crate::fs_tree::list_git_worktrees(&active_ws_bg, &active_str_bg)
+        })
+        .await
+        .map_err(|e| format!("list worktrees task failed: {e}"))?;
+
+        let req_canon = std::fs::canonicalize(&req_wt)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| req_wt.clone());
+        let target = worktrees
+            .iter()
+            .find(|w| w.path == req_canon || w.path == req_wt)
+            .cloned()
+            .ok_or_else(|| {
+                format!("worktree '{req_wt}' does not belong to project '{project_id}' repository")
+            })?;
+        if target.is_main {
+            return Err(
+                "Cannot consolidate the primary (main) worktree into itself; pick a linked worktree."
+                    .to_string(),
+            );
+        }
+        if target.is_prunable {
+            return Err(
+                "Worktree directory is missing on disk (prunable); delete/prune it instead."
+                    .to_string(),
+            );
+        }
+
+        let target_branch = worktrees
+            .iter()
+            .find(|w| w.is_main)
+            .and_then(|w| w.branch.clone())
+            .unwrap_or_else(|| "master".to_string());
+        let source_label = target
+            .branch
+            .clone()
+            .unwrap_or_else(|| target.name.clone());
+        let slug = anvil_workers::sanitize_worktree_slug(&source_label);
+        let areas_note = if target.touched_areas.is_empty() {
+            "none detected".to_string()
+        } else {
+            target.touched_areas.join(", ")
+        };
+
+        let prompt = format!(
+            "Consolidate linked git worktree `{source_label}` (path: `{}`) back into `{target_branch}` using the pre-authorized non-timid consolidation playbook:\n\
+             - Current worktree state: +{} / -{} vs `{target_branch}`, dirty_files={}, touched_areas=[{areas_note}].\n\
+             - Steps (do NOT ask permission unless a genuine semantic conflict or unresolvable test failure occurs):\n\
+               1. Create a local safety backup ref in that worktree first: `git update-ref refs/anvil-backup/{slug}-$(date +%s) HEAD`.\n\
+               2. Inspect and cleanly commit any intended uncommitted changes in that worktree.\n\
+               3. Rebase or merge `{source_label}` cleanly onto `{target_branch}`, resolving straightforward conflicts, and run build/test verification.\n\
+               4. Switch the project's active workspace to the main worktree via `coordinate_worktrees(action=\"checkout\")` and remove the merged linked worktree + local branch via `coordinate_worktrees(action=\"remove\", worktree_path=\"{}\", delete_branch=true)`.\n\
+               5. Publish a concise result summary once consolidated.",
+            target.path,
+            target.ahead_count,
+            target.behind_count,
+            target.dirty_count,
+            target.path,
+        );
+
+        let item = reg
+            .enqueue(
+                &pid,
+                anvil_projects::NewWorkItem::new(
+                    format!("Consolidate {source_label} → {target_branch}"),
+                    prompt,
+                )
+                .with_priority(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let _ = reg.set_builder_paused(&pid, false).await;
+        let _ = floor_tx.send(ProjectFloorTrigger::OutsideStackChanged {
+            project_id: pid,
+            reason: format!(
+                "operator clicked Consolidate for linked worktree `{source_label}` -> `{target_branch}` ({})",
+                item.id
+            ),
+        });
+
+        Ok((item.id.to_string(), source_label, target_branch))
+    }
+
+    /// Switch (checkout) a project's active bound workspace (`git ws`) to a verified git worktree
+    /// belonging to the same repository, updating `ProjectRegistry`, FS tree, and 3D worktrees board.
+    pub async fn checkout_project_worktree(
+        &self,
+        project_id: &str,
+        worktree_path: &str,
+    ) -> Result<(WorkspaceBinding, Vec<WorktreeViz>, Vec<FsTreeEntryViz>), String> {
+        let (reg, workers) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project '{project_id}' not found"))?;
+        let current_binding = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
+        let current_ws_pb = PathBuf::from(&current_binding.path);
+        let req_wt = worktree_path.trim().to_string();
+
+        let target_pb = tokio::task::spawn_blocking(move || {
+            crate::fs_tree::resolve_project_worktree_path(&current_ws_pb, Some(&req_wt))
+        })
+        .await
+        .map_err(|e| format!("resolve worktree task failed: {e}"))??;
+        let target_str = target_pb.to_string_lossy().to_string();
+
+        let wid = current_binding.worker_id.clone();
+        let harness = proj.properties.preferred_harness;
+        let check = workers
+            .verify_workspace(&wid, harness, &target_str)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !check.exists {
+            return Err(format!("worktree '{target_str}' does not exist on disk"));
+        }
+
+        let mut new_binding =
+            WorkspaceBinding::on_worker(wid, target_str.clone()).with_git_verified(check.is_git_repo);
+        if let Some(b) = check.default_branch {
+            new_binding = new_binding.with_branch(b);
+        }
+        if let Some(r) = check.git_remote {
+            new_binding = new_binding.with_remote(r);
+        }
+        reg.bind_workspace(&pid, new_binding.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let target_bg = target_pb.clone();
+        let target_str_bg = target_str.clone();
+        let (entries, fp, worktrees) = tokio::task::spawn_blocking(move || {
+            let (entries, fp) = crate::fs_tree::scan_workspace_tree(&target_bg);
+            let worktrees = crate::fs_tree::list_git_worktrees(&target_bg, &target_str_bg);
+            (entries, fp, worktrees)
+        })
+        .await
+        .map_err(|e| format!("scan checked-out worktree failed: {e}"))?;
+
         self.fs_fingerprints
             .lock()
             .await
             .insert(project_id.to_string(), fp);
 
-        let viz = VizEvent::WorkspaceTreeSnapshot {
+        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
             project_id: project_id.to_string(),
-            workspace_path: ws_path.clone(),
+            active_workspace_path: target_str.clone(),
+            staged_worktree_path: Some(target_str.clone()),
+            worktrees: worktrees.clone(),
+            desired_worktree_limit: proj.properties.desired_worktree_limit,
+        };
+        self.event_log.write().await.push(wt_viz.clone());
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: wt_viz,
+            global_context_prompt: global_context_prompt.clone(),
+            global_context: global_context.clone(),
+        });
+
+        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+            project_id: project_id.to_string(),
+            workspace_path: target_str,
             entries: entries.clone(),
         };
-        self.event_log.write().await.push(viz.clone());
-        let (global_context, global_context_prompt) = read_global(&reg).await;
+        self.event_log.write().await.push(snap_viz.clone());
         let _ = self.wire_tx.send(ServerWireMsg::Event {
-            event: viz,
+            event: snap_viz,
             global_context_prompt,
             global_context,
         });
-        Ok((ws_path, entries))
+
+        Ok((new_binding, worktrees, entries))
+    }
+
+    /// Safely delete a linked git worktree belonging to a project's repository.
+    /// If the deleted worktree was the currently checked-out workspace, switches `git_repo` back to
+    /// the primary (main) worktree cleanly. Never deletes the main worktree.
+    pub async fn delete_project_worktree(
+        &self,
+        project_id: &str,
+        worktree_path: &str,
+        force: bool,
+    ) -> Result<(String, Vec<WorktreeViz>, Vec<FsTreeEntryViz>), String> {
+        let (reg, workers) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.workers.clone())
+        };
+        let pid = ProjectId::new(project_id);
+        let proj = reg
+            .get_project(&pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project '{project_id}' not found"))?;
+        let current_binding = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
+        let current_ws = current_binding.path.clone();
+        let current_ws_pb = PathBuf::from(&current_ws);
+        let req_wt = worktree_path.trim().to_string();
+
+        let (main_path, was_active) = tokio::task::spawn_blocking(move || {
+            crate::fs_tree::remove_git_worktree(&current_ws_pb, &req_wt, force)
+        })
+        .await
+        .map_err(|e| format!("delete worktree task failed: {e}"))??;
+
+        let active_after = if was_active {
+            let wid = current_binding.worker_id.clone();
+            let harness = proj.properties.preferred_harness;
+            let check = workers
+                .verify_workspace(&wid, harness, &main_path)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut new_binding =
+                WorkspaceBinding::on_worker(wid, main_path.clone()).with_git_verified(check.is_git_repo);
+            if let Some(b) = check.default_branch {
+                new_binding = new_binding.with_branch(b);
+            }
+            if let Some(r) = check.git_remote {
+                new_binding = new_binding.with_remote(r);
+            }
+            reg.bind_workspace(&pid, new_binding)
+                .await
+                .map_err(|e| e.to_string())?;
+            main_path
+        } else {
+            current_ws
+        };
+
+        let active_pb = PathBuf::from(&active_after);
+        let active_str_bg = active_after.clone();
+        let (entries, fp, worktrees) = tokio::task::spawn_blocking(move || {
+            let (entries, fp) = crate::fs_tree::scan_workspace_tree(&active_pb);
+            let worktrees = crate::fs_tree::list_git_worktrees(&active_pb, &active_str_bg);
+            (entries, fp, worktrees)
+        })
+        .await
+        .map_err(|e| format!("rescan after delete worktree failed: {e}"))?;
+
+        self.fs_fingerprints
+            .lock()
+            .await
+            .insert(project_id.to_string(), fp);
+
+        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+            project_id: project_id.to_string(),
+            active_workspace_path: active_after.clone(),
+            staged_worktree_path: Some(active_after.clone()),
+            worktrees: worktrees.clone(),
+            desired_worktree_limit: proj.properties.desired_worktree_limit,
+        };
+        self.event_log.write().await.push(wt_viz.clone());
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: wt_viz,
+            global_context_prompt: global_context_prompt.clone(),
+            global_context: global_context.clone(),
+        });
+
+        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+            project_id: project_id.to_string(),
+            workspace_path: active_after.clone(),
+            entries: entries.clone(),
+        };
+        self.event_log.write().await.push(snap_viz.clone());
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: snap_viz,
+            global_context_prompt,
+            global_context,
+        });
+
+        Ok((active_after, worktrees, entries))
     }
 
     /// Compute a real visual diff (`unified_diff`, `old_content`, `new_content`, line counts) for a file
-    /// inside a project's bound workspace.
+    /// inside a project's bound workspace (or an explicitly requested sibling git worktree).
     pub async fn file_visual_diff(
         &self,
         project_id: &str,
         rel_path: &str,
+        worktree_path: Option<&str>,
     ) -> Result<crate::fs_tree::FileVisualDiffDto, String> {
         let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
@@ -3558,10 +4007,13 @@ impl LiveBridge {
             .as_acquired()
             .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
         let ws_root = PathBuf::from(&binding.path);
+        let req_wt = worktree_path.map(str::to_string);
         let pid_str = project_id.to_string();
         let rel = rel_path.to_string();
         tokio::task::spawn_blocking(move || {
-            crate::fs_tree::read_file_visual_diff(&pid_str, &ws_root, &rel)
+            let target_root =
+                crate::fs_tree::resolve_project_worktree_path(&ws_root, req_wt.as_deref())?;
+            crate::fs_tree::read_file_visual_diff(&pid_str, &target_root, &rel)
         })
         .await
         .map_err(|e| format!("diff task failed: {e}"))?
@@ -3571,12 +4023,13 @@ impl LiveBridge {
         crate::fs_tree::detect_available_editors()
     }
 
-    /// Open a project's workspace folder or file in the user's chosen (or auto-detected) local editor.
+    /// Open a project's workspace (or verified sibling git worktree) folder or file in the user's chosen local editor.
     pub async fn open_in_editor(
         &self,
         project_id: &str,
         rel_path: &str,
         editor: Option<String>,
+        worktree_path: Option<&str>,
     ) -> Result<crate::fs_tree::OpenInEditorResultDto, String> {
         let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
@@ -3610,9 +4063,12 @@ impl LiveBridge {
                 }
             }
         };
+        let req_wt = worktree_path.map(str::to_string);
         let rel = rel_path.to_string();
         tokio::task::spawn_blocking(move || {
-            crate::fs_tree::open_path_in_editor(&ws_path, &rel, editor.as_deref())
+            let target_root =
+                crate::fs_tree::resolve_project_worktree_path(&ws_path, req_wt.as_deref())?;
+            crate::fs_tree::open_path_in_editor(&target_root, &rel, editor.as_deref())
         })
         .await
         .map_err(|e| format!("open-in-editor task failed: {e}"))?
@@ -3622,7 +4078,7 @@ impl LiveBridge {
 #[allow(clippy::too_many_arguments)]
 fn spawn_wiring_tasks(
     ingress: &MessageIngress,
-    mut burst_rx: tokio::sync::mpsc::UnboundedReceiver<anvil_messages::MessageBurst>,
+    burst_rx: tokio::sync::mpsc::UnboundedReceiver<anvil_messages::MessageBurst>,
     registry: &ProjectRegistry,
     outbound_bus: &OutboundChatBus,
     workers: &WorkerRegistry,
@@ -3639,13 +4095,20 @@ fn spawn_wiring_tasks(
 ) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
     let (floor_events_tx, mut floor_events_rx) = broadcast::channel::<CategorizerEvent>(256);
+    let checkpoint_debounce = Arc::new(Mutex::new(CheckpointDebounceState::default()));
 
-    // 0a. Unified Project Floor trigger runner with per-project auto-dispatch circuit breaker.
-    // Prevents any infinite abort/restart ping-pong if an agent repeatedly fires checkpoints without progress!
+    // 0a. Unified Project Floor trigger runner with per-project auto-dispatch circuit breaker,
+    //     per-project checkpoint debounce tracking, and stale-checkpoint short-circuit.
+    //     Lets any in-flight `scheduled_tick` finish atomically, then skips a queued
+    //     `agent_settled` iff the project is already completely reconciled (idle, no active work,
+    //     no active lease, no queued work). If `scheduled_tick` stopped in between (e.g. lease
+    //     still open or next task still queued), `agent_settled` still runs to finish cleanly!
     if let Some(org) = project_organizer {
         let reg = registry.clone();
+        let w = workers.clone();
         let ev_tx = floor_events_tx.clone();
         let out_bus = outbound_bus.clone();
+        let debounce = Arc::clone(&checkpoint_debounce);
         tasks.push(tokio::spawn(async move {
             let mut checkpoint_streak: std::collections::HashMap<ProjectId, u32> =
                 std::collections::HashMap::new();
@@ -3667,6 +4130,15 @@ fn spawn_wiring_tasks(
                             && lease.state.blocks_auto_dispatch()
                         {
                             // Lease is WaitingForUser — wait for user reply before running automated checkpoints!
+                            continue;
+                        }
+                        if (reason == "agent_settled" || reason == "scheduled_tick")
+                            && is_settled_checkpoint_already_reconciled(&reg, &w, &pid).await
+                        {
+                            // Earlier run (e.g. overlapping `scheduled_tick`) already marked the
+                            // work complete, settled the lease, and left no queued work: skip this
+                            // stale checkpoint so we save the LLM call and never double-report!
+                            debounce.lock().await.touch(&pid, Instant::now());
                             continue;
                         }
                         // Loop protection ONLY counts consecutive autonomous `agent_settled` turn
@@ -3698,29 +4170,15 @@ fn spawn_wiring_tasks(
                     }
                     ProjectFloorTrigger::PropertyMissing { .. } => {}
                 }
+                debounce.lock().await.mark_started(&pid, Instant::now());
                 let _ = org.handle_trigger(trigger, &reg, &ev_tx).await;
+                debounce.lock().await.mark_finished(&pid, Instant::now());
             }
         }));
     }
 
-    // 0b. Forward Floor Trigger CategorizerEvents into VizEvents.
-    {
-        let reg = registry.clone();
-        let log = Arc::clone(&event_log);
-        let tx = wire_tx.clone();
-        tasks.push(tokio::spawn(async move {
-            while let Ok(ev) = floor_events_rx.recv().await {
-                let viz = map_categorizer_event(ev);
-                log.write().await.push(viz.clone());
-                let (global_context, global_context_prompt) = read_global(&reg).await;
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: viz,
-                    global_context_prompt,
-                    global_context,
-                });
-            }
-        }));
-    }
+    // 0b. `floor_events_rx` is consumed inside the unified causal event multiplexer below so
+    //     floor-triggered CategorizerEvents never race against Ingress/Categorizer/Project events.
 
     // 0c. Live zero-LLM-cost Builder Harness event forwarder (CanonicalThreadEvent -> VizEvent + AgentSettled trigger + live FS edit hook!).
     {
@@ -3730,6 +4188,7 @@ fn spawn_wiring_tasks(
         let ftx = floor_tx.clone();
         let log = Arc::clone(&event_log);
         let fps = Arc::clone(&fs_fingerprints);
+        let debounce = Arc::clone(&checkpoint_debounce);
         let tx = wire_tx.clone();
         tasks.push(tokio::spawn(async move {
             while let Ok(ev) = worker_rx.recv().await {
@@ -3743,6 +4202,7 @@ fn spawn_wiring_tasks(
                         model,
                         session_ref,
                     } => {
+                        debounce.lock().await.touch(&project_id, Instant::now());
                         let t = TrackedThread::new_managed(
                             thread_id.clone(),
                             project_id.clone(),
@@ -3768,6 +4228,7 @@ fn spawn_wiring_tasks(
                         project_id,
                         thread_id,
                     } => {
+                        debounce.lock().await.touch(&project_id, Instant::now());
                         let (wid, harness) = project_worker_and_harness(&reg, &project_id).await;
                         Some(VizEvent::BuilderThreadUpdated {
                             project_id: project_id.to_string(),
@@ -3954,14 +4415,18 @@ fn spawn_wiring_tasks(
                     let harness = proj.properties.preferred_harness.to_string();
                     let prev_fp = fps.lock().await.get(&pid_str).cloned();
                     let ws_bg = PathBuf::from(&ws_path);
+                    let ws_str_bg = ws_path.clone();
                     let sum_bg = summary.clone();
-                    if let Ok(delta) = tokio::task::spawn_blocking(move || {
-                        crate::fs_tree::scan_workspace_delta(
+                    if let Ok((delta, worktrees)) = tokio::task::spawn_blocking(move || {
+                        let delta = crate::fs_tree::scan_workspace_delta(
                             &ws_bg,
                             prev_fp.as_ref(),
                             Some(&sum_bg),
                             explicit_edit,
-                        )
+                        );
+                        let worktrees =
+                            crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg);
+                        (delta, worktrees)
                     })
                     .await
                     {
@@ -3970,7 +4435,7 @@ fn spawn_wiring_tasks(
                             let (global_context, global_context_prompt) = read_global(&reg).await;
                             let snap_viz = VizEvent::WorkspaceTreeSnapshot {
                                 project_id: pid_str.clone(),
-                                workspace_path: ws_path,
+                                workspace_path: ws_path.clone(),
                                 entries: delta.entries,
                             };
                             log.write().await.push(snap_viz.clone());
@@ -3981,7 +4446,7 @@ fn spawn_wiring_tasks(
                             });
 
                             let edit_viz = VizEvent::WorkspaceFileEdited {
-                                project_id: pid_str,
+                                project_id: pid_str.clone(),
                                 harness,
                                 tool_name,
                                 paths: delta.changed_paths,
@@ -3993,6 +4458,38 @@ fn spawn_wiring_tasks(
                             log.write().await.push(edit_viz.clone());
                             let _ = tx.send(ServerWireMsg::Event {
                                 event: edit_viz,
+                                global_context_prompt: global_context_prompt.clone(),
+                                global_context: global_context.clone(),
+                            });
+
+                            if !worktrees.is_empty() {
+                                let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                                    project_id: pid_str,
+                                    active_workspace_path: ws_path,
+                                    staged_worktree_path: None,
+                                    worktrees,
+                                    desired_worktree_limit: proj.properties.desired_worktree_limit,
+                                };
+                                log.write().await.push(wt_viz.clone());
+                                let _ = tx.send(ServerWireMsg::Event {
+                                    event: wt_viz,
+                                    global_context_prompt,
+                                    global_context,
+                                });
+                            }
+                        } else if !explicit_edit && !worktrees.is_empty() {
+                            // Shell / bash commands may have added, removed, or switched git worktrees!
+                            let (global_context, global_context_prompt) = read_global(&reg).await;
+                            let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                                project_id: pid_str,
+                                active_workspace_path: ws_path,
+                                staged_worktree_path: None,
+                                worktrees,
+                                desired_worktree_limit: proj.properties.desired_worktree_limit,
+                            };
+                            log.write().await.push(wt_viz.clone());
+                            let _ = tx.send(ServerWireMsg::Event {
+                                event: wt_viz,
                                 global_context_prompt,
                                 global_context,
                             });
@@ -4003,20 +4500,25 @@ fn spawn_wiring_tasks(
         }));
     }
 
-    // 0d. Scheduled progress-checkpoint tick (90s — future Cronjob Floor plug-in point).
-    // Only wakes the Project Floor Agent for threads that are actively BUSY with new delta lines (0 LLM calls when idle!).
-    {
+    // 0d. Configurable per-project debounced progress-checkpoint tick (default 90s; 0 = disabled).
+    // Resets per project on TurnStarted, FeederDispatched, UserDirective, and any floor checkpoint
+    // so short builds never get interrupted mid-flight by a global startup-aligned timer.
+    if burst_config.checkpoint_interval_secs > 0 {
         let reg = registry.clone();
         let w = workers.clone();
         let ftx = floor_tx;
+        let debounce = Arc::clone(&checkpoint_debounce);
+        let check_interval = Duration::from_secs(burst_config.checkpoint_interval_secs);
+        let poll_cadence = Duration::from_secs(burst_config.checkpoint_interval_secs.min(5).max(1));
         tasks.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(90));
+            let mut interval = tokio::time::interval(poll_cadence);
             interval.tick().await;
             loop {
                 interval.tick().await;
                 let Ok(projects) = reg.list_projects().await else {
                     continue;
                 };
+                let now = Instant::now();
                 for proj in projects {
                     if proj.properties.builder_paused {
                         continue;
@@ -4033,20 +4535,30 @@ fn spawn_wiring_tasks(
                         .thread_snapshot(&proj.id, &binding.worker_id, proj.properties.preferred_harness)
                         .await
                         && snap.is_busy
-                        && let Ok(Some((delta, _))) = w
+                    {
+                        let due = debounce.lock().await.should_fire_scheduled_tick(
+                            &proj.id,
+                            now,
+                            check_interval,
+                        );
+                        if !due {
+                            continue;
+                        }
+                        if let Ok(Some((delta, _))) = w
                             .take_delta_since_last_check(
                                 &proj.id,
                                 &binding.worker_id,
                                 proj.properties.preferred_harness,
                             )
                             .await
-                        && !delta.trim().is_empty()
-                    {
-                        let _ = ftx.send(ProjectFloorTrigger::ThreadCheckpoint {
-                            project_id: proj.id,
-                            reason: "scheduled_tick".to_string(),
-                            delta_text: delta,
-                        });
+                            && !delta.trim().is_empty()
+                        {
+                            let _ = ftx.send(ProjectFloorTrigger::ThreadCheckpoint {
+                                project_id: proj.id,
+                                reason: "scheduled_tick".to_string(),
+                                delta_text: delta,
+                            });
+                        }
                     }
                 }
             }
@@ -4091,179 +4603,240 @@ fn spawn_wiring_tasks(
         }));
     }
 
-    // 0. Forward shared `OutboundChatBus` lifecycle events (`ItemQueued`, `ComposeStarted`,
-    //    `ComposeCompleted`, `ComposeFailed`, `BatchDelivered`) to the live Studio viewport.
-    {
-        let mut out_rx = outbound_bus.subscribe();
-        let reg = registry.clone();
-        let log = Arc::clone(&event_log);
-        let tx = wire_tx.clone();
-        tasks.push(tokio::spawn(async move {
-            while let Ok(ev) = out_rx.recv().await {
-                let viz = map_outbound_event(ev);
-                log.write().await.push(viz.clone());
-                let (global_context, global_context_prompt) = read_global(&reg).await;
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: viz,
-                    global_context_prompt,
-                    global_context,
-                });
-            }
-        }));
-    }
-
     // 1. REAL Pipeline consumer: feeds every flushed MessageBurst into the REAL LLM Categorizer
     //    and Deterministic Router / ProjectStack Builder!
-    if let Some(pipe) = pipeline {
+    let (mut cat_rx, mut burst_rx_fallback) = if let Some(pipe) = pipeline {
         tasks.push(pipe.spawn_consumer(burst_rx));
-
-        let mut cat_rx = pipe.subscribe();
-        let reg = registry.clone();
-        let log = Arc::clone(&event_log);
-        let tx = wire_tx.clone();
-        tasks.push(tokio::spawn(async move {
-            while let Ok(ev) = cat_rx.recv().await {
-                let viz = map_categorizer_event(ev);
-                log.write().await.push(viz.clone());
-                let (global_context, global_context_prompt) = read_global(&reg).await;
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: viz,
-                    global_context_prompt,
-                    global_context,
-                });
-            }
-        }));
+        (Some(pipe.subscribe()), None)
     } else {
-        // No LLM provider configured: emit explicit CategorizationFailed whenever a burst arrives!
-        let reg = registry.clone();
-        let log = Arc::clone(&event_log);
-        let tx = wire_tx.clone();
-        tasks.push(tokio::spawn(async move {
-            while let Some(burst) = burst_rx.recv().await {
-                let viz = VizEvent::CategorizationFailed {
-                    burst_id: burst.id.to_string(),
-                    model: None,
-                    error: "No real LLM provider configured (set OPENAI_API_KEY or sign in via ~/.codex/auth.json)".to_string(),
-                };
-                log.write().await.push(viz.clone());
-                let (global_context, global_context_prompt) = read_global(&reg).await;
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: viz,
-                    global_context_prompt,
-                    global_context,
-                });
-            }
-        }));
-    }
+        (None, Some(burst_rx))
+    };
 
-    // 2. Forward real `anvil_messages::IngressEvent`s into `VizEvent`s.
+    // 2. Unified causally-ordered event multiplexer for Ingress, BurstPipeline, Floor Triggers,
+    //    ProjectRegistry, background FS/worktree snapshots, and OutboundChatBus.
+    //    Eliminates cross-task races (e.g., `ProjectUpserted` jumping ahead of `BurstCategorized` /
+    //    `ClauseRouted(new_project)` while `cat_rx` awaits `read_global`, or `WorkItemQueued` racing
+    //    ahead of `ProjectToolCallStarted`).
     {
         let mut ingress_rx = ingress.subscribe();
+        let mut proj_rx = registry.subscribe();
+        let mut out_rx = outbound_bus.subscribe();
+        let (aux_tx, mut aux_rx) = mpsc::unbounded_channel::<VizEvent>();
         let reg = registry.clone();
         let log = Arc::clone(&event_log);
         let trk = Arc::clone(&tracker);
         let bseq = Arc::clone(&burst_seq);
-        let tx = wire_tx.clone();
-        tasks.push(tokio::spawn(async move {
-            while let Ok(ev) = ingress_rx.recv().await {
-                let viz = match ev {
-                    IngressEvent::MessageStored { message } => {
-                        {
-                            let mut t = trk.lock().await;
-                            let now = Instant::now();
-                            if t.first_at.is_none() {
-                                t.first_at = Some(now);
-                            }
-                            t.last_at = Some(now);
-                            t.buffered_count += 1;
-                        }
-                        VizEvent::MessageStored {
-                            seq: message.seq,
-                            id: message.id.to_string(),
-                            sender: message.sender.to_string(),
-                            content: message.content,
-                        }
-                    }
-                    IngressEvent::BurstFlushed { burst } => {
-                        {
-                            let mut t = trk.lock().await;
-                            t.buffered_count = 0;
-                            t.first_at = None;
-                            t.last_at = None;
-                        }
-                        let seq_num = bseq.fetch_add(1, Ordering::SeqCst) + 1;
-                        let (first_seq, last_seq) = burst.seq_range().unwrap_or((0, 0));
-                        let message_seqs = burst.messages.iter().map(|m| m.seq).collect();
-                        VizEvent::BurstFlushed {
-                            burst_id: burst.id.to_string(),
-                            burst_seq: seq_num,
-                            first_seq,
-                            last_seq,
-                            message_seqs,
-                            flush_reason: map_flush_reason(burst.flush_reason),
-                            coalesced_preview: burst.coalesced_text(),
-                        }
-                    }
-                };
-
-                log.write().await.push(viz.clone());
-                let (global_context, global_context_prompt) = read_global(&reg).await;
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: viz,
-                    global_context_prompt,
-                    global_context,
-                });
-            }
-        }));
-    }
-
-    // 3. Forward real `anvil_projects::ProjectEvent`s into `VizEvent`s (+ initial FS tree scan when a workspace binds!).
-    {
-        let mut proj_rx = registry.subscribe();
-        let reg = registry.clone();
-        let log = Arc::clone(&event_log);
         let fps = Arc::clone(&fs_fingerprints);
+        let debounce = Arc::clone(&checkpoint_debounce);
         let tx = wire_tx.clone();
         tasks.push(tokio::spawn(async move {
-            while let Ok(ev) = proj_rx.recv().await {
-                let viz = map_project_event(ev);
-                let maybe_ws_scan = match &viz {
-                    VizEvent::ProjectPropertiesUpdated {
-                        project_id,
-                        git_repo_state,
-                        workspace_path: Some(ws_path),
-                        ..
-                    } if git_repo_state == "acquired" => Some((project_id.clone(), ws_path.clone())),
-                    _ => None,
-                };
-                log.write().await.push(viz.clone());
-                let (global_context, global_context_prompt) = read_global(&reg).await;
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: viz,
-                    global_context_prompt: global_context_prompt.clone(),
-                    global_context: global_context.clone(),
-                });
+            let mut ingress_open = true;
+            let mut cat_open = cat_rx.is_some();
+            let mut burst_fallback_open = burst_rx_fallback.is_some();
+            let mut floor_open = true;
+            let mut proj_open = true;
+            let mut out_open = true;
+            let mut deferred_proj: Option<ProjectEvent> = None;
 
-                if let Some((pid_str, ws_path)) = maybe_ws_scan {
-                    let ws_bg = PathBuf::from(&ws_path);
-                    if let Ok((entries, fp)) = tokio::task::spawn_blocking(move || {
-                        crate::fs_tree::scan_workspace_tree(&ws_bg)
-                    })
-                    .await
-                    {
-                        fps.lock().await.insert(pid_str.clone(), fp);
-                        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
-                            project_id: pid_str,
-                            workspace_path: ws_path,
-                            entries,
-                        };
-                        log.write().await.push(snap_viz.clone());
-                        let _ = tx.send(ServerWireMsg::Event {
-                            event: snap_viz,
-                            global_context_prompt,
-                            global_context,
-                        });
+            loop {
+                if !ingress_open
+                    && !cat_open
+                    && !burst_fallback_open
+                    && !floor_open
+                    && !proj_open
+                    && deferred_proj.is_none()
+                    && !out_open
+                {
+                    break;
+                }
+
+                tokio::select! {
+                    biased;
+
+                    // Stage 1: Raw ingress (`MessageStored`, `BurstFlushed`) — always first.
+                    maybe_ev = recv_broadcast(&mut ingress_rx), if ingress_open => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                let viz = map_ingress_event(ev, &trk, &bseq).await;
+                                emit_viz_event(&log, &reg, &tx, viz).await;
+                            }
+                            None => ingress_open = false,
+                        }
                     }
+
+                    // Stage 2a: BurstPipeline (`CategorizationStarted`, categorizer hooks,
+                    // `BurstCategorized`, `ClauseRouted`, responders, tool calls).
+                    // - Categorizer/routing events drain strictly BEFORE `proj_rx`.
+                    // - `ResponderStarted` flushes any already-queued `ProjectUpserted` (and
+                    //   an immediately-following `ProjectPropertiesUpdated` for that newly
+                    //   registered/adopted project) without stealing downstream tool mutations.
+                    // - `ProjectToolCallCompleted` / `ResponderCompleted` / `ResponderFailed`
+                    //   flush all ready `proj_rx` mutations produced during the tool/turn.
+                    maybe_ev = async {
+                        match cat_rx.as_mut() {
+                            Some(rx) => recv_broadcast(rx).await,
+                            None => None,
+                        }
+                    }, if cat_open => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                match &ev {
+                                    CategorizerEvent::FeederDispatched { project_id, .. } => {
+                                        debounce
+                                            .lock()
+                                            .await
+                                            .touch(&ProjectId::new(project_id), Instant::now());
+                                    }
+                                    CategorizerEvent::ResponderStarted {
+                                        project_id: Some(pid),
+                                        ..
+                                    } => {
+                                        debounce
+                                            .lock()
+                                            .await
+                                            .mark_started(&ProjectId::new(pid), Instant::now());
+                                    }
+                                    CategorizerEvent::ResponderCompleted {
+                                        project_id: Some(pid),
+                                        ..
+                                    }
+                                    | CategorizerEvent::ResponderFailed {
+                                        project_id: Some(pid),
+                                        ..
+                                    } => {
+                                        debounce
+                                            .lock()
+                                            .await
+                                            .mark_finished(&ProjectId::new(pid), Instant::now());
+                                    }
+                                    _ => {}
+                                }
+                                drain_causal_project_events_before_cat(
+                                    &ev,
+                                    &mut proj_rx,
+                                    &mut proj_open,
+                                    &mut deferred_proj,
+                                    &reg,
+                                    &log,
+                                    &fps,
+                                    &tx,
+                                    &aux_tx,
+                                )
+                                .await;
+                                handle_categorizer_event_viz(ev, &reg, &log, &tx, &aux_tx).await;
+                            }
+                            None => cat_open = false,
+                        }
+                    }
+
+                    // Stage 2b: No-LLM fallback when `pipeline` is None.
+                    maybe_burst = async {
+                        match burst_rx_fallback.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => None,
+                        }
+                    }, if burst_fallback_open => {
+                        match maybe_burst {
+                            Some(burst) => {
+                                let viz = VizEvent::CategorizationFailed {
+                                    burst_id: burst.id.to_string(),
+                                    model: None,
+                                    error: "No real LLM provider configured (set OPENAI_API_KEY or sign in via ~/.codex/auth.json)".to_string(),
+                                };
+                                emit_viz_event(&log, &reg, &tx, viz).await;
+                            }
+                            None => burst_fallback_open = false,
+                        }
+                    }
+
+                    // Stage 3: Project Floor Trigger CategorizerEvents (flush tool/turn-induced
+                    // registry events before tool/responder completion).
+                    maybe_ev = recv_broadcast(&mut floor_events_rx), if floor_open => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                match &ev {
+                                    CategorizerEvent::FeederDispatched { project_id, .. } => {
+                                        debounce
+                                            .lock()
+                                            .await
+                                            .touch(&ProjectId::new(project_id), Instant::now());
+                                    }
+                                    CategorizerEvent::ResponderStarted {
+                                        project_id: Some(pid),
+                                        ..
+                                    } => {
+                                        debounce
+                                            .lock()
+                                            .await
+                                            .mark_started(&ProjectId::new(pid), Instant::now());
+                                    }
+                                    CategorizerEvent::ResponderCompleted {
+                                        project_id: Some(pid),
+                                        ..
+                                    }
+                                    | CategorizerEvent::ResponderFailed {
+                                        project_id: Some(pid),
+                                        ..
+                                    } => {
+                                        debounce
+                                            .lock()
+                                            .await
+                                            .mark_finished(&ProjectId::new(pid), Instant::now());
+                                    }
+                                    _ => {}
+                                }
+                                drain_causal_project_events_before_cat(
+                                    &ev,
+                                    &mut proj_rx,
+                                    &mut proj_open,
+                                    &mut deferred_proj,
+                                    &reg,
+                                    &log,
+                                    &fps,
+                                    &tx,
+                                    &aux_tx,
+                                )
+                                .await;
+                                handle_categorizer_event_viz(ev, &reg, &log, &tx, &aux_tx).await;
+                            }
+                            None => floor_open = false,
+                        }
+                    }
+
+                    // Stage 4: ProjectRegistry mutations (`ProjectUpserted`, `WorkItemQueued`,
+                    // `ProjectPropertiesUpdated`, etc.) — always recorded after categorization/routing.
+                    maybe_ev = async {
+                        if let Some(ev) = deferred_proj.take() {
+                            Some(ev)
+                        } else {
+                            recv_broadcast(&mut proj_rx).await
+                        }
+                    }, if proj_open || deferred_proj.is_some() => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                handle_project_event_viz(ev, &reg, &log, &fps, &tx, &aux_tx).await;
+                            }
+                            None => proj_open = false,
+                        }
+                    }
+
+                    // Stage 5: Non-blocking async FS tree / git worktree snapshots triggered by Stage 2/4.
+                    Some(aux_viz) = aux_rx.recv() => {
+                        emit_viz_event(&log, &reg, &tx, aux_viz).await;
+                    }
+
+                    // Stage 6: OutboundChatBus lifecycle (`OutboundQueued` -> `OutboundDelivered`).
+                    maybe_ev = recv_broadcast(&mut out_rx), if out_open => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                let viz = map_outbound_event(ev);
+                                emit_viz_event(&log, &reg, &tx, viz).await;
+                            }
+                            None => out_open = false,
+                        }
+                    }
+
+                    else => break,
                 }
             }
         }));
@@ -4310,6 +4883,357 @@ fn spawn_wiring_tasks(
     }
 
     tasks
+}
+
+/// Per-project debounce & in-flight state for periodic `scheduled_tick` checkpoints.
+#[derive(Default)]
+struct CheckpointDebounceState {
+    last_activity: std::collections::HashMap<ProjectId, Instant>,
+    in_flight: std::collections::HashSet<ProjectId>,
+}
+
+impl CheckpointDebounceState {
+    fn touch(&mut self, project_id: &ProjectId, now: Instant) {
+        self.last_activity.insert(project_id.clone(), now);
+    }
+
+    fn mark_started(&mut self, project_id: &ProjectId, now: Instant) {
+        self.in_flight.insert(project_id.clone());
+        self.last_activity.insert(project_id.clone(), now);
+    }
+
+    fn mark_finished(&mut self, project_id: &ProjectId, now: Instant) {
+        self.in_flight.remove(project_id);
+        self.last_activity.insert(project_id.clone(), now);
+    }
+
+    /// Fires a periodic `scheduled_tick` only when `interval > 0`, no floor run is currently
+    /// in flight for `project_id`, and at least `interval` has elapsed since the project's
+    /// last dispatch/checkpoint activity. First observation of a busy project seeds its clock
+    /// at `now` so a brand-new build gets a full `interval` before any periodic peek.
+    fn should_fire_scheduled_tick(
+        &mut self,
+        project_id: &ProjectId,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
+        if interval.is_zero() || self.in_flight.contains(project_id) {
+            return false;
+        }
+        match self.last_activity.get(project_id).copied() {
+            Some(last) if now.saturating_duration_since(last) >= interval => {
+                self.last_activity.insert(project_id.clone(), now);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.last_activity.insert(project_id.clone(), now);
+                false
+            }
+        }
+    }
+}
+
+/// Returns `true` iff a queued `ThreadCheckpoint` is already completely reconciled (builder idle,
+/// no active work item, no queued work waiting for dispatch, and no unsettled `StackLease`).
+///
+/// If an earlier `scheduled_tick` stopped in between (e.g. marked `wi-1` completed without
+/// settling the lease, left `wi-1` active, or left `wi-2` queued), this returns `false` so
+/// `agent_settled` STILL runs to finish reconciliation!
+async fn is_settled_checkpoint_already_reconciled(
+    reg: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    project_id: &ProjectId,
+) -> bool {
+    let Ok(Some(proj)) = reg.get_project(project_id).await else {
+        return true;
+    };
+    if let Ok(Some(_lease)) = reg.get_active_lease(project_id).await {
+        return false;
+    }
+    let Ok(stack) = reg.project_stack(project_id).await else {
+        return false;
+    };
+    if stack.active.is_some() || !stack.queued.is_empty() {
+        return false;
+    }
+    if let Some(binding) = proj.properties.git_repo.as_acquired()
+        && let Ok(Some(snap)) = workers
+            .thread_snapshot(
+                project_id,
+                &binding.worker_id,
+                proj.properties.preferred_harness,
+            )
+            .await
+        && snap.is_busy
+    {
+        return false;
+    }
+    true
+}
+
+fn try_pop_proj_if(
+    proj_rx: &mut broadcast::Receiver<ProjectEvent>,
+    proj_open: &mut bool,
+    deferred_proj: &mut Option<ProjectEvent>,
+    pred: impl Fn(&ProjectEvent) -> bool,
+) -> Option<ProjectEvent> {
+    if let Some(ev) = deferred_proj.take() {
+        if pred(&ev) {
+            return Some(ev);
+        }
+        *deferred_proj = Some(ev);
+        return None;
+    }
+    if let Some(ev) = try_recv_broadcast(proj_rx, proj_open) {
+        if pred(&ev) {
+            return Some(ev);
+        }
+        *deferred_proj = Some(ev);
+    }
+    None
+}
+
+/// Flush causally-preceding `ProjectEvent`s right before emitting a `CategorizerEvent`:
+/// - Categorizer/routing events (`BurstCategorized`, `ClauseRouted`, categorizer hooks) never
+///   yield to `proj_rx`.
+/// - `ResponderStarted` flushes any `ProjectUpserted` (and immediately-following adoption
+///   `ProjectPropertiesUpdated` for that same newly registered project) while leaving
+///   tool-induced mutations (`WorkQueued`, etc.) parked for after `ProjectToolCallStarted`.
+/// - `ProjectToolCallCompleted`, `ResponderCompleted`, `ResponderFailed`, and `AssistantReplied`
+///   flush all ready `proj_rx` mutations produced during that tool call / turn.
+#[allow(clippy::too_many_arguments)]
+async fn drain_causal_project_events_before_cat(
+    ev: &CategorizerEvent,
+    proj_rx: &mut broadcast::Receiver<ProjectEvent>,
+    proj_open: &mut bool,
+    deferred_proj: &mut Option<ProjectEvent>,
+    reg: &ProjectRegistry,
+    log: &Arc<RwLock<EventRecorder>>,
+    fps: &Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+    tx: &broadcast::Sender<ServerWireMsg>,
+    aux_tx: &mpsc::UnboundedSender<VizEvent>,
+) {
+    match ev {
+        CategorizerEvent::ResponderStarted { .. } => {
+            let mut newly_upserted = std::collections::HashSet::<ProjectId>::new();
+            while let Some(pev) = try_pop_proj_if(proj_rx, proj_open, deferred_proj, |p| match p {
+                ProjectEvent::ProjectUpserted { .. } => true,
+                ProjectEvent::ProjectPropertiesUpdated { project_id, .. } => {
+                    newly_upserted.contains(project_id)
+                }
+                _ => false,
+            }) {
+                if let ProjectEvent::ProjectUpserted { ref project } = pev {
+                    newly_upserted.insert(project.id.clone());
+                }
+                handle_project_event_viz(pev, reg, log, fps, tx, aux_tx).await;
+            }
+        }
+        CategorizerEvent::ProjectToolCallCompleted { .. }
+        | CategorizerEvent::ResponderCompleted { .. }
+        | CategorizerEvent::ResponderFailed { .. }
+        | CategorizerEvent::AssistantReplied { .. } => {
+            while let Some(pev) = try_pop_proj_if(proj_rx, proj_open, deferred_proj, |_| true) {
+                handle_project_event_viz(pev, reg, log, fps, tx, aux_tx).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn recv_broadcast<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<T> {
+    loop {
+        match rx.recv().await {
+            Ok(v) => return Some(v),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+fn try_recv_broadcast<T: Clone>(rx: &mut broadcast::Receiver<T>, open: &mut bool) -> Option<T> {
+    if !*open {
+        return None;
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(v) => return Some(v),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => return None,
+            Err(broadcast::error::TryRecvError::Closed) => {
+                *open = false;
+                return None;
+            }
+        }
+    }
+}
+
+async fn emit_viz_event(
+    log: &Arc<RwLock<EventRecorder>>,
+    reg: &ProjectRegistry,
+    tx: &broadcast::Sender<ServerWireMsg>,
+    viz: VizEvent,
+) {
+    log.write().await.push(viz.clone());
+    let (global_context, global_context_prompt) = read_global(reg).await;
+    let _ = tx.send(ServerWireMsg::Event {
+        event: viz,
+        global_context_prompt,
+        global_context,
+    });
+}
+
+async fn map_ingress_event(
+    ev: IngressEvent,
+    trk: &Arc<Mutex<OpenBurstTracker>>,
+    bseq: &Arc<AtomicU64>,
+) -> VizEvent {
+    match ev {
+        IngressEvent::MessageStored { message } => {
+            {
+                let mut t = trk.lock().await;
+                let now = Instant::now();
+                if t.first_at.is_none() {
+                    t.first_at = Some(now);
+                }
+                t.last_at = Some(now);
+                t.buffered_count += 1;
+            }
+            VizEvent::MessageStored {
+                seq: message.seq,
+                id: message.id.to_string(),
+                sender: message.sender.to_string(),
+                content: message.content,
+            }
+        }
+        IngressEvent::BurstFlushed { burst } => {
+            {
+                let mut t = trk.lock().await;
+                t.buffered_count = 0;
+                t.first_at = None;
+                t.last_at = None;
+            }
+            let seq_num = bseq.fetch_add(1, Ordering::SeqCst) + 1;
+            let (first_seq, last_seq) = burst.seq_range().unwrap_or((0, 0));
+            let message_seqs = burst.messages.iter().map(|m| m.seq).collect();
+            VizEvent::BurstFlushed {
+                burst_id: burst.id.to_string(),
+                burst_seq: seq_num,
+                first_seq,
+                last_seq,
+                message_seqs,
+                flush_reason: map_flush_reason(burst.flush_reason),
+                coalesced_preview: burst.coalesced_text(),
+            }
+        }
+    }
+}
+
+async fn handle_categorizer_event_viz(
+    ev: CategorizerEvent,
+    reg: &ProjectRegistry,
+    log: &Arc<RwLock<EventRecorder>>,
+    tx: &broadcast::Sender<ServerWireMsg>,
+    aux_tx: &mpsc::UnboundedSender<VizEvent>,
+) {
+    let viz = map_categorizer_event(ev);
+    let maybe_wt_refresh = match &viz {
+        VizEvent::ProjectToolCallCompleted {
+            project_id,
+            tool_name,
+            success: true,
+            ..
+        } if tool_name == "coordinate_worktrees" => Some(project_id.clone()),
+        _ => None,
+    };
+    emit_viz_event(log, reg, tx, viz).await;
+
+    if let Some(pid_str) = maybe_wt_refresh {
+        let reg_bg = reg.clone();
+        let aux_bg = aux_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(proj)) = reg_bg.get_project(&ProjectId::new(&pid_str)).await
+                && let Some(binding) = proj.properties.git_repo.as_acquired()
+            {
+                let ws_path = binding.path.clone();
+                let ws_bg = PathBuf::from(&ws_path);
+                let ws_str_bg = ws_path.clone();
+                let desired_limit = proj.properties.desired_worktree_limit;
+                if let Ok(worktrees) = tokio::task::spawn_blocking(move || {
+                    crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg)
+                })
+                .await
+                    && !worktrees.is_empty()
+                {
+                    let _ = aux_bg.send(VizEvent::WorkspaceWorktreesSnapshot {
+                        project_id: pid_str,
+                        active_workspace_path: ws_path,
+                        staged_worktree_path: None,
+                        worktrees,
+                        desired_worktree_limit: desired_limit,
+                    });
+                }
+            }
+        });
+    }
+}
+
+async fn handle_project_event_viz(
+    ev: ProjectEvent,
+    reg: &ProjectRegistry,
+    log: &Arc<RwLock<EventRecorder>>,
+    fps: &Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+    tx: &broadcast::Sender<ServerWireMsg>,
+    aux_tx: &mpsc::UnboundedSender<VizEvent>,
+) {
+    let viz = map_project_event(ev);
+    let maybe_ws_scan = match &viz {
+        VizEvent::ProjectPropertiesUpdated {
+            project_id,
+            git_repo_state,
+            workspace_path: Some(ws_path),
+            desired_worktree_limit,
+            ..
+        } if git_repo_state == "acquired" => {
+            Some((project_id.clone(), ws_path.clone(), *desired_worktree_limit))
+        }
+        _ => None,
+    };
+    emit_viz_event(log, reg, tx, viz).await;
+
+    if let Some((pid_str, ws_path, desired_limit)) = maybe_ws_scan {
+        let fps_bg = Arc::clone(fps);
+        let aux_bg = aux_tx.clone();
+        tokio::spawn(async move {
+            let ws_bg = PathBuf::from(&ws_path);
+            let ws_str_bg = ws_path.clone();
+            if let Ok((entries, fp, worktrees)) = tokio::task::spawn_blocking(move || {
+                let (entries, fp) = crate::fs_tree::scan_workspace_tree(&ws_bg);
+                let worktrees = crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg);
+                (entries, fp, worktrees)
+            })
+            .await
+            {
+                fps_bg.lock().await.insert(pid_str.clone(), fp);
+                let _ = aux_bg.send(VizEvent::WorkspaceTreeSnapshot {
+                    project_id: pid_str.clone(),
+                    workspace_path: ws_path.clone(),
+                    entries,
+                });
+
+                if !worktrees.is_empty() {
+                    let _ = aux_bg.send(VizEvent::WorkspaceWorktreesSnapshot {
+                        project_id: pid_str,
+                        active_workspace_path: ws_path,
+                        staged_worktree_path: None,
+                        worktrees,
+                        desired_worktree_limit: desired_limit,
+                    });
+                }
+            }
+        });
+    }
 }
 
 async fn project_worker_and_harness(
@@ -4762,6 +5686,7 @@ fn map_project_event(ev: ProjectEvent) -> VizEvent {
                 preferred_harness: properties.preferred_harness.to_string(),
                 preferred_model: properties.preferred_model,
                 builder_paused: properties.builder_paused,
+                desired_worktree_limit: properties.desired_worktree_limit,
             }
         }
         ProjectEvent::ThreadUpdated { thread } => VizEvent::BuilderThreadUpdated {
@@ -5021,5 +5946,443 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
             success,
             result_summary,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_categorizer::{
+        BurstCategorizer, CategorizerError, ClauseConfidence, ClauseIntent, ClauseSubject,
+        CutBurst, CutClause, OutboundBatchConfig, OutboundChatBus, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use anvil_messages::{InboundMessage, MessageBurst};
+    use anvil_projects::{GlobalProjectContext, NewWorkItem};
+    use async_trait::async_trait;
+
+    struct MultiHookNewProjectCategorizer;
+
+    #[async_trait]
+    impl BurstCategorizer for MultiHookNewProjectCategorizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("test-cat-model")
+        }
+
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[anvil_messages::StoredMessage],
+            _global_context: &GlobalProjectContext,
+        ) -> Result<CutBurst, CategorizerError> {
+            self.categorize_with_events(burst, _history_tail, _global_context, None)
+                .await
+        }
+
+        async fn categorize_with_events(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[anvil_messages::StoredMessage],
+            _global_context: &GlobalProjectContext,
+            events: Option<&broadcast::Sender<CategorizerEvent>>,
+        ) -> Result<CutBurst, CategorizerError> {
+            // Emit multiple categorizer capability hooks right before `BurstCategorized` to stress
+            // `cat_rx` backlog against `proj_rx` (the exact race that caused `ProjectUpserted` to
+            // appear before `CAT DONE` and `ROUTE NEW_PROJECT`).
+            if let Some(tx) = events {
+                for hook in ["ctx+hist", "schema", "parse"] {
+                    let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
+                        factory_id: "categorizer".to_string(),
+                        call_id: format!("cat-{}", burst.id),
+                        invocation_id: format!("inv-{hook}-{}", burst.id),
+                        capability_name: hook.to_string(),
+                        capability_kind: "hook".to_string(),
+                        arguments_summary: String::new(),
+                    });
+                    let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                        factory_id: "categorizer".to_string(),
+                        call_id: format!("cat-{}", burst.id),
+                        invocation_id: format!("inv-{hook}-{}", burst.id),
+                        capability_name: hook.to_string(),
+                        capability_kind: "hook".to_string(),
+                        success: true,
+                        result_summary: "ok".to_string(),
+                    });
+                }
+            }
+
+            let pid = burst.coalesced_text().trim().to_string();
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                model: "test-cat-model".to_string(),
+                input_tokens: 42,
+                output_tokens: 18,
+                clauses: vec![
+                    CutClause {
+                        index: 0,
+                        subject: ClauseSubject::NewProject {
+                            suggested_name: pid.clone(),
+                            summary: format!("Project {pid}"),
+                            repo_path: None,
+                        },
+                        intent: ClauseIntent::NewWork,
+                        confidence: ClauseConfidence::Clear,
+                        title: format!("Create {pid}"),
+                        directive: format!("Create {pid}"),
+                        priority: 0,
+                        target_work_id: None,
+                        source_message_ids: vec![burst.messages[0].id.to_string()],
+                        clarification_question: None,
+                        reasoning: "explicit name".to_string(),
+                    },
+                    CutClause {
+                        index: 1,
+                        subject: ClauseSubject::Project { label: pid.clone() },
+                        intent: ClauseIntent::NewWork,
+                        confidence: ClauseConfidence::Clear,
+                        title: format!("Initial task for {pid}"),
+                        directive: format!("Queue first task on {pid}"),
+                        priority: 0,
+                        target_work_id: None,
+                        source_message_ids: vec![burst.messages[0].id.to_string()],
+                        clarification_question: None,
+                        reasoning: "follow-up work on brand-new project".to_string(),
+                    },
+                ],
+            })
+        }
+    }
+
+    struct StubOrganizer;
+
+    #[async_trait]
+    impl ProjectStackOrganizer for StubOrganizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("test-org-model")
+        }
+
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            registry: &ProjectRegistry,
+            events: &broadcast::Sender<CategorizerEvent>,
+        ) -> Result<ProjectOrganizerOutput, CategorizerError> {
+            let _ = events.send(CategorizerEvent::ProjectToolCallStarted {
+                call_id: req.call_id.clone(),
+                tool_call_id: format!("tc-{}", req.project_id),
+                burst_id: req.burst_id.clone(),
+                project_id: req.project_id.to_string(),
+                tool_name: "add_todo".to_string(),
+                arguments_summary: "title=Initial task".to_string(),
+            });
+            let item = registry
+                .enqueue(
+                    &req.project_id,
+                    NewWorkItem::new("Initial task", "Queue first task"),
+                )
+                .await?;
+            let _ = events.send(CategorizerEvent::ProjectToolCallCompleted {
+                call_id: req.call_id.clone(),
+                tool_call_id: format!("tc-{}", req.project_id),
+                burst_id: req.burst_id.clone(),
+                project_id: req.project_id.to_string(),
+                tool_name: "add_todo".to_string(),
+                success: true,
+                result_summary: format!("Queued {}", item.id),
+            });
+            Ok(ProjectOrganizerOutput {
+                summary: format!("Queued {} on {}", item.id, req.project_id),
+                model: Some("test-org-model".to_string()),
+                input_tokens: 20,
+                output_tokens: 10,
+                tool_calls_executed: 1,
+                mutated_stack: true,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn wiring_multiplexer_always_orders_cat_done_and_route_new_project_before_project_upserted() {
+        let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+        let registry = ProjectRegistry::new(
+            Arc::new(InMemoryProjectStore::new()),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(LocalGitLogReader::new()),
+        );
+        let burst_cfg = BurstConfigDto {
+            quiet_window_ms: 5000,
+            max_window_ms: 15000,
+            max_messages: 5,
+            checkpoint_interval_secs: DEFAULT_CHECKPOINT_INTERVAL_SECS,
+        };
+        let (ingress, burst_rx) =
+            MessageIngress::spawn(Arc::clone(&history), burst_cfg.to_burst_config())
+                .expect("spawn ingress");
+        let outbound_bus = OutboundChatBus::spawn_with_verifier(
+            Arc::clone(&history),
+            None,
+            None,
+            OutboundBatchConfig::default(),
+        )
+        .expect("spawn outbound bus");
+        let workers = WorkerRegistry::with_local_defaults(
+            std::env::temp_dir().join("anvil-viz-causal-order-test"),
+        )
+        .await;
+        let organizer: Arc<dyn ProjectStackOrganizer> = Arc::new(StubOrganizer);
+        let pipeline = BurstPipeline::new(
+            Arc::new(MultiHookNewProjectCategorizer),
+            Arc::clone(&history),
+            registry.clone(),
+        )
+        .with_outbound_bus(outbound_bus.clone())
+        .with_project_organizer(Arc::clone(&organizer));
+
+        let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+        let event_log = Arc::new(RwLock::new(EventRecorder::new()));
+        let tracker = Arc::new(Mutex::new(OpenBurstTracker::default()));
+        let burst_seq = Arc::new(AtomicU64::new(0));
+        let fs_fingerprints = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let (wire_tx, mut wire_rx) = broadcast::channel(512);
+
+        let tasks = spawn_wiring_tasks(
+            &ingress,
+            burst_rx,
+            &registry,
+            &outbound_bus,
+            &workers,
+            Some(&pipeline),
+            Some(organizer),
+            floor_tx,
+            floor_rx,
+            burst_cfg,
+            Arc::clone(&event_log),
+            tracker,
+            burst_seq,
+            fs_fingerprints,
+            wire_tx,
+        );
+
+        // Stress across 15 sequential new-project bursts to ensure zero scheduling races.
+        for i in 0..15 {
+            let pid = format!("proj-{i}");
+            ingress
+                .ingest(InboundMessage::user(pid.clone()))
+                .await
+                .expect("ingest");
+            ingress.flush_now().await.expect("flush");
+
+            // Wait for this project's `ResponderCompleted` to land on the wire.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for responder_completed on {pid}");
+                match tokio::time::timeout(rem, wire_rx.recv()).await {
+                    Ok(Ok(ServerWireMsg::Event {
+                        event: VizEvent::ResponderCompleted { project_id: Some(p), .. },
+                        ..
+                    })) if p == pid => break,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    other => panic!("unexpected wire recv while waiting for {pid}: {other:?}"),
+                }
+            }
+
+            let events = event_log.read().await.events_cloned();
+            let pos_msg = events
+                .iter()
+                .position(|e| matches!(e, VizEvent::MessageStored { content, .. } if content == &pid))
+                .expect("MessageStored");
+            let (pos_route_new, burst_id_for_pid) = events
+                .iter()
+                .enumerate()
+                .find_map(|(idx, e)| match e {
+                    VizEvent::ClauseRouted {
+                        burst_id,
+                        lane,
+                        project_id: Some(p),
+                        ..
+                    } if lane == "new_project" && p == &pid => Some((idx, burst_id.clone())),
+                    _ => None,
+                })
+                .expect("ClauseRouted(new_project)");
+            let pos_cat_done = events
+                .iter()
+                .position(|e| {
+                    matches!(e, VizEvent::BurstCategorized { burst_id, .. }
+                        if burst_id == &burst_id_for_pid)
+                })
+                .expect("BurstCategorized");
+            let pos_project = events
+                .iter()
+                .position(|e| matches!(e, VizEvent::ProjectUpserted { project_id, .. } if project_id == &pid))
+                .expect("ProjectUpserted");
+            let pos_responder_start = events
+                .iter()
+                .position(|e| {
+                    matches!(e, VizEvent::ResponderStarted { project_id: Some(p), .. } if p == &pid)
+                })
+                .expect("ResponderStarted");
+            let pos_tool_start = events
+                .iter()
+                .position(|e| {
+                    matches!(e, VizEvent::ProjectToolCallStarted { project_id, tool_name, .. }
+                        if project_id == &pid && tool_name == "add_todo")
+                })
+                .expect("ProjectToolCallStarted");
+            let pos_work_queued = events
+                .iter()
+                .position(|e| matches!(e, VizEvent::WorkQueued { project_id, .. } if project_id == &pid))
+                .expect("WorkQueued");
+            let pos_tool_done = events
+                .iter()
+                .position(|e| {
+                    matches!(e, VizEvent::ProjectToolCallCompleted { project_id, tool_name, .. }
+                        if project_id == &pid && tool_name == "add_todo")
+                })
+                .expect("ProjectToolCallCompleted");
+
+            assert!(
+                pos_msg < pos_cat_done,
+                "iter {i}: MessageStored ({pos_msg}) must precede CAT DONE ({pos_cat_done})"
+            );
+            assert!(
+                pos_cat_done < pos_route_new,
+                "iter {i}: CAT DONE ({pos_cat_done}) must precede ROUTE NEW_PROJECT ({pos_route_new})"
+            );
+            assert!(
+                pos_route_new < pos_project,
+                "iter {i}: ROUTE NEW_PROJECT ({pos_route_new}) must precede PROJECT ({pos_project})"
+            );
+            assert!(
+                pos_project < pos_responder_start,
+                "iter {i}: PROJECT ({pos_project}) must precede ResponderStarted ({pos_responder_start})"
+            );
+            assert!(
+                pos_tool_start < pos_work_queued && pos_work_queued < pos_tool_done,
+                "iter {i}: expected AI TOOL start ({pos_tool_start}) < WorkItemQueued ({pos_work_queued}) < AI TOOL done ({pos_tool_done})"
+            );
+        }
+
+        for t in tasks {
+            t.abort();
+        }
+    }
+
+    #[test]
+    fn checkpoint_debounce_tracks_per_project_interval_and_in_flight_guard() {
+        let mut st = CheckpointDebounceState::default();
+        let proj_a = ProjectId::new("proj-a");
+        let proj_b = ProjectId::new("proj-b");
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(90);
+
+        // First observation seeds the per-project clock and does NOT fire immediately.
+        assert!(!st.should_fire_scheduled_tick(&proj_a, t0, interval));
+        assert!(!st.should_fire_scheduled_tick(&proj_a, t0 + Duration::from_secs(42), interval));
+
+        // Resetting activity (e.g. dispatch or user directive) debounces the clock.
+        st.touch(&proj_a, t0 + Duration::from_secs(50));
+        assert!(!st.should_fire_scheduled_tick(&proj_a, t0 + Duration::from_secs(100), interval));
+
+        // While a floor run is in flight for proj-a, scheduled_tick must never stack behind it.
+        st.mark_started(&proj_a, t0 + Duration::from_secs(110));
+        assert!(!st.should_fire_scheduled_tick(&proj_a, t0 + Duration::from_secs(250), interval));
+
+        // Finishing resets the clock again; firing succeeds only after a full interval elapses.
+        st.mark_finished(&proj_a, t0 + Duration::from_secs(120));
+        assert!(!st.should_fire_scheduled_tick(&proj_a, t0 + Duration::from_secs(209), interval));
+        assert!(st.should_fire_scheduled_tick(&proj_a, t0 + Duration::from_secs(210), interval));
+        // Firing immediately re-arms the debounce window so a back-to-back poll returns false.
+        assert!(!st.should_fire_scheduled_tick(&proj_a, t0 + Duration::from_secs(211), interval));
+
+        // Disabled interval (0s) never fires.
+        assert!(!st.should_fire_scheduled_tick(&proj_a, t0 + Duration::from_secs(999), Duration::ZERO));
+
+        // Projects debounce independently: proj-b starts its own clock cleanly.
+        assert!(!st.should_fire_scheduled_tick(&proj_b, t0 + Duration::from_secs(10), interval));
+        assert!(st.should_fire_scheduled_tick(&proj_b, t0 + Duration::from_secs(100), interval));
+    }
+
+    #[tokio::test]
+    async fn settled_checkpoint_skips_when_reconciled_but_runs_if_scheduled_tick_stopped_midway() {
+        let registry = ProjectRegistry::new(
+            Arc::new(InMemoryProjectStore::new()),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(LocalGitLogReader::new()),
+        );
+        let workers = WorkerRegistry::with_local_defaults(
+            std::env::temp_dir().join("anvil-viz-checkpoint-reconcile-test"),
+        )
+        .await;
+        let pid = ProjectId::new("bobba");
+        registry
+            .register_project(Project::new("bobba", "Bobba"))
+            .await
+            .unwrap();
+        let wi1 = registry
+            .enqueue(&pid, NewWorkItem::new("Scaffold CLI", "Build scaffold"))
+            .await
+            .unwrap();
+        registry.claim_next(&pid).await.unwrap();
+        let mut lease = StackLease::new(
+            "lease-bobba-test",
+            pid.clone(),
+            "thread-bobba-test",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            2,
+            vec![wi1.id.clone()],
+        );
+        lease.state = anvil_projects::LeaseState::Active;
+        registry.upsert_lease(lease.clone()).await.unwrap();
+
+        // Case 1: Active work + active lease -> NOT reconciled (agent_settled MUST run).
+        assert!(
+            !is_settled_checkpoint_already_reconciled(&registry, &workers, &pid).await,
+            "active work + open lease must not be skipped"
+        );
+
+        // Case 2: scheduled_tick stopped IN BETWEEN (marked wi-1 completed, lease still active)
+        // -> STILL NOT reconciled (agent_settled MUST run to settle the lease!).
+        registry
+            .sync_work_status(
+                &pid,
+                &wi1.id,
+                anvil_projects::WorkItemStatus::Completed,
+                Some("Scaffold passed tests".into()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !is_settled_checkpoint_already_reconciled(&registry, &workers, &pid).await,
+            "unsettled lease after partial scheduled_tick must NOT be skipped"
+        );
+
+        // Case 3: Lease settled AND another queued task wi-2 remains -> STILL NOT reconciled
+        // (agent_settled MUST run to feed wi-2!).
+        lease.state = anvil_projects::LeaseState::Settled;
+        registry.upsert_lease(lease).await.unwrap();
+        let wi2 = registry
+            .enqueue(&pid, NewWorkItem::new("Add circle sim", "Implement sim"))
+            .await
+            .unwrap();
+        assert!(
+            !is_settled_checkpoint_already_reconciled(&registry, &workers, &pid).await,
+            "queued wi-2 waiting for dispatch must NOT be skipped"
+        );
+
+        // Case 4: Fully reconciled (idle, no active work, no queued work, no active lease)
+        // -> stale agent_settled MUST be skipped!
+        registry
+            .cancel(&pid, Some(&wi2.id), "test cleanup")
+            .await
+            .unwrap();
+        assert!(
+            is_settled_checkpoint_already_reconciled(&registry, &workers, &pid).await,
+            "fully reconciled project must skip redundant agent_settled checkpoint"
+        );
     }
 }
