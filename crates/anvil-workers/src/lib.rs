@@ -1,10 +1,12 @@
 //! Universal worker & builder-harness adapter layer for Anvil Agents.
 //!
-//! Keeps coding harnesses (`pi`, `codex`, `claude`, `opencode`) cognitively light (zero custom
+//! Keeps coding harnesses (`pi`, `codex`, `claude`, `agy`, `opencode`) cognitively light (zero custom
 //! Anvil bookkeeping tools forced inside the coding agent) by observing their native event
 //! streams / session files and exposing uniform `prompt` / `follow_up` / `steer` / `abort`
 //! controls addressed by `(WorkerId, HarnessKind)`.
 
+pub mod agy_local;
+pub mod agy_sessions;
 pub mod claude_local;
 pub mod claude_sessions;
 pub mod codex_local;
@@ -18,6 +20,15 @@ pub mod runtime;
 pub mod types;
 pub mod workspace;
 
+pub use agy_local::{
+    AgyLocalAdapter, AgyStreamParserState, DEFAULT_AGY_MODEL, normalize_agy_model,
+    normalize_agy_tool_name, parse_agy_json_result, parse_agy_stream_events,
+    summarize_agy_raw_event,
+};
+pub use agy_sessions::{
+    default_agy_summaries_db, discover_agy_external_sessions, parse_agy_timestamp,
+    workspace_uris_match,
+};
 pub use claude_local::{
     ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, normalize_claude_model, normalize_claude_tool_name,
     parse_claude_stream_events, parse_claude_stream_last_result, summarize_claude_raw_event,

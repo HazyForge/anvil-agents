@@ -401,7 +401,7 @@ pub enum ProjectManagerTool {
         row = 3,
         col = 0,
         mutates_stack = true,
-        desc = "Switch this project's coding builder harness (`pi`, `codex`, or `claude`) and optional model (prefer `claude` / `claude-opus-5-5` for UI polish, visual design, or video editing)."
+        desc = "Switch this project's coding builder harness (`pi`, `codex`, `claude`, or `agy`) and optional model (prefer `claude` / `claude-opus-5-5` for UI polish, visual design, or video editing; `agy` defaults to `gemini-4-neon-high`)."
     )]
     SetBuilderHarness,
     #[tool(

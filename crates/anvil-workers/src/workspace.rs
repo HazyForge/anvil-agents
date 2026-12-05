@@ -643,7 +643,7 @@ pub fn parse_git_status_changed_files(status_short: &str) -> Vec<String> {
     files
 }
 
-/// Resolve an executable by checking an explicit env override, `$PATH`, `~/.local/bin`, and `~/.nvm`.
+/// Resolve an executable by checking an explicit env override, `$PATH`, `~/.local/bin`, `~/.gemini/bin`, and `~/.nvm`.
 pub fn resolve_cli_binary(env_override: &str, bin_name: &str) -> PathBuf {
     if let Ok(explicit) = std::env::var(env_override)
         && !explicit.trim().is_empty()
@@ -662,6 +662,10 @@ pub fn resolve_cli_binary(env_override: &str, bin_name: &str) -> PathBuf {
         let local_bin = PathBuf::from(&home).join(".local/bin").join(bin_name);
         if local_bin.is_file() {
             return local_bin;
+        }
+        let gemini_bin = PathBuf::from(&home).join(".gemini/bin").join(bin_name);
+        if gemini_bin.is_file() {
+            return gemini_bin;
         }
         let nvm_dir = PathBuf::from(&home).join(".nvm/versions/node");
         if let Ok(entries) = std::fs::read_dir(&nvm_dir) {

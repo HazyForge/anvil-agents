@@ -52,7 +52,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`, priori
    - Call `publish_update` ONLY for: (a) a task that YOU transitioned to `completed` via `sync_work_status` during THIS run (`kind="result"` — never re-publish results for work already marked completed earlier), (b) blockers or unclear user intentions (`kind="blocker"` or `kind="question"`, `requires_reply=true`), or (c) missing `git_repo` property (`kind="question"`).
 
 6. Builder Harness Selection (`set_builder_harness`):
-   - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), and `claude` (Claude Code, default `claude-opus-5-5`).
+   - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), `claude` (Claude Code, default `claude-opus-5-5`), and `agy` (Antigravity CLI, default `gemini-4-neon-high`).
    - Always honor an explicit harness/model request from the user via `set_builder_harness`.
    - When the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer switching the project builder to `claude` (`model="claude-opus-5-5"`) via `set_builder_harness` before dispatching—unless the user explicitly requested a different harness.
 
@@ -1026,8 +1026,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         json!({
                             "type": "object",
                             "properties": {
-                                "harness": { "type": "string", "enum": ["pi", "codex", "claude"] },
-                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. claude-opus-5-5 for claude, gpt-6.2-sol for codex)" }
+                                "harness": { "type": "string", "enum": ["pi", "codex", "claude", "agy"] },
+                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. claude-opus-5-5 for claude, gpt-6.2-sol for codex, gemini-4-neon-high for agy)" }
                             },
                             "required": ["harness"],
                             "additionalProperties": false
@@ -1041,7 +1041,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let raw_h = args["harness"].as_str().unwrap_or("");
                             let Some(harness) = HarnessKind::parse_loose(raw_h) else {
                                 return Ok(ToolOutput::error(format!(
-                                    "unsupported builder harness '{raw_h}' (supported: pi, codex, claude)"
+                                    "unsupported builder harness '{raw_h}' (supported: pi, codex, claude, agy)"
                                 )));
                             };
                             let model = args["model"].as_str().map(str::to_string);

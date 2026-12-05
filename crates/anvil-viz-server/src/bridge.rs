@@ -3610,7 +3610,7 @@ impl LiveBridge {
         model: Option<String>,
     ) -> Result<ProjectProperties, String> {
         let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
-            format!("unsupported harness '{harness}' (supported: pi, codex, claude)")
+            format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy)")
         })?;
         if let Some(ref cli) = self.daemon_client {
             cli.call(

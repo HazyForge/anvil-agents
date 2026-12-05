@@ -185,6 +185,7 @@ dependencies = [
  "anvil-projects",
  "async-trait",
  "chrono",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror",

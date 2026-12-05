@@ -5261,7 +5261,7 @@ export default function App() {
                                     <span style={{ fontSize: 10, color: "#64748b", fontWeight: 600 }}>Harness:</span>
                                   {(registeredHarnesses.length > 0
                                     ? registeredHarnesses.map((h) => h.harness_kind)
-                                    : ["pi", "codex", "claude"]
+                                    : ["pi", "codex", "claude", "agy"]
                                   ).map((hKind) => {
                                     const isCurrentHarness = liveHarness === hKind;
                                     const cap = registeredHarnesses.find((c) => c.harness_kind === hKind);

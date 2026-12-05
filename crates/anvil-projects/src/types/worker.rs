@@ -73,6 +73,7 @@ pub enum HarnessKind {
     Pi,
     Codex,
     Claude,
+    Agy,
     OpenCode,
 }
 
@@ -82,6 +83,7 @@ impl HarnessKind {
             Self::Pi => "pi",
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Agy => "agy",
             Self::OpenCode => "opencode",
         }
     }
@@ -91,6 +93,7 @@ impl HarnessKind {
             "pi" | "pi.dev" | "pi-dev" => Some(Self::Pi),
             "codex" | "codex-cli" => Some(Self::Codex),
             "claude" | "claude-code" | "claude-opus" | "opus" => Some(Self::Claude),
+            "agy" | "antigravity" | "antigravity-cli" => Some(Self::Agy),
             "opencode" | "open-code" => Some(Self::OpenCode),
             _ => None,
         }
@@ -101,6 +104,7 @@ impl HarnessKind {
             Self::Pi => DEFAULT_BUILDER_MODEL,
             Self::Codex => "gpt-6.2-sol",
             Self::Claude => "claude-opus-5-5",
+            Self::Agy => "gemini-4-neon-high",
             Self::OpenCode => "gpt-6.2-sol",
         }
     }
@@ -503,7 +507,7 @@ impl StackLease {
     }
 }
 
-/// Input payload for durably appending one verbatim record emitted by a builder harness (`pi`, `codex`, `claude`, `opencode`).
+/// Input payload for durably appending one verbatim record emitted by a builder harness (`pi`, `codex`, `claude`, `agy`, `opencode`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewHarnessEvent {
     pub project_id: ProjectId,

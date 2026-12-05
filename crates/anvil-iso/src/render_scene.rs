@@ -2710,6 +2710,7 @@ impl IsoSceneEngine {
                             match proj.builder_harness.as_str() {
                                 "codex" => "developerInstructions + thread/inject_items".into(),
                                 "claude" => "--append-system-prompt + turn contract delta".into(),
+                                "agy" => "stream-json turn-prefix contract delta".into(),
                                 _ => "anvil-stack-section.ts (before_agent_start)".into(),
                             },
                         ),
@@ -2859,6 +2860,7 @@ impl IsoSceneEngine {
                     subtitle: Some(match proj.builder_harness.as_str() {
                         "codex" => "Injected into Codex via developerInstructions & thread/inject_items (KV-cache safe)".into(),
                         "claude" => "Injected into Claude Code via --append-system-prompt & turn deltas (KV-cache safe)".into(),
+                        "agy" => "Injected into Antigravity CLI (agy) via stream-json turn-prefix contract deltas (KV-cache safe)".into(),
                         _ => "Injected into Pi via anvil-stack-section.ts before_agent_start (KV-cache safe)".into(),
                     }),
                     body: Some(

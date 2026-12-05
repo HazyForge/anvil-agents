@@ -640,7 +640,7 @@ export interface WorkspaceEvidenceSnapshot {
 }
 
 export interface HarnessCapabilitiesSnapshot {
-  harness_kind: "pi" | "codex" | "claude" | "opencode" | string;
+  harness_kind: "pi" | "codex" | "claude" | "agy" | "opencode" | string;
   transport: string;
   contract_injection: string;
   native_follow_up_queue: boolean;

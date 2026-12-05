@@ -1291,6 +1291,7 @@ impl AnvilRuntime {
                 let resolved_model = model
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| kind.default_model().to_string());
+                self.workers().shutdown_all_for_project(&pid).await;
                 match self
                     .registry()
                     .set_preferred_builder(&pid, kind, Some(resolved_model))

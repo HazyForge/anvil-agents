@@ -1,0 +1,1397 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anvil_projects::{
+    HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, RwLock, broadcast};
+use tracing::debug;
+
+use crate::agy_sessions::{default_agy_summaries_db, discover_agy_external_sessions};
+use crate::error::{Result, WorkerError};
+use crate::pi_sessions::truncate_line;
+use crate::ports::WorkerHarnessAdapter;
+use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::types::{
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence,
+};
+use crate::workspace::{
+    init_local_git_workspace, inspect_local_workspace_diff, resolve_cli_binary,
+    verify_local_workspace,
+};
+
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
+
+struct ManagedAgyProcess {
+    child: Mutex<Child>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    aborted_flag: Arc<AtomicBool>,
+    reader_task: tokio::task::JoinHandle<()>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ManagedAgyProcess {
+    async fn write_json_line(&self, msg: &Value) -> Result<()> {
+        write_agy_json_line(&self.stdin, msg).await
+    }
+
+    async fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown(&self) {
+        self.reader_task.abort();
+        if let Some(t) = &self.stderr_task {
+            t.abort();
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+    }
+}
+
+async fn write_agy_json_line(stdin_lock: &Arc<Mutex<ChildStdin>>, msg: &Value) -> Result<()> {
+    let mut payload = serde_json::to_string(msg)?;
+    payload.push('\n');
+    let mut stdin = stdin_lock.lock().await;
+    stdin
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| WorkerError::Process(format!("agy stdin write failed: {e}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| WorkerError::Process(format!("agy stdin flush failed: {e}")))?;
+    Ok(())
+}
+
+fn agy_user_turn_json(content: &str) -> Value {
+    json!({
+        "event": "user",
+        "message": {
+            "content": content,
+        }
+    })
+}
+
+/// Real local Antigravity CLI (`agy --input-format stream-json --output-format stream-json`)
+/// builder harness adapter for `worker_id = "local"`.
+///
+/// Mirrors `PiLocalAdapter`, `CodexLocalAdapter`, and `ClaudeLocalAdapter` behind [`WorkerHarnessAdapter`]:
+/// - Defaults to `gemini-4-neon-high`.
+/// - Keeps a single persistent headless streaming session per project, sending NDJSON `user` turns
+///   and injecting `stack-contract.md` via KV-cache-friendly turn-prefix contract deltas (zero extra tools).
+/// - Maps live `step_update` tool calls (`edit_file`, `write_file`, `run_command`, `update_steps`, ...)
+///   and `result` events into canonical `ToolStarted`/`ToolFinished`/`PlanUpdated`/`AssistantMessage`/
+///   `AgentSettled` events plus verbatim `RawHarnessEmit` records.
+/// - Emulates follow-up queuing (and front-of-queue steer) inside Layer 2 (`ManagedRuntimeState::queued_follow_ups`),
+///   never sending unsupported `control_request` frames to `agy` stdin.
+/// - Runs ephemeral read-only `agy -p --output-format json --mode plan --disable-slash-commands`
+///   for side consultations without disturbing the running managed thread.
+pub struct AgyLocalAdapter {
+    worker_id: WorkerId,
+    agy_binary: PathBuf,
+    skip_permissions: bool,
+    mode: Option<String>,
+    managed_contracts_root: PathBuf,
+    external_summaries_db: Option<PathBuf>,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    processes: RwLock<HashMap<ProjectId, Arc<ManagedAgyProcess>>>,
+    last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+}
+
+impl AgyLocalAdapter {
+    pub fn new(managed_contracts_root: PathBuf) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        let (raw_events_tx, _) = broadcast::channel(1024);
+        let skip_permissions = std::env::var("ANVIL_AGY_SKIP_PERMISSIONS")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let mode = std::env::var("ANVIL_AGY_MODE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            worker_id: WorkerId::local(),
+            agy_binary: resolve_cli_binary("ANVIL_AGY_BIN", "agy"),
+            skip_permissions,
+            mode,
+            managed_contracts_root,
+            external_summaries_db: default_agy_summaries_db(),
+            events_tx,
+            raw_events_tx,
+            processes: RwLock::new(HashMap::new()),
+            last_session_ids: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_agy_binary(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agy_binary = path.into();
+        self
+    }
+
+    pub fn with_skip_permissions(mut self, skip_permissions: bool) -> Self {
+        self.skip_permissions = skip_permissions;
+        self
+    }
+
+    pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
+        let trimmed = mode.into().trim().to_string();
+        self.mode = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    pub fn with_external_summaries_db(mut self, path: PathBuf) -> Self {
+        self.external_summaries_db = Some(path);
+        self
+    }
+
+    pub fn agy_binary(&self) -> &Path {
+        &self.agy_binary
+    }
+
+    fn project_contract_path(&self, project_id: &ProjectId) -> PathBuf {
+        self.managed_contracts_root
+            .join(project_id.as_str())
+            .join("stack-contract.md")
+    }
+}
+
+async fn read_contract_file(path: &Path) -> Option<String> {
+    tokio::fs::read_to_string(path)
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[async_trait]
+impl WorkerHarnessAdapter for AgyLocalAdapter {
+    fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    fn harness_kind(&self) -> HarnessKind {
+        HarnessKind::Agy
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            harness_kind: HarnessKind::Agy,
+            transport: "agy-stream-json".to_string(),
+            contract_injection: "turn_prefix_contract_delta".to_string(),
+            native_follow_up_queue: false,
+            supports_mid_turn_steer: false,
+            native_plan_stream: true,
+            side_thread_strategy:
+                "agy -p --output-format json --mode plan --disable-slash-commands".to_string(),
+            default_model: DEFAULT_AGY_MODEL.to_string(),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+        self.raw_events_tx.subscribe()
+    }
+
+    async fn verify_workspace(&self, path: &str) -> Result<WorkspaceCheckResult> {
+        verify_local_workspace(path).await
+    }
+
+    async fn inspect_workspace_diff(&self, path: &str) -> Result<WorkspaceEvidence> {
+        inspect_local_workspace_diff(path).await
+    }
+
+    async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding> {
+        init_local_git_workspace(&self.worker_id, path).await
+    }
+
+    async fn sync_stack_contract(
+        &self,
+        project_id: &ProjectId,
+        contract_markdown: &str,
+    ) -> Result<()> {
+        let dir = self.managed_contracts_root.join(project_id.as_str());
+        tokio::fs::create_dir_all(&dir).await?;
+        let contract_path = dir.join("stack-contract.md");
+        let tmp_path = dir.join(format!("stack-contract.{}.tmp", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp_path, contract_markdown).await?;
+        tokio::fs::rename(&tmp_path, &contract_path).await?;
+        Ok(())
+    }
+
+    async fn consult_side_thread(
+        &self,
+        binding: &WorkspaceBinding,
+        model: &str,
+        question: &str,
+    ) -> Result<String> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let agy_model = normalize_agy_model(model);
+        let mut cmd = Command::new(&self.agy_binary);
+        cmd.arg("-p")
+            .arg(question)
+            .arg("--output-format")
+            .arg("json")
+            .arg("--mode")
+            .arg("plan")
+            .arg("--model")
+            .arg(&agy_model)
+            .arg("--disable-slash-commands")
+            .current_dir(&ws_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process("agy read-only side consultation timed out after 60s".into())
+            })?
+            .map_err(|e| {
+                WorkerError::Process(format!("failed to spawn agy side consultation: {e}"))
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        match parse_agy_json_result(&stdout) {
+            Some(Ok(answer)) => return Ok(answer),
+            Some(Err(err_msg)) => {
+                return Err(WorkerError::Process(format!(
+                    "agy side consultation error: {}",
+                    truncate_line(&err_msg, 240)
+                )));
+            }
+            None => {}
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "agy side consultation failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok("(agy side consultation completed with no assistant text)".to_string())
+    }
+
+    async fn discover_external_sessions(
+        &self,
+        _project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        max_sessions: usize,
+    ) -> Result<Vec<ExternalSessionSummary>> {
+        let Some(db_path) = self.external_summaries_db.clone() else {
+            return Ok(Vec::new());
+        };
+        let worker_id = self.worker_id.clone();
+        let path = binding.path.clone();
+        tokio::task::spawn_blocking(move || {
+            discover_agy_external_sessions(&db_path, &worker_id, &path, max_sessions)
+        })
+        .await
+        .map_err(|e| WorkerError::Process(format!("agy external discovery join error: {e}")))?
+    }
+
+    async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        model: &str,
+    ) -> Result<TrackedThread> {
+        let agy_model = normalize_agy_model(model);
+
+        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            if same_ws && existing.is_alive().await {
+                let st = existing.state.read().await;
+                let mut t = TrackedThread::new_managed(
+                    st.thread_id.clone(),
+                    project_id.clone(),
+                    self.worker_id.clone(),
+                    HarnessKind::Agy,
+                    st.session_ref.clone(),
+                    st.model.clone(),
+                );
+                t.status = if st.is_busy {
+                    ThreadStatus::Busy
+                } else {
+                    ThreadStatus::Idle
+                };
+                t.active_tool = st.active_tool.clone();
+                t.rolling_summary = st.rolling_summary();
+                t.updated_at = st.updated_at;
+                return Ok(t);
+            }
+            existing.shutdown().await;
+            self.processes.write().await.remove(project_id);
+        }
+
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+
+        let resume_session_id = self
+            .last_session_ids
+            .read()
+            .await
+            .get(project_id)
+            .and_then(|(ws, sid)| (ws == &binding.path).then(|| sid.clone()));
+
+        let mut cmd = Command::new(&self.agy_binary);
+        cmd.arg("--input-format")
+            .arg("stream-json")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--model")
+            .arg(&agy_model)
+            .arg("--disable-slash-commands");
+        if self.skip_permissions {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        if let Some(ref mode) = self.mode {
+            cmd.arg("--mode").arg(mode);
+        }
+        if let Some(ref sid) = resume_session_id {
+            cmd.arg("--conversation").arg(sid);
+        }
+        cmd.current_dir(&ws_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn `{}` in `{}`: {e}",
+                self.agy_binary.display(),
+                ws_path.display()
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerError::Process("agy stream-json stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Process("agy stream-json stdout unavailable".into()))?;
+        let stderr = child.stderr.take();
+
+        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let aborted_flag = Arc::new(AtomicBool::new(false));
+        let initial_tid = resume_session_id
+            .clone()
+            .unwrap_or_else(|| format!("agy-{project_id}"));
+
+        let runtime_state = ManagedRuntimeState::new(
+            HarnessKind::Agy,
+            initial_tid,
+            resume_session_id.unwrap_or_else(|| binding.path.clone()),
+            agy_model,
+            binding.path.clone(),
+        );
+        let state = Arc::new(RwLock::new(runtime_state));
+
+        let contract_path = self.project_contract_path(project_id);
+        let reader_task = spawn_agy_stdout_reader(
+            AgyReaderCtx {
+                project_id: project_id.clone(),
+                worker_id: self.worker_id.clone(),
+                stdin: Arc::clone(&stdin_arc),
+                state: Arc::clone(&state),
+                aborted_flag: Arc::clone(&aborted_flag),
+                last_session_ids: Arc::clone(&self.last_session_ids),
+                contract_path,
+                events_tx: self.events_tx.clone(),
+                raw_events_tx: self.raw_events_tx.clone(),
+            },
+            stdout,
+        );
+
+        let stderr_task = stderr.map(|err_pipe| {
+            let pid_str = project_id.to_string();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err_pipe);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        debug!(project = %pid_str, "agy stderr: {trimmed}");
+                    }
+                    buf.clear();
+                }
+            })
+        });
+
+        let proc_handle = Arc::new(ManagedAgyProcess {
+            child: Mutex::new(child),
+            stdin: stdin_arc,
+            state: Arc::clone(&state),
+            aborted_flag,
+            reader_task,
+            stderr_task,
+        });
+
+        self.processes
+            .write()
+            .await
+            .insert(project_id.clone(), Arc::clone(&proc_handle));
+
+        let st = state.read().await;
+        let _ = self.events_tx.send(CanonicalThreadEvent::ThreadStarted {
+            project_id: project_id.clone(),
+            thread_id: st.thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Agy,
+            model: st.model.clone(),
+            session_ref: st.session_ref.clone(),
+        });
+
+        let mut tracked = TrackedThread::new_managed(
+            st.thread_id.clone(),
+            project_id.clone(),
+            self.worker_id.clone(),
+            HarnessKind::Agy,
+            st.session_ref.clone(),
+            st.model.clone(),
+        );
+        tracked.status = ThreadStatus::Idle;
+        tracked.rolling_summary = st.rolling_summary();
+        Ok(tracked)
+    }
+
+    async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        mode: DispatchMode,
+        message: &str,
+    ) -> Result<String> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let (thread_id, is_busy) = {
+            let st = proc_handle.state.read().await;
+            (st.thread_id.clone(), st.is_busy)
+        };
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Agy,
+            event_type: "anvil_dispatch".to_string(),
+            summary: format!("dispatch({}): {}", mode.as_str(), truncate_line(message, 140)),
+            raw_json: json!({
+                "type": "anvil_dispatch",
+                "harness": "agy",
+                "mode": mode.as_str(),
+                "message": message,
+            })
+            .to_string(),
+        });
+
+        match mode {
+            DispatchMode::FollowUp | DispatchMode::Prompt if is_busy => {
+                // Adapter-emulated Layer 2 follow-up queue: never disturb an active agy turn.
+                let pending = {
+                    let mut st = proc_handle.state.write().await;
+                    st.queued_follow_ups.push_back(message.to_string());
+                    let count = st.queued_follow_ups.len();
+                    st.pending_follow_up = count;
+                    st.push_note(format!(
+                        "queued follow_up ({count}): {}",
+                        truncate_line(message, 120)
+                    ));
+                    count
+                };
+                let _ = self.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                    project_id: project_id.clone(),
+                    thread_id,
+                    steering_count: 0,
+                    follow_up_count: pending,
+                });
+                Ok("queued_follow_up".to_string())
+            }
+            DispatchMode::Steer if is_busy => {
+                // `agy --input-format stream-json` rejects control_request frames with exit code 2,
+                // so prioritize steer turns at the front of the adapter queue to run immediately on `result`.
+                let pending = {
+                    let mut st = proc_handle.state.write().await;
+                    st.queued_follow_ups.push_front(message.to_string());
+                    let count = st.queued_follow_ups.len();
+                    st.pending_follow_up = count;
+                    st.pending_steering = 1;
+                    st.push_note(format!("steered (front of queue): {}", truncate_line(message, 140)));
+                    count
+                };
+                let _ = self.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                    project_id: project_id.clone(),
+                    thread_id,
+                    steering_count: 1,
+                    follow_up_count: pending,
+                });
+                Ok("steered".to_string())
+            }
+            _ => {
+                let effective_msg = format_turn_with_contract_delta(
+                    &self.project_contract_path(project_id),
+                    &proc_handle.state,
+                    &self.raw_events_tx,
+                    project_id,
+                    &self.worker_id,
+                    message,
+                )
+                .await;
+
+                {
+                    let mut st = proc_handle.state.write().await;
+                    st.is_busy = true;
+                    proc_handle.aborted_flag.store(false, Ordering::SeqCst);
+                    st.push_note(format!(
+                        "dispatched ({}): {}",
+                        mode.as_str(),
+                        truncate_line(message, 140)
+                    ));
+                }
+
+                let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                    project_id: project_id.clone(),
+                    thread_id,
+                });
+
+                match proc_handle
+                    .write_json_line(&agy_user_turn_json(&effective_msg))
+                    .await
+                {
+                    Ok(()) => Ok("started".to_string()),
+                    Err(e) => {
+                        proc_handle.state.write().await.is_busy = false;
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn abort(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .write()
+            .await
+            .remove(project_id)
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        proc_handle.aborted_flag.store(true, Ordering::SeqCst);
+        let (thread_id, last_text) = {
+            let mut st = proc_handle.state.write().await;
+            st.queued_follow_ups.clear();
+            st.pending_follow_up = 0;
+            st.pending_steering = 0;
+            st.is_busy = false;
+            st.active_tool = None;
+            st.push_note("aborted by operator/feeder".to_string());
+            (st.thread_id.clone(), st.last_assistant_text.clone())
+        };
+
+        // Kill the active process cleanly while keeping `last_session_ids` intact so the
+        // next `ensure_managed_thread` resumes the exact conversation via `--conversation <id>`.
+        proc_handle.shutdown().await;
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Agy,
+            event_type: "anvil_abort".to_string(),
+            summary: "aborted active agy turn".to_string(),
+            raw_json: json!({"type": "anvil_abort", "harness": "agy"}).to_string(),
+        });
+        let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
+            project_id: project_id.clone(),
+            thread_id,
+            aborted: true,
+            last_assistant_text: last_text,
+        });
+        Ok(())
+    }
+
+    async fn clear_queue(&self, project_id: &ProjectId) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+        let mut st = proc_handle.state.write().await;
+        st.queued_follow_ups.clear();
+        st.pending_steering = 0;
+        st.pending_follow_up = 0;
+        Ok(())
+    }
+
+    async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let st = proc_handle.state.read().await;
+        Ok(Some(st.snapshot(project_id, &self.worker_id)))
+    }
+
+    async fn take_delta_since_last_check(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<(String, ThreadSnapshot)>> {
+        let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
+            return Ok(None);
+        };
+        let mut st = proc_handle.state.write().await;
+        let delta = st.drain_delta();
+        let snap = st.snapshot(project_id, &self.worker_id);
+        Ok(Some((delta, snap)))
+    }
+
+    async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
+        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+            proc_handle.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+async fn format_turn_with_contract_delta(
+    contract_path: &Path,
+    state: &Arc<RwLock<ManagedRuntimeState>>,
+    raw_events_tx: &broadcast::Sender<RawHarnessEmit>,
+    project_id: &ProjectId,
+    worker_id: &WorkerId,
+    message: &str,
+) -> String {
+    let Some(latest) = read_contract_file(contract_path).await else {
+        return message.to_string();
+    };
+    let (changed, is_first, thread_id) = {
+        let st = state.read().await;
+        (
+            st.last_injected_contract.as_deref() != Some(latest.as_str()),
+            st.last_injected_contract.is_none(),
+            st.thread_id.clone(),
+        )
+    };
+    if !changed {
+        return message.to_string();
+    }
+    state.write().await.last_injected_contract = Some(latest.clone());
+    let _ = raw_events_tx.send(RawHarnessEmit {
+        project_id: project_id.clone(),
+        thread_id,
+        worker_id: worker_id.clone(),
+        harness_kind: HarnessKind::Agy,
+        event_type: "anvil_contract_injected".to_string(),
+        summary: format!("attached stack contract ({} chars)", latest.len()),
+        raw_json: json!({
+            "type": "anvil_contract_injected",
+            "method": "turn_prefix_contract_delta",
+            "initial": is_first,
+            "contract": latest,
+        })
+        .to_string(),
+    });
+    let header = if is_first {
+        "[ANVIL STACK CONTRACT]"
+    } else {
+        "[ANVIL STACK CONTRACT UPDATE]"
+    };
+    format!("{header}\n{latest}\n---\n{message}")
+}
+
+struct AgyReaderCtx {
+    project_id: ProjectId,
+    worker_id: WorkerId,
+    stdin: Arc<Mutex<ChildStdin>>,
+    state: Arc<RwLock<ManagedRuntimeState>>,
+    aborted_flag: Arc<AtomicBool>,
+    last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+    contract_path: PathBuf,
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+}
+
+/// Per-turn mutable parser state for `agy --output-format stream-json`.
+#[derive(Debug, Default)]
+pub struct AgyStreamParserState {
+    started_tool_steps: HashSet<u64>,
+    turn_text_buf: String,
+    emitted_assistant_for_turn: bool,
+}
+
+impl AgyStreamParserState {
+    pub fn reset_turn(&mut self) {
+        self.started_tool_steps.clear();
+        self.turn_text_buf.clear();
+        self.emitted_assistant_for_turn = false;
+    }
+}
+
+fn spawn_agy_stdout_reader(
+    ctx: AgyReaderCtx,
+    stdout: tokio::process::ChildStdout,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        let mut parser_state = AgyStreamParserState::default();
+
+        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let raw_line = String::from_utf8_lossy(&buf).trim().to_string();
+            buf.clear();
+            if raw_line.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&raw_line) else {
+                continue;
+            };
+
+            // Update conversation_id & model whenever agy announces them
+            let mut thread_id = {
+                let mut st = ctx.state.write().await;
+                if let Some(cid) = extract_agy_conversation_id(&val) {
+                    st.thread_id = cid.to_string();
+                    st.session_ref = cid.to_string();
+                    let ws_path = st.workspace_path.clone();
+                    ctx.last_session_ids
+                        .write()
+                        .await
+                        .insert(ctx.project_id.clone(), (ws_path, cid.to_string()));
+                }
+                if let Some(m) = val
+                    .get("init")
+                    .and_then(|i| i.get("model"))
+                    .and_then(|v| v.as_str())
+                    && !m.trim().is_empty()
+                {
+                    st.model = m.to_string();
+                }
+                st.thread_id.clone()
+            };
+
+            // Record substantive raw JSONL events verbatim (compacting giant init tool lists > 4KB)
+            if let Some((ev_type, summary)) = summarize_agy_raw_event(&val) {
+                let raw_json = if ev_type == "init" && raw_line.len() > 4096 {
+                    let init_obj = val.get("init");
+                    json!({
+                        "event": "init",
+                        "conversation_id": val.get("conversation_id"),
+                        "init": {
+                            "cwd": init_obj.and_then(|i| i.get("cwd")),
+                            "model": init_obj.and_then(|i| i.get("model")),
+                            "permission_mode": init_obj.and_then(|i| i.get("permission_mode")),
+                            "tools_count": init_obj
+                                .and_then(|i| i.get("tools"))
+                                .and_then(|t| t.as_array())
+                                .map(Vec::len)
+                                .unwrap_or(0),
+                            "truncated_original_bytes": raw_line.len(),
+                        }
+                    })
+                    .to_string()
+                } else {
+                    raw_line.clone()
+                };
+                let _ = ctx.raw_events_tx.send(RawHarnessEmit {
+                    project_id: ctx.project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    worker_id: ctx.worker_id.clone(),
+                    harness_kind: HarnessKind::Agy,
+                    event_type: ev_type,
+                    summary,
+                    raw_json,
+                });
+            }
+
+            let parsed_events =
+                parse_agy_stream_events(&ctx.project_id, &thread_id, &val, &mut parser_state);
+
+            for ev in parsed_events {
+                match &ev {
+                    CanonicalThreadEvent::ToolStarted {
+                        tool_name,
+                        args_summary,
+                        ..
+                    } => {
+                        let mut st = ctx.state.write().await;
+                        st.is_busy = true;
+                        st.active_tool = Some(tool_name.clone());
+                        st.tool_calls_since_start += 1;
+                        st.push_note(format!(
+                            "tool {tool_name}: {}",
+                            truncate_line(args_summary, 140)
+                        ));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::ToolFinished {
+                        tool_name,
+                        is_error,
+                        result_summary,
+                        ..
+                    } => {
+                        let mut st = ctx.state.write().await;
+                        st.active_tool = None;
+                        let tag = if *is_error { "ERR" } else { "ok" };
+                        st.push_note(format!(
+                            "tool {tool_name} ({tag}): {}",
+                            truncate_line(result_summary, 140)
+                        ));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::PlanUpdated { items, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.push_note(format!("plan updated ({} steps)", items.len()));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::AssistantMessage { text, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.last_assistant_text = Some(text.clone());
+                        st.push_note(format!("agy: {}", truncate_line(text, 160)));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::Error { message, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.push_note(format!("agy error: {}", truncate_line(message, 160)));
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    CanonicalThreadEvent::AgentSettled {
+                        aborted,
+                        last_assistant_text,
+                        ..
+                    } => {
+                        let explicitly_aborted = ctx.aborted_flag.swap(false, Ordering::SeqCst);
+                        let (next_queued, remaining_count, final_text, was_aborted) = {
+                            let mut st = ctx.state.write().await;
+                            if let Some(txt) = last_assistant_text
+                                && !txt.trim().is_empty()
+                            {
+                                st.last_assistant_text = Some(txt.clone());
+                            }
+                            let was_aborted = *aborted || explicitly_aborted;
+                            st.active_tool = None;
+                            st.pending_steering = 0;
+                            thread_id = st.thread_id.clone();
+
+                            if !was_aborted
+                                && let Some(next_msg) = st.queued_follow_ups.pop_front()
+                            {
+                                let rem = st.queued_follow_ups.len();
+                                st.pending_follow_up = rem;
+                                st.is_busy = true;
+                                st.push_note(format!(
+                                    "draining queued follow_up ({rem} left): {}",
+                                    truncate_line(&next_msg, 120)
+                                ));
+                                (Some(next_msg), rem, st.last_assistant_text.clone(), false)
+                            } else {
+                                st.is_busy = false;
+                                st.pending_follow_up = st.queued_follow_ups.len();
+                                st.push_note(if was_aborted {
+                                    "agy settled (aborted)".to_string()
+                                } else {
+                                    "agy settled (idle)".to_string()
+                                });
+                                (None, 0, st.last_assistant_text.clone(), was_aborted)
+                            }
+                        };
+
+                        if let Some(next_msg) = next_queued {
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: thread_id.clone(),
+                                steering_count: 0,
+                                follow_up_count: remaining_count,
+                            });
+                            let effective = format_turn_with_contract_delta(
+                                &ctx.contract_path,
+                                &ctx.state,
+                                &ctx.raw_events_tx,
+                                &ctx.project_id,
+                                &ctx.worker_id,
+                                &next_msg,
+                            )
+                            .await;
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: thread_id.clone(),
+                            });
+                            if let Err(err) =
+                                write_agy_json_line(&ctx.stdin, &agy_user_turn_json(&effective))
+                                    .await
+                            {
+                                ctx.state.write().await.is_busy = false;
+                                let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    message: format!("failed to send queued follow_up to agy: {err}"),
+                                });
+                            }
+                        } else {
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: thread_id.clone(),
+                                aborted: was_aborted,
+                                last_assistant_text: final_text,
+                            });
+                        }
+                    }
+                    _ => {
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                }
+            }
+        }
+
+        // Subprocess EOF: mark idle so caller isn't left stuck busy
+        let was_busy = {
+            let mut st = ctx.state.write().await;
+            let b = st.is_busy;
+            st.is_busy = false;
+            st.active_tool = None;
+            b
+        };
+        if was_busy {
+            let (tid, last_text) = {
+                let st = ctx.state.read().await;
+                (st.thread_id.clone(), st.last_assistant_text.clone())
+            };
+            let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
+                project_id: ctx.project_id,
+                thread_id: tid,
+                aborted: ctx.aborted_flag.load(Ordering::SeqCst),
+                last_assistant_text: last_text,
+            });
+        }
+    })
+}
+
+fn extract_agy_conversation_id(val: &Value) -> Option<&str> {
+    val.get("conversation_id")
+        .or_else(|| val.get("step_update").and_then(|s| s.get("conversation_id")))
+        .or_else(|| val.get("result").and_then(|r| r.get("conversation_id")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Normalize an Antigravity CLI model string into an exact `agy models` slug (defaults to `gemini-4-neon-high`).
+pub fn normalize_agy_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_AGY_MODEL.to_string();
+    }
+    let bare = trimmed
+        .split_once('/')
+        .map(|(_, right)| right.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    match bare.to_ascii_lowercase().as_str() {
+        "neon" | "neon-high" | "gemini-4-neon" | "gemini 4 neon" => DEFAULT_AGY_MODEL.to_string(),
+        "neon-xhigh" | "gemini 4 neon xhigh" => "gemini-4-neon-xhigh".to_string(),
+        "neon-medium" | "gemini 4 neon medium" => "gemini-4-neon-medium".to_string(),
+        "neon-low" | "gemini 4 neon low" => "gemini-4-neon-low".to_string(),
+        "carbon" | "carbon-high" | "gemini-4-carbon" | "gemini 4 carbon" => {
+            "gemini-4-carbon-high".to_string()
+        }
+        "hydrogen" | "hydrogen-high" | "gemini-4-hydrogen" | "gemini 4 hydrogen" => {
+            "gemini-4-hydrogen-high".to_string()
+        }
+        _ => bare.to_string(),
+    }
+}
+
+/// Normalize Antigravity CLI tool names to match Anvil's canonical tool naming (`edit`, `write`, `bash`, ...),
+/// ensuring live 3D FS Tree file-edit detection fires seamlessly on `agy` file edits.
+pub fn normalize_agy_tool_name(raw: &str) -> String {
+    match raw.trim() {
+        "run_command" => "bash".to_string(),
+        "edit_file" | "replace_file_content" | "multi_replace_file_content" => "edit".to_string(),
+        "write_file" | "write_to_file" => "write".to_string(),
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" => "read".to_string(),
+        "grep_search" | "grep" => "grep".to_string(),
+        "find_by_name" | "list_dir" | "glob" => "find".to_string(),
+        "search_web" => "web_search".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Pure parser mapping one Antigravity CLI `stream-json` stdout object into zero or more [`CanonicalThreadEvent`]s.
+pub fn parse_agy_stream_events(
+    project_id: &ProjectId,
+    thread_id: &str,
+    val: &Value,
+    parser_state: &mut AgyStreamParserState,
+) -> Vec<CanonicalThreadEvent> {
+    let mut out = Vec::new();
+    let Some(ev_name) = val.get("event").and_then(|v| v.as_str()) else {
+        return out;
+    };
+
+    match ev_name {
+        "step_update" => {
+            let Some(step) = val.get("step_update") else {
+                return out;
+            };
+            let step_type = step.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+            let state = step.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            let step_index = step.get("step_index").and_then(|v| v.as_u64()).unwrap_or(0);
+
+            match step_type {
+                "tool" => {
+                    let tool_info = step.get("tool_info");
+                    let raw_name = step
+                        .get("tool_name")
+                        .or_else(|| tool_info.and_then(|ti| ti.get("name")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool");
+                    let norm_name = normalize_agy_tool_name(raw_name);
+                    let call_id = format!("agy-step-{step_index}");
+                    let params = tool_info.and_then(|ti| ti.get("parameters"));
+
+                    let emit_start = |out: &mut Vec<CanonicalThreadEvent>| {
+                        if raw_name == "update_steps" {
+                            let items = extract_agy_step_items(params);
+                            if !items.is_empty() {
+                                out.push(CanonicalThreadEvent::PlanUpdated {
+                                    project_id: project_id.clone(),
+                                    thread_id: thread_id.to_string(),
+                                    items,
+                                });
+                            }
+                        }
+                        out.push(CanonicalThreadEvent::ToolStarted {
+                            project_id: project_id.clone(),
+                            thread_id: thread_id.to_string(),
+                            tool_call_id: call_id.clone(),
+                            tool_name: norm_name.clone(),
+                            args_summary: summarize_agy_tool_params(raw_name, params),
+                        });
+                    };
+
+                    if state == "ACTIVE" {
+                        if parser_state.started_tool_steps.insert(step_index) {
+                            emit_start(&mut out);
+                        }
+                    } else if state == "DONE" {
+                        if !parser_state.started_tool_steps.remove(&step_index) {
+                            // Fast tool completed without a prior ACTIVE event: emit start first for symmetry.
+                            emit_start(&mut out);
+                        }
+                        let err_obj = tool_info.and_then(|ti| ti.get("error"));
+                        let is_error = err_obj.is_some_and(|e| !e.is_null());
+                        let result_summary = if is_error {
+                            let err_msg = err_obj
+                                .and_then(|e| e.get("message").or_else(|| e.get("type")))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool error");
+                            truncate_line(err_msg, 160)
+                        } else {
+                            let output = tool_info
+                                .and_then(|ti| ti.get("output"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| truncate_line(s, 160))
+                                .unwrap_or_default();
+                            if output.is_empty() {
+                                "ok".to_string()
+                            } else {
+                                output
+                            }
+                        };
+                        out.push(CanonicalThreadEvent::ToolFinished {
+                            project_id: project_id.clone(),
+                            thread_id: thread_id.to_string(),
+                            tool_call_id: call_id,
+                            tool_name: norm_name,
+                            is_error,
+                            result_summary,
+                        });
+                    }
+                }
+                "agent_response" => {
+                    if let Some(delta) = step.get("text_delta").and_then(|v| v.as_str()) {
+                        parser_state.turn_text_buf.push_str(delta);
+                    }
+                    if state == "DONE" {
+                        let text = parser_state.turn_text_buf.trim().to_string();
+                        parser_state.turn_text_buf.clear();
+                        if !text.is_empty() {
+                            parser_state.emitted_assistant_for_turn = true;
+                            out.push(CanonicalThreadEvent::AssistantMessage {
+                                project_id: project_id.clone(),
+                                thread_id: thread_id.to_string(),
+                                text,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "result" => {
+            let res = val.get("result").unwrap_or(val);
+            let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let response_text = res
+                .get("response")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let buffered = parser_state.turn_text_buf.trim().to_string();
+                    (!buffered.is_empty()).then_some(buffered)
+                });
+            let error_text = res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if !parser_state.emitted_assistant_for_turn
+                && let Some(ref txt) = response_text
+            {
+                out.push(CanonicalThreadEvent::AssistantMessage {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    text: txt.clone(),
+                });
+            }
+
+            if status == "ERROR" || error_text.is_some() {
+                out.push(CanonicalThreadEvent::Error {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    message: error_text
+                        .unwrap_or_else(|| format!("agy result error ({status})")),
+                });
+            }
+
+            let aborted = matches!(status, "CANCELED" | "INTERRUPTED");
+            out.push(CanonicalThreadEvent::AgentSettled {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                aborted,
+                last_assistant_text: response_text,
+            });
+            parser_state.reset_turn();
+        }
+        _ => {}
+    }
+
+    out
+}
+
+/// Extract final response (or explicit error) from `agy -p --output-format json` stdout.
+pub fn parse_agy_json_result(stdout: &str) -> Option<std::result::Result<String, String>> {
+    // Parse either the entire stdout as a single JSON object or the last valid JSON line.
+    let val: Value = serde_json::from_str(stdout.trim()).ok().or_else(|| {
+        stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .find_map(|l| serde_json::from_str::<Value>(l).ok())
+    })?;
+    let obj = val.get("result").unwrap_or(&val);
+    let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(err) = obj
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(Err(err.to_string()));
+    }
+    if let Some(resp) = obj
+        .get("response")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(Ok(resp.to_string()));
+    }
+    if status == "ERROR" {
+        return Some(Err("agy returned status ERROR".to_string()));
+    }
+    None
+}
+
+/// Classify substantive Antigravity CLI `stream-json` events for durable verbatim persistence.
+pub fn summarize_agy_raw_event(val: &Value) -> Option<(String, String)> {
+    let ev_name = val.get("event").and_then(|v| v.as_str())?;
+    match ev_name {
+        "init" => {
+            let cid = val
+                .get("conversation_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("init");
+            Some(("init".to_string(), format!("conversation {cid} initialized")))
+        }
+        "step_update" => {
+            let step = val.get("step_update")?;
+            let step_type = step.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+            let state = step.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            match step_type {
+                "tool" => {
+                    let tool_info = step.get("tool_info");
+                    let raw_name = step
+                        .get("tool_name")
+                        .or_else(|| tool_info.and_then(|ti| ti.get("name")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool");
+                    let params = summarize_agy_tool_params(
+                        raw_name,
+                        tool_info.and_then(|ti| ti.get("parameters")),
+                    );
+                    let suffix = state.to_ascii_lowercase();
+                    let summary = if params.is_empty() {
+                        raw_name.to_string()
+                    } else {
+                        format!("{raw_name}({params})")
+                    };
+                    Some((format!("step.tool.{suffix}"), truncate_line(&summary, 180)))
+                }
+                "agent_response" if state == "DONE" => {
+                    let txt = step
+                        .get("text_delta")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some(("step.agent_response".to_string(), truncate_line(txt, 150)))
+                }
+                _ => None,
+            }
+        }
+        "result" => {
+            let res = val.get("result").unwrap_or(val);
+            let status = res
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("done")
+                .to_ascii_lowercase();
+            let detail = res
+                .get("error")
+                .or_else(|| res.get("response"))
+                .and_then(|v| v.as_str())
+                .map(|s| truncate_line(s, 140))
+                .unwrap_or_default();
+            Some((
+                format!("result.{status}"),
+                if detail.is_empty() { status } else { detail },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn summarize_agy_tool_params(raw_name: &str, params: Option<&Value>) -> String {
+    let Some(p) = params else {
+        return String::new();
+    };
+    match raw_name {
+        "run_command" => p
+            .get("CommandLine")
+            .or_else(|| p.get("command"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_line(s, 110))
+            .unwrap_or_default(),
+        "edit_file"
+        | "write_file"
+        | "write_to_file"
+        | "read_file"
+        | "view_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => p
+            .get("Path")
+            .or_else(|| p.get("TargetFile"))
+            .or_else(|| p.get("AbsolutePath"))
+            .or_else(|| p.get("path"))
+            .or_else(|| p.get("file_path"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_line(s, 110))
+            .unwrap_or_default(),
+        "grep_search" | "grep" | "find_by_name" => p
+            .get("Query")
+            .or_else(|| p.get("Pattern"))
+            .or_else(|| p.get("pattern"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_line(s, 110))
+            .unwrap_or_default(),
+        "update_steps" => {
+            let n = p
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .map(Vec::len)
+                .unwrap_or(0);
+            format!("{n} step(s)")
+        }
+        _ => truncate_line(&p.to_string(), 100),
+    }
+}
+
+fn extract_agy_step_items(params: Option<&Value>) -> Vec<String> {
+    let Some(steps) = params.and_then(|p| p.get("steps")).and_then(|s| s.as_array()) else {
+        return Vec::new();
+    };
+    steps
+        .iter()
+        .filter_map(|item| {
+            let title = item
+                .get("title")
+                .or_else(|| item.get("content"))
+                .and_then(|v| v.as_str())?
+                .trim();
+            if title.is_empty() {
+                return None;
+            }
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending");
+            Some(format!("[{status}] {title}"))
+        })
+        .collect()
+}

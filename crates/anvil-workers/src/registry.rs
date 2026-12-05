@@ -7,6 +7,7 @@ use anvil_projects::{
 };
 use tokio::sync::{RwLock, broadcast};
 
+use crate::agy_local::AgyLocalAdapter;
 use crate::claude_local::ClaudeLocalAdapter;
 use crate::codex_local::CodexLocalAdapter;
 use crate::error::{Result, WorkerError};
@@ -60,19 +61,23 @@ impl WorkerRegistry {
     }
 
     /// Build a default local registry pre-wired with [`PiLocalAdapter`] (`pi`),
-    /// [`CodexLocalAdapter`] (`codex`), AND [`ClaudeLocalAdapter`] (`claude`, default `claude-opus-5-5`)
-    /// on `worker_id = "local"`, so projects can run or switch seamlessly across coding harnesses
-    /// behind the identical [`WorkerHarnessAdapter`] contract.
+    /// [`CodexLocalAdapter`] (`codex`), [`ClaudeLocalAdapter`] (`claude`, default `claude-opus-5-5`),
+    /// AND [`AgyLocalAdapter`] (`agy`, default `gemini-4-neon-high`) on `worker_id = "local"`, so
+    /// projects can run or switch seamlessly across coding harnesses behind the identical
+    /// [`WorkerHarnessAdapter`] contract.
     pub async fn with_local_defaults(base_runtime_dir: PathBuf) -> Self {
         let scratch = base_runtime_dir.join("workspaces");
         let pi_sessions = base_runtime_dir.join("pi-sessions");
         let codex_contracts = base_runtime_dir.join("codex-sessions");
         let claude_contracts = base_runtime_dir.join("claude-sessions");
+        let agy_contracts = base_runtime_dir.join("agy-sessions");
         let reg = Self::new(scratch);
         reg.register(Arc::new(PiLocalAdapter::new(pi_sessions))).await;
         reg.register(Arc::new(CodexLocalAdapter::new(codex_contracts)))
             .await;
         reg.register(Arc::new(ClaudeLocalAdapter::new(claude_contracts)))
+            .await;
+        reg.register(Arc::new(AgyLocalAdapter::new(agy_contracts)))
             .await;
         reg
     }
