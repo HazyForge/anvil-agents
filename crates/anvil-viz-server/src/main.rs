@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use anvil_viz_server::bridge::{BurstConfigDto, LiveBridge};
@@ -38,7 +38,11 @@ async fn main() {
     let llm = bridge.llm_status().clone();
     let app = build_router(bridge);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let host: IpAddr = std::env::var("ANVIL_VIZ_HOST")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::new(host, port);
     if let Some(target) = attached_desc {
         println!(
             "anvil-viz-server listening on http://{addr} (ws://{addr}/ws) [attached to anvil-agentd at {target} | llm={} model={} configured={}]",

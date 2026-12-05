@@ -20,8 +20,13 @@ import type {
   WorktreeViz,
 } from "./types";
 
+const defaultVizHost =
+  typeof window !== "undefined" && window.location.hostname
+    ? window.location.hostname
+    : "127.0.0.1";
+
 export const SERVER_HTTP_BASE =
-  (import.meta.env.VITE_ANVIL_VIZ_URL as string | undefined) ?? "http://127.0.0.1:4177";
+  (import.meta.env.VITE_ANVIL_VIZ_URL as string | undefined) ?? `http://${defaultVizHost}:4177`;
 
 export const SERVER_WS_URL = SERVER_HTTP_BASE.replace(/^http/, "ws") + "/ws";
 
