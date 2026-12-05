@@ -3595,10 +3595,78 @@ impl LiveBridge {
             .map_err(|e| e.to_string())
     }
 
-    /// Return declared capabilities for all builder harnesses registered on the local worker (`pi`, `codex`, `claude`, ...).
+    /// Return declared capabilities for all builder harnesses registered on the local worker (`pi`, `codex`, `claude`, `agy`, ...).
     pub async fn list_harnesses(&self) -> Vec<HarnessCapabilities> {
+        if let Some(ref cli) = self.daemon_client
+            && let Ok(anvil_protocol::DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            }) = cli.call(anvil_protocol::ClientRequest::ListHarnesses, None).await
+            && let Some(raw_list) = val.get("harnesses")
+            && let Ok(caps) = serde_json::from_value::<Vec<HarnessCapabilities>>(raw_list.clone())
+        {
+            return caps;
+        }
         let workers = self.inner.read().await.workers.clone();
         workers.list_capabilities(&WorkerId::local()).await
+    }
+
+    /// Toggle whether `harness` (e.g. `codex`) persists Anvil-managed threads into its external
+    /// app/CLI session list (`ephemeral: !persist`). Defaults to `true` (visible in Codex).
+    pub async fn set_harness_persist_sessions(
+        &self,
+        harness: String,
+        persist: bool,
+    ) -> Result<Vec<HarnessCapabilities>, String> {
+        let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
+            format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy)")
+        })?;
+        // Always mirror locally too so standalone/fallback state stays in sync.
+        let local_workers = self.inner.read().await.workers.clone();
+        let local_supported = local_workers
+            .set_persist_external_sessions(&WorkerId::local(), kind, persist)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::SetHarnessPersistSessions {
+                        harness: kind.as_str().to_string(),
+                        persist,
+                    },
+                    None,
+                )
+                .await?;
+            match resp {
+                anvil_protocol::DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                    ..
+                } => {
+                    if let Some(raw_list) = val.get("harnesses")
+                        && let Ok(caps) =
+                            serde_json::from_value::<Vec<HarnessCapabilities>>(raw_list.clone())
+                    {
+                        return Ok(caps);
+                    }
+                }
+                anvil_protocol::DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(err),
+                    ..
+                } => return Err(err.message),
+                _ => {}
+            }
+            return Ok(self.list_harnesses().await);
+        }
+        if !local_supported {
+            return Err(format!(
+                "harness '{}' does not support toggling external session persistence",
+                kind.as_str()
+            ));
+        }
+        Ok(local_workers.list_capabilities(&WorkerId::local()).await)
     }
 
     /// Switch a project's builder harness (`pi`, `codex`, `claude`, ...) and optional model, shutting down

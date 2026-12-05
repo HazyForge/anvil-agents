@@ -193,6 +193,15 @@ impl AnvilRuntime {
         )
         .await;
 
+        // Restore persisted Codex external session visibility preference (default: true).
+        if let Ok(Some(saved)) = daemon_store.get_meta("harness:codex:persist_external_sessions")
+            && saved.eq_ignore_ascii_case("false")
+        {
+            let _ = workers
+                .set_persist_external_sessions(&WorkerId::local(), HarnessKind::Codex, false)
+                .await;
+        }
+
         let local_harnesses: Vec<String> = workers
             .list_capabilities(&WorkerId::local())
             .await
@@ -1300,6 +1309,55 @@ impl AnvilRuntime {
                     Ok(saved) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Project(self.project_overview(&saved).await),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ListHarnesses => {
+                let caps = self.workers().list_capabilities(&WorkerId::local()).await;
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(serde_json::json!({ "harnesses": caps })),
+                )
+            }
+            ClientRequest::SetHarnessPersistSessions { harness, persist } => {
+                let Some(kind) = HarnessKind::parse_loose(&harness) else {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            format!("unsupported harness '{harness}'"),
+                        ),
+                    );
+                };
+                match self
+                    .workers()
+                    .set_persist_external_sessions(&WorkerId::local(), kind, persist)
+                    .await
+                {
+                    Ok(true) => {
+                        let key = format!("harness:{}:persist_external_sessions", kind.as_str());
+                        let _ = self
+                            .store()
+                            .set_meta(&key, if persist { "true" } else { "false" });
+                        let caps = self.workers().list_capabilities(&WorkerId::local()).await;
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(serde_json::json!({ "harnesses": caps })),
+                        )
+                    }
+                    Ok(false) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            format!(
+                                "harness '{}' does not support toggling external session persistence",
+                                kind.as_str()
+                            ),
+                        ),
                     ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
@@ -2896,6 +2954,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::WriteKbDoc { .. }
             | ClientRequest::SetBuilderPaused { .. }
             | ClientRequest::SetBuilderHarness { .. }
+            | ClientRequest::SetHarnessPersistSessions { .. }
             | ClientRequest::AbortBuilder { .. }
             | ClientRequest::TriggerFeeder { .. }
     )

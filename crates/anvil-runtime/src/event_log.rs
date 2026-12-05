@@ -238,6 +238,32 @@ impl DaemonStore {
         })
     }
 
+    /// Read a persistent key from `cluster_meta` (preserved across restarts and `ResetRuntime`).
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT value FROM cluster_meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sqlite_err)
+        })
+    }
+
+    /// Upsert a persistent key into `cluster_meta`.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO cluster_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
     /// Append a new locally originated event to the durable log, assigning the next monotonic `seq`.
     pub fn append_event(
         &self,

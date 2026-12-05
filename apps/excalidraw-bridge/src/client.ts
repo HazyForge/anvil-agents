@@ -146,6 +146,11 @@ export const bridgeApi = {
     }),
   getHarnesses: () =>
     getJson<{ ok: boolean; harnesses: HarnessCapabilitiesSnapshot[] }>("/api/harnesses"),
+  setHarnessPersistSessions: (harness: string, persist: boolean) =>
+    postJson<{ ok: boolean; harnesses: HarnessCapabilitiesSnapshot[] }>("/api/harnesses/persist-sessions", {
+      harness,
+      persist,
+    }),
   getDaemonStatus: () =>
     getJson<{ attached: boolean; daemon: DaemonHealthSnapshot | null }>("/api/daemon/status"),
   getDaemonCluster: () =>

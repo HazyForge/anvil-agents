@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
@@ -167,6 +167,7 @@ pub struct CodexLocalAdapter {
     codex_binary: PathBuf,
     managed_contracts_root: PathBuf,
     external_sessions_root: Option<PathBuf>,
+    persist_sessions: AtomicBool,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedCodexProcess>>>,
@@ -176,15 +177,38 @@ impl CodexLocalAdapter {
     pub fn new(managed_contracts_root: PathBuf) -> Self {
         let (events_tx, _) = broadcast::channel(512);
         let (raw_events_tx, _) = broadcast::channel(1024);
+        // Default ON (`persist_sessions = true` -> `ephemeral = false`) so Anvil projects appear
+        // in the Codex app/CLI session list unless explicitly disabled via toggle or env override.
+        let default_persist = match std::env::var("ANVIL_CODEX_PERSIST_SESSIONS") {
+            Ok(v) if !v.trim().is_empty() => {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+            }
+            _ => match std::env::var("ANVIL_CODEX_EPHEMERAL") {
+                Ok(v) if !v.trim().is_empty() => {
+                    !matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+                }
+                _ => true,
+            },
+        };
         Self {
             worker_id: WorkerId::local(),
             codex_binary: resolve_cli_binary("ANVIL_CODEX_BIN", "codex"),
             managed_contracts_root,
             external_sessions_root: default_codex_sessions_root(),
+            persist_sessions: AtomicBool::new(default_persist),
             events_tx,
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_persist_sessions(self, persist: bool) -> Self {
+        self.persist_sessions.store(persist, Ordering::SeqCst);
+        self
+    }
+
+    pub fn persist_sessions(&self) -> bool {
+        self.persist_sessions.load(Ordering::SeqCst)
     }
 
     pub fn with_codex_binary(mut self, path: impl Into<PathBuf>) -> Self {
@@ -237,7 +261,38 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             native_plan_stream: true,
             side_thread_strategy: "codex exec --json --ephemeral --sandbox read-only".to_string(),
             default_model: DEFAULT_CODEX_MODEL.to_string(),
+            persist_external_sessions: Some(self.persist_sessions()),
         }
+    }
+
+    async fn set_persist_external_sessions(&self, persist: bool) -> Result<bool> {
+        let prev = self.persist_sessions.swap(persist, Ordering::SeqCst);
+        if prev != persist {
+            // Shut down idle Codex processes so their next turn immediately uses the updated
+            // `ephemeral` setting without interrupting any active busy build.
+            let candidates: Vec<(ProjectId, Arc<ManagedCodexProcess>)> = self
+                .processes
+                .read()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            let mut idle_ids = Vec::new();
+            for (pid, proc_handle) in candidates {
+                if !proc_handle.state.read().await.is_busy {
+                    idle_ids.push(pid);
+                }
+            }
+            if !idle_ids.is_empty() {
+                let mut map = self.processes.write().await;
+                for pid in idle_ids {
+                    if let Some(proc_handle) = map.remove(&pid) {
+                        proc_handle.shutdown().await;
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
@@ -555,7 +610,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             "model": codex_model,
             "approvalPolicy": "never",
             "sandbox": "workspace-write",
-            "ephemeral": false,
+            "ephemeral": !self.persist_sessions(),
         });
         if let Some(ref contract) = initial_contract
             && let Some(obj) = start_params.as_object_mut()

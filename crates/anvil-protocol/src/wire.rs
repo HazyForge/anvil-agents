@@ -242,6 +242,11 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    ListHarnesses,
+    SetHarnessPersistSessions {
+        harness: String,
+        persist: bool,
+    },
     AbortBuilder {
         project_id: String,
     },

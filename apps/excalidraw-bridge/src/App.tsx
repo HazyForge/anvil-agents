@@ -5266,23 +5266,58 @@ export default function App() {
                                     const isCurrentHarness = liveHarness === hKind;
                                     const cap = registeredHarnesses.find((c) => c.harness_kind === hKind);
                                     const modelHint = cap?.default_model ? ` (${cap.default_model})` : "";
+                                      return (
+                                        <button
+                                          key={`${project.id}-h-${hKind}`}
+                                          className={`mini-btn ${isCurrentHarness ? "green" : ""}`}
+                                          disabled={!connectedToRustServer || isCurrentHarness}
+                                          title={`Switch ${project.name} builder harness to ${hKind}${modelHint}`}
+                                          onClick={() =>
+                                            runServerAction(async () => {
+                                              await bridgeApi.setBuilderHarness(project.id, hKind);
+                                              showToast(`Switched ${project.name} builder harness → ${hKind}${modelHint}`);
+                                            })
+                                          }
+                                        >
+                                          {hKind}
+                                        </button>
+                                      );
+                                    })}
+                                  {(() => {
+                                    const activeCap = registeredHarnesses.find(
+                                      (c) => c.harness_kind === liveHarness && typeof c.persist_external_sessions === "boolean"
+                                    );
+                                    if (!activeCap || typeof activeCap.persist_external_sessions !== "boolean") return null;
+                                    const persistOn = activeCap.persist_external_sessions;
                                     return (
                                       <button
-                                        key={`${project.id}-h-${hKind}`}
-                                        className={`mini-btn ${isCurrentHarness ? "green" : ""}`}
-                                        disabled={!connectedToRustServer || isCurrentHarness}
-                                        title={`Switch ${project.name} builder harness to ${hKind}${modelHint}`}
+                                        className={`mini-btn ${persistOn ? "green" : ""}`}
+                                        disabled={!connectedToRustServer}
+                                        title={
+                                          persistOn
+                                            ? "Codex threads are persisted so projects appear in your Codex app (default). Click to hide via ephemeral mode."
+                                            : "Codex threads run in ephemeral mode (hidden from your Codex app). Click to show in Codex app."
+                                        }
                                         onClick={() =>
                                           runServerAction(async () => {
-                                            await bridgeApi.setBuilderHarness(project.id, hKind);
-                                            showToast(`Switched ${project.name} builder harness → ${hKind}${modelHint}`);
+                                            const next = !persistOn;
+                                            const res = await bridgeApi.setHarnessPersistSessions(
+                                              activeCap.harness_kind,
+                                              next
+                                            );
+                                            setRegisteredHarnesses(res.harnesses);
+                                            showToast(
+                                              next
+                                                ? "Codex sessions visible in Codex app (default, ephemeral=false)"
+                                                : "Codex sessions hidden from Codex app (ephemeral=true)"
+                                            );
                                           })
                                         }
                                       >
-                                        {hKind}
+                                        Codex app: {persistOn ? "ON" : "OFF"}
                                       </button>
                                     );
-                                  })}
+                                  })()}
                                   {globalContext.projects.length > 1 && (
                                     <button
                                       className={`mini-btn ${isSelected ? "green" : ""}`}
@@ -5471,6 +5506,52 @@ export default function App() {
                                     plan: {cap.native_plan_stream ? "native" : "inferred"}
                                   </span>
                                 </div>
+                                {typeof cap.persist_external_sessions === "boolean" && (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      alignItems: "center",
+                                      gap: 8,
+                                      marginTop: 6,
+                                      paddingTop: 5,
+                                      borderTop: "1px dashed #cbd5e1",
+                                    }}
+                                  >
+                                    <span style={{ color: "#334155", fontSize: 10.5 }}>
+                                      Show in Codex app
+                                      <span style={{ color: "#64748b", marginLeft: 4, fontSize: 9.5 }}>
+                                        ({cap.persist_external_sessions ? "persisted" : "ephemeral"})
+                                      </span>
+                                    </span>
+                                    <button
+                                      className={`mini-btn ${cap.persist_external_sessions ? "green" : ""}`}
+                                      disabled={!connectedToRustServer}
+                                      title={
+                                        cap.persist_external_sessions
+                                          ? "Projects using Codex appear in your Codex app/CLI history (default). Click to switch Codex threads to ephemeral mode."
+                                          : "Codex threads run in ephemeral mode and stay hidden from your Codex app/CLI history. Click to restore default visibility."
+                                      }
+                                      onClick={() =>
+                                        runServerAction(async () => {
+                                          const next = !cap.persist_external_sessions;
+                                          const res = await bridgeApi.setHarnessPersistSessions(
+                                            cap.harness_kind,
+                                            next
+                                          );
+                                          setRegisteredHarnesses(res.harnesses);
+                                          showToast(
+                                            next
+                                              ? "Codex sessions visible in Codex app (default, ephemeral=false)"
+                                              : "Codex sessions hidden from Codex app (ephemeral=true)"
+                                          );
+                                        })
+                                      }
+                                    >
+                                      {cap.persist_external_sessions ? "ON" : "OFF"}
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                             ))}
                           </div>

@@ -22,6 +22,7 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/daemon/status", get(daemon_status))
         .route("/api/daemon/cluster", get(daemon_cluster))
         .route("/api/harnesses", get(list_harnesses))
+        .route("/api/harnesses/persist-sessions", post(set_harness_persist_sessions))
         .route("/api/editors", get(list_editors))
         .route("/api/fs/browse", get(browse_local_fs))
         .route("/api/state", get(state_snapshot))
@@ -112,6 +113,28 @@ async fn list_harnesses(State(bridge): State<LiveBridge>) -> Json<Value> {
         "ok": true,
         "harnesses": harnesses,
     }))
+}
+
+#[derive(Deserialize)]
+struct SetHarnessPersistSessionsReq {
+    harness: String,
+    persist: bool,
+}
+
+async fn set_harness_persist_sessions(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SetHarnessPersistSessionsReq>,
+) -> impl IntoResponse {
+    match bridge
+        .set_harness_persist_sessions(req.harness, req.persist)
+        .await
+    {
+        Ok(harnesses) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "harnesses": harnesses })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
 }
 
 async fn list_editors(State(bridge): State<LiveBridge>) -> Json<Value> {

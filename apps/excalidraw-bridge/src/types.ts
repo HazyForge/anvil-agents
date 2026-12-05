@@ -648,6 +648,7 @@ export interface HarnessCapabilitiesSnapshot {
   native_plan_stream: boolean;
   side_thread_strategy: string;
   default_model: string;
+  persist_external_sessions?: boolean | null;
 }
 
 export interface ProjectMetaSnapshot {

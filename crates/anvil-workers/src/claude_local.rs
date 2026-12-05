@@ -195,6 +195,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 "claude -p --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --no-session-persistence"
                     .to_string(),
             default_model: DEFAULT_CLAUDE_MODEL.to_string(),
+            persist_external_sessions: None,
         }
     }
 

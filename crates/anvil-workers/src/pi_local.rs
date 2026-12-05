@@ -224,6 +224,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             native_plan_stream: false,
             side_thread_strategy: "pi --mode json --no-session --tools read,grep,find,ls".to_string(),
             default_model: DEFAULT_BUILDER_MODEL.to_string(),
+            persist_external_sessions: None,
         }
     }
 

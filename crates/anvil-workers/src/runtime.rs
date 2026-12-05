@@ -31,6 +31,11 @@ pub struct HarnessCapabilities {
     pub side_thread_strategy: String,
     /// Default model identifier recommended for this harness.
     pub default_model: String,
+    /// Whether this harness persists Anvil-managed threads into its external app/CLI session list
+    /// (e.g., Codex `thread/start { ephemeral: false }` so projects appear in the Codex app).
+    /// `None` for harnesses without an ephemeral visibility toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_external_sessions: Option<bool>,
 }
 
 /// Shared Layer 2 (Managed Thread Runtime State):

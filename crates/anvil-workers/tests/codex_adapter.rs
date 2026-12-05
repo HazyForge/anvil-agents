@@ -1,4 +1,4 @@
-use anvil_projects::{HarnessKind, ProjectId, WorkerId};
+use anvil_projects::{HarnessKind, ProjectId, WorkerId, WorkspaceBinding};
 use anvil_workers::{
     CanonicalThreadEvent, CodexLocalAdapter, WorkerHarnessAdapter, WorkerRegistry,
     discover_codex_external_sessions, normalize_codex_model, parse_codex_exec_last_agent_message,
@@ -269,6 +269,7 @@ async fn worker_registry_defaults_register_both_pi_and_codex_with_distinct_capab
     assert_eq!(codex_cap.transport, "codex-app-server-jsonrpc2");
     assert!(!codex_cap.native_follow_up_queue);
     assert!(codex_cap.native_plan_stream);
+    assert_eq!(codex_cap.persist_external_sessions, Some(true));
 
     assert_eq!(pi_cap.transport, "pi-rpc-jsonl");
     assert!(pi_cap.native_follow_up_queue);
@@ -282,5 +283,83 @@ async fn worker_registry_defaults_register_both_pi_and_codex_with_distinct_capab
         .unwrap();
     assert!(tmp.join("codex-sessions/multi-demo/stack-contract.md").is_file());
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn codex_persist_external_sessions_defaults_on_and_toggles_ephemeral_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("anvil-codex-eph-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("repo");
+    let contracts = tmp.join("codex-contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let params_log = tmp.join("thread_start_params.jsonl");
+    let mock_bin = tmp.join("mock-codex");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+params_log = {log_path:?}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"userAgent": "mock"}}}}), flush=True)
+    elif method == "thread/start":
+        params = msg.get("params", {{}})
+        with open(params_log, "a") as f:
+            f.write(json.dumps(params) + "\n")
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{"thread": {{"id": "codex-thread-1", "path": ""}}, "model": "gpt-6.2-sol"}}
+        }}), flush=True)
+"#,
+        log_path = params_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = CodexLocalAdapter::new(contracts).with_codex_binary(&mock_bin);
+    assert!(adapter.persist_sessions(), "default must persist sessions in Codex app");
+    assert_eq!(adapter.capabilities().persist_external_sessions, Some(true));
+
+    let pid = ProjectId::new("codex-eph-demo");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. Default start -> ephemeral=false (visible in Codex app)
+    adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-6.2-sol")
+        .await
+        .unwrap();
+
+    // 2. Toggle OFF -> shuts down idle process, next thread/start sends ephemeral=true
+    let supported = adapter.set_persist_external_sessions(false).await.unwrap();
+    assert!(supported);
+    assert!(!adapter.persist_sessions());
+    assert_eq!(adapter.capabilities().persist_external_sessions, Some(false));
+
+    adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-6.2-sol")
+        .await
+        .unwrap();
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&params_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["ephemeral"], serde_json::json!(false));
+    assert_eq!(lines[1]["ephemeral"], serde_json::json!(true));
+
+    adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }

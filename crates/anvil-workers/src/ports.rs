@@ -22,6 +22,13 @@ pub trait WorkerHarnessAdapter: Send + Sync {
     /// Declare this harness's exact wire transport, contract-injection strategy, and native vs emulated capabilities.
     fn capabilities(&self) -> HarnessCapabilities;
 
+    /// Toggle whether Anvil-managed threads are persisted into the harness's external app/CLI
+    /// session history (e.g., Codex `thread/start { ephemeral: !persist }`).
+    /// Returns `Ok(true)` when supported by this adapter, or `Ok(false)` otherwise.
+    async fn set_persist_external_sessions(&self, _persist: bool) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Subscribe to live normalized events from all managed threads on this adapter.
     fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent>;
 

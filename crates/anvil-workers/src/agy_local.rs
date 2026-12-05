@@ -202,6 +202,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             side_thread_strategy:
                 "agy -p --output-format json --mode plan --disable-slash-commands".to_string(),
             default_model: DEFAULT_AGY_MODEL.to_string(),
+            persist_external_sessions: None,
         }
     }
 

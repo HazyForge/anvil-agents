@@ -124,6 +124,20 @@ impl WorkerRegistry {
         caps
     }
 
+    /// Toggle whether `harness` on `worker_id` persists Anvil-managed threads into its external
+    /// app/CLI session list (e.g., Codex `thread/start { ephemeral: !persist }`).
+    pub async fn set_persist_external_sessions(
+        &self,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        persist: bool,
+    ) -> Result<bool> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .set_persist_external_sessions(persist)
+            .await
+    }
+
     pub fn scratch_workspaces_root(&self) -> &PathBuf {
         &self.scratch_workspaces_root
     }
