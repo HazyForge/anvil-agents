@@ -2617,6 +2617,17 @@ impl IsoSceneEngine {
                 .map(|t| t.node_label.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("local-leader");
+            let worker_display: String = self
+                .daemon_topology
+                .as_ref()
+                .and_then(|t| {
+                    t.peers
+                        .iter()
+                        .find(|p| p.node_id == proj.worker_id || p.label == proj.worker_id)
+                        .map(|p| p.label.clone())
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| proj.worker_id.clone());
             let active_is_inspect = proj_active_tool
                 .and_then(|t| ProjectManagerTool::from_name(&t.tool_name))
                 .is_some_and(|t| t.group() == ToolGroup::Inspect);
@@ -2939,8 +2950,7 @@ impl IsoSceneEngine {
                         },
                         accent: remote_accent.into(),
                         subtitle: Some(format!(
-                            "Leader ({leader_host_label}) ⇄ Remote Worker ({})",
-                            proj.worker_id
+                            "Leader ({leader_host_label}) ⇄ Remote Worker ({worker_display})"
                         )),
                         body: Some(if builder_offline {
                             "Remote worker host is offline. Leader keeps chat, Outside Stack, KB, and other projects running while pausing dispatches to this remote builder until the host reconnects.".into()
@@ -2949,7 +2959,7 @@ impl IsoSceneEngine {
                         }),
                         fields: vec![
                             ("Leader Host".into(), leader_host_label.into()),
-                            ("Remote Worker".into(), proj.worker_id.clone()),
+                            ("Remote Worker".into(), format!("{worker_display} ({})", proj.worker_id)),
                             (
                                 "Host Status".into(),
                                 if builder_offline {
@@ -2996,7 +3006,7 @@ impl IsoSceneEngine {
                     id: format!("pbuilder_remote_caption_{}", proj.id),
                     node_id: node_key.clone(),
                     at: pcell.add(0.4, 30.8, 0.0),
-                    title: format!("REMOTE MACHINE · {}", proj.worker_id.to_ascii_uppercase()),
+                    title: format!("REMOTE MACHINE · {}", worker_display.to_ascii_uppercase()),
                     metric: Some(if builder_offline {
                         "HOST OFFLINE · PAUSED".into()
                     } else {
@@ -3024,7 +3034,7 @@ impl IsoSceneEngine {
                     elbow_outer: pcell.add(8.0, 34.0, 0.42),
                     elbow_inner: pcell.add(8.0, 32.2, 0.42),
                     to: pcell.add(8.0, 30.45, 0.42),
-                    label: format!("WORKER · {}", proj.worker_id.to_ascii_uppercase()),
+                    label: format!("WORKER · {}", worker_display.to_ascii_uppercase()),
                     detail: Some(if builder_offline {
                         "host_offline · paused".into()
                     } else {
@@ -3034,7 +3044,7 @@ impl IsoSceneEngine {
                     flow: remote_flow.into(),
                     active: !builder_offline && remote_flow != "idle",
                     inspect: Some(InspectInfo {
-                        title: format!("Remote Machine Worker · {}", proj.worker_id),
+                        title: format!("Remote Machine Worker · {worker_display}"),
                         badge: if builder_offline {
                             "OFFLINE".into()
                         } else {
@@ -3042,8 +3052,7 @@ impl IsoSceneEngine {
                         },
                         accent: remote_accent.into(),
                         subtitle: Some(format!(
-                            "{}:{}",
-                            proj.worker_id,
+                            "{worker_display}:{}",
                             proj.workspace_path.as_deref().unwrap_or("(unbound)")
                         )),
                         body: Some(
@@ -3275,13 +3284,13 @@ impl IsoSceneEngine {
                 "idle"
             };
             let builder_tag_detail = if builder_offline {
-                Some(format!("HOST OFFLINE @ {}", proj.worker_id))
+                Some(format!("HOST OFFLINE @ {worker_display}"))
             } else if proj.builder_paused {
-                Some(format!("paused @ {}", proj.worker_id))
+                Some(format!("paused @ {worker_display}"))
             } else if let Some(ref tool) = proj.builder_active_tool {
-                Some(format!("{tool}… @ {}", proj.worker_id))
+                Some(format!("{tool}… @ {worker_display}"))
             } else {
-                Some(format!("{} @ {}", proj.builder_status, proj.worker_id))
+                Some(format!("{} @ {worker_display}", proj.builder_status))
             };
             primitives.push(RenderPrimitive::ModelTag {
                 id: format!("pbuilder_model_tag_{}", proj.id),

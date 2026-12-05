@@ -35,6 +35,8 @@ pub struct WorkerRegistry {
     adapters: Arc<RwLock<AdapterMap>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    local_events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    local_raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     scratch_workspaces_root: PathBuf,
 }
 
@@ -42,10 +44,14 @@ impl WorkerRegistry {
     pub fn new(scratch_workspaces_root: PathBuf) -> Self {
         let (events_tx, _) = broadcast::channel(512);
         let (raw_events_tx, _) = broadcast::channel(1024);
+        let (local_events_tx, _) = broadcast::channel(512);
+        let (local_raw_events_tx, _) = broadcast::channel(1024);
         Self {
             adapters: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
             raw_events_tx,
+            local_events_tx,
+            local_raw_events_tx,
             scratch_workspaces_root,
         }
     }
@@ -99,15 +105,32 @@ impl WorkerRegistry {
         if node_id.is_local() {
             return;
         }
+        self.alias_worker(&WorkerId::local(), &node_id).await;
+    }
+
+    /// Alias all adapters registered under `source_worker` to also resolve under `alias_worker`
+    /// without creating duplicate event-forwarding tasks.
+    pub async fn alias_worker(&self, source_worker: &WorkerId, alias_worker: &WorkerId) {
+        if source_worker == alias_worker {
+            return;
+        }
         let mut map = self.adapters.write().await;
-        let local_entries: Vec<(HarnessKind, Arc<dyn WorkerHarnessAdapter>)> = map
+        let entries: Vec<(HarnessKind, Arc<dyn WorkerHarnessAdapter>)> = map
             .iter()
-            .filter(|((wid, _), _)| wid.is_local())
+            .filter(|((wid, _), _)| wid == source_worker)
             .map(|((_, harness), adapter)| (*harness, Arc::clone(adapter)))
             .collect();
-        for (harness, adapter) in local_entries {
-            map.insert((node_id.clone(), harness), adapter);
+        for (harness, adapter) in entries {
+            map.insert((alias_worker.clone(), harness), adapter);
         }
+    }
+
+    /// Check whether an adapter is already registered for `(worker_id, harness)`.
+    pub async fn has_adapter(&self, worker_id: &WorkerId, harness: HarnessKind) -> bool {
+        self.adapters
+            .read()
+            .await
+            .contains_key(&(worker_id.clone(), harness))
     }
 
     /// List declared capabilities for all registered harness adapters on `worker_id`.
@@ -222,19 +245,38 @@ impl WorkerRegistry {
         remove_local_git_worktree(workspace_path, target_worktree_path, force, delete_branch).await
     }
 
+    /// Register a local host adapter (its events emit on BOTH `subscribe*` and `subscribe_local*`).
     pub async fn register(&self, adapter: Arc<dyn WorkerHarnessAdapter>) {
+        self.register_with_locality(adapter, true).await;
+    }
+
+    /// Register a remote peer worker proxy adapter (its events emit on `subscribe*` for our local
+    /// runtime/UI, but NEVER re-emit on `subscribe_local*` so peer event relays cannot echo-loop).
+    pub async fn register_remote(&self, adapter: Arc<dyn WorkerHarnessAdapter>) {
+        self.register_with_locality(adapter, false).await;
+    }
+
+    async fn register_with_locality(&self, adapter: Arc<dyn WorkerHarnessAdapter>, is_local: bool) {
         let key = (adapter.worker_id().clone(), adapter.harness_kind());
         let mut rx = adapter.subscribe();
         let tx = self.events_tx.clone();
+        let local_tx = is_local.then(|| self.local_events_tx.clone());
         tokio::spawn(async move {
             while let Ok(ev) = rx.recv().await {
+                if let Some(ref ltx) = local_tx {
+                    let _ = ltx.send(ev.clone());
+                }
                 let _ = tx.send(ev);
             }
         });
         let mut raw_rx = adapter.subscribe_raw();
         let raw_tx = self.raw_events_tx.clone();
+        let local_raw_tx = is_local.then(|| self.local_raw_events_tx.clone());
         tokio::spawn(async move {
             while let Ok(ev) = raw_rx.recv().await {
+                if let Some(ref ltx) = local_raw_tx {
+                    let _ = ltx.send(ev.clone());
+                }
                 let _ = raw_tx.send(ev);
             }
         });
@@ -247,6 +289,17 @@ impl WorkerRegistry {
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
         self.raw_events_tx.subscribe()
+    }
+
+    /// Subscribe ONLY to canonical events produced by local adapters on this machine (used by
+    /// `/v1/peer/worker/ws` so remote events are never bounced back across the peer mesh).
+    pub fn subscribe_local(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+        self.local_events_tx.subscribe()
+    }
+
+    /// Subscribe ONLY to raw harness records produced by local adapters on this machine.
+    pub fn subscribe_local_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+        self.local_raw_events_tx.subscribe()
     }
 
     pub async fn adapter_for(

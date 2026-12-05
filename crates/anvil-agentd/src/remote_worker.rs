@@ -1,0 +1,769 @@
+//! Remote Machine Worker transport (`RemotePeerWorkerAdapter` + `/v1/peer/worker/rpc` & `/v1/peer/worker/ws`).
+//!
+//! Lets the elected Leader's Project Manager AI execute any [`WorkerHarnessAdapter`] operation
+//! transparently against a remote `anvil-agentd` peer host (e.g., an Arch Linux workstation or
+//! remote server) while streaming canonical builder events (`ToolStarted`, `ToolFinished`,
+//! `PlanUpdated`, `AgentSettled`) and verbatim `RawHarnessEmit` records back over WebSocket.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
+use anvil_runtime::AnvilRuntime;
+use anvil_workers::{
+    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+    RawHarnessEmit, Result as WorkerResult, ThreadSnapshot, WorkerError, WorkerHarnessAdapter,
+    WorkspaceCheckResult, WorkspaceEvidence,
+};
+use async_trait::async_trait;
+use axum::extract::ws::{Message as AxumWsMessage, WebSocket as AxumWebSocket};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{RwLock, broadcast};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tracing::{debug, warn};
+
+use crate::peer_mesh::CLUSTER_TOKEN_HEADER;
+
+/// Typed RPC envelope sent from Leader (`RemotePeerWorkerAdapter`) to a remote peer's
+/// `POST /v1/peer/worker/rpc` endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PeerWorkerRpcRequest {
+    Capabilities {
+        harness: HarnessKind,
+    },
+    SetPersistExternalSessions {
+        harness: HarnessKind,
+        persist: bool,
+    },
+    VerifyWorkspace {
+        harness: HarnessKind,
+        path: String,
+    },
+    InspectWorkspaceDiff {
+        harness: HarnessKind,
+        path: String,
+    },
+    InitGitWorkspace {
+        harness: HarnessKind,
+        path: String,
+    },
+    SyncStackContract {
+        harness: HarnessKind,
+        project_id: ProjectId,
+        contract_markdown: String,
+    },
+    ConsultSideThread {
+        harness: HarnessKind,
+        binding: WorkspaceBinding,
+        model: String,
+        question: String,
+    },
+    DiscoverExternalSessions {
+        harness: HarnessKind,
+        project_id: ProjectId,
+        binding: WorkspaceBinding,
+        max_sessions: usize,
+    },
+    EnsureManagedThread {
+        harness: HarnessKind,
+        project_id: ProjectId,
+        binding: WorkspaceBinding,
+        model: String,
+    },
+    Dispatch {
+        harness: HarnessKind,
+        project_id: ProjectId,
+        mode: DispatchMode,
+        message: String,
+    },
+    Abort {
+        harness: HarnessKind,
+        project_id: ProjectId,
+    },
+    ClearQueue {
+        harness: HarnessKind,
+        project_id: ProjectId,
+    },
+    ThreadSnapshot {
+        harness: HarnessKind,
+        project_id: ProjectId,
+    },
+    TakeDeltaSinceLastCheck {
+        harness: HarnessKind,
+        project_id: ProjectId,
+    },
+    ShutdownProject {
+        harness: HarnessKind,
+        project_id: ProjectId,
+    },
+}
+
+/// JSON response returned by `POST /v1/peer/worker/rpc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerWorkerRpcResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PeerWorkerRpcResponse {
+    fn ok_val<T: Serialize>(v: T) -> Self {
+        match serde_json::to_value(v) {
+            Ok(payload) => Self {
+                ok: true,
+                payload,
+                error: None,
+            },
+            Err(e) => Self::err(format!("serialize worker rpc payload failed: {e}")),
+        }
+    }
+
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            payload: Value::Null,
+            error: Some(msg.into()),
+        }
+    }
+}
+
+/// Live builder telemetry frame streamed from a remote worker peer over `GET /v1/peer/worker/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "stream", rename_all = "snake_case")]
+pub enum PeerWorkerEventFrame {
+    Canonical { event: CanonicalThreadEvent },
+    Raw { event: RawHarnessEmit },
+}
+
+/// Execute one [`PeerWorkerRpcRequest`] on this peer host's local [`anvil_workers::WorkerRegistry`],
+/// tagging returned records with this peer's persistent `NodeId` so the Leader tracks host ownership accurately.
+pub async fn execute_peer_worker_rpc(
+    runtime: &AnvilRuntime,
+    req: PeerWorkerRpcRequest,
+) -> PeerWorkerRpcResponse {
+    let local_wid = WorkerId::local();
+    let self_wid = WorkerId::new(runtime.identity().node_id.as_str());
+    let workers = runtime.workers();
+
+    match req {
+        PeerWorkerRpcRequest::Capabilities { harness } => {
+            match workers.adapter_for(&local_wid, harness).await {
+                Ok(adapter) => PeerWorkerRpcResponse::ok_val(adapter.capabilities()),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::SetPersistExternalSessions { harness, persist } => {
+            match workers
+                .set_persist_external_sessions(&local_wid, harness, persist)
+                .await
+            {
+                Ok(supported) => PeerWorkerRpcResponse::ok_val(supported),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::VerifyWorkspace { harness, path } => {
+            match workers.verify_workspace(&local_wid, harness, &path).await {
+                Ok(res) => PeerWorkerRpcResponse::ok_val(res),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::InspectWorkspaceDiff { harness, path } => {
+            match workers
+                .inspect_workspace_diff(&local_wid, harness, &path)
+                .await
+            {
+                Ok(ev) => PeerWorkerRpcResponse::ok_val(ev),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::InitGitWorkspace { harness, path } => {
+            match workers.init_git_workspace(&local_wid, harness, &path).await {
+                Ok(mut binding) => {
+                    binding.worker_id = self_wid;
+                    PeerWorkerRpcResponse::ok_val(binding)
+                }
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::SyncStackContract {
+            harness,
+            project_id,
+            contract_markdown,
+        } => {
+            match workers
+                .sync_stack_contract(&project_id, &local_wid, harness, &contract_markdown)
+                .await
+            {
+                Ok(()) => PeerWorkerRpcResponse::ok_val(true),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::ConsultSideThread {
+            harness,
+            mut binding,
+            model,
+            question,
+        } => {
+            binding.worker_id = local_wid;
+            match workers
+                .consult_side_thread(&binding, harness, &model, &question)
+                .await
+            {
+                Ok(ans) => PeerWorkerRpcResponse::ok_val(ans),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::DiscoverExternalSessions {
+            harness,
+            project_id,
+            mut binding,
+            max_sessions,
+        } => {
+            binding.worker_id = local_wid;
+            match workers
+                .discover_external_sessions(&project_id, &binding, harness, max_sessions)
+                .await
+            {
+                Ok(mut list) => {
+                    for s in &mut list {
+                        s.worker_id = self_wid.clone();
+                    }
+                    PeerWorkerRpcResponse::ok_val(list)
+                }
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::EnsureManagedThread {
+            harness,
+            project_id,
+            mut binding,
+            model,
+        } => {
+            binding.worker_id = local_wid;
+            match workers
+                .ensure_managed_thread(&project_id, &binding, harness, &model)
+                .await
+            {
+                Ok(mut tracked) => {
+                    tracked.worker_id = self_wid;
+                    PeerWorkerRpcResponse::ok_val(tracked)
+                }
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::Dispatch {
+            harness,
+            project_id,
+            mode,
+            message,
+        } => {
+            match workers
+                .dispatch(&project_id, &local_wid, harness, mode, &message)
+                .await
+            {
+                Ok(status) => PeerWorkerRpcResponse::ok_val(status),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::Abort {
+            harness,
+            project_id,
+        } => match workers.abort(&project_id, &local_wid, harness).await {
+            Ok(()) => PeerWorkerRpcResponse::ok_val(true),
+            Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+        },
+        PeerWorkerRpcRequest::ClearQueue {
+            harness,
+            project_id,
+        } => match workers.adapter_for(&local_wid, harness).await {
+            Ok(adapter) => match adapter.clear_queue(&project_id).await {
+                Ok(()) => PeerWorkerRpcResponse::ok_val(true),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            },
+            Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+        },
+        PeerWorkerRpcRequest::ThreadSnapshot {
+            harness,
+            project_id,
+        } => match workers.thread_snapshot(&project_id, &local_wid, harness).await {
+            Ok(mut opt) => {
+                if let Some(ref mut snap) = opt {
+                    snap.worker_id = self_wid;
+                }
+                PeerWorkerRpcResponse::ok_val(opt)
+            }
+            Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+        },
+        PeerWorkerRpcRequest::TakeDeltaSinceLastCheck {
+            harness,
+            project_id,
+        } => {
+            match workers
+                .take_delta_since_last_check(&project_id, &local_wid, harness)
+                .await
+            {
+                Ok(mut opt) => {
+                    if let Some((_, ref mut snap)) = opt {
+                        snap.worker_id = self_wid;
+                    }
+                    PeerWorkerRpcResponse::ok_val(opt)
+                }
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::ShutdownProject {
+            harness,
+            project_id,
+        } => match workers.adapter_for(&local_wid, harness).await {
+            Ok(adapter) => match adapter.shutdown_project(&project_id).await {
+                Ok(()) => PeerWorkerRpcResponse::ok_val(true),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            },
+            Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+        },
+    }
+}
+
+/// Serve live `CanonicalThreadEvent` + `RawHarnessEmit` frames from this peer host's local
+/// builder harnesses over `GET /v1/peer/worker/ws`.
+pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: AxumWebSocket) {
+    let self_wid = WorkerId::new(runtime.identity().node_id.as_str());
+    let mut canonical_rx = runtime.workers().subscribe_local();
+    let mut raw_rx = runtime.workers().subscribe_local_raw();
+
+    loop {
+        tokio::select! {
+            res = canonical_rx.recv() => {
+                match res {
+                    Ok(mut ev) => {
+                        if let CanonicalThreadEvent::ThreadStarted { ref mut worker_id, .. } = ev {
+                            *worker_id = self_wid.clone();
+                        }
+                        let frame = PeerWorkerEventFrame::Canonical { event: ev };
+                        let Ok(txt) = serde_json::to_string(&frame) else { continue };
+                        if socket.send(AxumWsMessage::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            res = raw_rx.recv() => {
+                match res {
+                    Ok(mut ev) => {
+                        ev.worker_id = self_wid.clone();
+                        let frame = PeerWorkerEventFrame::Raw { event: ev };
+                        let Ok(txt) = serde_json::to_string(&frame) else { continue };
+                        if socket.send(AxumWsMessage::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(AxumWsMessage::Close(_))) | None => break,
+                    Some(Ok(AxumWsMessage::Ping(p))) => {
+                        if socket.send(AxumWsMessage::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Shared reconnecting WebSocket event relay for one remote peer host (avoids N duplicate streams
+/// when registering multiple harnesses like `pi`, `codex`, `claude`, `agy` for the same peer).
+pub struct PeerWorkerEventRelay {
+    pub events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    pub raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    _task: JoinHandle<()>,
+}
+
+impl PeerWorkerEventRelay {
+    pub fn spawn(
+        peer_id: WorkerId,
+        peer_addr: String,
+        cluster_token: Option<String>,
+    ) -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel(512);
+        let (raw_events_tx, _) = broadcast::channel(1024);
+        let ev_tx = events_tx.clone();
+        let raw_tx = raw_events_tx.clone();
+
+        let task = tokio::spawn(async move {
+            let ws_base = peer_addr
+                .trim_end_matches('/')
+                .replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1);
+            let ws_url = format!("{ws_base}/v1/peer/worker/ws");
+
+            loop {
+                let mut req = match ws_url.as_str().into_client_request() {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(peer = %peer_id, "invalid remote worker ws url {ws_url}: {err}");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                };
+                if let Some(ref tok) = cluster_token
+                    && let Ok(val) = tok.parse()
+                {
+                    req.headers_mut().insert(CLUSTER_TOKEN_HEADER, val);
+                }
+
+                match tokio_tungstenite::connect_async(req).await {
+                    Ok((ws_stream, _)) => {
+                        debug!(peer = %peer_id, url = %ws_url, "connected remote worker event stream");
+                        let (_, mut read) = ws_stream.split();
+                        while let Some(msg) = read.next().await {
+                            match msg {
+                                Ok(tokio_tungstenite::tungstenite::Message::Text(txt)) => {
+                                    match serde_json::from_str::<PeerWorkerEventFrame>(&txt) {
+                                        Ok(PeerWorkerEventFrame::Canonical { event }) => {
+                                            let _ = ev_tx.send(event);
+                                        }
+                                        Ok(PeerWorkerEventFrame::Raw { event }) => {
+                                            let _ = raw_tx.send(event);
+                                        }
+                                        Err(e) => {
+                                            debug!(peer = %peer_id, "ignoring malformed remote worker ws frame: {e}");
+                                        }
+                                    }
+                                }
+                                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => break,
+                                Err(_) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        debug!(peer = %peer_id, url = %ws_url, "remote worker ws connect failed (will retry): {err}");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        Arc::new(Self {
+            events_tx,
+            raw_events_tx,
+            _task: task,
+        })
+    }
+}
+
+/// Client-side [`WorkerHarnessAdapter`] proxying all calls over authenticated HTTP RPC to a remote
+/// `anvil-agentd` peer host (`POST /v1/peer/worker/rpc`), while streaming live builder events back
+/// via [`PeerWorkerEventRelay`].
+pub struct RemotePeerWorkerAdapter {
+    worker_id: WorkerId,
+    harness_kind: HarnessKind,
+    peer_addr: String,
+    cluster_token: Option<String>,
+    http: reqwest::Client,
+    caps: RwLock<HarnessCapabilities>,
+    /// Live event relay is attached ONLY on the primary adapter per peer so `WorkerRegistry::register`
+    /// never fans out duplicate copies of the same remote worker event.
+    events_tx: broadcast::Sender<CanonicalThreadEvent>,
+    raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    _relay_guard: Option<Arc<PeerWorkerEventRelay>>,
+}
+
+impl RemotePeerWorkerAdapter {
+    pub fn new(
+        worker_id: WorkerId,
+        harness_kind: HarnessKind,
+        peer_addr: String,
+        cluster_token: Option<String>,
+        relay_if_primary: Option<Arc<PeerWorkerEventRelay>>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(75))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let (events_tx, raw_events_tx) = match &relay_if_primary {
+            Some(relay) => (relay.events_tx.clone(), relay.raw_events_tx.clone()),
+            None => (broadcast::channel(8).0, broadcast::channel(8).0),
+        };
+        let default_caps = HarnessCapabilities {
+            harness_kind,
+            transport: format!("remote-peer-rpc({})", harness_kind.as_str()),
+            contract_injection: "remote_mesh_rpc".to_string(),
+            native_follow_up_queue: matches!(harness_kind, HarnessKind::Pi),
+            supports_mid_turn_steer: !matches!(harness_kind, HarnessKind::Agy),
+            native_plan_stream: !matches!(harness_kind, HarnessKind::Pi),
+            side_thread_strategy: format!("remote peer {} side thread", harness_kind.as_str()),
+            default_model: harness_kind.default_model().to_string(),
+            persist_external_sessions: matches!(harness_kind, HarnessKind::Codex).then_some(true),
+        };
+        Self {
+            worker_id,
+            harness_kind,
+            peer_addr: peer_addr.trim_end_matches('/').to_string(),
+            cluster_token,
+            http,
+            caps: RwLock::new(default_caps),
+            events_tx,
+            raw_events_tx,
+            _relay_guard: relay_if_primary,
+        }
+    }
+
+    async fn call_rpc<T: for<'de> Deserialize<'de>>(
+        &self,
+        req_body: PeerWorkerRpcRequest,
+    ) -> WorkerResult<T> {
+        let url = format!("{}/v1/peer/worker/rpc", self.peer_addr);
+        let mut req = self.http.post(&url).json(&req_body);
+        if let Some(ref tok) = self.cluster_token {
+            req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            WorkerError::Process(format!(
+                "remote worker '{}' ({}) HTTP call failed: {e}",
+                self.worker_id, self.peer_addr
+            ))
+        })?;
+        if !resp.status().is_success() {
+            return Err(WorkerError::Process(format!(
+                "remote worker '{}' returned HTTP {}",
+                self.worker_id,
+                resp.status()
+            )));
+        }
+        let parsed: PeerWorkerRpcResponse = resp.json().await.map_err(|e| {
+            WorkerError::Process(format!(
+                "remote worker '{}' invalid JSON response: {e}",
+                self.worker_id
+            ))
+        })?;
+        if !parsed.ok {
+            return Err(WorkerError::Process(
+                parsed
+                    .error
+                    .unwrap_or_else(|| "remote worker rpc failed".to_string()),
+            ));
+        }
+        serde_json::from_value(parsed.payload).map_err(|e| {
+            WorkerError::Process(format!(
+                "remote worker '{}' response decode failed: {e}",
+                self.worker_id
+            ))
+        })
+    }
+}
+
+#[async_trait]
+impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
+    fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    fn harness_kind(&self) -> HarnessKind {
+        self.harness_kind
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        self.caps
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| HarnessCapabilities {
+                harness_kind: self.harness_kind,
+                transport: format!("remote-peer-rpc({})", self.harness_kind.as_str()),
+                contract_injection: "remote_mesh_rpc".to_string(),
+                native_follow_up_queue: matches!(self.harness_kind, HarnessKind::Pi),
+                supports_mid_turn_steer: !matches!(self.harness_kind, HarnessKind::Agy),
+                native_plan_stream: !matches!(self.harness_kind, HarnessKind::Pi),
+                side_thread_strategy: format!(
+                    "remote peer {} side thread",
+                    self.harness_kind.as_str()
+                ),
+                default_model: self.harness_kind.default_model().to_string(),
+                persist_external_sessions: matches!(self.harness_kind, HarnessKind::Codex)
+                    .then_some(true),
+            })
+    }
+
+    async fn set_persist_external_sessions(&self, persist: bool) -> WorkerResult<bool> {
+        let supported: bool = self
+            .call_rpc(PeerWorkerRpcRequest::SetPersistExternalSessions {
+                harness: self.harness_kind,
+                persist,
+            })
+            .await?;
+        if supported {
+            self.caps.write().await.persist_external_sessions = Some(persist);
+        }
+        Ok(supported)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+        self.raw_events_tx.subscribe()
+    }
+
+    async fn verify_workspace(&self, path: &str) -> WorkerResult<WorkspaceCheckResult> {
+        self.call_rpc(PeerWorkerRpcRequest::VerifyWorkspace {
+            harness: self.harness_kind,
+            path: path.to_string(),
+        })
+        .await
+    }
+
+    async fn inspect_workspace_diff(&self, path: &str) -> WorkerResult<WorkspaceEvidence> {
+        self.call_rpc(PeerWorkerRpcRequest::InspectWorkspaceDiff {
+            harness: self.harness_kind,
+            path: path.to_string(),
+        })
+        .await
+    }
+
+    async fn init_git_workspace(&self, path: &str) -> WorkerResult<WorkspaceBinding> {
+        self.call_rpc(PeerWorkerRpcRequest::InitGitWorkspace {
+            harness: self.harness_kind,
+            path: path.to_string(),
+        })
+        .await
+    }
+
+    async fn sync_stack_contract(
+        &self,
+        project_id: &ProjectId,
+        contract_markdown: &str,
+    ) -> WorkerResult<()> {
+        let _: bool = self
+            .call_rpc(PeerWorkerRpcRequest::SyncStackContract {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+                contract_markdown: contract_markdown.to_string(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn consult_side_thread(
+        &self,
+        binding: &WorkspaceBinding,
+        model: &str,
+        question: &str,
+    ) -> WorkerResult<String> {
+        self.call_rpc(PeerWorkerRpcRequest::ConsultSideThread {
+            harness: self.harness_kind,
+            binding: binding.clone(),
+            model: model.to_string(),
+            question: question.to_string(),
+        })
+        .await
+    }
+
+    async fn discover_external_sessions(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        max_sessions: usize,
+    ) -> WorkerResult<Vec<ExternalSessionSummary>> {
+        self.call_rpc(PeerWorkerRpcRequest::DiscoverExternalSessions {
+            harness: self.harness_kind,
+            project_id: project_id.clone(),
+            binding: binding.clone(),
+            max_sessions,
+        })
+        .await
+    }
+
+    async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        model: &str,
+    ) -> WorkerResult<TrackedThread> {
+        self.call_rpc(PeerWorkerRpcRequest::EnsureManagedThread {
+            harness: self.harness_kind,
+            project_id: project_id.clone(),
+            binding: binding.clone(),
+            model: model.to_string(),
+        })
+        .await
+    }
+
+    async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        mode: DispatchMode,
+        message: &str,
+    ) -> WorkerResult<String> {
+        self.call_rpc(PeerWorkerRpcRequest::Dispatch {
+            harness: self.harness_kind,
+            project_id: project_id.clone(),
+            mode,
+            message: message.to_string(),
+        })
+        .await
+    }
+
+    async fn abort(&self, project_id: &ProjectId) -> WorkerResult<()> {
+        let _: bool = self
+            .call_rpc(PeerWorkerRpcRequest::Abort {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_queue(&self, project_id: &ProjectId) -> WorkerResult<()> {
+        let _: bool = self
+            .call_rpc(PeerWorkerRpcRequest::ClearQueue {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn thread_snapshot(&self, project_id: &ProjectId) -> WorkerResult<Option<ThreadSnapshot>> {
+        self.call_rpc(PeerWorkerRpcRequest::ThreadSnapshot {
+            harness: self.harness_kind,
+            project_id: project_id.clone(),
+        })
+        .await
+    }
+
+    async fn take_delta_since_last_check(
+        &self,
+        project_id: &ProjectId,
+    ) -> WorkerResult<Option<(String, ThreadSnapshot)>> {
+        self.call_rpc(PeerWorkerRpcRequest::TakeDeltaSinceLastCheck {
+            harness: self.harness_kind,
+            project_id: project_id.clone(),
+        })
+        .await
+    }
+
+    async fn shutdown_project(&self, project_id: &ProjectId) -> WorkerResult<()> {
+        let _: bool = self
+            .call_rpc(PeerWorkerRpcRequest::ShutdownProject {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+            })
+            .await?;
+        Ok(())
+    }
+}

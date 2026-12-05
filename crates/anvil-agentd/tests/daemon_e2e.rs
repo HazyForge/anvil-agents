@@ -629,3 +629,113 @@ async fn three_node_quorum_cluster_elects_leader_and_fails_over() {
     let _ = std::fs::remove_dir_all(&dir_2);
     let _ = std::fs::remove_dir_all(&dir_3);
 }
+
+#[tokio::test]
+async fn leader_executes_remote_worker_rpc_on_follower_host() {
+    let dir_leader = temp_dir("remote-worker-leader");
+    let dir_worker = temp_dir("remote-worker-peer");
+    let remote_repo = dir_worker.join("arch-repo");
+    let port_a = free_local_port();
+    let port_b = free_local_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+    let addr_b = format!("http://127.0.0.1:{port_b}");
+    let token = Some("remote-worker-secret".to_string());
+
+    let cfg_a = fast_node_config(dir_leader.clone(), "node-a", port_a, vec![addr_b.clone()], token.clone());
+    let cfg_b = fast_node_config(dir_worker.clone(), "node-b", port_b, vec![addr_a.clone()], token.clone());
+
+    let daemon_a = DaemonServer::start(cfg_a).await.expect("start node-a");
+    let daemon_b = DaemonServer::start(cfg_b).await.expect("start node-b");
+
+    // Wait for leader election + heartbeat registration of RemotePeerWorkerAdapter.
+    let mut elected = None;
+    for _ in 0..80 {
+        let a_lead = daemon_a.runtime.leadership().is_leader();
+        let b_lead = daemon_b.runtime.leadership().is_leader();
+        let a_foll = matches!(daemon_a.runtime.leadership().role(), anvil_protocol::NodeRole::Follower { .. });
+        let b_foll = matches!(daemon_b.runtime.leadership().role(), anvil_protocol::NodeRole::Follower { .. });
+        if a_lead && b_foll {
+            let wid_b = anvil_projects::WorkerId::new("node-b");
+            if daemon_a.runtime.workers().has_adapter(&wid_b, anvil_projects::HarnessKind::Codex).await {
+                elected = Some(true);
+                break;
+            }
+        }
+        if b_lead && a_foll {
+            let wid_a = anvil_projects::WorkerId::new("node-a");
+            if daemon_b.runtime.workers().has_adapter(&wid_a, anvil_projects::HarnessKind::Codex).await {
+                elected = Some(false);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let a_is_leader = elected.expect("leader should auto-register remote peer worker adapters");
+    let (leader_daemon, follower_id, follower_daemon) = if a_is_leader {
+        (&daemon_a, "node-b", &daemon_b)
+    } else {
+        (&daemon_b, "node-a", &daemon_a)
+    };
+
+    let leader_client = DaemonClient::unix(leader_daemon.socket_path.as_ref().unwrap());
+    let _ = leader_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "remote-proj".into(),
+                name: Some("Remote Project".into()),
+                summary: Some("Runs on follower worker".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("register project");
+
+    // Initialize scratch git repo ON the remote follower via Leader's InitScratchWorkspace!
+    let init_resp = leader_client
+        .call(
+            ClientRequest::InitScratchWorkspace {
+                project_id: "remote-proj".into(),
+                path: Some(remote_repo.to_string_lossy().into_owned()),
+                worker_id: Some(follower_id.into()),
+            },
+            None,
+        )
+        .await
+        .expect("init scratch workspace on remote worker");
+    assert!(
+        matches!(init_resp, DaemonWireFrame::Response { ok: true, .. }),
+        "expected ok InitScratchWorkspace over remote peer rpc, got {init_resp:?}"
+    );
+    assert!(remote_repo.join(".git").is_dir(), "git repo must exist on follower disk");
+
+    // Sync stack contract & inspect workspace diff over remote peer RPC!
+    let pid = anvil_projects::ProjectId::new("remote-proj");
+    let wid = anvil_projects::WorkerId::new(follower_id);
+    leader_daemon
+        .runtime
+        .workers()
+        .sync_stack_contract(&pid, &wid, anvil_projects::HarnessKind::Codex, "# Remote Lease\n- wi-1")
+        .await
+        .expect("sync_stack_contract over remote peer rpc");
+
+    std::fs::write(remote_repo.join("hello.txt"), "from remote worker\n").unwrap();
+    let evidence = leader_daemon
+        .runtime
+        .workers()
+        .inspect_workspace_diff(&wid, anvil_projects::HarnessKind::Codex, &remote_repo.to_string_lossy())
+        .await
+        .expect("inspect_workspace_diff over remote peer rpc");
+    assert!(evidence.is_git_repo);
+    assert!(
+        evidence.changed_files.iter().any(|f| f == "hello.txt"),
+        "expected hello.txt in remote workspace evidence: {:?}",
+        evidence.changed_files
+    );
+
+    let _ = follower_daemon;
+    daemon_a.shutdown().await;
+    daemon_b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_leader);
+    let _ = std::fs::remove_dir_all(&dir_worker);
+}

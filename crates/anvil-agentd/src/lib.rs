@@ -11,6 +11,7 @@ pub mod client;
 pub mod config;
 pub mod http;
 pub mod peer_mesh;
+pub mod remote_worker;
 pub mod server;
 pub mod uds;
 

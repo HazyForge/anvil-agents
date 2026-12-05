@@ -48,7 +48,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Result, RuntimeError};
 use crate::event_log::DaemonStore;
-use crate::identity::{load_or_create_node_identity, resolve_workspace_worker_id};
+use crate::identity::load_or_create_node_identity;
 use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
 use crate::notifications::dispatch_notification_hooks;
@@ -1086,14 +1086,20 @@ impl AnvilRuntime {
                 worker_id,
             } => {
                 let pid = ProjectId::new(project_id);
-                let resolved_wid =
-                    resolve_workspace_worker_id(worker_id.as_deref(), &self.identity.node_id);
+                let resolved_wid = self.leadership.resolve_worker_id(worker_id.as_deref());
                 let mut binding = WorkspaceBinding::on_worker(resolved_wid.clone(), path.clone());
-                if self.leadership.is_self_worker(&resolved_wid)
-                    && let Ok(check) = self
-                        .workers()
-                        .verify_workspace(&resolved_wid, HarnessKind::Pi, &path)
-                        .await
+                let check_harness = self
+                    .registry()
+                    .get_project(&pid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|p| p.properties.preferred_harness)
+                    .unwrap_or(HarnessKind::Pi);
+                if let Ok(check) = self
+                    .workers()
+                    .verify_workspace(&resolved_wid, check_harness, &path)
+                    .await
                 {
                     binding = binding.with_git_verified(check.is_git_repo);
                     if let Some(b) = check.default_branch {
@@ -1132,8 +1138,7 @@ impl AnvilRuntime {
                         ),
                     );
                 };
-                let resolved_wid =
-                    resolve_workspace_worker_id(worker_id.as_deref(), &self.identity.node_id);
+                let resolved_wid = self.leadership.resolve_worker_id(worker_id.as_deref());
                 let target_path = path
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())

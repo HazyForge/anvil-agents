@@ -20,6 +20,8 @@ dependencies = [
  "anvil-projects",
  "anvil-protocol",
  "anvil-runtime",
+ "anvil-workers",
+ "async-trait",
  "axum",
  "chrono",
  "futures-util",

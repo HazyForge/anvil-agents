@@ -12,8 +12,11 @@ path = "src/main.rs"
 [dependencies]
 anvil-categorizer = { path = "../anvil-categorizer" }
 anvil-messages = { path = "../anvil-messages" }
+anvil-projects = { path = "../anvil-projects" }
 anvil-protocol = { path = "../anvil-protocol" }
 anvil-runtime = { path = "../anvil-runtime" }
+anvil-workers = { path = "../anvil-workers" }
+async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 chrono.workspace = true
 futures-util = "0.3"

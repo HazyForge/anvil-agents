@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use anvil_projects::{HarnessKind, WorkerId};
 use anvil_protocol::{
     ClientRequestFrame, DaemonEvent, DaemonWireFrame, PeerEventsResponse, PeerForwardRequest,
     PeerForwardResponse, PeerHeartbeatResponse, PeerRuntimeSnapshot, PeerVoteResponse, WireError,
@@ -19,6 +20,8 @@ use anvil_runtime::AnvilRuntime;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+
+use crate::remote_worker::{PeerWorkerEventRelay, RemotePeerWorkerAdapter};
 
 /// Header carrying the shared cluster secret on `/v1/peer/*` RPCs.
 pub const CLUSTER_TOKEN_HEADER: &str = "x-anvil-cluster-token";
@@ -34,6 +37,7 @@ pub struct PeerMeshManager {
     mesh_discovery_interval: Duration,
     snapshot_synced: Arc<AtomicBool>,
     missed_heartbeats: Arc<Mutex<HashMap<String, u32>>>,
+    remote_worker_relays: Arc<Mutex<HashMap<String, Arc<PeerWorkerEventRelay>>>>,
 }
 
 impl PeerMeshManager {
@@ -59,6 +63,7 @@ impl PeerMeshManager {
             mesh_discovery_interval,
             snapshot_synced: Arc::new(AtomicBool::new(false)),
             missed_heartbeats: Arc::new(Mutex::new(HashMap::new())),
+            remote_worker_relays: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -299,10 +304,20 @@ impl PeerMeshManager {
             match res {
                 Some(ack) => {
                     self.missed_heartbeats.lock().await.remove(&addr);
+                    let peer_id_str = ack.follower_id.to_string();
+                    let peer_label = ack.follower_label.clone();
+                    let peer_harnesses = ack.follower_harnesses.clone();
                     let (changed, stepped_down) = self
                         .runtime
                         .leadership()
                         .record_peer_heartbeat_ack(&addr, ack);
+                    self.ensure_remote_peer_workers_registered(
+                        &peer_id_str,
+                        &peer_label,
+                        &addr,
+                        &peer_harnesses,
+                    )
+                    .await;
                     if let Some(peer) = changed {
                         let _ = self
                             .runtime
@@ -337,6 +352,78 @@ impl PeerMeshManager {
             self.runtime.notify_leadership_changed().await;
         } else if any_peer_status_changed {
             self.runtime.refresh_workspace_host_statuses().await;
+        }
+    }
+
+    /// Idempotently register [`RemotePeerWorkerAdapter`] proxies in our local `WorkerRegistry`
+    /// for every harness advertised by an online peer host, backed by one shared reconnecting
+    /// `/v1/peer/worker/ws` event relay so remote tool calls and `agent_settled` checkpoints
+    /// flow straight into our Project Manager AI & Studio UI.
+    pub async fn ensure_remote_peer_workers_registered(
+        &self,
+        peer_node_id: &str,
+        peer_label: &str,
+        peer_addr: &str,
+        advertised_harnesses: &[String],
+    ) {
+        if peer_node_id.trim().is_empty()
+            || peer_node_id == self.runtime.identity().node_id.as_str()
+        {
+            return;
+        }
+        let wid = WorkerId::new(peer_node_id);
+        let workers = self.runtime.workers();
+
+        let mut harnesses: Vec<HarnessKind> = advertised_harnesses
+            .iter()
+            .filter_map(|h| HarnessKind::parse_loose(h))
+            .collect();
+        if harnesses.is_empty() {
+            harnesses = vec![
+                HarnessKind::Pi,
+                HarnessKind::Codex,
+                HarnessKind::Claude,
+                HarnessKind::Agy,
+            ];
+        }
+
+        let mut registered_any = false;
+        for kind in harnesses {
+            if workers.has_adapter(&wid, kind).await {
+                continue;
+            }
+            let relay_if_primary = {
+                let mut relays = self.remote_worker_relays.lock().await;
+                if relays.contains_key(peer_node_id) {
+                    None
+                } else {
+                    let relay = PeerWorkerEventRelay::spawn(
+                        wid.clone(),
+                        peer_addr.to_string(),
+                        self.cluster_token.clone(),
+                    );
+                    relays.insert(peer_node_id.to_string(), Arc::clone(&relay));
+                    Some(relay)
+                }
+            };
+            let adapter = Arc::new(RemotePeerWorkerAdapter::new(
+                wid.clone(),
+                kind,
+                peer_addr.to_string(),
+                self.cluster_token.clone(),
+                relay_if_primary,
+            ));
+            workers.register_remote(adapter).await;
+            registered_any = true;
+        }
+
+        let clean_label = peer_label.trim();
+        if registered_any
+            && !clean_label.is_empty()
+            && !clean_label.eq_ignore_ascii_case("local")
+            && clean_label != peer_node_id
+        {
+            workers.alias_worker(&wid, &WorkerId::new(clean_label)).await;
         }
     }
 

@@ -561,23 +561,58 @@ impl LeadershipController {
         None
     }
 
+    /// Resolve a user-supplied worker identifier (either a peer's `NodeId` OR human `label` like
+    /// `"archlinux-wsl"`, or `"local"`) into its canonical `WorkerId`.
+    pub fn resolve_worker_id(&self, raw: Option<&str>) -> WorkerId {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return WorkerId::new(self.self_node.node_id.as_str());
+        };
+        if trimmed.eq_ignore_ascii_case("local")
+            || trimmed == self.self_node.node_id.as_str()
+            || trimmed.eq_ignore_ascii_case(&self.self_node.label)
+        {
+            return WorkerId::new(self.self_node.node_id.as_str());
+        }
+        let guard = self.state.read().expect("leadership lock");
+        if let Some(peer) = guard
+            .peers_by_id
+            .values()
+            .find(|p| p.node_id.as_str() == trimmed || p.label.eq_ignore_ascii_case(trimmed))
+        {
+            return WorkerId::new(peer.node_id.as_str());
+        }
+        WorkerId::new(trimmed)
+    }
+
     /// Compute the live availability status for a project's bound workspace host.
     pub fn workspace_host_status(&self, worker_id: Option<&WorkerId>) -> WorkspaceHostStatus {
         let Some(wid) = worker_id else {
             return WorkspaceHostStatus::Unbound;
         };
-        if wid.is_local() || wid.as_str() == self.self_node.node_id.as_str() {
+        if wid.is_local()
+            || wid.as_str() == self.self_node.node_id.as_str()
+            || wid.as_str().eq_ignore_ascii_case(&self.self_node.label)
+        {
             return WorkspaceHostStatus::Online {
                 host_id: self.self_node.node_id.clone(),
             };
         }
-        let node = NodeId::new(wid.as_str());
         let guard = self.state.read().expect("leadership lock");
-        if guard.online_nodes.contains(&node) {
-            WorkspaceHostStatus::Online { host_id: node }
+        let resolved_node = guard
+            .peers_by_id
+            .values()
+            .find(|p| {
+                p.node_id.as_str() == wid.as_str() || p.label.eq_ignore_ascii_case(wid.as_str())
+            })
+            .map(|p| p.node_id.clone())
+            .unwrap_or_else(|| NodeId::new(wid.as_str()));
+        if guard.online_nodes.contains(&resolved_node) {
+            WorkspaceHostStatus::Online {
+                host_id: resolved_node,
+            }
         } else {
             WorkspaceHostStatus::HostOffline {
-                host_id: node,
+                host_id: resolved_node,
                 reason: "workspace host peer is offline or unreachable".to_string(),
             }
         }

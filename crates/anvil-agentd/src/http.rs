@@ -21,6 +21,9 @@ use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
+use crate::remote_worker::{
+    PeerWorkerRpcRequest, execute_peer_worker_rpc, serve_peer_worker_events_ws,
+};
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -59,6 +62,8 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/peer/events", get(peer_events))
         .route("/v1/peer/snapshot", get(peer_snapshot))
         .route("/v1/peer/forward", post(peer_forward))
+        .route("/v1/peer/worker/rpc", post(peer_worker_rpc))
+        .route("/v1/peer/worker/ws", get(peer_worker_ws))
         .layer(cors)
         .with_state(Arc::new(state))
 }
@@ -511,6 +516,10 @@ async fn peer_heartbeat(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    let leader_id = req.leader_id.to_string();
+    let leader_label = req.leader_label.clone();
+    let leader_addr = req.leader_addr.clone();
+    let leader_harnesses = req.leader_harnesses.clone();
     let my_cursor = state.mesh.runtime().head_cursor();
     let my_mesh = Some(state.mesh.runtime().mesh().provider_kind());
     let (resp, role_changed) = state
@@ -518,6 +527,15 @@ async fn peer_heartbeat(
         .runtime()
         .leadership()
         .handle_heartbeat(req, my_cursor, my_mesh);
+    state
+        .mesh
+        .ensure_remote_peer_workers_registered(
+            &leader_id,
+            &leader_label,
+            &leader_addr,
+            &leader_harnesses,
+        )
+        .await;
     if role_changed {
         state.mesh.runtime().notify_leadership_changed().await;
     }
@@ -607,4 +625,31 @@ async fn peer_forward(
         StatusCode::OK,
         Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
     )
+}
+
+async fn peer_worker_rpc(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerWorkerRpcRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let resp = execute_peer_worker_rpc(state.mesh.runtime(), req).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn peer_worker_ws(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return code.into_response();
+    }
+    let rt = state.mesh.runtime().clone();
+    ws.on_upgrade(move |socket| serve_peer_worker_events_ws(rt, socket))
 }

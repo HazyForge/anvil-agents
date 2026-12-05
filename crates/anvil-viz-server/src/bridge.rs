@@ -3500,15 +3500,24 @@ impl LiveBridge {
             if trimmed.is_empty() {
                 return Err("workspace path must not be empty".to_string());
             }
-            cli.call(
-                anvil_protocol::ClientRequest::BindWorkspace {
-                    project_id: project_id.clone(),
-                    path: trimmed.clone(),
-                    worker_id: worker_id.clone(),
-                },
-                None,
-            )
-            .await?;
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::BindWorkspace {
+                        project_id: project_id.clone(),
+                        path: trimmed.clone(),
+                        worker_id: worker_id.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } = resp
+            {
+                return Err(err.message);
+            }
             if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await
                 && let Some(b) = proj.properties.git_repo.as_acquired()
             {
@@ -3593,15 +3602,24 @@ impl LiveBridge {
         path: Option<String>,
     ) -> Result<WorkspaceBinding, String> {
         if let Some(ref cli) = self.daemon_client {
-            cli.call(
-                anvil_protocol::ClientRequest::InitScratchWorkspace {
-                    project_id: project_id.clone(),
-                    path: path.clone(),
-                    worker_id: worker_id.clone(),
-                },
-                None,
-            )
-            .await?;
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::InitScratchWorkspace {
+                        project_id: project_id.clone(),
+                        path: path.clone(),
+                        worker_id: worker_id.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } = resp
+            {
+                return Err(err.message);
+            }
             if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await
                 && let Some(b) = proj.properties.git_repo.as_acquired()
             {
