@@ -154,12 +154,16 @@ impl EventRecorder {
     }
 }
 
-/// Exportable genuine recorded simulation payload (`GET /api/recording`).
+/// Exportable genuine recorded simulation payload (`GET /api/recording` and `/api/recordings/:id`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordedSimulationDto {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub recorded_at_unix_ms: u64,
     pub duration_ms: u64,
     pub event_count: usize,
@@ -167,6 +171,8 @@ pub struct RecordedSimulationDto {
     pub burst_config: BurstConfigDto,
     pub global_context_prompt: String,
     pub global_context: GlobalProjectContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_topology: Option<anvil_iso::DaemonTopologyViz>,
     pub events: Vec<VizEvent>,
     pub event_offsets_ms: Vec<u64>,
 }
@@ -276,6 +282,7 @@ pub struct LiveBridge {
     daemon_client: Option<anvil_agentd::DaemonClient>,
     daemon_reset_notify: Arc<tokio::sync::Notify>,
     _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
+    recordings: crate::recordings::RecordingStore,
 }
 
 impl LiveBridge {
@@ -351,6 +358,7 @@ impl LiveBridge {
         )
         .await?;
 
+        let recordings_dir = crate::recordings::default_recordings_dir(data_dir.as_deref());
         Ok(Self {
             inner: Arc::new(RwLock::new(inner_val)),
             event_log,
@@ -370,6 +378,7 @@ impl LiveBridge {
             daemon_client: None,
             daemon_reset_notify: Arc::new(tokio::sync::Notify::new()),
             _daemon_pump: Arc::new(Mutex::new(None)),
+            recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
     }
 
@@ -477,6 +486,7 @@ impl LiveBridge {
             }
         });
 
+        let recordings_dir = crate::recordings::default_recordings_dir(None);
         Ok(Self {
             inner: inner_arc,
             event_log,
@@ -496,6 +506,7 @@ impl LiveBridge {
             daemon_client: Some(client),
             daemon_reset_notify,
             _daemon_pump: Arc::new(Mutex::new(Some(pump))),
+            recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
     }
 
@@ -692,29 +703,148 @@ impl LiveBridge {
         }
     }
 
+    async fn current_daemon_topology(&self) -> Option<anvil_iso::DaemonTopologyViz> {
+        let health = self.daemon_health().await?;
+        let cluster = self.daemon_cluster().await;
+        let peers = cluster
+            .as_ref()
+            .map(|c| {
+                c.peers
+                    .iter()
+                    .map(|p| anvil_iso::DaemonPeerViz {
+                        node_id: p.node_id.to_string(),
+                        label: p.label.clone(),
+                        role: p.role.clone(),
+                        mesh_provider: c.mesh.provider.to_string(),
+                        online: p.online,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(anvil_iso::DaemonTopologyViz {
+            attached: true,
+            role: health.role.as_str().to_string(),
+            term: health.role.term(),
+            node_id: health.node.node_id.to_string(),
+            node_label: health.node.label,
+            mesh_provider: health.mesh_provider,
+            peers,
+        })
+    }
+
     /// Export the current live session as a genuine timestamped recording (`GET /api/recording`).
     pub async fn export_recording(&self) -> RecordedSimulationDto {
         let (events, event_offsets_ms) = self.event_log.read().await.non_tick_events_and_offsets();
         let duration_ms = event_offsets_ms.last().copied().unwrap_or(0);
-        let (burst_config, registry) = {
-            let guard = self.inner.read().await;
-            (guard.burst_config, guard.registry.clone())
-        };
-        let (global_context, global_context_prompt) = read_global(&registry).await;
+        let burst_config = self.inner.read().await.burst_config;
+        let (global_context, global_context_prompt) = self.current_global_context().await;
+        let daemon_topology = self.current_daemon_topology().await;
+        let now_ms = unix_now_ms();
+        let id = format!("run-{now_ms}");
+        let mut tags = vec!["live".to_string()];
+        if let Some(ref topo) = daemon_topology {
+            if !topo.peers.is_empty() {
+                tags.push("peer-cluster".to_string());
+            }
+            if !topo.node_label.is_empty() {
+                tags.push(topo.node_label.clone());
+            }
+        }
         RecordedSimulationDto {
-            id: "real_full_lifecycle_pulsecheck".to_string(),
-            name: "Full Lifecycle · Real Recorded Simulation (Zero Skips)".to_string(),
-            description: "100% genuine recorded end-to-end run from a clean slate (0 projects, 0 history): unnamed initiative -> ? Clarify -> rapid 2-message self-correction burst -> pulsecheck project + KB + scratch git + multi-item stack + live Codex builder -> mid-build General Q + notes-cli + non-interrupting queue + Outbound Composer -> real agent_settled checkpoints through stack completion.".to_string(),
-            recorded_at_unix_ms: unix_now_ms(),
+            id,
+            name: format!("Live Run ({} events)", events.len()),
+            description: "Captured Anvil Iso Studio run recording with full event trace and cluster topology.".to_string(),
+            source: "live_capture".to_string(),
+            tags,
+            recorded_at_unix_ms: now_ms,
             duration_ms,
             event_count: events.len(),
             llm_status: self.llm_status.clone(),
             burst_config,
             global_context_prompt,
             global_context,
+            daemon_topology,
             events,
             event_offsets_ms,
         }
+    }
+
+    /// List all persistently saved run recordings on disk (newest-first).
+    pub async fn list_saved_recordings(
+        &self,
+    ) -> Result<Vec<crate::recordings::SavedRecordingMetaDto>, String> {
+        let store = self.recordings.clone();
+        tokio::task::spawn_blocking(move || store.list())
+            .await
+            .map_err(|e| format!("list recordings join error: {e}"))?
+    }
+
+    /// Load a single persistently saved recording by ID for replay in Studio.
+    pub async fn get_saved_recording(&self, id: String) -> Result<RecordedSimulationDto, String> {
+        let store = self.recordings.clone();
+        tokio::task::spawn_blocking(move || store.load(&id))
+            .await
+            .map_err(|e| format!("load recording join error: {e}"))?
+    }
+
+    /// Save the current live session to the persistent Recordings library on disk.
+    pub async fn save_current_recording(
+        &self,
+        name: Option<String>,
+        description: Option<String>,
+        source: Option<String>,
+        extra_tags: Vec<String>,
+    ) -> Result<crate::recordings::SavedRecordingMetaDto, String> {
+        let mut rec = self.export_recording().await;
+        if let Some(n) = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            let slug = crate::recordings::sanitize_recording_id(&n);
+            let ts_suffix = rec.recorded_at_unix_ms % 100_000;
+            rec.id = format!("{slug}-{ts_suffix}");
+            rec.name = n;
+        }
+        if let Some(d) = description
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            rec.description = d;
+        }
+        if let Some(src) = source
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            rec.source = src;
+        }
+        for t in extra_tags {
+            let clean = t.trim().to_string();
+            if !clean.is_empty() && !rec.tags.contains(&clean) {
+                rec.tags.push(clean);
+            }
+        }
+        let store = self.recordings.clone();
+        tokio::task::spawn_blocking(move || store.save(&rec))
+            .await
+            .map_err(|e| format!("save recording join error: {e}"))?
+    }
+
+    /// Save a fresh Remote Machine Worker (`ubuntu-wsl` Leader ⇄ `archlinux-wsl` Worker)
+    /// architectural walkthrough recording into the persistent library so the operator can inspect
+    /// remote worker dispatch, Mesh RPC, diff verification, and `HOST OFFLINE` recovery in Viz.
+    pub async fn save_remote_worker_walkthrough_recording(
+        &self,
+    ) -> Result<crate::recordings::SavedRecordingMetaDto, String> {
+        let rec = crate::recordings::build_remote_machine_worker_walkthrough_recording();
+        let store = self.recordings.clone();
+        tokio::task::spawn_blocking(move || store.save(&rec))
+            .await
+            .map_err(|e| format!("save remote worker walkthrough join error: {e}"))?
+    }
+
+    /// Permanently delete a saved recording file from disk.
+    pub async fn delete_saved_recording(&self, id: String) -> Result<bool, String> {
+        let store = self.recordings.clone();
+        tokio::task::spawn_blocking(move || store.delete_permanently(&id))
+            .await
+            .map_err(|e| format!("delete recording join error: {e}"))?
     }
 
     pub async fn simulation_status(&self) -> SimulationStatusDto {
@@ -783,22 +913,36 @@ impl LiveBridge {
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_full_lifecycle_acts().await;
             let event_count = bridge.event_log.read().await.events.len();
-            let mut st = bridge.sim_status.write().await;
-            st.running = false;
-            st.finished_at_unix_ms = Some(unix_now_ms());
-            st.event_count = event_count;
-            match outcome {
-                Ok(summary) => {
-                    st.state = "completed".to_string();
-                    st.act = 4;
-                    st.phase = summary;
-                    st.error = None;
+            let completed_summary = {
+                let mut st = bridge.sim_status.write().await;
+                st.running = false;
+                st.finished_at_unix_ms = Some(unix_now_ms());
+                st.event_count = event_count;
+                match outcome {
+                    Ok(summary) => {
+                        st.state = "completed".to_string();
+                        st.act = 4;
+                        st.phase = summary.clone();
+                        st.error = None;
+                        Some(summary)
+                    }
+                    Err(err) => {
+                        st.state = "failed".to_string();
+                        st.phase = format!("Stopped with error: {err}");
+                        st.error = Some(err);
+                        None
+                    }
                 }
-                Err(err) => {
-                    st.state = "failed".to_string();
-                    st.phase = format!("Stopped with error: {err}");
-                    st.error = Some(err);
-                }
+            };
+            if let Some(summary) = completed_summary {
+                let _ = bridge
+                    .save_current_recording(
+                        Some("Full Lifecycle Simulation".into()),
+                        Some(summary),
+                        Some("simulation".into()),
+                        vec!["full-lifecycle".into()],
+                    )
+                    .await;
             }
         });
 
@@ -1113,22 +1257,36 @@ impl LiveBridge {
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_parallel_two_acts().await;
             let event_count = bridge.event_log.read().await.events.len();
-            let mut st = bridge.sim_status.write().await;
-            st.running = false;
-            st.finished_at_unix_ms = Some(unix_now_ms());
-            st.event_count = event_count;
-            match outcome {
-                Ok(summary) => {
-                    st.state = "completed".to_string();
-                    st.act = 2;
-                    st.phase = summary;
-                    st.error = None;
+            let completed_summary = {
+                let mut st = bridge.sim_status.write().await;
+                st.running = false;
+                st.finished_at_unix_ms = Some(unix_now_ms());
+                st.event_count = event_count;
+                match outcome {
+                    Ok(summary) => {
+                        st.state = "completed".to_string();
+                        st.act = 2;
+                        st.phase = summary.clone();
+                        st.error = None;
+                        Some(summary)
+                    }
+                    Err(err) => {
+                        st.state = "failed".to_string();
+                        st.phase = format!("Stopped with error: {err}");
+                        st.error = Some(err);
+                        None
+                    }
                 }
-                Err(err) => {
-                    st.state = "failed".to_string();
-                    st.phase = format!("Stopped with error: {err}");
-                    st.error = Some(err);
-                }
+            };
+            if let Some(summary) = completed_summary {
+                let _ = bridge
+                    .save_current_recording(
+                        Some("Parallel Two-Project Simulation".into()),
+                        Some(summary),
+                        Some("simulation".into()),
+                        vec!["parallel-two".into()],
+                    )
+                    .await;
             }
         });
 
@@ -2059,22 +2217,36 @@ impl LiveBridge {
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_hazy_sites_redesign_acts(repo_path).await;
             let event_count = bridge.event_log.read().await.events.len();
-            let mut st = bridge.sim_status.write().await;
-            st.running = false;
-            st.finished_at_unix_ms = Some(unix_now_ms());
-            st.event_count = event_count;
-            match outcome {
-                Ok(summary) => {
-                    st.state = "completed".to_string();
-                    st.act = 4;
-                    st.phase = summary;
-                    st.error = None;
+            let completed_summary = {
+                let mut st = bridge.sim_status.write().await;
+                st.running = false;
+                st.finished_at_unix_ms = Some(unix_now_ms());
+                st.event_count = event_count;
+                match outcome {
+                    Ok(summary) => {
+                        st.state = "completed".to_string();
+                        st.act = 4;
+                        st.phase = summary.clone();
+                        st.error = None;
+                        Some(summary)
+                    }
+                    Err(err) => {
+                        st.state = "failed".to_string();
+                        st.phase = format!("Stopped with error: {err}");
+                        st.error = Some(err);
+                        None
+                    }
                 }
-                Err(err) => {
-                    st.state = "failed".to_string();
-                    st.phase = format!("Stopped with error: {err}");
-                    st.error = Some(err);
-                }
+            };
+            if let Some(summary) = completed_summary {
+                let _ = bridge
+                    .save_current_recording(
+                        Some("Hazy Sites Redesign Simulation".into()),
+                        Some(summary),
+                        Some("simulation".into()),
+                        vec!["hazy-sites".into(), "claude".into()],
+                    )
+                    .await;
             }
         });
 

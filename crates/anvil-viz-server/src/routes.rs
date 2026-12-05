@@ -1,5 +1,5 @@
 use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -27,6 +27,13 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/fs/browse", get(browse_local_fs))
         .route("/api/state", get(state_snapshot))
         .route("/api/recording", get(export_recording))
+        .route("/api/recordings", get(list_recordings))
+        .route("/api/recordings/save-current", post(save_current_recording))
+        .route(
+            "/api/recordings/save-remote-worker-walkthrough",
+            post(save_remote_worker_walkthrough),
+        )
+        .route("/api/recordings/{id}", get(get_recording).delete(delete_recording))
         .route("/api/simulations/status", get(simulation_status))
         .route("/api/simulations/full-lifecycle/start", post(start_full_lifecycle_simulation))
         .route("/api/simulations/parallel-two/start", post(start_parallel_two_simulation))
@@ -178,6 +185,84 @@ async fn state_snapshot(State(bridge): State<LiveBridge>) -> Json<Value> {
 async fn export_recording(State(bridge): State<LiveBridge>) -> Json<Value> {
     let rec = bridge.export_recording().await;
     Json(serde_json::to_value(rec).unwrap_or_else(|_| json!({})))
+}
+
+async fn list_recordings(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.list_saved_recordings().await {
+        Ok(recordings) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "recordings": recordings })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SaveCurrentRecordingReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn save_current_recording(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<SaveCurrentRecordingReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    match bridge
+        .save_current_recording(req.name, req.description, req.source, req.tags)
+        .await
+    {
+        Ok(recording) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "recording": recording })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn save_remote_worker_walkthrough(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.save_remote_worker_walkthrough_recording().await {
+        Ok(recording) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "recording": recording })),
+        ),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))),
+    }
+}
+
+async fn get_recording(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.get_saved_recording(id).await {
+        Ok(rec) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(rec).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "error": err }))),
+    }
+}
+
+async fn delete_recording(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.delete_saved_recording(id.clone()).await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": deleted, "id": id })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
 }
 
 async fn simulation_status(State(bridge): State<LiveBridge>) -> Json<Value> {

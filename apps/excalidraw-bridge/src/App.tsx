@@ -18,6 +18,7 @@ import type {
   ChatMessageItem,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
+  DaemonTopologyViz,
   EditorOption,
   FileDiffPreviewViz,
   FileVisualDiff,
@@ -30,6 +31,7 @@ import type {
   RecordedSimulation,
   RenderScene,
   RouteDecisionViz,
+  SavedRecordingMeta,
   SceneTelemetry,
   ServerWireMsg,
   SimulationStatus,
@@ -40,7 +42,18 @@ import type {
   WorktreeHoverMeta,
 } from "./types";
 
-type StudioTab = "chat" | "stacks" | "builder" | "behaviors" | "events";
+type StudioTab = "chat" | "stacks" | "builder" | "behaviors" | "events" | "recordings";
+
+function formatRecordingAge(unixMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - unixMs) / 1000));
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d old`;
+}
 
 type PlaybackSpeed = "step" | "slow" | "medium" | "fast" | "live";
 
@@ -1211,13 +1224,21 @@ export default function App() {
   const [promptsOpen, setPromptsOpen] = useState(true);
   const [scenarioIdx, setScenarioIdx] = useState<number>(0);
   const [activeRecording, setActiveRecording] = useState<{
+    id?: string;
     name: string;
     eventCount: number;
     durationMs: number;
     model: string;
+    daemonTopology?: DaemonTopologyViz | null;
   } | null>(null);
   const activeRecordingRef = useRef(activeRecording);
   activeRecordingRef.current = activeRecording;
+  const [savedRecordings, setSavedRecordings] = useState<SavedRecordingMeta[]>([]);
+  const [recordingNameDraft, setRecordingNameDraft] = useState("");
+  const [savingRecording, setSavingRecording] = useState(false);
+  const [loadingRecordingId, setLoadingRecordingId] = useState<string | null>(null);
+  const [armedDeleteRecId, setArmedDeleteRecId] = useState<string | null>(null);
+  const urlRecordingLoadedRef = useRef(false);
   const [simStatus, setSimStatus] = useState<SimulationStatus | null>(null);
   const [acceptedScenarios, setAcceptedScenarios] = useState<Record<string, boolean>>(() => {
     try {
@@ -1290,6 +1311,12 @@ export default function App() {
       .getHarnesses()
       .then((res) => {
         if (Array.isArray(res?.harnesses)) setRegisteredHarnesses(res.harnesses);
+      })
+      .catch(() => {});
+    bridgeApi
+      .listRecordings()
+      .then((res) => {
+        if (Array.isArray(res?.recordings)) setSavedRecordings(res.recordings);
       })
       .catch(() => {});
 
@@ -1406,8 +1433,9 @@ export default function App() {
     if (!wasmReady || !bridge || typeof bridge.set_daemon_topology_bundle_json !== "function") {
       return;
     }
-    const payload =
-      !activeRecording && daemonAttached && daemonHealth
+    const payload = activeRecording
+      ? activeRecording.daemonTopology ?? null
+      : daemonAttached && daemonHealth
         ? {
             attached: true,
             role: daemonHealth.role.role,
@@ -2296,28 +2324,59 @@ export default function App() {
     showToast("Exported anvil-agents-live.excalidraw");
   };
 
-  const downloadLiveRecording = async () => {
+  const refreshSavedRecordings = useCallback(async () => {
+    if (!connectedToRustServer) return;
+    try {
+      const res = await bridgeApi.listRecordings();
+      if (Array.isArray(res?.recordings)) {
+        setSavedRecordings(res.recordings);
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, [connectedToRustServer]);
+
+  const saveLiveRunToLibrary = async (customName?: string) => {
+    setSavingRecording(true);
+    try {
+      await runServerAction(async () => {
+        const res = await bridgeApi.saveCurrentRecording(
+          customName?.trim() ? { name: customName.trim() } : undefined
+        );
+        setRecordingNameDraft("");
+        await refreshSavedRecordings();
+        setTab("recordings");
+        showToast(`Saved "${res.recording.name}" (${res.recording.event_count} events)`);
+      });
+    } finally {
+      setSavingRecording(false);
+    }
+  };
+
+  const downloadRecordingJson = async (id?: string) => {
     await runServerAction(async () => {
-      const rec = await bridgeApi.exportRecording();
+      const rec = id ? await bridgeApi.getRecording(id) : await bridgeApi.exportRecording();
       const blob = new Blob([JSON.stringify(rec, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `anvil-recording-${rec.event_count}ev.json`;
+      a.download = `${rec.id || `anvil-recording-${rec.event_count}ev`}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      showToast(`Saved real recording (${rec.event_count} events)`);
+      showToast(`Downloaded ${rec.id}.json (${rec.event_count} events)`);
     });
   };
 
   const applyRecordingToStudio = useCallback(
-    (rec: RecordedSimulation) => {
+    (rec: RecordedSimulation, opts?: { autoPlay?: boolean; startAtEnd?: boolean }) => {
       const filtered = rec.events.filter((e) => e.type !== "burst_window_tick");
       const meta = {
+        id: rec.id,
         name: rec.name,
         eventCount: filtered.length,
         durationMs: rec.duration_ms ?? 0,
         model: rec.llm_status?.model ?? "unknown",
+        daemonTopology: rec.daemon_topology ?? null,
       };
       activeRecordingRef.current = meta;
       setActiveRecording(meta);
@@ -2329,19 +2388,58 @@ export default function App() {
       setGlobalPrompt(rec.global_context_prompt);
       setGlobalContext(rec.global_context ?? { projects: [] });
       setLlmStatus(rec.llm_status);
+      const bridge = bridgeRef.current;
+      if (bridge && typeof bridge.set_daemon_topology_bundle_json === "function") {
+        try {
+          bridge.set_daemon_topology_bundle_json(JSON.stringify(rec.daemon_topology ?? null));
+        } catch {
+          // Ignore transient bridge init timing
+        }
+      }
       timelineRef.current = filtered;
       setTimelineEvents(filtered);
       setEventFeed([...filtered].reverse().slice(0, 120));
       setPlaybackSpeed("medium");
-      renderAtCursor(filtered, 0, true);
+      const initialCursor = opts?.startAtEnd ? filtered.length : 0;
+      renderAtCursor(filtered, initialCursor, true);
       lastStepAtRef.current = 0;
-      setIsPlaying(true);
+      setIsPlaying(opts?.autoPlay ?? !opts?.startAtEnd);
       showToast(
-        `Replaying real recording (${filtered.length} events · ${Math.round((rec.duration_ms ?? 0) / 1000)}s real run)`
+        `Loaded "${rec.name}" (${filtered.length} events · ${Math.round((rec.duration_ms ?? 0) / 1000)}s)`
       );
     },
     [renderAtCursor, showToast]
   );
+
+  const loadSavedRecordingById = useCallback(
+    async (id: string, opts?: { autoPlay?: boolean; startAtEnd?: boolean }) => {
+      setLoadingRecordingId(id);
+      setActionError(null);
+      try {
+        const rec = await bridgeApi.getRecording(id);
+        applyRecordingToStudio(rec, opts);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoadingRecordingId(null);
+      }
+    },
+    [applyRecordingToStudio]
+  );
+
+  // Support direct link `?recording=<id>` (and optional `&step=end`) to open a saved run directly in Viz
+  useEffect(() => {
+    if (showcaseMode || urlRecordingLoadedRef.current || !wasmReady || !connectedToRustServer) {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const recId = params.get("recording");
+    if (!recId) return;
+    urlRecordingLoadedRef.current = true;
+    const startAtEnd = params.get("step") === "end";
+    setTab("recordings");
+    void loadSavedRecordingById(recId, { autoPlay: !startAtEnd, startAtEnd });
+  }, [showcaseMode, wasmReady, connectedToRustServer, loadSavedRecordingById]);
 
   const handleReplayRecordedScenario = async (scenario: VerificationScenario) => {
     if (!scenario.recordingUrl) return;
@@ -2954,11 +3052,11 @@ export default function App() {
               </button>
               <button
                 className="pill-btn"
-                disabled={!connectedToRustServer}
-                onClick={() => void downloadLiveRecording()}
-                title="Download current live session as a genuine timestamped recording (.json)"
+                disabled={!connectedToRustServer || savingRecording}
+                onClick={() => void saveLiveRunToLibrary()}
+                title="Save the current live run into your persistent Recordings library"
               >
-                Save Rec
+                {savingRecording ? "Saving…" : "Save Run"}
               </button>
             </>
           )}
@@ -3621,6 +3719,15 @@ export default function App() {
                 onClick={() => setTab("events")}
               >
                 Events ({timelineEvents.length})
+              </button>
+              <button
+                className={tab === "recordings" ? "active" : ""}
+                onClick={() => {
+                  setTab("recordings");
+                  void refreshSavedRecordings();
+                }}
+              >
+                Recs ({savedRecordings.length})
               </button>
             </div>
 
@@ -5822,6 +5929,263 @@ export default function App() {
                         })
                       )}
                     </div>
+                  </>
+                )}
+
+                {tab === "recordings" && (
+                  <>
+                    <div className="card">
+                      <div className="card-title">
+                        <span>Saved Run Recordings</span>
+                        <div className="row" style={{ gap: 4 }}>
+                          <button
+                            className="mini-btn"
+                            disabled={!connectedToRustServer}
+                            onClick={() => void refreshSavedRecordings()}
+                          >
+                            Refresh
+                          </button>
+                          <button
+                            className="mini-btn"
+                            disabled={!connectedToRustServer}
+                            title="Generate a fresh Remote Machine Worker (Ubuntu Leader ⇄ Arch Linux WSL) walkthrough recording"
+                            onClick={() =>
+                              runServerAction(async () => {
+                                const res = await bridgeApi.saveRemoteWorkerWalkthrough();
+                                await refreshSavedRecordings();
+                                showToast(`Saved "${res.recording.name}"`);
+                              })
+                            }
+                          >
+                            + Remote Worker Demo
+                          </button>
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                        <input
+                          type="text"
+                          value={recordingNameDraft}
+                          onChange={(e) => setRecordingNameDraft(e.target.value)}
+                          placeholder="Optional run title (e.g. Arch peer test)…"
+                          style={{
+                            flex: 1,
+                            fontSize: 11,
+                            padding: "4px 7px",
+                            borderRadius: 6,
+                            border: "1px solid #cbd5e1",
+                            background: "#fff",
+                          }}
+                        />
+                        <button
+                          className="mini-btn green"
+                          disabled={!connectedToRustServer || savingRecording}
+                          onClick={() => void saveLiveRunToLibrary(recordingNameDraft)}
+                          title="Save the current live session to disk in your Recordings library"
+                        >
+                          {savingRecording ? "Saving…" : "Save Current Run"}
+                        </button>
+                      </div>
+                      {activeRecording && (
+                        <div
+                          style={{
+                            marginTop: 7,
+                            padding: "5px 8px",
+                            borderRadius: 6,
+                            background: "#ecfeff",
+                            border: "1px solid #a5f3fc",
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 8,
+                            fontSize: 11,
+                          }}
+                        >
+                          <span>
+                            Replaying: <strong>{activeRecording.name}</strong>
+                          </span>
+                          <button
+                            className="mini-btn"
+                            onClick={() => void exitRecordingReplay()}
+                          >
+                            Back to Live
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {savedRecordings.length === 0 ? (
+                      <div className="card" style={{ fontSize: 11.5, color: "#64748b" }}>
+                        No saved runs yet. Click <strong>Save Current Run</strong> to snapshot your
+                        live session, or click <strong>+ Remote Worker Demo</strong> to inspect a
+                        remote machine worker run in Viz.
+                      </div>
+                    ) : (
+                      savedRecordings.map((rec) => {
+                        const isReplaying = activeRecording?.id === rec.id;
+                        const isArmed = armedDeleteRecId === rec.id;
+                        const ageLabel = formatRecordingAge(rec.recorded_at_unix_ms);
+                        const exactDate = new Date(rec.recorded_at_unix_ms).toLocaleString();
+                        const sizeKb = Math.max(1, Math.round(rec.size_bytes / 1024));
+                        return (
+                          <div
+                            className="card"
+                            key={rec.id}
+                            style={{
+                              borderColor: isReplaying ? "#0891b2" : undefined,
+                              background: isReplaying ? "#f0fdfa" : undefined,
+                            }}
+                          >
+                            <div
+                              className="card-title"
+                              style={{ alignItems: "flex-start", gap: 6 }}
+                            >
+                              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                                <span style={{ fontWeight: 700, color: "#0f172a" }}>
+                                  {rec.name}
+                                </span>
+                                <span
+                                  style={{ fontSize: 10, color: "#64748b" }}
+                                  title={exactDate}
+                                >
+                                  {ageLabel} · {exactDate}
+                                </span>
+                              </div>
+                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                                {isReplaying && (
+                                  <span
+                                    className="badge"
+                                    style={{ background: "#0891b2", color: "#fff" }}
+                                  >
+                                    REPLAYING
+                                  </span>
+                                )}
+                                {rec.has_remote_worker && (
+                                  <span
+                                    className="badge"
+                                    style={{ background: "#ccfbf1", color: "#0f766e" }}
+                                  >
+                                    REMOTE WORKER
+                                  </span>
+                                )}
+                                <span className="badge">{rec.source}</span>
+                              </div>
+                            </div>
+
+                            {rec.description && (
+                              <div
+                                style={{
+                                  fontSize: 11,
+                                  color: "#475569",
+                                  lineHeight: 1.4,
+                                  marginBottom: 6,
+                                }}
+                              >
+                                {rec.description}
+                              </div>
+                            )}
+
+                            <div
+                              style={{
+                                display: "flex",
+                                gap: 5,
+                                flexWrap: "wrap",
+                                marginBottom: 7,
+                                fontSize: 10,
+                              }}
+                            >
+                              <span className="badge">{rec.event_count} events</span>
+                              <span className="badge">
+                                {Math.max(1, Math.round(rec.duration_ms / 1000))}s
+                              </span>
+                              <span className="badge">{sizeKb} KB</span>
+                              {rec.model && <span className="badge">{rec.model}</span>}
+                            </div>
+
+                            <div className="row" style={{ gap: 5, flexWrap: "wrap" }}>
+                              <button
+                                className={`mini-btn ${isReplaying ? "" : "green"}`}
+                                disabled={loadingRecordingId === rec.id}
+                                onClick={() => void loadSavedRecordingById(rec.id)}
+                                title="Load and play this saved run in the 3D Viz canvas"
+                              >
+                                {loadingRecordingId === rec.id
+                                  ? "Loading…"
+                                  : isReplaying
+                                    ? "↺ Replay"
+                                    : "▶ Load in Viz"}
+                              </button>
+                              <button
+                                className="mini-btn"
+                                disabled={loadingRecordingId === rec.id}
+                                onClick={() =>
+                                  void loadSavedRecordingById(rec.id, {
+                                    autoPlay: false,
+                                    startAtEnd: true,
+                                  })
+                                }
+                                title="Jump directly to the final state of this recording to inspect every building"
+                              >
+                                Final State
+                              </button>
+                              <button
+                                className="mini-btn"
+                                onClick={() => void downloadRecordingJson(rec.id)}
+                                title="Download this recording as a .json file"
+                              >
+                                ⬇ JSON
+                              </button>
+                              {!isArmed ? (
+                                <button
+                                  className="mini-btn"
+                                  style={{ marginLeft: "auto", color: "#b91c1c" }}
+                                  onClick={() => setArmedDeleteRecId(rec.id)}
+                                  title="Permanently delete this recording file from disk"
+                                >
+                                  Delete
+                                </button>
+                              ) : (
+                                <div
+                                  style={{
+                                    marginLeft: "auto",
+                                    display: "flex",
+                                    gap: 4,
+                                    alignItems: "center",
+                                  }}
+                                >
+                                  <button
+                                    className="mini-btn"
+                                    style={{
+                                      background: "#dc2626",
+                                      color: "#fff",
+                                      borderColor: "#b91c1c",
+                                    }}
+                                    onClick={() =>
+                                      runServerAction(async () => {
+                                        await bridgeApi.deleteRecording(rec.id);
+                                        setArmedDeleteRecId(null);
+                                        if (activeRecordingRef.current?.id === rec.id) {
+                                          await exitRecordingReplay();
+                                        }
+                                        await refreshSavedRecordings();
+                                        showToast(`Permanently deleted "${rec.name}"`);
+                                      })
+                                    }
+                                  >
+                                    Confirm Delete
+                                  </button>
+                                  <button
+                                    className="mini-btn"
+                                    onClick={() => setArmedDeleteRecId(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
                   </>
                 )}
               </div>

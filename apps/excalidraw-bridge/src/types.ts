@@ -832,10 +832,30 @@ export type ServerWireMsg =
       llm_status: LlmProviderStatus;
     };
 
+export interface DaemonPeerViz {
+  node_id: string;
+  label: string;
+  role: string;
+  mesh_provider: string;
+  online: boolean;
+}
+
+export interface DaemonTopologyViz {
+  attached: boolean;
+  role: string;
+  term: number;
+  node_id: string;
+  node_label: string;
+  mesh_provider: string;
+  peers: DaemonPeerViz[];
+}
+
 export interface RecordedSimulation {
   id: string;
   name: string;
   description: string;
+  source?: string;
+  tags?: string[];
   recorded_at_unix_ms: number;
   duration_ms: number;
   event_count: number;
@@ -843,8 +863,23 @@ export interface RecordedSimulation {
   burst_config: BurstConfigDto;
   global_context_prompt: string;
   global_context: GlobalProjectContextSnapshot;
+  daemon_topology?: DaemonTopologyViz | null;
   events: VizEvent[];
   event_offsets_ms?: number[];
+}
+
+export interface SavedRecordingMeta {
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  tags: string[];
+  recorded_at_unix_ms: number;
+  duration_ms: number;
+  event_count: number;
+  size_bytes: number;
+  model: string;
+  has_remote_worker: boolean;
 }
 
 export interface SimulationStatus {

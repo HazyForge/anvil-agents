@@ -2105,7 +2105,12 @@ impl IsoSceneEngine {
                         }
                     }
                 }
-                if git_repo_state == "acquired" && proj.builder_status == "unbound" {
+                if git_repo_state == "host_offline" {
+                    proj.builder_status = "host_offline".to_string();
+                    proj.builder_active_tool = None;
+                } else if git_repo_state == "acquired"
+                    && matches!(proj.builder_status.as_str(), "unbound" | "host_offline")
+                {
                     proj.builder_status = "idle".to_string();
                 } else if git_repo_state != "acquired" && proj.builder_status == "idle" {
                     proj.builder_status = "unbound".to_string();

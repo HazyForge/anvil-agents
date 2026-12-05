@@ -2433,6 +2433,71 @@ fn outbound_chat_bus_delivers_reply_boxes_exclusively_via_procedural_conveyor_to
     );
 }
 
+#[test]
+fn remote_machine_worker_renders_mesh_relay_perimeter_cable_and_host_offline_state() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "edge-agent".into(),
+        name: "Edge Telemetry".into(),
+        summary: "Remote worker project".into(),
+        default_agent: "agy".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
+        project_id: "edge-agent".into(),
+        git_repo_state: "acquired".into(),
+        worker_id: "archlinux-wsl".into(),
+        workspace_path: Some("/srv/repos/edge-agent".into()),
+        verified_git: true,
+        preferred_harness: "agy".into(),
+        preferred_model: "gemini-4-neon-high".into(),
+        builder_paused: false,
+        desired_worktree_limit: 3,
+    });
+
+    let online_scene = engine.render_scene();
+    assert!(online_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pbuilder_mesh_relay_edge-agent" && lbl == "MESH RPC"
+    )));
+    assert!(online_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, dashed: true, .. }
+            if id == "pbuilder_remote_frame_edge-agent"
+    )));
+    assert!(online_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::ExternalCable { id, label, .. }
+            if id == "pbuilder_remote_cable_edge-agent" && label == "WORKER · ARCHLINUX-WSL"
+    )));
+
+    // Transition remote machine to host_offline -> relay & builder cube reflect OFFLINE cleanly.
+    engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
+        project_id: "edge-agent".into(),
+        git_repo_state: "host_offline".into(),
+        worker_id: "archlinux-wsl".into(),
+        workspace_path: Some("/srv/repos/edge-agent".into()),
+        verified_git: true,
+        preferred_harness: "agy".into(),
+        preferred_model: "gemini-4-neon-high".into(),
+        builder_paused: true,
+        desired_worktree_limit: 3,
+    });
+
+    let offline_scene = engine.render_scene();
+    assert!(offline_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), struck: true, .. }
+            if id == "pbuilder_mesh_relay_edge-agent" && lbl == "OFFLINE"
+    )));
+    assert!(offline_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), struck: true, .. }
+            if id == "pbuilder_cube_edge-agent" && lbl == "OFFLINE"
+    )));
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

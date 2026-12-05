@@ -1,0 +1,904 @@
+//! Durable on-disk storage for saved Anvil Iso Studio run recordings (`recordings/*.json`),
+//! supporting listing, loading/replaying in the UI surface, and permanent deletion of old runs.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anvil_categorizer::LlmProviderStatus;
+use anvil_iso::{
+    BurstFlushReason, DaemonPeerViz, DaemonTopologyViz, FileDiffPreviewViz, FsTreeEntryViz,
+    OutboundItemViz, VizEvent,
+};
+use anvil_projects::GlobalProjectContext;
+use serde::{Deserialize, Serialize};
+
+use crate::bridge::{BurstConfigDto, RecordedSimulationDto};
+
+/// Compact metadata summary returned by `GET /api/recordings` without streaming full event logs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedRecordingMetaDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub recorded_at_unix_ms: u64,
+    pub duration_ms: u64,
+    pub event_count: usize,
+    pub size_bytes: u64,
+    pub model: String,
+    pub has_remote_worker: bool,
+}
+
+/// Resolve the default persistent directory for saved Studio recordings.
+pub fn default_recordings_dir(data_dir: Option<&Path>) -> PathBuf {
+    if let Ok(explicit) = std::env::var("ANVIL_VIZ_RECORDINGS_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    if let Some(dir) = data_dir {
+        return dir.join("recordings");
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim())
+            .join("anvil-viz")
+            .join("recordings");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local/share/anvil-viz/recordings");
+    }
+    std::env::temp_dir().join("anvil-viz-recordings")
+}
+
+/// Sanitize an arbitrary string into a filesystem-safe recording ID (`[a-z0-9_-]`, max 72 chars).
+pub fn sanitize_recording_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 72 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("rec-{}", unix_now_ms())
+    } else {
+        trimmed
+    }
+}
+
+/// Validate a caller-supplied recording ID strictly (no path separators, `..`, or empty strings).
+pub fn validate_recording_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return Err("invalid recording id length".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "recording id '{trimmed}' contains disallowed characters"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn recording_has_remote_worker(rec: &RecordedSimulationDto) -> bool {
+    let leader_node_id = rec
+        .daemon_topology
+        .as_ref()
+        .map(|t| t.node_id.as_str())
+        .unwrap_or("");
+    let leader_label = rec
+        .daemon_topology
+        .as_ref()
+        .map(|t| t.node_label.as_str())
+        .unwrap_or("");
+    rec.events.iter().any(|ev| match ev {
+        VizEvent::ProjectPropertiesUpdated { worker_id, .. }
+        | VizEvent::BuilderThreadUpdated { worker_id, .. }
+        | VizEvent::FeederDispatched { worker_id, .. }
+        | VizEvent::BuilderCheckpointReceived { worker_id, .. } => {
+            !worker_id.is_empty()
+                && worker_id != "local"
+                && worker_id != leader_node_id
+                && worker_id != leader_label
+        }
+        _ => false,
+    })
+}
+
+fn meta_from_recording(rec: &RecordedSimulationDto, size_bytes: u64) -> SavedRecordingMetaDto {
+    SavedRecordingMetaDto {
+        id: rec.id.clone(),
+        name: rec.name.clone(),
+        description: rec.description.clone(),
+        source: if rec.source.trim().is_empty() {
+            "saved".to_string()
+        } else {
+            rec.source.clone()
+        },
+        tags: rec.tags.clone(),
+        recorded_at_unix_ms: rec.recorded_at_unix_ms,
+        duration_ms: rec.duration_ms,
+        event_count: rec.event_count,
+        size_bytes,
+        model: rec.llm_status.model.clone(),
+        has_remote_worker: recording_has_remote_worker(rec),
+    }
+}
+
+/// Persistent file-backed recording library (`<dir>/<id>.json`).
+#[derive(Debug, Clone)]
+pub struct RecordingStore {
+    dir: PathBuf,
+}
+
+impl RecordingStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path_for(&self, valid_id: &str) -> PathBuf {
+        self.dir.join(format!("{valid_id}.json"))
+    }
+
+    /// List all saved recordings on disk sorted newest-first.
+    pub fn list(&self) -> Result<Vec<SavedRecordingMetaDto>, String> {
+        if !self.dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let entries = fs::read_dir(&self.dir)
+            .map_err(|e| format!("failed reading recordings dir {}: {e}", self.dir.display()))?;
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<RecordedSimulationDto>(&raw) else {
+                continue;
+            };
+            out.push(meta_from_recording(&rec, size_bytes));
+        }
+        out.sort_by(|a, b| {
+            b.recorded_at_unix_ms
+                .cmp(&a.recorded_at_unix_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
+    /// Load one full saved recording by ID.
+    pub fn load(&self, raw_id: &str) -> Result<RecordedSimulationDto, String> {
+        let id = validate_recording_id(raw_id)?;
+        let path = self.path_for(&id);
+        if !path.is_file() {
+            return Err(format!("recording '{id}' not found"));
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading recording '{id}': {e}"))?;
+        serde_json::from_str::<RecordedSimulationDto>(&raw)
+            .map_err(|e| format!("corrupt recording '{id}': {e}"))
+    }
+
+    /// Save (or overwrite) a recording atomically on disk and return its metadata summary.
+    pub fn save(&self, rec: &RecordedSimulationDto) -> Result<SavedRecordingMetaDto, String> {
+        let id = validate_recording_id(&rec.id)?;
+        fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("failed creating recordings dir {}: {e}", self.dir.display()))?;
+        let payload = serde_json::to_string_pretty(rec)
+            .map_err(|e| format!("failed serializing recording '{id}': {e}"))?;
+        let size_bytes = payload.len() as u64;
+        let target = self.path_for(&id);
+        let tmp = self
+            .dir
+            .join(format!(".{id}.{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, payload.as_bytes())
+            .map_err(|e| format!("failed writing temp recording '{id}': {e}"))?;
+        fs::rename(&tmp, &target)
+            .map_err(|e| format!("failed finalizing recording '{id}': {e}"))?;
+        Ok(meta_from_recording(rec, size_bytes))
+    }
+
+    /// Permanently delete a saved recording file from disk (cannot be undone).
+    pub fn delete_permanently(&self, raw_id: &str) -> Result<bool, String> {
+        let id = validate_recording_id(raw_id)?;
+        let path = self.path_for(&id);
+        if !path.exists() {
+            return Ok(false);
+        }
+        fs::remove_file(&path)
+            .map_err(|e| format!("failed deleting recording '{id}': {e}"))?;
+        Ok(true)
+    }
+}
+
+/// Build an inspectable, step-by-step architectural walkthrough recording of how Anvil's Leader
+/// (`ubuntu-wsl`) coordinates a **Remote Machine Worker (`archlinux-wsl`)** side-by-side with a
+/// local project (`anvil-core`), including peer ingress, Mesh RPC dispatch, remote tool streaming,
+/// Stage 2 read-only diff verification, Outbound Bus fan-out, and `HOST OFFLINE` isolation & recovery.
+pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulationDto {
+    let now_ms = unix_now_ms();
+    let remote_worker = "archlinux-wsl".to_string();
+    let remote_node_id = "node-archlinux-wsl".to_string();
+    let leader_node_id = "node-ubuntu-leader".to_string();
+    let ws_remote = "/srv/repos/edge-telemetry".to_string();
+    let ws_local = "/home/palehazy/CodingFiles/HAZYFORGE/anvil-agents".to_string();
+
+    let mut events: Vec<VizEvent> = Vec::new();
+    let mut offsets_ms: Vec<u64> = Vec::new();
+    let mut t: u64 = 0;
+    let mut push = |delta_ms: u64, ev: VizEvent| {
+        t += delta_ms;
+        events.push(ev);
+        offsets_ms.push(t);
+    };
+
+    // 1. Register local project (`anvil-core` @ local) AND remote machine worker project (`edge-telemetry` @ archlinux-wsl)
+    push(
+        0,
+        VizEvent::ProjectUpserted {
+            project_id: "anvil-core".into(),
+            name: "Anvil Core (Local)".into(),
+            summary: "Local leader checkout on ubuntu-wsl running Codex".into(),
+            default_agent: "codex".into(),
+        },
+    );
+    push(
+        250,
+        VizEvent::ProjectPropertiesUpdated {
+            project_id: "anvil-core".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "local".into(),
+            workspace_path: Some(ws_local.clone()),
+            verified_git: true,
+            preferred_harness: "codex".into(),
+            preferred_model: "gpt-6.2-sol".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        },
+    );
+    push(
+        350,
+        VizEvent::ProjectUpserted {
+            project_id: "edge-telemetry".into(),
+            name: "Edge Telemetry (Remote Arch)".into(),
+            summary: "Linux collector service living on remote machine worker archlinux-wsl".into(),
+            default_agent: "agy".into(),
+        },
+    );
+    push(
+        300,
+        VizEvent::ProjectPropertiesUpdated {
+            project_id: "edge-telemetry".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: remote_worker.clone(),
+            workspace_path: Some(ws_remote.clone()),
+            verified_git: true,
+            preferred_harness: "agy".into(),
+            preferred_model: "gemini-4-neon-high".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        },
+    );
+    push(
+        300,
+        VizEvent::WorkspaceTreeSnapshot {
+            project_id: "edge-telemetry".into(),
+            workspace_path: ws_remote.clone(),
+            entries: vec![
+                FsTreeEntryViz { path: "Cargo.toml".into(), is_dir: false, status: "clean".into(), added_lines: 0, removed_lines: 0 },
+                FsTreeEntryViz { path: "src".into(), is_dir: true, status: "clean".into(), added_lines: 0, removed_lines: 0 },
+                FsTreeEntryViz { path: "src/main.rs".into(), is_dir: false, status: "clean".into(), added_lines: 0, removed_lines: 0 },
+                FsTreeEntryViz { path: "src/metrics.rs".into(), is_dir: false, status: "clean".into(), added_lines: 0, removed_lines: 0 },
+                FsTreeEntryViz { path: "tests".into(), is_dir: true, status: "clean".into(), added_lines: 0, removed_lines: 0 },
+                FsTreeEntryViz { path: "tests/health.rs".into(), is_dir: false, status: "clean".into(), added_lines: 0, removed_lines: 0 },
+            ],
+        },
+    );
+
+    // 2. Act 1: Operator sends message from Arch Linux WSL CLI -> forwarded via PEER cable to Ubuntu Leader Gate!
+    push(
+        900,
+        VizEvent::MessageStored {
+            seq: 1,
+            id: "msg-arch-001".into(),
+            sender: "user".into(),
+            content: "On edge-telemetry (running on archlinux-wsl), add a /metrics/peer-latency histogram and run cargo test there.".into(),
+            source_surface: Some("cli".into()),
+            origin_node: Some(remote_node_id.clone()),
+        },
+    );
+    push(
+        700,
+        VizEvent::BurstFlushed {
+            burst_id: "b-remote-1".into(),
+            burst_seq: 1,
+            first_seq: 1,
+            last_seq: 1,
+            message_seqs: vec![1],
+            flush_reason: BurstFlushReason::QuietWindow,
+            coalesced_preview: "On edge-telemetry (archlinux-wsl), add /metrics/peer-latency histogram & run cargo test.".into(),
+        },
+    );
+    push(
+        500,
+        VizEvent::CategorizationStarted {
+            burst_id: "b-remote-1".into(),
+            model: Some("gpt-6.2-sol".into()),
+            message_count: 1,
+            preview: "Add /metrics/peer-latency histogram on remote worker edge-telemetry".into(),
+        },
+    );
+    push(
+        900,
+        VizEvent::BurstCategorized {
+            burst_id: "b-remote-1".into(),
+            model: "gpt-6.2-sol".into(),
+            clause_count: 1,
+            input_tokens: 1840,
+            output_tokens: 132,
+        },
+    );
+    push(
+        550,
+        VizEvent::ClauseRouted {
+            burst_id: "b-remote-1".into(),
+            clause_index: 0,
+            lane: "project".into(),
+            project_id: Some("edge-telemetry".into()),
+            work_id: Some("wi-1".into()),
+            priority: 1,
+            intent: "enqueue_work".into(),
+            title: "Add /metrics/peer-latency histogram on archlinux-wsl".into(),
+            directive: "Implement /metrics/peer-latency histogram in src/metrics.rs and verify with cargo test on remote worker archlinux-wsl.".into(),
+            reasoning: "Matches project edge-telemetry whose bound workspace lives on remote worker archlinux-wsl.".into(),
+            action_summary: "Routed to edge-telemetry (Leader PM coordinates; remote archlinux-wsl runs builder)".into(),
+        },
+    );
+
+    // 3. Act 2: Project Manager AI on Ubuntu Leader claims StackLease & dispatches across MESH RPC to archlinux-wsl!
+    push(
+        500,
+        VizEvent::WorkQueued {
+            project_id: "edge-telemetry".into(),
+            work_id: "wi-1".into(),
+            title: "Add /metrics/peer-latency histogram".into(),
+            priority: 1,
+            agent_name: "agy".into(),
+        },
+    );
+    push(
+        450,
+        VizEvent::ResponderStarted {
+            call_id: "pm-call-1".into(),
+            burst_id: "b-remote-1".into(),
+            lane: "project".into(),
+            project_id: Some("edge-telemetry".into()),
+            model: Some("gpt-6.2-sol".into()),
+            uses_global_context: true,
+            input_preview: "Queue wi-1, claim StackLease, and dispatch to remote worker archlinux-wsl (agy)".into(),
+            context_preview: "Leader PM runs on ubuntu-wsl; workspace bound to archlinux-wsl:/srv/repos/edge-telemetry".into(),
+        },
+    );
+    push(
+        450,
+        VizEvent::ProjectToolCallStarted {
+            call_id: "pm-call-1".into(),
+            tool_call_id: "tc-lease-1".into(),
+            burst_id: "b-remote-1".into(),
+            project_id: "edge-telemetry".into(),
+            tool_name: "broker_lease".into(),
+            arguments_summary: "action=claim work_ids=[wi-1] worker=archlinux-wsl".into(),
+        },
+    );
+    push(
+        400,
+        VizEvent::LeaseUpdated {
+            project_id: "edge-telemetry".into(),
+            lease_id: "lease-remote-1".into(),
+            stack_revision: 1,
+            claimed_work_ids: vec!["wi-1".into()],
+            state: "active".into(),
+            negotiation_round: 0,
+            note: Some("Leader (ubuntu-wsl) brokered StackLease for remote builder on archlinux-wsl".into()),
+        },
+    );
+    push(
+        350,
+        VizEvent::ProjectToolCallCompleted {
+            call_id: "pm-call-1".into(),
+            tool_call_id: "tc-lease-1".into(),
+            burst_id: "b-remote-1".into(),
+            project_id: "edge-telemetry".into(),
+            tool_name: "broker_lease".into(),
+            success: true,
+            result_summary: "Claimed lease-remote-1 (r1) over wi-1".into(),
+        },
+    );
+    push(
+        400,
+        VizEvent::WorkActivated {
+            project_id: "edge-telemetry".into(),
+            work_id: "wi-1".into(),
+            title: "Add /metrics/peer-latency histogram".into(),
+            agent_name: "agy".into(),
+        },
+    );
+    push(
+        450,
+        VizEvent::ProjectToolCallStarted {
+            call_id: "pm-call-1".into(),
+            tool_call_id: "tc-dispatch-1".into(),
+            burst_id: "b-remote-1".into(),
+            project_id: "edge-telemetry".into(),
+            tool_name: "dispatch_to_builder".into(),
+            arguments_summary: "mode=prompt target=archlinux-wsl:agy (syncs stack-contract.md over Mesh RPC)".into(),
+        },
+    );
+    push(
+        500,
+        VizEvent::FeederDispatched {
+            project_id: "edge-telemetry".into(),
+            worker_id: remote_worker.clone(),
+            harness: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            mode: "prompt".into(),
+            work_ids: vec!["wi-1".into()],
+            prompt_preview: "Implement /metrics/peer-latency histogram in src/metrics.rs and run cargo test.".into(),
+            disposition: "started".into(),
+        },
+    );
+    push(
+        350,
+        VizEvent::ProjectToolCallCompleted {
+            call_id: "pm-call-1".into(),
+            tool_call_id: "tc-dispatch-1".into(),
+            burst_id: "b-remote-1".into(),
+            project_id: "edge-telemetry".into(),
+            tool_name: "dispatch_to_builder".into(),
+            success: true,
+            result_summary: "Dispatched turn across Mesh RPC to agy @ archlinux-wsl".into(),
+        },
+    );
+    push(
+        350,
+        VizEvent::ResponderCompleted {
+            call_id: "pm-call-1".into(),
+            burst_id: "b-remote-1".into(),
+            lane: "project".into(),
+            project_id: Some("edge-telemetry".into()),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 1420,
+            output_tokens: 168,
+            output_preview: "Claimed lease-remote-1 and dispatched wi-1 over mesh to agy on archlinux-wsl.".into(),
+        },
+    );
+
+    // 4. Remote Machine Worker (`archlinux-wsl`) executes builder tools locally on Arch & streams events back to Leader!
+    push(
+        600,
+        VizEvent::BuilderThreadUpdated {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            worker_id: remote_worker.clone(),
+            harness: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            ownership: "managed".into(),
+            status: "busy".into(),
+            active_tool: Some("read".into()),
+            rolling_summary: "Running on archlinux-wsl: inspecting src/metrics.rs".into(),
+        },
+    );
+    push(
+        550,
+        VizEvent::BuilderToolActivity {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            tool_call_id: "agy-step-1".into(),
+            tool_name: "read".into(),
+            phase: "start".into(),
+            is_error: false,
+            summary: "src/metrics.rs (on archlinux-wsl)".into(),
+        },
+    );
+    push(
+        500,
+        VizEvent::BuilderToolActivity {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            tool_call_id: "agy-step-1".into(),
+            tool_name: "read".into(),
+            phase: "end".into(),
+            is_error: false,
+            summary: "read 94 lines of src/metrics.rs".into(),
+        },
+    );
+    push(
+        550,
+        VizEvent::BuilderThreadUpdated {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            worker_id: remote_worker.clone(),
+            harness: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            ownership: "managed".into(),
+            status: "busy".into(),
+            active_tool: Some("edit".into()),
+            rolling_summary: "Editing src/metrics.rs on archlinux-wsl to add /metrics/peer-latency".into(),
+        },
+    );
+    push(
+        500,
+        VizEvent::BuilderToolActivity {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            tool_call_id: "agy-step-2".into(),
+            tool_name: "edit".into(),
+            phase: "start".into(),
+            is_error: false,
+            summary: "src/metrics.rs".into(),
+        },
+    );
+    push(
+        650,
+        VizEvent::WorkspaceFileEdited {
+            project_id: "edge-telemetry".into(),
+            harness: "agy".into(),
+            tool_name: "edit".into(),
+            paths: vec!["src/metrics.rs".into()],
+            statuses: vec!["modified".into()],
+            added_lines: 18,
+            removed_lines: 2,
+            diff_previews: vec![FileDiffPreviewViz {
+                path: "src/metrics.rs".into(),
+                status: "modified".into(),
+                added_lines: 18,
+                removed_lines: 2,
+                unified_diff: "@@ -42,4 +42,20 @@\n pub fn routes() -> Router {\n-    Router::new().route(\"/metrics\", get(render_metrics))\n+    Router::new()\n+        .route(\"/metrics\", get(render_metrics))\n+        .route(\"/metrics/peer-latency\", get(render_peer_latency_histogram))\n }\n+\n+pub async fn render_peer_latency_histogram() -> String {\n+    format_buckets_ms(&PEER_RTT_HISTOGRAM)\n+}".into(),
+            }],
+        },
+    );
+    push(
+        450,
+        VizEvent::BuilderToolActivity {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            tool_call_id: "agy-step-2".into(),
+            tool_name: "edit".into(),
+            phase: "end".into(),
+            is_error: false,
+            summary: "updated src/metrics.rs (+18/-2)".into(),
+        },
+    );
+    push(
+        550,
+        VizEvent::BuilderThreadUpdated {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            worker_id: remote_worker.clone(),
+            harness: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            ownership: "managed".into(),
+            status: "busy".into(),
+            active_tool: Some("bash".into()),
+            rolling_summary: "Running `cargo test` inside archlinux-wsl:/srv/repos/edge-telemetry".into(),
+        },
+    );
+    push(
+        550,
+        VizEvent::BuilderToolActivity {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            tool_call_id: "agy-step-3".into(),
+            tool_name: "bash".into(),
+            phase: "start".into(),
+            is_error: false,
+            summary: "cargo test --quiet (archlinux-wsl)".into(),
+        },
+    );
+    push(
+        700,
+        VizEvent::BuilderToolActivity {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            tool_call_id: "agy-step-3".into(),
+            tool_name: "bash".into(),
+            phase: "end".into(),
+            is_error: false,
+            summary: "12 passed; 0 failed".into(),
+        },
+    );
+
+    // 5. Act 3: Remote Builder settles -> sends checkpoint back across Mesh RPC -> Leader PM inspects diff & publishes update!
+    push(
+        550,
+        VizEvent::BuilderThreadUpdated {
+            project_id: "edge-telemetry".into(),
+            thread_id: "agy-arch-conv-77".into(),
+            worker_id: remote_worker.clone(),
+            harness: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            ownership: "managed".into(),
+            status: "idle".into(),
+            active_tool: None,
+            rolling_summary: "Settled on archlinux-wsl: added /metrics/peer-latency histogram; cargo test 12/12 passed.".into(),
+        },
+    );
+    push(
+        500,
+        VizEvent::BuilderCheckpointReceived {
+            project_id: "edge-telemetry".into(),
+            worker_id: remote_worker.clone(),
+            harness: "agy".into(),
+            reason: "agent_settled".into(),
+            delta_preview: "Added /metrics/peer-latency histogram in src/metrics.rs; cargo test passed (12/12) on archlinux-wsl.".into(),
+        },
+    );
+    push(
+        500,
+        VizEvent::ResponderStarted {
+            call_id: "pm-call-2".into(),
+            burst_id: "b-remote-1".into(),
+            lane: "project".into(),
+            project_id: Some("edge-telemetry".into()),
+            model: Some("gpt-6.2-sol".into()),
+            uses_global_context: false,
+            input_preview: "Verify remote git diff on archlinux-wsl, complete wi-1, release lease".into(),
+            context_preview: "Checkpoint received from remote worker archlinux-wsl".into(),
+        },
+    );
+    push(
+        450,
+        VizEvent::ProjectToolCallStarted {
+            call_id: "pm-call-2".into(),
+            tool_call_id: "tc-diff-1".into(),
+            burst_id: "b-remote-1".into(),
+            project_id: "edge-telemetry".into(),
+            tool_name: "inspect_workspace_diff".into(),
+            arguments_summary: "worker=archlinux-wsl path=/srv/repos/edge-telemetry (read-only Stage 2)".into(),
+        },
+    );
+    push(
+        500,
+        VizEvent::ProjectToolCallCompleted {
+            call_id: "pm-call-2".into(),
+            tool_call_id: "tc-diff-1".into(),
+            burst_id: "b-remote-1".into(),
+            project_id: "edge-telemetry".into(),
+            tool_name: "inspect_workspace_diff".into(),
+            success: true,
+            result_summary: "1 modified file (src/metrics.rs +18/-2), clean tests".into(),
+        },
+    );
+    push(
+        400,
+        VizEvent::WorkCompleted {
+            project_id: "edge-telemetry".into(),
+            work_id: "wi-1".into(),
+            title: "Add /metrics/peer-latency histogram".into(),
+            result_summary: "Verified on remote worker archlinux-wsl (src/metrics.rs +18/-2, 12/12 tests passed).".into(),
+        },
+    );
+    push(
+        350,
+        VizEvent::LeaseUpdated {
+            project_id: "edge-telemetry".into(),
+            lease_id: "lease-remote-1".into(),
+            stack_revision: 2,
+            claimed_work_ids: vec![],
+            state: "settled".into(),
+            negotiation_round: 0,
+            note: Some("Verified remote workspace diff and closed StackLease".into()),
+        },
+    );
+    push(
+        350,
+        VizEvent::ResponderCompleted {
+            call_id: "pm-call-2".into(),
+            burst_id: "b-remote-1".into(),
+            lane: "project".into(),
+            project_id: Some("edge-telemetry".into()),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 980,
+            output_tokens: 84,
+            output_preview: "Marked wi-1 completed after verifying remote diff on archlinux-wsl.".into(),
+        },
+    );
+
+    let out_item = OutboundItemViz {
+        id: "out-remote-1".into(),
+        source_component: "project:edge-telemetry".into(),
+        lane: "project".into(),
+        project_id: Some("edge-telemetry".into()),
+        burst_id: Some("b-remote-1".into()),
+        work_id: Some("wi-1".into()),
+        kind: "result".into(),
+        title: Some("edge-telemetry (archlinux-wsl) · wi-1 complete".into()),
+        content: "Added `/metrics/peer-latency` in `src/metrics.rs` (+18/-2) on remote worker `archlinux-wsl` via `agy` (`gemini-4-neon-high`); `cargo test` passed (12/12).".into(),
+        requires_reply: false,
+    };
+    push(
+        400,
+        VizEvent::OutboundQueued {
+            item: out_item.clone(),
+            pending_count: 1,
+            quiet_window_ms: 1200,
+            max_window_ms: 4000,
+        },
+    );
+    push(
+        600,
+        VizEvent::OutboundDelivered {
+            batch_id: "batch-remote-1".into(),
+            mode: "validated_fast_path".into(),
+            items: vec![out_item],
+            composed: false,
+            fallback_used: false,
+            fallback_error: None,
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 0,
+            output_tokens: 0,
+            message_id: "msg-out-002".into(),
+            seq: 2,
+            lane: "project".into(),
+            project_id: Some("edge-telemetry".into()),
+            burst_id: Some("b-remote-1".into()),
+            content: "Completed `wi-1` on remote worker `archlinux-wsl` (`agy · gemini-4-neon-high`): added `/metrics/peer-latency` histogram in `src/metrics.rs` (+18/-2) and verified `cargo test` (12/12 passing).".into(),
+            widgets: vec![],
+            telemetry: None,
+        },
+    );
+
+    // 6. Act 4: Show host-aware resilience — archlinux-wsl goes HOST OFFLINE while local anvil-core stays healthy, then reconnects!
+    push(
+        1100,
+        VizEvent::ProjectPropertiesUpdated {
+            project_id: "edge-telemetry".into(),
+            git_repo_state: "host_offline".into(),
+            worker_id: remote_worker.clone(),
+            workspace_path: Some(ws_remote.clone()),
+            verified_git: true,
+            preferred_harness: "agy".into(),
+            preferred_model: "gemini-4-neon-high".into(),
+            builder_paused: true,
+            desired_worktree_limit: 3,
+        },
+    );
+    push(
+        1200,
+        VizEvent::ProjectPropertiesUpdated {
+            project_id: "edge-telemetry".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: remote_worker,
+            workspace_path: Some(ws_remote),
+            verified_git: true,
+            preferred_harness: "agy".into(),
+            preferred_model: "gemini-4-neon-high".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        },
+    );
+
+    let event_count = events.len();
+    let duration_ms = offsets_ms.last().copied().unwrap_or(0);
+
+    RecordedSimulationDto {
+        id: "remote-worker-ubuntu-arch-walkthrough".to_string(),
+        name: "Remote Machine Worker · Ubuntu Leader ⇄ Arch Linux WSL Builder".to_string(),
+        description: "Architectural walkthrough comparing a local worker (anvil-core @ ubuntu-wsl) side-by-side with a Remote Machine Worker (edge-telemetry @ archlinux-wsl): peer ingress at Leader Gate, Leader PM StackLease + Mesh RPC dispatch to remote agy builder, live remote tool & diff streaming, Stage 2 diff verification, Outbound Bus fan-out, and HOST OFFLINE isolation + recovery.".to_string(),
+        source: "walkthrough".to_string(),
+        tags: vec![
+            "remote-worker".into(),
+            "archlinux-wsl".into(),
+            "agy".into(),
+            "mesh".into(),
+        ],
+        recorded_at_unix_ms: now_ms,
+        duration_ms,
+        event_count,
+        llm_status: LlmProviderStatus {
+            configured: true,
+            provider: "codex-oauth-responses".into(),
+            model: "gpt-6.2-sol".into(),
+            auth_source: "anvil-agentd:node-ubuntu-leader".into(),
+            error: None,
+        },
+        burst_config: BurstConfigDto::default(),
+        global_context_prompt: String::new(),
+        global_context: GlobalProjectContext::default(),
+        daemon_topology: Some(DaemonTopologyViz {
+            attached: true,
+            role: "leader".into(),
+            term: 3,
+            node_id: leader_node_id,
+            node_label: "ubuntu-wsl".into(),
+            mesh_provider: "netbird".into(),
+            peers: vec![DaemonPeerViz {
+                node_id: remote_node_id,
+                label: "archlinux-wsl".into(),
+                role: "follower".into(),
+                mesh_provider: "netbird".into(),
+                online: true,
+            }],
+        }),
+        events,
+        event_offsets_ms: offsets_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_store_saves_lists_loads_permanently_deletes_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-viz-rec-store-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = RecordingStore::new(dir.clone());
+        assert!(store.list().unwrap().is_empty());
+
+        let rec = build_remote_machine_worker_walkthrough_recording();
+        let meta = store.save(&rec).expect("save recording");
+        assert_eq!(meta.id, rec.id);
+        assert!(meta.has_remote_worker);
+        assert!(meta.size_bytes > 500);
+        assert_eq!(meta.event_count, rec.events.len());
+
+        let listed = store.list().expect("list recordings");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, rec.id);
+
+        let loaded = store.load(&rec.id).expect("load recording");
+        assert_eq!(loaded.event_count, rec.events.len());
+        assert!(loaded.daemon_topology.is_some());
+
+        // Path traversal rejected strictly
+        assert!(store.load("../etc/passwd").is_err());
+        assert!(store.delete_permanently("../../foo").is_err());
+
+        // Permanent deletion removes the file from disk
+        assert!(store.delete_permanently(&rec.id).expect("delete"));
+        assert!(!store.delete_permanently(&rec.id).expect("second delete is false"));
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.load(&rec.id).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

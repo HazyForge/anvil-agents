@@ -11,6 +11,7 @@ import type {
   OpenInEditorResult,
   ProjectPropertiesSnapshot,
   RecordedSimulation,
+  SavedRecordingMeta,
   ServerWireMsg,
   SimulationStatus,
   StackLeaseSnapshot,
@@ -52,6 +53,17 @@ async function postJson<T = unknown>(path: string, body: unknown = {}): Promise<
   return data as T;
 }
 
+async function deleteJson<T = unknown>(path: string): Promise<T> {
+  const res = await fetch(`${SERVER_HTTP_BASE}${path}`, {
+    method: "DELETE",
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
 export const bridgeApi = {
   sendMessage: (
     content: string,
@@ -71,6 +83,28 @@ export const bridgeApi = {
   getStateSnapshot: () =>
     getJson<Extract<ServerWireMsg, { kind: "snapshot" }>>("/api/state"),
   exportRecording: () => getJson<RecordedSimulation>("/api/recording"),
+  listRecordings: () =>
+    getJson<{ ok: boolean; recordings: SavedRecordingMeta[] }>("/api/recordings"),
+  getRecording: (id: string) =>
+    getJson<RecordedSimulation>(`/api/recordings/${encodeURIComponent(id)}`),
+  saveCurrentRecording: (opts?: {
+    name?: string;
+    description?: string;
+    source?: string;
+    tags?: string[];
+  }) =>
+    postJson<{ ok: boolean; recording: SavedRecordingMeta }>(
+      "/api/recordings/save-current",
+      opts ?? {}
+    ),
+  saveRemoteWorkerWalkthrough: () =>
+    postJson<{ ok: boolean; recording: SavedRecordingMeta }>(
+      "/api/recordings/save-remote-worker-walkthrough"
+    ),
+  deleteRecording: (id: string) =>
+    deleteJson<{ ok: boolean; deleted: boolean; id: string }>(
+      `/api/recordings/${encodeURIComponent(id)}`
+    ),
   startFullLifecycleSim: () =>
     postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/full-lifecycle/start"),
   startParallelTwoSim: () =>

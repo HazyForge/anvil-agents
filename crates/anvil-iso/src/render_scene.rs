@@ -2599,9 +2599,24 @@ impl IsoSceneEngine {
             // Physically separates the Project Manager (Zone 1) from the isolated
             // Builder Harness (Zone 3) with explicit downward Dispatch & upward Checkpoint conduits.
             // -----------------------------------------------------------------
-            let builder_busy = proj.builder_status == "busy";
-            let builder_err = proj.builder_status == "error";
-            let builder_bound = proj.git_repo_state == "acquired";
+            let builder_offline =
+                proj.git_repo_state == "host_offline" || proj.builder_status == "host_offline";
+            let builder_busy = !builder_offline && proj.builder_status == "busy";
+            let builder_err = !builder_offline && proj.builder_status == "error";
+            let builder_bound = proj.git_repo_state == "acquired" || builder_offline;
+            let is_remote_worker = !proj.worker_id.trim().is_empty()
+                && proj.worker_id != "local"
+                && self
+                    .daemon_topology
+                    .as_ref()
+                    .map(|t| t.node_id != proj.worker_id && t.node_label != proj.worker_id)
+                    .unwrap_or(true);
+            let leader_host_label = self
+                .daemon_topology
+                .as_ref()
+                .map(|t| t.node_label.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local-leader");
             let active_is_inspect = proj_active_tool
                 .and_then(|t| ProjectManagerTool::from_name(&t.tool_name))
                 .is_some_and(|t| t.group() == ToolGroup::Inspect);
@@ -2875,9 +2890,187 @@ impl IsoSceneEngine {
             });
 
             // -----------------------------------------------------------------
-            // ZONE 3: ISOLATED BUILDER AGENT STATION (`pi` / `codex` / `claude` + `git ws`)
+            // ZONE 3: ISOLATED BUILDER AGENT STATION (`pi` / `codex` / `claude` / `agy` + `git ws`)
+            // When addressed to a remote machine worker (`worker_id != local`), Zone 3 renders
+            // inside an explicit Remote Machine perimeter with a Mesh Relay bridge and off-grid
+            // remote cable so the Leader vs Remote Worker execution split is unmistakable.
             // -----------------------------------------------------------------
-            let builder_pad_pal = if builder_err {
+            if is_remote_worker {
+                let remote_accent = if builder_offline { "#dc2626" } else { "#0d9488" };
+                let remote_pal = if builder_offline {
+                    IsoPalette::Red
+                } else {
+                    IsoPalette::Cyan
+                };
+                // Mesh Relay bar across the y+24.35 seam separating Leader Protocol Bridge from Remote Worker
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pbuilder_mesh_relay_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x + 1.4,
+                    y: pcell.y + 24.3,
+                    z: 0.12,
+                    w: 13.2,
+                    d: 0.9,
+                    h: 0.56,
+                    palette: if builder_offline {
+                        IsoPalette::Red
+                    } else {
+                        IsoPalette::Dark
+                    },
+                    opacity: 0.95,
+                    dashed: builder_offline,
+                    struck: builder_offline,
+                    face_label: Some(if builder_offline {
+                        "OFFLINE".into()
+                    } else {
+                        "MESH RPC".into()
+                    }),
+                    anim: if builder_busy || active_is_dispatch || active_is_inspect {
+                        AnimHint::PulseActive
+                    } else {
+                        AnimHint::Static
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("Remote Worker Mesh Link — {}", proj.id),
+                        badge: if builder_offline {
+                            "HOST OFFLINE".into()
+                        } else {
+                            "MESH ONLINE".into()
+                        },
+                        accent: remote_accent.into(),
+                        subtitle: Some(format!(
+                            "Leader ({leader_host_label}) ⇄ Remote Worker ({})",
+                            proj.worker_id
+                        )),
+                        body: Some(if builder_offline {
+                            "Remote worker host is offline. Leader keeps chat, Outside Stack, KB, and other projects running while pausing dispatches to this remote builder until the host reconnects.".into()
+                        } else {
+                            "Execution boundary between Leader coordination (Outside Stack, KB, PM AI, StackLease) and the Remote Machine Worker running the coding harness & local git checkout.".into()
+                        }),
+                        fields: vec![
+                            ("Leader Host".into(), leader_host_label.into()),
+                            ("Remote Worker".into(), proj.worker_id.clone()),
+                            (
+                                "Host Status".into(),
+                                if builder_offline {
+                                    "HOST OFFLINE (builder paused)".into()
+                                } else {
+                                    "ONLINE".into()
+                                },
+                            ),
+                            (
+                                "Leader Owns".into(),
+                                "Outside Stack, KB, PM AI, StackLease, Outbound Bus".into(),
+                            ),
+                            (
+                                "Remote Worker Owns".into(),
+                                format!(
+                                    "{} subprocess, local git ws, Stage 2 diff/consult, JSONL stream",
+                                    proj.builder_harness
+                                ),
+                            ),
+                        ],
+                    }),
+                });
+
+                // Distinct Remote Machine perimeter slab enveloping Zone 3
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pbuilder_remote_frame_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x + 0.3,
+                    y: pcell.y + 25.2,
+                    z: 0.0,
+                    w: 15.4,
+                    d: 5.25,
+                    h: 0.2,
+                    palette: remote_pal,
+                    opacity: if builder_offline { 0.45 } else { 0.34 },
+                    dashed: true,
+                    struck: false,
+                    face_label: None,
+                    anim: AnimHint::Static,
+                    inspect: None,
+                });
+
+                primitives.push(RenderPrimitive::FloorCaption {
+                    id: format!("pbuilder_remote_caption_{}", proj.id),
+                    node_id: node_key.clone(),
+                    at: pcell.add(0.4, 30.8, 0.0),
+                    title: format!("REMOTE MACHINE · {}", proj.worker_id.to_ascii_uppercase()),
+                    metric: Some(if builder_offline {
+                        "HOST OFFLINE · PAUSED".into()
+                    } else {
+                        format!("mesh · {} · online", proj.builder_harness)
+                    }),
+                    color: remote_accent.into(),
+                });
+
+                // Off-grid Remote Machine cable showing the physical host lives outside the Leader perimeter
+                let remote_flow = if builder_offline {
+                    "idle"
+                } else if builder_busy || active_is_dispatch {
+                    "outbound"
+                } else if active_is_inspect
+                    || proj.active_lease_state.as_deref() == Some("settled")
+                {
+                    "inbound"
+                } else {
+                    "idle"
+                };
+                primitives.push(RenderPrimitive::ExternalCable {
+                    id: format!("pbuilder_remote_cable_{}", proj.id),
+                    node_id: node_key.clone(),
+                    from: pcell.add(8.0, 41.5, 0.42),
+                    elbow_outer: pcell.add(8.0, 34.0, 0.42),
+                    elbow_inner: pcell.add(8.0, 32.2, 0.42),
+                    to: pcell.add(8.0, 30.45, 0.42),
+                    label: format!("WORKER · {}", proj.worker_id.to_ascii_uppercase()),
+                    detail: Some(if builder_offline {
+                        "host_offline · paused".into()
+                    } else {
+                        format!("remote · {}", proj.builder_harness)
+                    }),
+                    color: remote_accent.into(),
+                    flow: remote_flow.into(),
+                    active: !builder_offline && remote_flow != "idle",
+                    inspect: Some(InspectInfo {
+                        title: format!("Remote Machine Worker · {}", proj.worker_id),
+                        badge: if builder_offline {
+                            "OFFLINE".into()
+                        } else {
+                            "CONNECTED".into()
+                        },
+                        accent: remote_accent.into(),
+                        subtitle: Some(format!(
+                            "{}:{}",
+                            proj.worker_id,
+                            proj.workspace_path.as_deref().unwrap_or("(unbound)")
+                        )),
+                        body: Some(
+                            "Off-host worker daemon executing the project's coding builder harness directly against its local filesystem/git repo and streaming canonical events back to the Leader.".into(),
+                        ),
+                        fields: vec![
+                            ("Worker ID".into(), proj.worker_id.clone()),
+                            ("Harness".into(), proj.builder_harness.clone()),
+                            ("Model".into(), proj.builder_model.clone()),
+                            (
+                                "Flow".into(),
+                                match remote_flow {
+                                    "outbound" => "LEADER → REMOTE DISPATCH".into(),
+                                    "inbound" => "REMOTE → LEADER TELEMETRY".into(),
+                                    _ => if builder_offline {
+                                        "DISCONNECTED".into()
+                                    } else {
+                                        "IDLE".into()
+                                    },
+                                },
+                            ),
+                        ],
+                    }),
+                });
+            }
+
+            let builder_pad_pal = if builder_err || builder_offline {
                 IsoPalette::Red
             } else if builder_busy {
                 IsoPalette::Orange
@@ -2965,11 +3158,14 @@ impl IsoSceneEngine {
                 anim: AnimHint::Static,
                 inspect: None,
             });
-            let builder_face = proj
-                .builder_active_tool
-                .as_deref()
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| proj.builder_harness.clone());
+            let builder_face = if builder_offline {
+                "OFFLINE".to_string()
+            } else {
+                proj.builder_active_tool
+                    .as_deref()
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| proj.builder_harness.clone())
+            };
             primitives.push(RenderPrimitive::Box {
                 id: format!("pbuilder_cube_{}", proj.id),
                 node_id: node_key.clone(),
@@ -2979,7 +3175,7 @@ impl IsoSceneEngine {
                 w: 2.3,
                 d: 2.1,
                 h: 1.45,
-                palette: if builder_err {
+                palette: if builder_err || builder_offline {
                     IsoPalette::Red
                 } else if builder_busy {
                     IsoPalette::Orange
@@ -2988,9 +3184,15 @@ impl IsoSceneEngine {
                 } else {
                     IsoPalette::Grey
                 },
-                opacity: if builder_bound || builder_busy { 1.0 } else { 0.72 },
-                dashed: !builder_bound,
-                struck: builder_err,
+                opacity: if builder_offline {
+                    0.78
+                } else if builder_bound || builder_busy {
+                    1.0
+                } else {
+                    0.72
+                },
+                dashed: !builder_bound || builder_offline,
+                struck: builder_err || builder_offline,
                 face_label: Some(builder_face),
                 anim: if builder_busy {
                     AnimHint::PulseActive
@@ -3063,17 +3265,19 @@ impl IsoSceneEngine {
                 .rsplit('/')
                 .next()
                 .unwrap_or(&proj.builder_model);
-            let builder_tag_status = if builder_busy {
-                "calling"
-            } else if builder_err {
+            let builder_tag_status = if builder_offline || builder_err {
                 "failed"
+            } else if builder_busy {
+                "calling"
             } else if builder_bound {
                 "completed"
             } else {
                 "idle"
             };
-            let builder_tag_detail = if proj.builder_paused {
-                Some("paused".to_string())
+            let builder_tag_detail = if builder_offline {
+                Some(format!("HOST OFFLINE @ {}", proj.worker_id))
+            } else if proj.builder_paused {
+                Some(format!("paused @ {}", proj.worker_id))
             } else if let Some(ref tool) = proj.builder_active_tool {
                 Some(format!("{tool}… @ {}", proj.worker_id))
             } else {
