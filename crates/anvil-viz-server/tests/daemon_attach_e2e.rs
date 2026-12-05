@@ -7,7 +7,7 @@ use anvil_viz_server::bridge::{BurstConfigDto, LiveBridge, ServerWireMsg};
 use uuid::Uuid;
 
 #[tokio::test]
-async fn viz_server_attaches_to_anvil_agentd_streams_events_and_protects_reset() {
+async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
     let dir = std::env::temp_dir().join(format!(
         "anvil-viz-attach-e2e-{}",
         Uuid::new_v4().simple()
@@ -112,9 +112,118 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_and_protects_reset()
     assert_eq!(tl.entries[0].content, "hello from studio attached mode");
     assert_eq!(tl.entries[1].content, "hello from mobile surface");
 
-    // Verify destructive reset is blocked while attached to live daemon!
-    let reset_err = bridge.reset().await.expect_err("reset must be refused while attached");
-    assert!(reset_err.contains("anvil-agentd"));
+    // Verify workspace seeding, burst config update, and native ResetRuntime work seamlessly
+    // on the always-on anvil-agentd while preserving daemon NodeId & paired devices!
+    bridge
+        .seed_tracked_projects()
+        .await
+        .expect("seed tracked projects via attached daemon");
+    let projects_after_seed = client.list_projects().await.expect("list seeded projects");
+    assert!(projects_after_seed.iter().any(|p| p.project_id == "hazy-trade"));
+    assert!(projects_after_seed.iter().any(|p| p.project_id == "hazy-chat"));
+    assert!(projects_after_seed.iter().any(|p| p.project_id == "scout"));
+
+    bridge
+        .update_burst_config(BurstConfigDto {
+            quiet_window_ms: 900,
+            max_window_ms: 3500,
+            max_messages: 6,
+            checkpoint_interval_secs: 45,
+        })
+        .await
+        .expect("update burst config via attached daemon");
+
+    // Pair a device before reset and verify reset keeps device pairings & node identity intact.
+    let paired = client
+        .create_pairing_code("my-phone", anvil_protocol::ClientSurface::Mobile, 300)
+        .await
+        .expect("create pairing code");
+    let _claimed = client
+        .call(
+            anvil_protocol::ClientRequest::ClaimPairingCode {
+                code: paired.code,
+                label: Some("my-phone".into()),
+                surface: Some(anvil_protocol::ClientSurface::Mobile),
+            },
+            None,
+        )
+        .await
+        .expect("claim pairing code");
+
+    bridge
+        .reset()
+        .await
+        .expect("reset runtime cleanly via attached anvil-agentd");
+
+    // Verify daemon runtime state is wiped to clean slate while identity + paired devices survive!
+    let tl_after = client
+        .chat_timeline(Some("local_chat".into()), None, None, 20)
+        .await
+        .expect("daemon timeline after reset");
+    assert!(tl_after.entries.is_empty(), "reset must clear durable messages");
+    let projects_after_reset = client
+        .list_projects()
+        .await
+        .expect("list projects after reset");
+    assert!(
+        projects_after_reset.is_empty(),
+        "reset must clear durable projects"
+    );
+    let health_after = client.health().await.expect("health after reset");
+    assert_eq!(health_after.node.node_id.as_str(), "viz-attached-node");
+    let devices_after = client.list_devices().await.expect("devices after reset");
+    assert_eq!(
+        devices_after.len(),
+        1,
+        "paired remote devices must survive runtime reset"
+    );
+
+    // Verify post-reset seeded projects AND messages stream live over UDS (`sub.min_seq` reset to 0)!
+    let mut post_reset_rx = bridge.subscribe();
+    bridge
+        .seed_tracked_projects()
+        .await
+        .expect("re-seed projects after reset");
+    bridge
+        .ingest_message("post-reset fresh message".to_string(), None)
+        .await
+        .expect("ingest after reset");
+
+    let mut saw_post_proj = false;
+    let mut saw_post_msg = false;
+    let post_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < post_deadline && !(saw_post_proj && saw_post_msg) {
+        let rem = post_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, post_reset_rx.recv()).await {
+            Ok(Ok(ServerWireMsg::Event { event, .. })) => match event {
+                VizEvent::ProjectUpserted { project_id, .. } if project_id == "hazy-trade" => {
+                    saw_post_proj = true;
+                }
+                VizEvent::MessageStored { content, .. }
+                    if content.contains("post-reset fresh message") =>
+                {
+                    saw_post_msg = true;
+                }
+                _ => {}
+            },
+            _ => break,
+        }
+    }
+    assert!(
+        saw_post_proj,
+        "post-reset ProjectUpserted (seq=1) must stream live over UDS without being dropped by stale min_seq"
+    );
+    assert!(
+        saw_post_msg,
+        "post-reset MessageStored must stream live over UDS"
+    );
+
+    let tl_post = client
+        .chat_timeline(Some("local_chat".into()), None, None, 20)
+        .await
+        .expect("timeline post reset");
+    assert_eq!(tl_post.entries.len(), 1);
+    assert_eq!(tl_post.entries[0].content, "post-reset fresh message");
 
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

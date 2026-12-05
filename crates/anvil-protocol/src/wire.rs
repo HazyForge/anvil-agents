@@ -127,6 +127,14 @@ pub enum ClientRequest {
         source_surface: Option<ClientSurface>,
     },
     FlushBurst,
+    UpdateBurstConfig {
+        quiet_window_ms: u64,
+        max_window_ms: u64,
+        max_messages: usize,
+        #[serde(default)]
+        checkpoint_interval_secs: Option<u64>,
+    },
+    ResetRuntime,
     PublishOutbound {
         source: String,
         kind: String,
@@ -191,6 +199,13 @@ pub enum ClientRequest {
     BindWorkspace {
         project_id: String,
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
+    },
+    InitScratchWorkspace {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_id: Option<String>,
     },

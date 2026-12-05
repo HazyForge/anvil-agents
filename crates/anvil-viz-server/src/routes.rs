@@ -1015,14 +1015,10 @@ async fn consolidate_project_worktree(
 async fn reset_all(State(bridge): State<LiveBridge>) -> impl IntoResponse {
     match bridge.reset().await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(err) => {
-            let status = if bridge.is_daemon_attached() {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            (status, Json(json!({ "error": err })))
-        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        ),
     }
 }
 

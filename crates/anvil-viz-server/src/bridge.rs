@@ -274,6 +274,7 @@ pub struct LiveBridge {
     sim_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
     daemon_client: Option<anvil_agentd::DaemonClient>,
+    daemon_reset_notify: Arc<tokio::sync::Notify>,
     _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -367,6 +368,7 @@ impl LiveBridge {
             sim_task: Arc::new(Mutex::new(None)),
             fs_fingerprints,
             daemon_client: None,
+            daemon_reset_notify: Arc::new(tokio::sync::Notify::new()),
             _daemon_pump: Arc::new(Mutex::new(None)),
         })
     }
@@ -410,27 +412,73 @@ impl LiveBridge {
         )
         .await?;
 
+        let inner_arc = Arc::new(RwLock::new(inner_val));
+        let daemon_reset_notify = Arc::new(tokio::sync::Notify::new());
+
+        let inner_bg = Arc::clone(&inner_arc);
         let log_bg = Arc::clone(&event_log);
+        let tracker_bg = Arc::clone(&tracker);
+        let burst_seq_bg = Arc::clone(&burst_seq);
+        let fs_fp_bg = Arc::clone(&fs_fingerprints);
+        let reset_notify_bg = Arc::clone(&daemon_reset_notify);
         let tx_bg = wire_tx.clone();
         let client_bg = client.clone();
-        let pump = crate::daemon_attach::spawn_daemon_event_pump(client.clone(), move |viz| {
+        let llm_status_bg = llm_status.clone();
+        let pump = crate::daemon_attach::spawn_daemon_event_pump(client.clone(), move |update| {
+            let inner = Arc::clone(&inner_bg);
             let log = Arc::clone(&log_bg);
+            let trk = Arc::clone(&tracker_bg);
+            let bseq = Arc::clone(&burst_seq_bg);
+            let fs_fp = Arc::clone(&fs_fp_bg);
+            let reset_notify = Arc::clone(&reset_notify_bg);
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
-            tokio::spawn(async move {
-                log.write().await.push(viz.clone());
-                let (global_context, global_context_prompt) =
-                    crate::daemon_attach::fetch_daemon_global_context(&cli).await;
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: viz,
-                    global_context_prompt,
-                    global_context,
-                });
-            });
+            let llm_st = llm_status_bg.clone();
+            async move {
+                match update {
+                    crate::daemon_attach::DaemonPumpUpdate::Viz(viz) => {
+                        log.write().await.push(viz.clone());
+                        let (global_context, global_context_prompt) =
+                            crate::daemon_attach::fetch_daemon_global_context(&cli).await;
+                        let _ = tx.send(ServerWireMsg::Event {
+                            event: viz,
+                            global_context_prompt,
+                            global_context,
+                        });
+                    }
+                    crate::daemon_attach::DaemonPumpUpdate::RuntimeReset => {
+                        log.write().await.clear();
+                        fs_fp.lock().await.clear();
+                        *trk.lock().await = OpenBurstTracker::default();
+                        bseq.store(0, Ordering::SeqCst);
+                        let cfg = inner.read().await.burst_config;
+                        let _ = tx.send(ServerWireMsg::Reset {
+                            burst_config: cfg,
+                            llm_status: llm_st,
+                        });
+                        reset_notify.notify_waiters();
+                    }
+                    crate::daemon_attach::DaemonPumpUpdate::BurstConfigUpdated {
+                        quiet_window_ms,
+                        max_window_ms,
+                        max_messages,
+                        checkpoint_interval_secs,
+                    } => {
+                        let cfg = BurstConfigDto {
+                            quiet_window_ms,
+                            max_window_ms,
+                            max_messages,
+                            checkpoint_interval_secs,
+                        };
+                        inner.write().await.burst_config = cfg;
+                        let _ = tx.send(ServerWireMsg::ConfigUpdated { burst_config: cfg });
+                    }
+                }
+            }
         });
 
         Ok(Self {
-            inner: Arc::new(RwLock::new(inner_val)),
+            inner: inner_arc,
             event_log,
             tracker,
             burst_seq,
@@ -446,8 +494,47 @@ impl LiveBridge {
             sim_task: Arc::new(Mutex::new(None)),
             fs_fingerprints,
             daemon_client: Some(client),
+            daemon_reset_notify,
             _daemon_pump: Arc::new(Mutex::new(Some(pump))),
         })
+    }
+
+    async fn current_global_context(&self) -> (GlobalProjectContext, String) {
+        if let Some(ref cli) = self.daemon_client {
+            crate::daemon_attach::fetch_daemon_global_context(cli).await
+        } else {
+            let reg = self.registry().await;
+            read_global(&reg).await
+        }
+    }
+
+    async fn get_project_live(&self, pid: &ProjectId) -> Result<Option<Project>, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let (ctx, _) = crate::daemon_attach::fetch_daemon_global_context(cli).await;
+            Ok(ctx
+                .projects
+                .into_iter()
+                .find(|p| &p.project.id == pid)
+                .map(|p| p.project))
+        } else {
+            self.registry()
+                .await
+                .get_project(pid)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    async fn project_stack_live(&self, pid: &ProjectId) -> Option<anvil_projects::ProjectStack> {
+        if let Some(ref cli) = self.daemon_client {
+            let (ctx, _) = crate::daemon_attach::fetch_daemon_global_context(cli).await;
+            ctx.projects
+                .into_iter()
+                .find(|p| &p.project.id == pid)
+                .map(|p| p.stack)
+        } else {
+            self.registry().await.project_stack(pid).await.ok()
+        }
     }
 
     pub fn is_daemon_attached(&self) -> bool {
@@ -915,8 +1002,7 @@ impl LiveBridge {
         let mut drained_at: Option<Instant> = None;
 
         while Instant::now() < act4_deadline {
-            let reg = self.registry().await;
-            if let Ok(stack) = reg.project_stack(&ProjectId::new("pulsecheck")).await {
+            if let Some(stack) = self.project_stack_live(&ProjectId::new("pulsecheck")).await {
                 let done_on_stack = stack
                     .recent_terminal
                     .iter()
@@ -951,9 +1037,7 @@ impl LiveBridge {
                         ..
                     } if project_id == "pulsecheck" => {
                         let done_now = self
-                            .registry()
-                            .await
-                            .project_stack(&ProjectId::new("pulsecheck"))
+                            .project_stack_live(&ProjectId::new("pulsecheck"))
                             .await
                             .map(|s| {
                                 s.recent_terminal
@@ -1151,21 +1235,20 @@ impl LiveBridge {
         let mut both_drained_at: Option<Instant> = None;
 
         while Instant::now() < done_deadline {
-            let reg = self.registry().await;
-            let s_done = reg
-                .project_stack(&ProjectId::new("slugify-cli"))
+            let s_done = self
+                .project_stack_live(&ProjectId::new("slugify-cli"))
                 .await
-                .is_ok_and(|s| {
+                .is_some_and(|s| {
                     s.active.is_none()
                         && s.queued.is_empty()
                         && s.recent_terminal
                             .iter()
                             .any(|w| w.status == anvil_projects::WorkItemStatus::Completed)
                 });
-            let w_done = reg
-                .project_stack(&ProjectId::new("wordcount-cli"))
+            let w_done = self
+                .project_stack_live(&ProjectId::new("wordcount-cli"))
                 .await
-                .is_ok_and(|s| {
+                .is_some_and(|s| {
                     s.active.is_none()
                         && s.queued.is_empty()
                         && s.recent_terminal
@@ -1479,9 +1562,8 @@ impl LiveBridge {
         let mut both_drained_at: Option<Instant> = None;
 
         while Instant::now() < done_deadline {
-            let reg = self.registry().await;
-            let (cron_done, cron_completed) = reg
-                .project_stack(&ProjectId::new("cronparse"))
+            let (cron_done, cron_completed) = self
+                .project_stack_live(&ProjectId::new("cronparse"))
                 .await
                 .map(|s| {
                     let c = s
@@ -1492,8 +1574,8 @@ impl LiveBridge {
                     (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
                 })
                 .unwrap_or((false, 0));
-            let (csv_done, csv_completed) = reg
-                .project_stack(&ProjectId::new("csvpeek"))
+            let (csv_done, csv_completed) = self
+                .project_stack_live(&ProjectId::new("csvpeek"))
                 .await
                 .map(|s| {
                     let c = s
@@ -1840,9 +1922,8 @@ impl LiveBridge {
         let mut both_drained_at: Option<Instant> = None;
 
         while Instant::now() < done_deadline {
-            let reg = self.registry().await;
-            let (countr_done, countr_completed) = reg
-                .project_stack(&ProjectId::new("countr"))
+            let (countr_done, countr_completed) = self
+                .project_stack_live(&ProjectId::new("countr"))
                 .await
                 .map(|s| {
                     let c = s
@@ -1853,8 +1934,8 @@ impl LiveBridge {
                     (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
                 })
                 .unwrap_or((false, 0));
-            let (logz_done, logz_completed) = reg
-                .project_stack(&ProjectId::new("logz"))
+            let (logz_done, logz_completed) = self
+                .project_stack_live(&ProjectId::new("logz"))
                 .await
                 .map(|s| {
                     let c = s
@@ -2026,8 +2107,7 @@ impl LiveBridge {
 
         // Resolve the actual registered project id bound to `repo_path` (expected: `hazy-sites`).
         let target_pid = {
-            let reg = self.registry().await;
-            let ctx = reg.global_context().await.map_err(|e| e.to_string())?;
+            let (ctx, _) = self.current_global_context().await;
             ctx.projects
                 .iter()
                 .find(|p| {
@@ -2204,9 +2284,8 @@ impl LiveBridge {
         let target_id = ProjectId::new(target_pid.clone());
 
         while Instant::now() < done_deadline {
-            let reg = self.registry().await;
-            let (stack_done, completed_count, queued_count, has_active) = reg
-                .project_stack(&target_id)
+            let (stack_done, completed_count, queued_count, has_active) = self
+                .project_stack_live(&target_id)
                 .await
                 .map(|s| {
                     let c = s
@@ -2289,11 +2368,38 @@ impl LiveBridge {
     /// Publish a typed outbound update from any component (including independent background work)
     /// directly onto the shared Outbound Chat Bus.
     pub async fn publish_outbound(&self, item: OutboundItem) -> Result<String, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let id_copy = item.id.clone();
+            let dest = item.destination.key();
+            cli.call(
+                anvil_protocol::ClientRequest::PublishOutbound {
+                    source: item.source_component,
+                    kind: item.kind.as_str().to_string(),
+                    content: item.content,
+                    title: item.title,
+                    project_id: item.project_id,
+                    lane: Some(item.lane),
+                    destination: Some(dest),
+                    requires_reply: item.requires_reply,
+                    question: item.facts.question,
+                    choices: item.facts.choices,
+                },
+                None,
+            )
+            .await?;
+            return Ok(id_copy);
+        }
         let bus = self.outbound_bus().await;
         bus.publish(item).await.map_err(|e| e.to_string())
     }
 
     pub async fn flush_outbound(&self) -> Vec<OutboundDelivery> {
+        if let Some(ref cli) = self.daemon_client {
+            let _ = cli
+                .call(anvil_protocol::ClientRequest::FlushOutbound, None)
+                .await;
+            return Vec::new();
+        }
         let bus = self.outbound_bus().await;
         bus.flush_now().await
     }
@@ -2687,6 +2793,51 @@ impl LiveBridge {
     /// Register realistic baseline workspace projects (empty stacks — zero fake tasks!)
     /// so real LLM categorization can immediately route and build their todo lists.
     pub async fn seed_tracked_projects(&self) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let seeds = [
+                (
+                    "hazy-trade",
+                    "Hazy Trade",
+                    vec!["hazy trade".to_string(), "hazy-trade-next".to_string()],
+                    "Rust trading engine, price markers, and charting UI",
+                ),
+                (
+                    "hazy-chat",
+                    "Hazy Chat",
+                    vec!["hazy chat".to_string()],
+                    "Local-first encrypted chat app with distinct icon & brand style",
+                ),
+                (
+                    "scout",
+                    "HazyForge Scout",
+                    vec!["hazyforge scout".to_string()],
+                    "Lead discovery scraper, lead marking UI, and Facebook comment runner",
+                ),
+            ];
+            for (id, name, aliases, summary) in seeds {
+                cli.call(
+                    anvil_protocol::ClientRequest::RegisterProject {
+                        id: id.to_string(),
+                        name: Some(name.to_string()),
+                        summary: Some(summary.to_string()),
+                        aliases,
+                    },
+                    None,
+                )
+                .await?;
+                let _ = cli
+                    .call(
+                        anvil_protocol::ClientRequest::SetBuilderHarness {
+                            project_id: id.to_string(),
+                            harness: "pi".to_string(),
+                            model: Some("openai-codex/gpt-6.2-sol".to_string()),
+                        },
+                        None,
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
         let reg = self.registry().await;
         let projects = [
             Project::new("hazy-trade", "Hazy Trade")
@@ -2712,6 +2863,24 @@ impl LiveBridge {
         cfg.to_burst_config()
             .validate()
             .map_err(|e| e.to_string())?;
+
+        if let Some(ref cli) = self.daemon_client {
+            cli.call(
+                anvil_protocol::ClientRequest::UpdateBurstConfig {
+                    quiet_window_ms: cfg.quiet_window_ms,
+                    max_window_ms: cfg.max_window_ms,
+                    max_messages: cfg.max_messages,
+                    checkpoint_interval_secs: Some(cfg.checkpoint_interval_secs),
+                },
+                None,
+            )
+            .await?;
+            self.inner.write().await.burst_config = cfg;
+            let _ = self
+                .wire_tx
+                .send(ServerWireMsg::ConfigUpdated { burst_config: cfg });
+            return Ok(cfg);
+        }
 
         let mut guard = self.inner.write().await;
         let _ = guard.ingress.shutdown().await;
@@ -2757,18 +2926,36 @@ impl LiveBridge {
     }
 
     /// Reset all runtime state to a fresh empty slate and notify connected browsers.
+    /// When attached to `anvil-agentd`, executes a native `ResetRuntime` RPC on the Leader
+    /// (wiping conversational/project/KB state while preserving `NodeId`, paired devices, hooks, and peers).
     pub async fn reset(&self) -> Result<(), String> {
-        if self.daemon_client.is_some() {
-            return Err(
-                "Cannot reset persistent state while anvil-viz-server is attached to a live anvil-agentd daemon. Start anvil-viz-server in standalone sandbox mode for resets and simulations."
-                    .to_string(),
-            );
-        }
         if let Some(sim_handle) = self.sim_task.lock().await.take() {
             sim_handle.abort();
         }
         *self.sim_status.write().await = SimulationStatusDto::default();
         let burst_config = self.burst_config().await;
+
+        if let Some(ref cli) = self.daemon_client {
+            let notified = self.daemon_reset_notify.notified();
+            cli.call(anvil_protocol::ClientRequest::ResetRuntime, None)
+                .await?;
+            // Wait briefly for the ordered subscription pump to process `DaemonEvent::RuntimeReset`
+            // so `event_log` and all connected Studio tabs reset cleanly before subsequent actions.
+            if tokio::time::timeout(Duration::from_millis(750), notified)
+                .await
+                .is_err()
+            {
+                self.event_log.write().await.clear();
+                self.fs_fingerprints.lock().await.clear();
+                *self.tracker.lock().await = OpenBurstTracker::default();
+                self.burst_seq.store(0, Ordering::SeqCst);
+                let _ = self.wire_tx.send(ServerWireMsg::Reset {
+                    burst_config,
+                    llm_status: self.llm_status.clone(),
+                });
+            }
+            return Ok(());
+        }
         {
             let mut guard = self.inner.write().await;
             let _ = guard.ingress.shutdown().await;
@@ -3136,6 +3323,30 @@ impl LiveBridge {
         worker_id: Option<String>,
         path: String,
     ) -> Result<WorkspaceBinding, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let trimmed = path.trim().to_string();
+            if trimmed.is_empty() {
+                return Err("workspace path must not be empty".to_string());
+            }
+            cli.call(
+                anvil_protocol::ClientRequest::BindWorkspace {
+                    project_id: project_id.clone(),
+                    path: trimmed.clone(),
+                    worker_id: worker_id.clone(),
+                },
+                None,
+            )
+            .await?;
+            if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await
+                && let Some(b) = proj.properties.git_repo.as_acquired()
+            {
+                return Ok(b.clone());
+            }
+            return Ok(WorkspaceBinding::on_worker(
+                WorkerId::new(worker_id.unwrap_or_else(|| "local".to_string())),
+                trimmed,
+            ));
+        }
         let (reg, workers, floor_tx) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.workers.clone(), g.floor_tx.clone())
@@ -3209,6 +3420,23 @@ impl LiveBridge {
         worker_id: Option<String>,
         path: Option<String>,
     ) -> Result<WorkspaceBinding, String> {
+        if let Some(ref cli) = self.daemon_client {
+            cli.call(
+                anvil_protocol::ClientRequest::InitScratchWorkspace {
+                    project_id: project_id.clone(),
+                    path: path.clone(),
+                    worker_id: worker_id.clone(),
+                },
+                None,
+            )
+            .await?;
+            if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await
+                && let Some(b) = proj.properties.git_repo.as_acquired()
+            {
+                return Ok(b.clone());
+            }
+            return Ok(WorkspaceBinding::local(path.unwrap_or_default()));
+        }
         let (reg, workers, floor_tx) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.workers.clone(), g.floor_tx.clone())
@@ -3384,6 +3612,24 @@ impl LiveBridge {
         let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
             format!("unsupported harness '{harness}' (supported: pi, codex, claude)")
         })?;
+        if let Some(ref cli) = self.daemon_client {
+            cli.call(
+                anvil_protocol::ClientRequest::SetBuilderHarness {
+                    project_id: project_id.clone(),
+                    harness,
+                    model: model.clone(),
+                },
+                None,
+            )
+            .await?;
+            if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await {
+                return Ok(proj.properties);
+            }
+            let mut props = ProjectProperties::default();
+            props.preferred_harness = kind;
+            props.preferred_model = model.unwrap_or_else(|| kind.default_model().to_string());
+            return Ok(props);
+        }
         let (reg, workers) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.workers.clone())
@@ -3534,12 +3780,10 @@ impl LiveBridge {
         project_id: &str,
         worktree_path: Option<&str>,
     ) -> Result<(String, Vec<FsTreeEntryViz>, Vec<WorktreeViz>), String> {
-        let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
-        let proj = reg
-            .get_project(&pid)
-            .await
-            .map_err(|e| e.to_string())?
+        let proj = self
+            .get_project_live(&pid)
+            .await?
             .ok_or_else(|| format!("project '{project_id}' not found"))?;
         let binding = proj
             .properties
@@ -3577,7 +3821,7 @@ impl LiveBridge {
                 .insert(project_id.to_string(), fp);
         }
 
-        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let (global_context, global_context_prompt) = self.current_global_context().await;
         let snap_viz = VizEvent::WorkspaceTreeSnapshot {
             project_id: project_id.to_string(),
             workspace_path: resolved_str.clone(),
@@ -3614,12 +3858,10 @@ impl LiveBridge {
         &self,
         project_id: &str,
     ) -> Result<(String, Vec<WorktreeViz>, u8), String> {
-        let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
-        let proj = reg
-            .get_project(&pid)
-            .await
-            .map_err(|e| e.to_string())?
+        let proj = self
+            .get_project_live(&pid)
+            .await?
             .ok_or_else(|| format!("project '{project_id}' not found"))?;
         let binding = proj
             .properties
@@ -3645,7 +3887,7 @@ impl LiveBridge {
                 desired_worktree_limit: desired_limit,
             };
             self.event_log.write().await.push(wt_viz.clone());
-            let (global_context, global_context_prompt) = read_global(&reg).await;
+            let (global_context, global_context_prompt) = self.current_global_context().await;
             let _ = self.wire_tx.send(ServerWireMsg::Event {
                 event: wt_viz,
                 global_context_prompt,
@@ -4016,12 +4258,10 @@ impl LiveBridge {
         rel_path: &str,
         worktree_path: Option<&str>,
     ) -> Result<crate::fs_tree::FileVisualDiffDto, String> {
-        let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
-        let proj = reg
-            .get_project(&pid)
-            .await
-            .map_err(|e| e.to_string())?
+        let proj = self
+            .get_project_live(&pid)
+            .await?
             .ok_or_else(|| format!("project '{project_id}' not found"))?;
         let binding = proj
             .properties
@@ -4053,9 +4293,8 @@ impl LiveBridge {
         editor: Option<String>,
         worktree_path: Option<&str>,
     ) -> Result<crate::fs_tree::OpenInEditorResultDto, String> {
-        let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
-        let ws_path = match reg.get_project(&pid).await.map_err(|e| e.to_string())? {
+        let ws_path = match self.get_project_live(&pid).await? {
             Some(proj) => proj
                 .properties
                 .git_repo

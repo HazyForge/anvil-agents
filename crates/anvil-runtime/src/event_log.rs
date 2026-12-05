@@ -175,6 +175,21 @@ impl DaemonStore {
         })
     }
 
+    /// Clear conversational runtime tables (`daemon_events`, `idempotency_keys`, `pending_replies`)
+    /// for a clean-slate runtime reset while preserving `cluster_meta`, `paired_devices`,
+    /// `pairing_codes`, and `notification_hooks`.
+    pub fn clear_runtime_tables(&self) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch(
+                "DELETE FROM daemon_events;
+                 DELETE FROM idempotency_keys;
+                 DELETE FROM pending_replies;",
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
     /// Load persisted election `(term, voted_for)` metadata across restarts.
     pub fn load_election_state(&self) -> Result<(u64, Option<NodeId>)> {
         self.with_conn(|conn| {
@@ -901,6 +916,8 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::LeadershipChanged { .. } => "leadership_changed",
         DaemonEvent::PeerStatusChanged { .. } => "peer_status_changed",
         DaemonEvent::VizTelemetry { .. } => "viz_telemetry",
+        DaemonEvent::RuntimeReset => "runtime_reset",
+        DaemonEvent::BurstConfigUpdated { .. } => "burst_config_updated",
     }
 }
 

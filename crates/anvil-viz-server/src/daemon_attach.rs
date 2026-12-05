@@ -1,8 +1,9 @@
 //! Clean client attachment from `anvil-viz-server` (Iso Studio) to a persistent background
 //! `anvil-agentd` daemon via Unix Domain Socket (`ANVIL_DAEMON_SOCKET`) or HTTP/WS (`ANVIL_DAEMON_URL`).
 //!
-//! When attached, Iso Studio visualizes and controls the live background daemon while destructive
-//! demo resets and simulation sandboxes remain strictly blocked from mutating persistent daemon state.
+//! When attached, Iso Studio visualizes and controls the always-on background daemon natively —
+//! including workspace seeding, BurstConfig updates, clean-slate runtime resets (preserving node
+//! identity, paired devices, notification hooks, and cluster topology), and all live scenarios.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -389,11 +390,28 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
     }
 }
 
+/// Ordered updates streamed from an attached `anvil-agentd` daemon into `LiveBridge`.
+#[derive(Debug, Clone)]
+pub enum DaemonPumpUpdate {
+    Viz(VizEvent),
+    RuntimeReset,
+    BurstConfigUpdated {
+        quiet_window_ms: u64,
+        max_window_ms: u64,
+        max_messages: usize,
+        checkpoint_interval_secs: u64,
+    },
+}
+
 /// Continuously tail all events from the attached `anvil-agentd` daemon with automatic cursor
-/// resume across reconnects/failovers, forwarding translated `VizEvent`s to connected Studio clients.
-pub fn spawn_daemon_event_pump<F>(client: DaemonClient, mut on_viz_event: F) -> tokio::task::JoinHandle<()>
+/// resume across reconnects/failovers, forwarding translated updates strictly in arrival order.
+pub fn spawn_daemon_event_pump<F, Fut>(
+    client: DaemonClient,
+    mut on_update: F,
+) -> tokio::task::JoinHandle<()>
 where
-    F: FnMut(VizEvent) + Send + 'static,
+    F: FnMut(DaemonPumpUpdate) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
 {
     tokio::spawn(async move {
         let mut cursor = EventCursor::ZERO;
@@ -409,11 +427,33 @@ where
             {
                 while let Some(frame) = stream.recv().await {
                     if let DaemonWireFrame::Event { envelope } = frame {
-                        if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
-                            cursor = envelope.cursor;
-                        }
-                        for viz in map_daemon_event_to_viz(&envelope) {
-                            on_viz_event(viz);
+                        match &envelope.event {
+                            DaemonEvent::RuntimeReset => {
+                                cursor = EventCursor::ZERO;
+                                on_update(DaemonPumpUpdate::RuntimeReset).await;
+                            }
+                            DaemonEvent::BurstConfigUpdated {
+                                quiet_window_ms,
+                                max_window_ms,
+                                max_messages,
+                                checkpoint_interval_secs,
+                            } => {
+                                on_update(DaemonPumpUpdate::BurstConfigUpdated {
+                                    quiet_window_ms: *quiet_window_ms,
+                                    max_window_ms: *max_window_ms,
+                                    max_messages: *max_messages,
+                                    checkpoint_interval_secs: *checkpoint_interval_secs,
+                                })
+                                .await;
+                            }
+                            _ => {
+                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                    cursor = envelope.cursor;
+                                }
+                                for viz in map_daemon_event_to_viz(&envelope) {
+                                    on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                }
+                            }
                         }
                     }
                 }

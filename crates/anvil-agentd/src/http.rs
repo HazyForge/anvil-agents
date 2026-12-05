@@ -351,6 +351,9 @@ async fn handle_ws(
                 match ev_res {
                     Ok(env) => {
                         if let Some(sub) = &mut active_sub {
+                            if matches!(env.event, anvil_protocol::DaemonEvent::RuntimeReset) {
+                                sub.min_seq = 0;
+                            }
                             if env.cursor.seq > 0 && env.cursor.seq <= sub.min_seq && env.event.is_durable() {
                                 continue;
                             }

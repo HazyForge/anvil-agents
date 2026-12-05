@@ -112,19 +112,29 @@ pub struct AnvilRuntimeOverrides {
     pub mesh_adapter: Option<Arc<dyn MeshNetworkAdapter>>,
 }
 
-/// Canonical headless Anvil Agents runtime engine.
-#[derive(Clone)]
-pub struct AnvilRuntime {
-    identity: NodeIdentity,
-    data_dir: Option<PathBuf>,
-    default_peer_port: u16,
-    daemon_store: Arc<DaemonStore>,
+struct RuntimeCore {
     history: Arc<dyn HistoryStore>,
     registry: ProjectRegistry,
     workers: WorkerRegistry,
     ingress: MessageIngress,
     outbound_bus: OutboundChatBus,
     floor_tx: mpsc::UnboundedSender<ProjectFloorTrigger>,
+    burst_config: BurstConfig,
+    checkpoint_interval_secs: u64,
+}
+
+/// Canonical headless Anvil Agents runtime engine.
+#[derive(Clone)]
+pub struct AnvilRuntime {
+    identity: NodeIdentity,
+    data_dir: Option<PathBuf>,
+    default_peer_port: u16,
+    enable_live_llm: bool,
+    outbound_batch_config: OutboundBatchConfig,
+    ai_components: ResolvedAiComponents,
+    daemon_store: Arc<DaemonStore>,
+    core: Arc<std::sync::RwLock<RuntimeCore>>,
+    lifecycle_lock: Arc<Mutex<()>>,
     leadership: Arc<LeadershipController>,
     mesh: Arc<dyn MeshNetworkAdapter>,
     events_tx: broadcast::Sender<DaemonEventEnvelope>,
@@ -215,15 +225,8 @@ impl AnvilRuntime {
             Arc::clone(&daemon_store),
         ));
 
-        // Resolve live LLM components or injected test overrides.
-        let ResolvedAiComponents {
-            categorizer,
-            responder,
-            organizer,
-            composer,
-            discoverer,
-            llm_status,
-        } = resolve_ai_components(
+        // Resolve live LLM components or injected test overrides once (reused across fast resets).
+        let ai_components = resolve_ai_components(
             config.enable_live_llm,
             overrides.categorizer,
             overrides.responder,
@@ -232,64 +235,46 @@ impl AnvilRuntime {
             overrides.discoverer,
             workers.clone(),
         );
+        let llm_status = ai_components.llm_status.clone();
 
-        let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(registry.clone());
-        let outbound_bus = OutboundChatBus::spawn_with_verifier(
-            Arc::clone(&history),
-            composer,
-            Some(verifier),
+        let BuiltPipelineStack {
+            outbound_bus,
+            pipeline,
+            final_organizer,
+        } = build_pipeline_stack(
+            &identity.node_id,
+            config.enable_live_llm,
             config.outbound_batch_config,
-        )
-        .map_err(|e| RuntimeError::Internal(format!("spawn outbound bus: {e}")))?;
-
-        let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> = organizer.or_else(|| {
-            if config.enable_live_llm {
-                build_live_openai_model().ok().map(|(model, _)| {
-                    Arc::new(
-                        HarnessProjectOrganizer::new(model)
-                            .with_workers(workers.clone())
-                            .with_outbound(Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>),
-                    ) as Arc<dyn ProjectStackOrganizer>
-                })
-            } else {
-                None
-            }
-        });
-
-        let adopter: Arc<dyn WorkspaceAdopter> = Arc::new(RuntimeLocalWorkspaceAdopter {
-            self_node: identity.node_id.clone(),
-        });
-
-        let pipeline = categorizer.map(|cat| {
-            let mut pipe = BurstPipeline::new(cat, Arc::clone(&history), registry.clone())
-                .with_outbound_bus(outbound_bus.clone())
-                .with_workspace_adopter(adopter);
-            if let Some(resp) = responder {
-                pipe = pipe.with_responder(resp);
-            }
-            if let Some(org) = final_organizer.clone() {
-                pipe = pipe.with_project_organizer(org);
-            }
-            if let Some(disc) = discoverer {
-                pipe = pipe.with_project_discoverer(disc);
-            }
-            pipe
-        });
+            &ai_components,
+            Arc::clone(&history),
+            registry.clone(),
+            workers.clone(),
+        )?;
 
         let (events_tx, _) = broadcast::channel(1024);
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
 
-        let runtime = Self {
-            identity,
-            data_dir: config.data_dir,
-            default_peer_port: config.default_peer_port,
-            daemon_store,
+        let core = RuntimeCore {
             history,
             registry,
             workers,
             ingress,
             outbound_bus,
             floor_tx,
+            burst_config: config.burst_config,
+            checkpoint_interval_secs: config.checkpoint_interval_secs,
+        };
+
+        let runtime = Self {
+            identity,
+            data_dir: config.data_dir,
+            default_peer_port: config.default_peer_port,
+            enable_live_llm: config.enable_live_llm,
+            outbound_batch_config: config.outbound_batch_config,
+            ai_components,
+            daemon_store,
+            core: Arc::new(std::sync::RwLock::new(core)),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             leadership,
             mesh,
             events_tx,
@@ -327,20 +312,242 @@ impl AnvilRuntime {
         &self.daemon_store
     }
 
-    pub fn history(&self) -> &Arc<dyn HistoryStore> {
-        &self.history
+    pub fn history(&self) -> Arc<dyn HistoryStore> {
+        Arc::clone(&self.core.read().expect("runtime core lock").history)
     }
 
-    pub fn registry(&self) -> &ProjectRegistry {
-        &self.registry
+    pub fn registry(&self) -> ProjectRegistry {
+        self.core.read().expect("runtime core lock").registry.clone()
     }
 
-    pub fn workers(&self) -> &WorkerRegistry {
-        &self.workers
+    pub fn workers(&self) -> WorkerRegistry {
+        self.core.read().expect("runtime core lock").workers.clone()
     }
 
-    pub fn outbound_bus(&self) -> &OutboundChatBus {
-        &self.outbound_bus
+    pub fn outbound_bus(&self) -> OutboundChatBus {
+        self.core
+            .read()
+            .expect("runtime core lock")
+            .outbound_bus
+            .clone()
+    }
+
+    fn ingress(&self) -> MessageIngress {
+        self.core.read().expect("runtime core lock").ingress.clone()
+    }
+
+    fn floor_tx(&self) -> mpsc::UnboundedSender<ProjectFloorTrigger> {
+        self.core.read().expect("runtime core lock").floor_tx.clone()
+    }
+
+    pub fn burst_config(&self) -> BurstConfig {
+        self.core
+            .read()
+            .expect("runtime core lock")
+            .burst_config
+            .clone()
+    }
+
+    pub fn checkpoint_interval_secs(&self) -> u64 {
+        self.core
+            .read()
+            .expect("runtime core lock")
+            .checkpoint_interval_secs
+    }
+
+    /// Cleanly reset all conversational/project runtime state (messages, projects, work items,
+    /// Markdown KB, active builders, burst crate, outbound bus, and event log) while preserving
+    /// this daemon's `NodeId`, paired devices, notification hooks, and cluster topology.
+    pub async fn reset_runtime(&self) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+
+        let (old_ingress, old_outbound, old_registry, old_workers, burst_cfg, checkpoint_secs) = {
+            let g = self.core.read().expect("runtime core lock");
+            (
+                g.ingress.clone(),
+                g.outbound_bus.clone(),
+                g.registry.clone(),
+                g.workers.clone(),
+                g.burst_config.clone(),
+                g.checkpoint_interval_secs,
+            )
+        };
+
+        // 1. Stop any running builders, ingress/outbound workers, and wiring tasks.
+        if let Ok(projects) = old_registry.list_projects().await {
+            for p in projects {
+                let wid = p
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.worker_id.clone())
+                    .unwrap_or_else(WorkerId::local);
+                let _ = old_workers
+                    .abort(&p.id, &wid, p.properties.preferred_harness)
+                    .await;
+            }
+        }
+        let _ = old_ingress.shutdown().await;
+        let _ = old_outbound.shutdown().await;
+        {
+            let mut tasks = self.tasks.lock().await;
+            for h in tasks.drain(..) {
+                h.abort();
+            }
+        }
+        self.host_status_cache.lock().await.clear();
+
+        // 2. Clear conversational ledger tables while keeping identity, paired devices, and hooks.
+        self.daemon_store.clear_runtime_tables()?;
+
+        // 3. Remove durable runtime DBs & Markdown KB before reopening clean stores.
+        if let Some(ref dir) = self.data_dir {
+            for rel in [
+                "messages.db",
+                "messages.db-wal",
+                "messages.db-shm",
+                "projects.db",
+                "projects.db-wal",
+                "projects.db-shm",
+            ] {
+                let p = dir.join(rel);
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            let kb_projects = dir.join("projects");
+            if kb_projects.exists() {
+                let _ = std::fs::remove_dir_all(&kb_projects);
+            }
+        }
+
+        let history: Arc<dyn HistoryStore> = match &self.data_dir {
+            Some(dir) => Arc::new(
+                SqliteHistoryStore::open(dir.join("messages.db"))
+                    .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
+            ),
+            None => Arc::new(InMemoryHistoryStore::new()),
+        };
+        let project_store: Arc<dyn ProjectStore> = match &self.data_dir {
+            Some(dir) => Arc::new(
+                SqliteProjectStore::open(dir.join("projects.db"))
+                    .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
+            ),
+            None => Arc::new(InMemoryProjectStore::new()),
+        };
+        let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
+            Some(dir) => Arc::new(MarkdownKb::new(dir)),
+            None => Arc::new(InMemoryKnowledgeBase::new()),
+        };
+        let git = Arc::new(LocalGitLogReader::new());
+        let registry = ProjectRegistry::new(project_store, kb, git);
+        let (ingress, burst_rx) =
+            MessageIngress::spawn(Arc::clone(&history), burst_cfg.clone())
+                .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
+
+        let BuiltPipelineStack {
+            outbound_bus,
+            pipeline,
+            final_organizer,
+        } = build_pipeline_stack(
+            &self.identity.node_id,
+            self.enable_live_llm,
+            self.outbound_batch_config,
+            &self.ai_components,
+            Arc::clone(&history),
+            registry.clone(),
+            old_workers.clone(),
+        )?;
+        let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+
+        {
+            let mut g = self.core.write().expect("runtime core lock");
+            g.history = history;
+            g.registry = registry;
+            g.ingress = ingress;
+            g.outbound_bus = outbound_bus;
+            g.floor_tx = floor_tx;
+        }
+
+        self.spawn_background_loops(
+            burst_rx,
+            floor_rx,
+            pipeline,
+            final_organizer,
+            checkpoint_secs,
+        )
+        .await;
+
+        let _ = self.emit_event(DaemonEvent::RuntimeReset);
+        Ok(())
+    }
+
+    /// Live-update the daemon's `MessageIngress` burst window and periodic checkpoint interval
+    /// without losing messages, projects, or paired clients.
+    pub async fn update_burst_config(
+        &self,
+        burst_config: BurstConfig,
+        checkpoint_interval_secs: Option<u64>,
+    ) -> Result<(BurstConfig, u64)> {
+        burst_config
+            .validate()
+            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
+        let _lifecycle = self.lifecycle_lock.lock().await;
+
+        let (old_ingress, history, registry, workers, outbound_bus, prev_chk) = {
+            let g = self.core.read().expect("runtime core lock");
+            (
+                g.ingress.clone(),
+                Arc::clone(&g.history),
+                g.registry.clone(),
+                g.workers.clone(),
+                g.outbound_bus.clone(),
+                g.checkpoint_interval_secs,
+            )
+        };
+        let next_chk = checkpoint_interval_secs.unwrap_or(prev_chk);
+
+        let _ = old_ingress.shutdown().await;
+        {
+            let mut tasks = self.tasks.lock().await;
+            for h in tasks.drain(..) {
+                h.abort();
+            }
+        }
+
+        let (new_ingress, burst_rx) =
+            MessageIngress::spawn(Arc::clone(&history), burst_config.clone())
+                .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
+
+        let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
+            &self.identity.node_id,
+            self.enable_live_llm,
+            &self.ai_components,
+            Arc::clone(&history),
+            registry.clone(),
+            workers.clone(),
+            outbound_bus.clone(),
+        );
+        let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+
+        {
+            let mut g = self.core.write().expect("runtime core lock");
+            g.ingress = new_ingress;
+            g.floor_tx = floor_tx;
+            g.burst_config = burst_config.clone();
+            g.checkpoint_interval_secs = next_chk;
+        }
+
+        self.spawn_background_loops(burst_rx, floor_rx, pipeline, final_organizer, next_chk)
+            .await;
+
+        let _ = self.emit_event(DaemonEvent::BurstConfigUpdated {
+            quiet_window_ms: burst_config.quiet_window.as_millis() as u64,
+            max_window_ms: burst_config.max_window.as_millis() as u64,
+            max_messages: burst_config.max_messages,
+            checkpoint_interval_secs: next_chk,
+        });
+        Ok((burst_config, next_chk))
     }
 
     pub fn leadership(&self) -> &Arc<LeadershipController> {
@@ -417,7 +624,7 @@ impl AnvilRuntime {
     /// Recompute `WorkspaceHostStatus` across all tracked projects and emit `WorkspaceHostStatusChanged`
     /// whenever a project's owning host transitions between `Online` and `HostOffline`.
     pub async fn refresh_workspace_host_statuses(&self) {
-        let Ok(projects) = self.registry.list_projects().await else {
+        let Ok(projects) = self.registry().list_projects().await else {
             return;
         };
         let mut cache = self.host_status_cache.lock().await;
@@ -587,7 +794,7 @@ impl AnvilRuntime {
                     inbound = inbound.with_metadata("source_surface", json!(surface));
                 }
 
-                match self.ingress.ingest(inbound).await {
+                match self.ingress().ingest(inbound).await {
                     Ok(stored) => {
                         let env = self.emit_event(DaemonEvent::UserMessageAccepted {
                             message_id: stored.id.to_string(),
@@ -621,7 +828,7 @@ impl AnvilRuntime {
                 }
             }
             ClientRequest::FlushBurst => {
-                let flushed = self.ingress.flush_now().await.is_some();
+                let flushed = self.ingress().flush_now().await.is_some();
                 DaemonWireFrame::ok(
                     req_id,
                     ClientResponsePayload::Ack {
@@ -633,6 +840,44 @@ impl AnvilRuntime {
                     },
                 )
             }
+            ClientRequest::UpdateBurstConfig {
+                quiet_window_ms,
+                max_window_ms,
+                max_messages,
+                checkpoint_interval_secs,
+            } => {
+                let cfg = BurstConfig {
+                    quiet_window: Duration::from_millis(quiet_window_ms),
+                    max_window: Duration::from_millis(max_window_ms),
+                    max_messages,
+                };
+                match self.update_burst_config(cfg, checkpoint_interval_secs).await {
+                    Ok((_, chk)) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Ack {
+                            message: format!(
+                                "burst config updated (quiet={quiet_window_ms}ms max={max_window_ms}ms cap={max_messages} chk={chk}s)"
+                            ),
+                        },
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ResetRuntime => match self.reset_runtime().await {
+                Ok(()) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Ack {
+                        message: "runtime reset to clean slate".to_string(),
+                    },
+                ),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
             ClientRequest::PublishOutbound {
                 source,
                 kind,
@@ -678,7 +923,7 @@ impl AnvilRuntime {
                         dest.trim_start_matches("chat:").to_string(),
                     ));
                 }
-                match self.outbound_bus.publish(item).await {
+                match self.outbound_bus().publish(item).await {
                     Ok(item_id) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Ack {
@@ -692,7 +937,7 @@ impl AnvilRuntime {
                 }
             }
             ClientRequest::FlushOutbound => {
-                let count = self.outbound_bus.flush_now().await.len();
+                let count = self.outbound_bus().flush_now().await.len();
                 DaemonWireFrame::ok(
                     req_id,
                     ClientResponsePayload::Ack {
@@ -782,7 +1027,7 @@ impl AnvilRuntime {
                     WireError::new(WireErrorCode::Internal, err.to_string()),
                 ),
             },
-            ClientRequest::GetGlobalContext => match self.registry.global_context().await {
+            ClientRequest::GetGlobalContext => match self.registry().global_context().await {
                 Ok(ctx) => {
                     let prompt = ctx.render_for_prompt();
                     let val = serde_json::to_value(&ctx).unwrap_or_else(|_| json!({}));
@@ -815,7 +1060,7 @@ impl AnvilRuntime {
                 if let Some(sum) = summary {
                     project = project.with_summary(sum);
                 }
-                match self.registry.register_project(project).await {
+                match self.registry().register_project(project).await {
                     Ok(saved) => {
                         let overview = self.project_overview(&saved).await;
                         DaemonWireFrame::ok(req_id, ClientResponsePayload::Project(overview))
@@ -837,7 +1082,7 @@ impl AnvilRuntime {
                 let mut binding = WorkspaceBinding::on_worker(resolved_wid.clone(), path.clone());
                 if self.leadership.is_self_worker(&resolved_wid)
                     && let Ok(check) = self
-                        .workers
+                        .workers()
                         .verify_workspace(&resolved_wid, HarnessKind::Pi, &path)
                         .await
                 {
@@ -849,7 +1094,7 @@ impl AnvilRuntime {
                         binding = binding.with_remote(r);
                     }
                 }
-                match self.registry.bind_workspace(&pid, binding).await {
+                match self.registry().bind_workspace(&pid, binding).await {
                     Ok(saved) => {
                         self.refresh_workspace_host_statuses().await;
                         let overview = self.project_overview(&saved).await;
@@ -861,6 +1106,62 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::InitScratchWorkspace {
+                project_id,
+                path,
+                worker_id,
+            } => {
+                let pid = ProjectId::new(project_id);
+                let reg = self.registry();
+                let workers = self.workers();
+                let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("project '{pid}' not found"),
+                        ),
+                    );
+                };
+                let resolved_wid =
+                    resolve_workspace_worker_id(worker_id.as_deref(), &self.identity.node_id);
+                let target_path = path
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| workers.scratch_workspace_path(&pid));
+                match workers
+                    .init_git_workspace(&resolved_wid, proj.properties.preferred_harness, &target_path)
+                    .await
+                {
+                    Ok(mut binding) => {
+                        binding.worker_id = resolved_wid;
+                        match reg.bind_workspace(&pid, binding).await {
+                            Ok(saved) => {
+                                let _ = reg.set_builder_paused(&pid, false).await;
+                                self.refresh_workspace_host_statuses().await;
+                                let _ = self.floor_tx().send(
+                                    ProjectFloorTrigger::OutsideStackChanged {
+                                        project_id: pid,
+                                        reason: format!(
+                                            "initialized scratch git workspace ({target_path})"
+                                        ),
+                                    },
+                                );
+                                let overview = self.project_overview(&saved).await;
+                                DaemonWireFrame::ok(req_id, ClientResponsePayload::Project(overview))
+                            }
+                            Err(err) => DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                            ),
+                        }
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::EnqueueWork {
                 project_id,
                 title,
@@ -869,12 +1170,12 @@ impl AnvilRuntime {
             } => {
                 let pid = ProjectId::new(project_id);
                 match self
-                    .registry
+                    .registry()
                     .enqueue(&pid, NewWorkItem::new(title, prompt).with_priority(priority))
                     .await
                 {
                     Ok(wi) => {
-                        let _ = self.floor_tx.send(ProjectFloorTrigger::OutsideStackChanged {
+                        let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
                             project_id: pid,
                             reason: format!("enqueued {}", wi.id),
                         });
@@ -898,7 +1199,7 @@ impl AnvilRuntime {
             } => {
                 let pid = ProjectId::new(project_id);
                 let wid = WorkItemId::new(work_item_id);
-                match self.registry.steer(&pid, Some(&wid), note, Vec::new()).await {
+                match self.registry().steer(&pid, Some(&wid), note, Vec::new()).await {
                     Ok(wi) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Json(
@@ -918,7 +1219,7 @@ impl AnvilRuntime {
             } => {
                 let pid = ProjectId::new(project_id);
                 let wid = WorkItemId::new(work_item_id);
-                match self.registry.cancel(&pid, Some(&wid), reason).await {
+                match self.registry().cancel(&pid, Some(&wid), reason).await {
                     Ok(wi) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Json(
@@ -938,7 +1239,7 @@ impl AnvilRuntime {
                 content,
             } => {
                 let pid = ProjectId::new(project_id);
-                match self.registry.write_kb(&pid, &slug, &title, &content).await {
+                match self.registry().write_kb(&pid, &slug, &title, &content).await {
                     Ok(doc) => {
                         let _ = self.emit_event(DaemonEvent::KbDocWritten {
                             project_id: pid.to_string(),
@@ -961,7 +1262,7 @@ impl AnvilRuntime {
             }
             ClientRequest::SetBuilderPaused { project_id, paused } => {
                 let pid = ProjectId::new(project_id);
-                match self.registry.set_builder_paused(&pid, paused).await {
+                match self.registry().set_builder_paused(&pid, paused).await {
                     Ok(saved) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Project(self.project_overview(&saved).await),
@@ -991,7 +1292,7 @@ impl AnvilRuntime {
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| kind.default_model().to_string());
                 match self
-                    .registry
+                    .registry()
                     .set_preferred_builder(&pid, kind, Some(resolved_model))
                     .await
                 {
@@ -1007,7 +1308,7 @@ impl AnvilRuntime {
             }
             ClientRequest::AbortBuilder { project_id } => {
                 let pid = ProjectId::new(project_id);
-                let Some(proj) = self.registry.get_project(&pid).await.ok().flatten() else {
+                let Some(proj) = self.registry().get_project(&pid).await.ok().flatten() else {
                     return DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::NotFound, format!("project '{pid}' not found")),
@@ -1030,7 +1331,7 @@ impl AnvilRuntime {
                     );
                 }
                 match self
-                    .workers
+                    .workers()
                     .abort(&pid, &wid, proj.properties.preferred_harness)
                     .await
                 {
@@ -1048,7 +1349,7 @@ impl AnvilRuntime {
             }
             ClientRequest::TriggerFeeder { project_id } => {
                 let pid = ProjectId::new(project_id);
-                if let Ok(Some(proj)) = self.registry.get_project(&pid).await {
+                if let Ok(Some(proj)) = self.registry().get_project(&pid).await {
                     let wid = proj.properties.git_repo.as_acquired().map(|b| &b.worker_id);
                     if self.leadership.workspace_host_status(wid).is_offline() {
                         return DaemonWireFrame::err(
@@ -1060,7 +1361,7 @@ impl AnvilRuntime {
                         );
                     }
                 }
-                let _ = self.floor_tx.send(ProjectFloorTrigger::OutsideStackChanged {
+                let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
                     project_id: pid.clone(),
                     reason: "manual_trigger".to_string(),
                 });
@@ -1208,7 +1509,7 @@ impl AnvilRuntime {
 
     pub async fn list_project_overviews(&self) -> Result<Vec<ProjectOverviewDto>> {
         let projects = self
-            .registry
+            .registry()
             .list_projects()
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
@@ -1231,7 +1532,7 @@ impl AnvilRuntime {
                 NodeId::new(b.worker_id.as_str())
             }
         });
-        let stack = self.registry.project_stack(&p.id).await.ok();
+        let stack = self.registry().project_stack(&p.id).await.ok();
         let active_work_title = stack
             .as_ref()
             .and_then(|s| s.active.as_ref().map(|w| w.title.clone()));
@@ -1261,12 +1562,12 @@ impl AnvilRuntime {
     pub async fn export_snapshot(&self) -> Result<PeerRuntimeSnapshot> {
         let head = self.head_cursor();
         let messages = self
-            .history
+            .history()
             .range_after(0, 10_000)
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         let projects = self
-            .registry
+            .registry()
             .list_projects()
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
@@ -1276,21 +1577,21 @@ impl AnvilRuntime {
         let mut kb_docs = Vec::new();
 
         for p in &projects {
-            if let Ok(items) = self.registry.store().list_work_items(&p.id).await {
+            if let Ok(items) = self.registry().store().list_work_items(&p.id).await {
                 for wi in items {
                     if let Ok(v) = serde_json::to_value(wi) {
                         work_items_json.push(v);
                     }
                 }
             }
-            if let Ok(leases) = self.registry.list_leases(&p.id, 50).await {
+            if let Ok(leases) = self.registry().list_leases(&p.id, 50).await {
                 for l in leases {
                     if let Ok(v) = serde_json::to_value(l) {
                         leases_json.push(v);
                     }
                 }
             }
-            if let Ok(docs) = self.registry.kb().list_docs(&p.id).await {
+            if let Ok(docs) = self.registry().kb().list_docs(&p.id).await {
                 for doc in docs {
                     kb_docs.push(ReplicatedKbDoc {
                         project_id: p.id.to_string(),
@@ -1330,39 +1631,39 @@ impl AnvilRuntime {
     pub async fn apply_snapshot(&self, snapshot: PeerRuntimeSnapshot) -> Result<()> {
         for raw_msg in snapshot.messages_json {
             if let Ok(stored) = serde_json::from_value::<StoredMessage>(raw_msg)
-                && self.history.get(&stored.id).await.ok().flatten().is_none()
+                && self.history().get(&stored.id).await.ok().flatten().is_none()
             {
                 let mut inbound = InboundMessage::new(stored.sender, stored.content)
                     .with_id(stored.id)
                     .with_timestamp(stored.created_at);
                 inbound.metadata = stored.metadata;
-                let _ = self.history.append(inbound).await;
+                let _ = self.history().append(inbound).await;
             }
         }
 
         for raw_proj in snapshot.projects_json {
             if let Ok(proj) = serde_json::from_value::<Project>(raw_proj) {
-                let _ = self.registry.store().upsert_project(&proj).await;
-                let _ = self.registry.kb().ensure_project_kb(&proj).await;
+                let _ = self.registry().store().upsert_project(&proj).await;
+                let _ = self.registry().kb().ensure_project_kb(&proj).await;
             }
         }
 
         for raw_wi in snapshot.work_items_json {
             if let Ok(wi) = serde_json::from_value::<WorkItem>(raw_wi) {
-                let _ = self.registry.store().upsert_work_item(&wi).await;
+                let _ = self.registry().store().upsert_work_item(&wi).await;
             }
         }
 
         for raw_lease in snapshot.leases_json {
             if let Ok(lease) = serde_json::from_value::<StackLease>(raw_lease) {
-                let _ = self.registry.store().upsert_lease(&lease).await;
+                let _ = self.registry().store().upsert_lease(&lease).await;
             }
         }
 
         for doc in snapshot.kb_docs {
             let pid = ProjectId::new(doc.project_id);
             let _ = self
-                .registry
+                .registry()
                 .kb()
                 .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
                 .await;
@@ -1400,7 +1701,7 @@ impl AnvilRuntime {
                 ..
             } => {
                 let mid = anvil_messages::MessageId::new(message_id.clone());
-                if self.history.get(&mid).await.ok().flatten().is_none() {
+                if self.history().get(&mid).await.ok().flatten().is_none() {
                     let s = match sender.as_str() {
                         "assistant" => Sender::Assistant,
                         "system" => Sender::System,
@@ -1411,7 +1712,7 @@ impl AnvilRuntime {
                         .with_timestamp(envelope.timestamp)
                         .with_metadata("destination", json!(destination))
                         .with_metadata("origin_node", json!(envelope.origin_node.as_str()));
-                    let _ = self.history.append(inbound).await;
+                    let _ = self.history().append(inbound).await;
                 }
             }
             DaemonEvent::OutboundDelivered {
@@ -1421,12 +1722,12 @@ impl AnvilRuntime {
                 ..
             } => {
                 let mid = anvil_messages::MessageId::new(message_id.clone());
-                if self.history.get(&mid).await.ok().flatten().is_none() {
+                if self.history().get(&mid).await.ok().flatten().is_none() {
                     let inbound = InboundMessage::new(Sender::Assistant, content.clone())
                         .with_id(mid)
                         .with_timestamp(envelope.timestamp)
                         .with_metadata("destination", json!(destination));
-                    let _ = self.history.append(inbound).await;
+                    let _ = self.history().append(inbound).await;
                 }
             }
             DaemonEvent::ProjectUpserted {
@@ -1444,7 +1745,7 @@ impl AnvilRuntime {
             } => {
                 let pid = ProjectId::new(project_id.clone());
                 let mut proj = self
-                    .registry
+                    .registry()
                     .store()
                     .get_project(&pid)
                     .await
@@ -1468,8 +1769,8 @@ impl AnvilRuntime {
                         path.clone(),
                     ));
                 }
-                let _ = self.registry.store().upsert_project(&proj).await;
-                let _ = self.registry.kb().ensure_project_kb(&proj).await;
+                let _ = self.registry().store().upsert_project(&proj).await;
+                let _ = self.registry().kb().ensure_project_kb(&proj).await;
             }
             DaemonEvent::WorkItemChanged {
                 project_id,
@@ -1482,7 +1783,7 @@ impl AnvilRuntime {
                 ..
             } => {
                 let pid = ProjectId::new(project_id.clone());
-                if self.registry.store().get_project(&pid).await.ok().flatten().is_some() {
+                if self.registry().store().get_project(&pid).await.ok().flatten().is_some() {
                     let wid = WorkItemId::new(work_item_id.clone());
                     let parsed_status = match status.as_str() {
                         "active" => anvil_projects::WorkItemStatus::Active,
@@ -1492,7 +1793,7 @@ impl AnvilRuntime {
                         _ => anvil_projects::WorkItemStatus::Queued,
                     };
                     let mut item = self
-                        .registry
+                        .registry()
                         .store()
                         .get_work_item(&pid, &wid)
                         .await
@@ -1527,7 +1828,7 @@ impl AnvilRuntime {
                         }
                     }
                     item.updated_at = envelope.timestamp;
-                    let _ = self.registry.store().upsert_work_item(&item).await;
+                    let _ = self.registry().store().upsert_work_item(&item).await;
                 }
             }
             DaemonEvent::KbDocWritten {
@@ -1538,7 +1839,7 @@ impl AnvilRuntime {
             } => {
                 let pid = ProjectId::new(project_id.clone());
                 let _ = self
-                    .registry
+                    .registry()
                     .kb()
                     .write_doc(&pid, slug, title, content)
                     .await;
@@ -1552,7 +1853,7 @@ impl AnvilRuntime {
 
     /// Gracefully stop background loops and drain ingress.
     pub async fn shutdown(&self) {
-        let _ = self.ingress.shutdown().await;
+        let _ = self.ingress().shutdown().await;
         let mut tasks = self.tasks.lock().await;
         for h in tasks.drain(..) {
             h.abort();
@@ -1582,7 +1883,7 @@ impl AnvilRuntime {
                     }
                     let pid = trigger.project_id().clone();
                     // Check host availability before dispatching to any builder.
-                    if let Ok(Some(proj)) = rt.registry.get_project(&pid).await {
+                    if let Ok(Some(proj)) = rt.registry().get_project(&pid).await {
                         let wid = proj.properties.git_repo.as_acquired().map(|b| &b.worker_id);
                         let host_status = rt.leadership.workspace_host_status(wid);
                         if host_status.is_offline() {
@@ -1603,12 +1904,12 @@ impl AnvilRuntime {
                             checkpoint_streak.remove(&pid);
                         }
                         ProjectFloorTrigger::ThreadCheckpoint { reason, .. } => {
-                            if let Ok(Some(proj)) = rt.registry.get_project(&pid).await
+                            if let Ok(Some(proj)) = rt.registry().get_project(&pid).await
                                 && proj.properties.builder_paused
                             {
                                 continue;
                             }
-                            if let Ok(Some(lease)) = rt.registry.get_active_lease(&pid).await
+                            if let Ok(Some(lease)) = rt.registry().get_active_lease(&pid).await
                                 && lease.state.blocks_auto_dispatch()
                             {
                                 continue;
@@ -1617,9 +1918,9 @@ impl AnvilRuntime {
                                 let count = checkpoint_streak.entry(pid.clone()).or_insert(0);
                                 *count += 1;
                                 if *count > 4 {
-                                    let _ = rt.registry.set_builder_paused(&pid, true).await;
+                                    let _ = rt.registry().set_builder_paused(&pid, true).await;
                                     let _ = rt
-                                        .outbound_bus
+                                        .outbound_bus()
                                         .publish(
                                             OutboundItem::blocker(
                                                 format!("project:{pid}"),
@@ -1640,7 +1941,7 @@ impl AnvilRuntime {
                         }
                         ProjectFloorTrigger::PropertyMissing { .. } => {}
                     }
-                    let _ = org.handle_trigger(trigger, &rt.registry, &ev_tx).await;
+                    let _ = org.handle_trigger(trigger, &rt.registry(), &ev_tx).await;
                 }
             }));
         }
@@ -1657,7 +1958,7 @@ impl AnvilRuntime {
 
         // 3. Builder CanonicalThreadEvent -> TrackedThread + Builder topic events + AgentSettled trigger.
         {
-            let mut worker_rx = self.workers.subscribe();
+            let mut worker_rx = self.workers().subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(ev) = worker_rx.recv().await {
@@ -1678,7 +1979,7 @@ impl AnvilRuntime {
                                 session_ref,
                                 model.clone(),
                             );
-                            let _ = rt.registry.upsert_thread(t).await;
+                            let _ = rt.registry().upsert_thread(t).await;
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -1760,7 +2061,7 @@ impl AnvilRuntime {
                         } => {
                             let (wid, harness) = rt.project_worker_and_harness(&project_id).await;
                             let delta_text = match rt
-                                .workers
+                                .workers()
                                 .take_delta_since_last_check(&project_id, &wid, harness)
                                 .await
                             {
@@ -1775,7 +2076,7 @@ impl AnvilRuntime {
                                     );
                                     t.status = ThreadStatus::Idle;
                                     t.rolling_summary = snap.rolling_summary;
-                                    let _ = rt.registry.upsert_thread(t).await;
+                                    let _ = rt.registry().upsert_thread(t).await;
                                     delta
                                 }
                                 _ => last_assistant_text.clone().unwrap_or_default(),
@@ -1783,21 +2084,21 @@ impl AnvilRuntime {
 
                             if !aborted && rt.leadership.is_leader() {
                                 let is_paused = rt
-                                    .registry
+                                    .registry()
                                     .get_project(&project_id)
                                     .await
                                     .ok()
                                     .flatten()
                                     .is_some_and(|p| p.properties.builder_paused);
                                 let blocks_auto = rt
-                                    .registry
+                                    .registry()
                                     .get_active_lease(&project_id)
                                     .await
                                     .ok()
                                     .flatten()
                                     .is_some_and(|l| l.state.blocks_auto_dispatch());
                                 if !is_paused && !blocks_auto {
-                                    let _ = rt.floor_tx.send(ProjectFloorTrigger::ThreadCheckpoint {
+                                    let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
                                         project_id: project_id.clone(),
                                         reason: "agent_settled".to_string(),
                                         delta_text,
@@ -1851,14 +2152,14 @@ impl AnvilRuntime {
                     if !rt.leadership.is_leader() {
                         continue;
                     }
-                    let Ok(projects) = rt.registry.list_projects().await else {
+                    let Ok(projects) = rt.registry().list_projects().await else {
                         continue;
                     };
                     for proj in projects {
                         if proj.properties.builder_paused {
                             continue;
                         }
-                        if let Ok(Some(lease)) = rt.registry.get_active_lease(&proj.id).await
+                        if let Ok(Some(lease)) = rt.registry().get_active_lease(&proj.id).await
                             && lease.state.blocks_auto_dispatch()
                         {
                             continue;
@@ -1874,7 +2175,7 @@ impl AnvilRuntime {
                             continue;
                         }
                         if let Ok(Some(snap)) = rt
-                            .workers
+                            .workers()
                             .thread_snapshot(
                                 &proj.id,
                                 &binding.worker_id,
@@ -1883,7 +2184,7 @@ impl AnvilRuntime {
                             .await
                             && snap.is_busy
                             && let Ok(Some((delta, _))) = rt
-                                .workers
+                                .workers()
                                 .take_delta_since_last_check(
                                     &proj.id,
                                     &binding.worker_id,
@@ -1892,7 +2193,7 @@ impl AnvilRuntime {
                                 .await
                             && !delta.trim().is_empty()
                         {
-                            let _ = rt.floor_tx.send(ProjectFloorTrigger::ThreadCheckpoint {
+                            let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
                                 project_id: proj.id,
                                 reason: "scheduled_tick".to_string(),
                                 delta_text: delta,
@@ -1905,8 +2206,8 @@ impl AnvilRuntime {
 
         // 5. Durable verbatim raw harness event persistence.
         {
-            let mut raw_rx = self.workers.subscribe_raw();
-            let reg = self.registry.clone();
+            let mut raw_rx = self.workers().subscribe_raw();
+            let reg = self.registry().clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(raw) = raw_rx.recv().await {
                     let stack_revision = reg
@@ -1941,7 +2242,7 @@ impl AnvilRuntime {
 
         // 6. OutboundChatBus -> durable `OutboundDelivered` + notification hooks + VizTelemetry.
         {
-            let mut out_rx = self.outbound_bus.subscribe();
+            let mut out_rx = self.outbound_bus().subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(ev) = out_rx.recv().await {
@@ -2028,7 +2329,7 @@ impl AnvilRuntime {
 
         // 8. MessageIngress -> BurstFlushed + buffering chat activity.
         {
-            let mut ingress_rx = self.ingress.subscribe();
+            let mut ingress_rx = self.ingress().subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 let mut buffered: usize = 0;
@@ -2068,7 +2369,7 @@ impl AnvilRuntime {
 
         // 9. ProjectRegistry -> durable `Projects` topic events.
         {
-            let mut proj_rx = self.registry.subscribe();
+            let mut proj_rx = self.registry().subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(ev) = proj_rx.recv().await {
@@ -2135,7 +2436,7 @@ impl AnvilRuntime {
             }
             ProjectEvent::ProjectSummaryUpdated { project_id, .. }
             | ProjectEvent::ProjectPropertiesUpdated { project_id, .. } => {
-                if let Ok(Some(project)) = self.registry.get_project(&project_id).await {
+                if let Ok(Some(project)) = self.registry().get_project(&project_id).await {
                     self.emit_project_upserted(&project);
                 }
             }
@@ -2211,7 +2512,7 @@ impl AnvilRuntime {
             } => {
                 let rev = self.project_revision(&project_id).await;
                 let title = self
-                    .registry
+                    .registry()
                     .store()
                     .get_work_item(&project_id, &work_item_id)
                     .await
@@ -2237,7 +2538,7 @@ impl AnvilRuntime {
             } => {
                 let rev = self.project_revision(&project_id).await;
                 let (title, status, priority) = self
-                    .registry
+                    .registry()
                     .store()
                     .get_work_item(&project_id, &work_item_id)
                     .await
@@ -2277,7 +2578,7 @@ impl AnvilRuntime {
                 });
             }
             ProjectEvent::KbUpdated { project_id, slug } => {
-                if let Ok(Some(doc)) = self.registry.kb().read_doc(&project_id, &slug).await {
+                if let Ok(Some(doc)) = self.registry().kb().read_doc(&project_id, &slug).await {
                     let _ = self.emit_event(DaemonEvent::KbDocWritten {
                         project_id: project_id.to_string(),
                         slug: doc.slug,
@@ -2317,7 +2618,7 @@ impl AnvilRuntime {
     }
 
     async fn project_revision(&self, project_id: &ProjectId) -> u64 {
-        self.registry
+        self.registry()
             .get_project(project_id)
             .await
             .ok()
@@ -2327,7 +2628,7 @@ impl AnvilRuntime {
     }
 
     async fn project_worker_and_harness(&self, project_id: &ProjectId) -> (WorkerId, HarnessKind) {
-        self.registry
+        self.registry()
             .get_project(project_id)
             .await
             .ok()
@@ -2346,6 +2647,7 @@ impl AnvilRuntime {
     }
 }
 
+#[derive(Clone)]
 struct ResolvedAiComponents {
     categorizer: Option<Arc<dyn BurstCategorizer>>,
     responder: Option<Arc<dyn ResponseSpeaker>>,
@@ -2353,6 +2655,95 @@ struct ResolvedAiComponents {
     composer: Option<Arc<dyn OutboundComposer>>,
     discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     llm_status: LlmProviderStatus,
+}
+
+fn build_pipeline_on_existing_bus(
+    self_node: &NodeId,
+    enable_live_llm: bool,
+    ai: &ResolvedAiComponents,
+    history: Arc<dyn HistoryStore>,
+    registry: ProjectRegistry,
+    workers: WorkerRegistry,
+    outbound_bus: OutboundChatBus,
+) -> (Option<BurstPipeline>, Option<Arc<dyn ProjectStackOrganizer>>) {
+    let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
+        ai.organizer.clone().or_else(|| {
+            if enable_live_llm {
+                build_live_openai_model().ok().map(|(model, _)| {
+                    Arc::new(
+                        HarnessProjectOrganizer::new(model)
+                            .with_workers(workers)
+                            .with_outbound(
+                                Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
+                            ),
+                    ) as Arc<dyn ProjectStackOrganizer>
+                })
+            } else {
+                None
+            }
+        });
+
+    let adopter: Arc<dyn WorkspaceAdopter> = Arc::new(RuntimeLocalWorkspaceAdopter {
+        self_node: self_node.clone(),
+    });
+
+    let pipeline = ai.categorizer.clone().map(|cat| {
+        let mut pipe = BurstPipeline::new(cat, history, registry)
+            .with_outbound_bus(outbound_bus)
+            .with_workspace_adopter(adopter);
+        if let Some(resp) = ai.responder.clone() {
+            pipe = pipe.with_responder(resp);
+        }
+        if let Some(org) = final_organizer.clone() {
+            pipe = pipe.with_project_organizer(org);
+        }
+        if let Some(disc) = ai.discoverer.clone() {
+            pipe = pipe.with_project_discoverer(disc);
+        }
+        pipe
+    });
+
+    (pipeline, final_organizer)
+}
+
+struct BuiltPipelineStack {
+    outbound_bus: OutboundChatBus,
+    pipeline: Option<BurstPipeline>,
+    final_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
+}
+
+fn build_pipeline_stack(
+    self_node: &NodeId,
+    enable_live_llm: bool,
+    outbound_batch_config: OutboundBatchConfig,
+    ai: &ResolvedAiComponents,
+    history: Arc<dyn HistoryStore>,
+    registry: ProjectRegistry,
+    workers: WorkerRegistry,
+) -> Result<BuiltPipelineStack> {
+    let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(registry.clone());
+    let outbound_bus = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        ai.composer.clone(),
+        Some(verifier),
+        outbound_batch_config,
+    )
+    .map_err(|e| RuntimeError::Internal(format!("spawn outbound bus: {e}")))?;
+
+    let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
+        self_node,
+        enable_live_llm,
+        ai,
+        history,
+        registry,
+        workers,
+        outbound_bus.clone(),
+    );
+    Ok(BuiltPipelineStack {
+        outbound_bus,
+        pipeline,
+        final_organizer,
+    })
 }
 
 fn resolve_ai_components(
@@ -2490,11 +2881,14 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
         req,
         ClientRequest::SendMessage { .. }
             | ClientRequest::FlushBurst
+            | ClientRequest::UpdateBurstConfig { .. }
+            | ClientRequest::ResetRuntime
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
             | ClientRequest::RegisterProject { .. }
             | ClientRequest::BindWorkspace { .. }
+            | ClientRequest::InitScratchWorkspace { .. }
             | ClientRequest::EnqueueWork { .. }
             | ClientRequest::SteerWork { .. }
             | ClientRequest::CancelWork { .. }

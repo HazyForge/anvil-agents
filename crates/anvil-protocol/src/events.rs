@@ -210,6 +210,16 @@ pub enum DaemonEvent {
         kind: String,
         payload: Value,
     },
+    /// Broadcast when the Leader cleanly resets runtime state (messages, projects, KB, builders)
+    /// while preserving node identity, paired devices, notification hooks, and cluster topology.
+    RuntimeReset,
+    /// Broadcast when the Leader updates MessageIngress burst window / checkpoint settings.
+    BurstConfigUpdated {
+        quiet_window_ms: u64,
+        max_window_ms: u64,
+        max_messages: usize,
+        checkpoint_interval_secs: u64,
+    },
 }
 
 impl DaemonEvent {
@@ -219,7 +229,8 @@ impl DaemonEvent {
             | Self::BurstFlushed { .. }
             | Self::OutboundDelivered { .. }
             | Self::ChatActivityChanged { .. }
-            | Self::PendingReplyResolved { .. } => SubscriptionTopic::Chat,
+            | Self::PendingReplyResolved { .. }
+            | Self::RuntimeReset => SubscriptionTopic::Chat,
 
             Self::ProjectUpserted { .. }
             | Self::WorkItemChanged { .. }
@@ -235,7 +246,7 @@ impl DaemonEvent {
                 SubscriptionTopic::Cluster
             }
 
-            Self::VizTelemetry { .. } => SubscriptionTopic::Viz,
+            Self::VizTelemetry { .. } | Self::BurstConfigUpdated { .. } => SubscriptionTopic::Viz,
         }
     }
 
@@ -256,6 +267,8 @@ impl DaemonEvent {
             self,
             Self::ChatActivityChanged { .. }
                 | Self::VizTelemetry { .. }
+                | Self::RuntimeReset
+                | Self::BurstConfigUpdated { .. }
                 | Self::LeadershipChanged { .. }
                 | Self::PeerStatusChanged { .. }
                 | Self::WorkspaceHostStatusChanged { .. }
