@@ -16,6 +16,7 @@ pub use stack::ProjectStack;
 pub use work_item::{NewWorkItem, SteeringNote, WorkItem, WorkItemStatus};
 pub use worker::{
     DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, HarnessEventRecord, HarnessKind,
-    LOCAL_WORKER_ID, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState, StackLease,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    LOCAL_WORKER_ID, LeaseConflict, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState,
+    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    lease_scope_paths_overlap, normalize_lease_scope_path,
 };

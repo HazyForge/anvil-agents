@@ -1844,6 +1844,7 @@ impl AnvilRuntime {
                 priority,
                 summary,
                 prompt,
+                agent_name,
                 ..
             } => {
                 let pid = ProjectId::new(project_id.clone());
@@ -1870,7 +1871,11 @@ impl AnvilRuntime {
                             prompt: prompt.clone().unwrap_or_else(|| title.clone()),
                             status: parsed_status,
                             priority: *priority,
-                            agent_name: "default".to_string(),
+                            agent_name: if agent_name.is_empty() {
+                                "default".to_string()
+                            } else {
+                                agent_name.clone()
+                            },
                             source_message_ids: Vec::new(),
                             steering_notes: Vec::new(),
                             progress_note: None,
@@ -1881,6 +1886,9 @@ impl AnvilRuntime {
                     item.title = title.clone();
                     if let Some(p) = prompt {
                         item.prompt = p.clone();
+                    }
+                    if !agent_name.is_empty() {
+                        item.agent_name = agent_name.clone();
                     }
                     item.status = parsed_status;
                     item.priority = *priority;
@@ -2059,7 +2067,9 @@ impl AnvilRuntime {
                             project_id,
                             thread_id,
                         } => {
-                            let (wid, harness) = rt.project_worker_and_harness(&project_id).await;
+                            let (wid, harness) = rt
+                                .resolve_thread_worker_and_harness(&project_id, &thread_id)
+                                .await;
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -2123,7 +2133,9 @@ impl AnvilRuntime {
                             aborted,
                             last_assistant_text,
                         } => {
-                            let (wid, harness) = rt.project_worker_and_harness(&project_id).await;
+                            let (wid, harness) = rt
+                                .resolve_thread_worker_and_harness(&project_id, &thread_id)
+                                .await;
                             let delta_text = match rt
                                 .workers()
                                 .take_delta_since_last_check(&project_id, &wid, harness)
@@ -2156,7 +2168,7 @@ impl AnvilRuntime {
                                     .is_some_and(|p| p.properties.builder_paused);
                                 let blocks_auto = rt
                                     .registry()
-                                    .get_active_lease(&project_id)
+                                    .get_active_lease_for_harness(&project_id, harness)
                                     .await
                                     .ok()
                                     .flatten()
@@ -2164,7 +2176,7 @@ impl AnvilRuntime {
                                 if !is_paused && !blocks_auto {
                                     let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
                                         project_id: project_id.clone(),
-                                        reason: "agent_settled".to_string(),
+                                        reason: format!("agent_settled:{harness}"),
                                         delta_text,
                                     });
                                 }
@@ -2186,7 +2198,9 @@ impl AnvilRuntime {
                             thread_id,
                             message,
                         } => {
-                            let (wid, harness) = rt.project_worker_and_harness(&project_id).await;
+                            let (wid, harness) = rt
+                                .resolve_thread_worker_and_harness(&project_id, &thread_id)
+                                .await;
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -2223,11 +2237,6 @@ impl AnvilRuntime {
                         if proj.properties.builder_paused {
                             continue;
                         }
-                        if let Ok(Some(lease)) = rt.registry().get_active_lease(&proj.id).await
-                            && lease.state.blocks_auto_dispatch()
-                        {
-                            continue;
-                        }
                         let Some(binding) = proj.properties.git_repo.as_acquired() else {
                             continue;
                         };
@@ -2238,30 +2247,45 @@ impl AnvilRuntime {
                         {
                             continue;
                         }
-                        if let Ok(Some(snap)) = rt
-                            .workers()
-                            .thread_snapshot(
-                                &proj.id,
-                                &binding.worker_id,
-                                proj.properties.preferred_harness,
-                            )
+                        let active_leases = rt
+                            .registry()
+                            .list_active_leases(&proj.id)
                             .await
-                            && snap.is_busy
-                            && let Ok(Some((delta, _))) = rt
-                                .workers()
-                                .take_delta_since_last_check(
-                                    &proj.id,
-                                    &binding.worker_id,
-                                    proj.properties.preferred_harness,
-                                )
-                                .await
-                            && !delta.trim().is_empty()
+                            .unwrap_or_default();
+                        let mut harnesses_to_check: Vec<HarnessKind> = active_leases
+                            .iter()
+                            .filter(|l| !l.state.blocks_auto_dispatch())
+                            .map(|l| l.harness_kind)
+                            .collect();
+                        if harnesses_to_check.is_empty()
+                            && active_leases.is_empty()
                         {
-                            let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
-                                project_id: proj.id,
-                                reason: "scheduled_tick".to_string(),
-                                delta_text: delta,
-                            });
+                            harnesses_to_check.push(proj.properties.preferred_harness);
+                        }
+                        harnesses_to_check.sort_by_key(|h| h.as_str());
+                        harnesses_to_check.dedup();
+                        for harness in harnesses_to_check {
+                            if let Ok(Some(snap)) = rt
+                                .workers()
+                                .thread_snapshot(&proj.id, &binding.worker_id, harness)
+                                .await
+                                && snap.is_busy
+                                && let Ok(Some((delta, _))) = rt
+                                    .workers()
+                                    .take_delta_since_last_check(
+                                        &proj.id,
+                                        &binding.worker_id,
+                                        harness,
+                                    )
+                                    .await
+                                && !delta.trim().is_empty()
+                            {
+                                let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
+                                    project_id: proj.id.clone(),
+                                    reason: format!("scheduled_tick:{harness}"),
+                                    delta_text: delta,
+                                });
+                            }
                         }
                     }
                 }
@@ -2282,10 +2306,11 @@ impl AnvilRuntime {
                         .map(|p| p.stack_revision)
                         .unwrap_or(0);
                     let lease_id = reg
-                        .get_active_lease(&raw.project_id)
+                        .get_active_lease_for_harness(&raw.project_id, raw.harness_kind)
                         .await
                         .ok()
                         .flatten()
+                        .or_else(|| None)
                         .map(|l| l.lease_id);
                     let _ = reg
                         .append_harness_event(NewHarnessEvent {
@@ -2533,6 +2558,7 @@ impl AnvilRuntime {
                         .unwrap_or_default(),
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
+                    agent_name: work_item.agent_name,
                 });
             }
             ProjectEvent::WorkCancelled {
@@ -2550,6 +2576,7 @@ impl AnvilRuntime {
                     summary: reason,
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
+                    agent_name: work_item.agent_name,
                 });
             }
             ProjectEvent::WorkFailed {
@@ -2567,6 +2594,7 @@ impl AnvilRuntime {
                     summary: error,
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
+                    agent_name: work_item.agent_name,
                 });
             }
             ProjectEvent::WorkProgressUpdated {
@@ -2575,14 +2603,14 @@ impl AnvilRuntime {
                 progress,
             } => {
                 let rev = self.project_revision(&project_id).await;
-                let title = self
+                let (title, agent_name) = self
                     .registry()
                     .store()
                     .get_work_item(&project_id, &work_item_id)
                     .await
                     .ok()
                     .flatten()
-                    .map(|w| w.title)
+                    .map(|w| (w.title, w.agent_name))
                     .unwrap_or_default();
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
@@ -2593,6 +2621,7 @@ impl AnvilRuntime {
                     summary: progress,
                     stack_revision: rev,
                     prompt: None,
+                    agent_name,
                 });
             }
             ProjectEvent::WorkSteered {
@@ -2601,15 +2630,22 @@ impl AnvilRuntime {
                 note,
             } => {
                 let rev = self.project_revision(&project_id).await;
-                let (title, status, priority) = self
+                let (title, status, priority, agent_name) = self
                     .registry()
                     .store()
                     .get_work_item(&project_id, &work_item_id)
                     .await
                     .ok()
                     .flatten()
-                    .map(|w| (w.title, w.status.as_str().to_string(), w.priority))
-                    .unwrap_or_else(|| (String::new(), "active".to_string(), 0));
+                    .map(|w| {
+                        (
+                            w.title,
+                            w.status.as_str().to_string(),
+                            w.priority,
+                            w.agent_name,
+                        )
+                    })
+                    .unwrap_or_else(|| (String::new(), "active".to_string(), 0, String::new()));
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
                     work_item_id: work_item_id.to_string(),
@@ -2619,14 +2655,28 @@ impl AnvilRuntime {
                     summary: note.directive,
                     stack_revision: rev,
                     prompt: None,
+                    agent_name,
                 });
             }
             ProjectEvent::LeaseUpdated { lease } => {
                 let _ = self.emit_event(DaemonEvent::LeaseChanged {
                     project_id: lease.project_id.to_string(),
                     lease_id: lease.lease_id,
-                    state: format!("{:?}", lease.state).to_lowercase(),
+                    state: lease.state.as_str().to_string(),
                     summary: lease.note.unwrap_or_default(),
+                    harness: lease.harness_kind.to_string(),
+                    worker_id: lease.worker_id.to_string(),
+                    thread_id: lease.thread_id,
+                    stack_revision: lease.stack_revision,
+                    claimed_work_ids: lease
+                        .claimed_work_ids
+                        .into_iter()
+                        .map(|w| w.to_string())
+                        .collect(),
+                    negotiation_round: lease.negotiation_round,
+                    role: lease.role,
+                    owned_paths: lease.owned_paths,
+                    worktree_path: lease.worktree_path,
                 });
             }
             ProjectEvent::ThreadUpdated { thread } => {
@@ -2708,6 +2758,30 @@ impl AnvilRuntime {
                 )
             })
             .unwrap_or_else(|| (WorkerId::new(self.identity.node_id.as_str()), HarnessKind::Pi))
+    }
+
+    async fn resolve_thread_worker_and_harness(
+        &self,
+        project_id: &ProjectId,
+        thread_id: &str,
+    ) -> (WorkerId, HarnessKind) {
+        if let Ok(threads) = self.registry().list_threads(project_id).await
+            && let Some(found) = threads.into_iter().find(|t| t.thread_id == thread_id)
+        {
+            return (found.worker_id, found.harness_kind);
+        }
+        if let Ok(leases) = self.registry().list_active_leases(project_id).await
+            && let Some(found) = leases.into_iter().find(|l| l.thread_id == thread_id)
+        {
+            return (found.worker_id, found.harness_kind);
+        }
+        let (wid, default_harness) = self.project_worker_and_harness(project_id).await;
+        if let Some((prefix, _)) = thread_id.split_once('-')
+            && let Some(parsed) = HarnessKind::parse_loose(prefix)
+        {
+            return (wid, parsed);
+        }
+        (wid, default_harness)
     }
 }
 

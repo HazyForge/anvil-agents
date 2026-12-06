@@ -805,15 +805,23 @@ async fn project_lease(
     Query(q): Query<LeaseQuery>,
 ) -> impl IntoResponse {
     match bridge.project_leases(q.project_id, q.limit).await {
-        Ok((active_lease, leases, stack_revision)) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "stack_revision": stack_revision,
-                "active_lease": active_lease,
-                "leases": leases,
-            })),
-        ),
+        Ok((active_lease, leases, stack_revision)) => {
+            let active_leases: Vec<_> = leases
+                .iter()
+                .filter(|l| l.state.is_open())
+                .cloned()
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "stack_revision": stack_revision,
+                    "active_lease": active_lease,
+                    "active_leases": active_leases,
+                    "leases": leases,
+                })),
+            )
+        }
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

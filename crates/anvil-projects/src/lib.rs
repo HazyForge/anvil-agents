@@ -23,9 +23,10 @@ pub use store::InMemoryProjectStore;
 pub use store::SqliteProjectStore;
 pub use types::{
     DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, GitCommitSummary, GitRepoSnapshot,
-    GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc, LOCAL_WORKER_ID, LeaseState,
-    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectPlinthContext,
-    ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, StackLease, SteeringNote,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkerId,
-    WorkspaceBinding,
+    GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc, LOCAL_WORKER_ID, LeaseConflict,
+    LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
+    ProjectPlinthContext, ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState,
+    StackLease, SteeringNote, ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
+    WorkItemStatus, WorkerId, WorkspaceBinding, lease_scope_paths_overlap,
+    normalize_lease_scope_path,
 };

@@ -46,17 +46,20 @@ impl ProjectSnapshot {
             self.project.stack_revision
         ));
 
-        if let Some(active) = &self.stack.active {
-            s.push_str(&format!(
-                "  ACTIVE {}: \"{}\" (agent={})",
-                active.id, active.title, active.agent_name
-            ));
-            if let Some(prog) = &active.progress_note {
-                s.push_str(&format!(" [progress: {prog}]"));
-            }
-            s.push('\n');
-            for note in &active.steering_notes {
-                s.push_str(&format!("    steer: {}\n", note.directive));
+        let active_list = self.stack.all_active();
+        if !active_list.is_empty() {
+            for active in active_list {
+                s.push_str(&format!(
+                    "  ACTIVE {}: \"{}\" (agent={})",
+                    active.id, active.title, active.agent_name
+                ));
+                if let Some(prog) = &active.progress_note {
+                    s.push_str(&format!(" [progress: {prog}]"));
+                }
+                s.push('\n');
+                for note in &active.steering_notes {
+                    s.push_str(&format!("    steer: {}\n", note.directive));
+                }
             }
         } else {
             s.push_str("  ACTIVE: (idle)\n");
@@ -68,8 +71,16 @@ impl ProjectSnapshot {
                 .queued
                 .iter()
                 .map(|w| {
+                    let agent_tag = if !w.agent_name.is_empty()
+                        && w.agent_name != "default"
+                        && w.agent_name != self.project.default_agent
+                    {
+                        format!(" agent={}", w.agent_name)
+                    } else {
+                        String::new()
+                    };
                     if w.steering_notes.is_empty() {
-                        format!("{} (p={}) \"{}\"", w.id, w.priority, w.title)
+                        format!("{} (p={}{agent_tag}) \"{}\"", w.id, w.priority, w.title)
                     } else {
                         let notes: Vec<&str> = w
                             .steering_notes
@@ -77,7 +88,7 @@ impl ProjectSnapshot {
                             .map(|n| n.directive.as_str())
                             .collect();
                         format!(
-                            "{} (p={}) \"{}\" [steer: {}]",
+                            "{} (p={}{agent_tag}) \"{}\" [steer: {}]",
                             w.id,
                             w.priority,
                             w.title,

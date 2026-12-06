@@ -197,7 +197,7 @@ pub enum ProjectManagerTool {
         row = 0,
         col = 0,
         mutates_stack = true,
-        desc = "Enqueue a new work item onto this project's Outside Stack."
+        desc = "Enqueue a new work item onto this project's Outside Stack, optionally tagging a target builder harness (`codex`, `claude`, `agy`, `pi`)."
     )]
     AddTodo,
     #[tool(
@@ -265,7 +265,7 @@ pub enum ProjectManagerTool {
         row = 1,
         col = 0,
         mutates_stack = false,
-        desc = "STAGE 1 (always call first, zero builder disturbance): Inspect the active StackLease, live builder thread status, and the most recent verbatim harness events."
+        desc = "STAGE 1 (always call first, zero builder disturbance): Inspect ALL open StackLeases (per harness, role, owned_paths), live managed builder threads across harnesses, and recent verbatim harness events."
     )]
     InspectWorkingThread,
     #[tool(
@@ -333,7 +333,7 @@ pub enum ProjectManagerTool {
         row = 2,
         col = 0,
         mutates_stack = true,
-        desc = "Commit explicit brokered `claimed_work_ids` and `StackLease` state (`active`, `negotiating`, `waiting_for_user`, `settled`, or `released`) onto this project and sync the builder's stack contract."
+        desc = "Commit explicit brokered `claimed_work_ids`, `StackLease` state, optional target `harness`, `role`, disjoint `owned_paths`, and optional `worktree_path`. Enforces deterministic overlap protection so concurrent builders never overwrite each other."
     )]
     BrokerLease,
     #[tool(
@@ -355,7 +355,7 @@ pub enum ProjectManagerTool {
         row = 2,
         col = 2,
         mutates_stack = true,
-        desc = "Dispatch 1 or a cohesive bundle of top Outside Stack work items to this project's single managed builder thread (`pi`, `codex`, or `claude`). Requires `git_repo` to be Acquired and builder not paused."
+        desc = "Dispatch 1 or a cohesive bundle of Outside Stack work items to a specific builder harness (`codex`, `claude`, `agy`, or `pi`) with optional `role`, disjoint `owned_paths`, and `worktree_path`. Enforces lease conflict protection and syncs peer contracts."
     )]
     FeedBuilder,
     #[tool(
@@ -401,7 +401,7 @@ pub enum ProjectManagerTool {
         row = 3,
         col = 0,
         mutates_stack = true,
-        desc = "Switch this project's coding builder harness (`pi`, `codex`, `claude`, or `agy`) and optional model (prefer `claude` / `claude-opus-5-5` for UI polish, visual design, or video editing; `agy` defaults to `gemini-4-neon-high`)."
+        desc = "Set this project's default coding builder harness (`pi`, `codex`, `claude`, or `agy`) and optional model without shutting down other running builder harnesses."
     )]
     SetBuilderHarness,
     #[tool(

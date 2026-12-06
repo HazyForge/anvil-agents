@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use anvil_projects::{
-    HarnessKind, InMemoryKnowledgeBase, LocalGitLogReader, NewWorkItem, Project, ProjectEvent,
-    ProjectId, ProjectRegistry, PropertyState, SqliteProjectStore, ThreadOwnership, ThreadStatus,
-    TrackedThread, WorkItemStatus, WorkerId, WorkspaceBinding,
+    HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, LocalGitLogReader, NewWorkItem,
+    NoopGitLogReader, Project, ProjectEvent, ProjectId, ProjectRegistry, PropertyState,
+    SqliteProjectStore, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemStatus,
+    WorkerId, WorkspaceBinding,
 };
 
 #[tokio::test]
@@ -214,4 +215,124 @@ async fn sqlite_persists_worker_workspace_properties_and_threads() {
     let after1 = reg.list_harness_events(&pid, 1, 10).await.unwrap();
     assert_eq!(after1.len(), 1);
     assert_eq!(after1[0].seq, 2);
+}
+
+#[tokio::test]
+async fn concurrent_multi_harness_leases_coexist_and_detect_scope_conflicts() {
+    for is_sqlite in [false, true] {
+        let store: Arc<dyn anvil_projects::ProjectStore> = if is_sqlite {
+            Arc::new(SqliteProjectStore::in_memory().unwrap())
+        } else {
+            Arc::new(InMemoryProjectStore::new())
+        };
+        let reg = ProjectRegistry::new(
+            store,
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let pid = ProjectId::new("pulse-flags");
+        reg.register_project(Project::new("pulse-flags", "Pulse Flags"))
+            .await
+            .unwrap();
+        let wi1 = reg
+            .enqueue(
+                &pid,
+                NewWorkItem::new("Rust backend", "Implement PATCH /api/flags").with_agent("codex"),
+            )
+            .await
+            .unwrap();
+        let wi2 = reg
+            .enqueue(
+                &pid,
+                NewWorkItem::new("Vite UI", "Implement rollout sliders").with_agent("claude"),
+            )
+            .await
+            .unwrap();
+
+        reg.sync_work_status(&pid, &wi1.id, anvil_projects::WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        reg.sync_work_status(&pid, &wi2.id, anvil_projects::WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+
+        let stack = reg.project_stack(&pid).await.unwrap();
+        assert_eq!(stack.active_items.len(), 2, "both active items tracked");
+        assert!(stack.queued.is_empty());
+
+        let codex_lease = StackLease::new(
+            "lease-codex",
+            pid.clone(),
+            "codex-pulse-flags",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            2,
+            vec![wi1.id.clone()],
+        )
+        .with_role("backend")
+        .with_owned_paths(["backend/**", "docs/API_CONTRACT.md"]);
+        reg.upsert_lease(codex_lease.clone()).await.unwrap();
+
+        let claude_lease = StackLease::new(
+            "lease-claude",
+            pid.clone(),
+            "claude-pulse-flags",
+            WorkerId::local(),
+            HarnessKind::Claude,
+            2,
+            vec![wi2.id.clone()],
+        )
+        .with_role("ui")
+        .with_owned_paths(["frontend/**"]);
+        // Disjoint paths on the same worktree => ZERO conflict!
+        assert!(
+            claude_lease
+                .conflicts_with(&codex_lease, Some("/repo/pulse-flags"))
+                .is_none()
+        );
+        reg.upsert_lease(claude_lease.clone()).await.unwrap();
+
+        // Both Codex and Claude leases stay open concurrently!
+        let active_leases = reg.list_active_leases(&pid).await.unwrap();
+        assert_eq!(active_leases.len(), 2);
+        let c = reg
+            .get_active_lease_for_harness(&pid, HarnessKind::Codex)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.role.as_deref(), Some("backend"));
+        assert_eq!(c.owned_paths, vec!["backend/**", "docs/API_CONTRACT.md"]);
+        let cl = reg
+            .get_active_lease_for_harness(&pid, HarnessKind::Claude)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cl.role.as_deref(), Some("ui"));
+        assert_eq!(cl.owned_paths, vec!["frontend/**"]);
+
+        // Overlapping path on the same worktree IS detected as a conflict:
+        let bad_claude = StackLease::new(
+            "lease-claude-bad",
+            pid.clone(),
+            "claude-pulse-flags",
+            WorkerId::local(),
+            HarnessKind::Claude,
+            2,
+            vec![wi2.id.clone()],
+        )
+        .with_owned_paths(["backend/src/flags.rs"]);
+        let conflict = bad_claude
+            .conflicts_with(&codex_lease, Some("/repo/pulse-flags"))
+            .expect("overlapping path must conflict");
+        assert_eq!(conflict.other_harness, HarnessKind::Codex);
+        assert!(!conflict.overlapping_paths.is_empty());
+
+        // Same overlapping path on a DIFFERENT worktree is allowed (git worktree isolation):
+        let wt_claude = bad_claude.with_worktree_path("/worktrees/pulse-flags/feat-ui");
+        assert!(
+            wt_claude
+                .conflicts_with(&codex_lease, Some("/repo/pulse-flags"))
+                .is_none()
+        );
+    }
 }

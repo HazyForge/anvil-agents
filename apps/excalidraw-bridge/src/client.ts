@@ -300,6 +300,7 @@ export const bridgeApi = {
       ok: boolean;
       stack_revision: number;
       active_lease: StackLeaseSnapshot | null;
+      active_leases?: StackLeaseSnapshot[];
       leases: StackLeaseSnapshot[];
     }>(`/api/projects/lease?project_id=${encodeURIComponent(project_id)}&limit=${limit}`),
   publishOutbound: (req: {

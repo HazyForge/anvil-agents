@@ -701,10 +701,16 @@ fn builder_station_property_steward_and_unsure_ask_factory_render_cleanly() {
         LeaseUpdated {
             project_id: "hazy-trade".into(),
             lease_id: "lease-ht-1".into(),
+            harness: "pi".into(),
+            worker_id: "local".into(),
+            thread_id: "pi-hazy-trade".into(),
             stack_revision: 3,
             claimed_work_ids: vec!["wi-1".into()],
             state: "active".into(),
             negotiation_round: 0,
+            role: None,
+            owned_paths: Vec::new(),
+            worktree_path: None,
             note: Some("Dispatched via prompt".into()),
         }
     );
@@ -2496,6 +2502,183 @@ fn remote_machine_worker_renders_mesh_relay_perimeter_cable_and_host_offline_sta
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), struck: true, .. }
             if id == "pbuilder_cube_edge-agent" && lbl == "OFFLINE"
     )));
+}
+
+#[test]
+fn multi_builder_concurrent_bays_render_distinct_scoped_leases_and_clean_host_labels() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 1,
+        node_id: "node-5375328f404040a083b21dde5b56b11c".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "static".into(),
+        peers: Vec::new(),
+    }));
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "pulse-flags".into(),
+        name: "Pulse Flags".into(),
+        summary: "Rust + Vite feature flag service".into(),
+        default_agent: "codex".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
+        project_id: "pulse-flags".into(),
+        git_repo_state: "acquired".into(),
+        worker_id: "node-5375328f404040a083b21dde5b56b11c".into(),
+        workspace_path: Some("/workspaces/pulse-flags".into()),
+        verified_git: true,
+        preferred_harness: "codex".into(),
+        preferred_model: "gpt-6.2-sol".into(),
+        builder_paused: false,
+        desired_worktree_limit: 3,
+    });
+    engine.apply(anvil_iso::VizEvent::WorkActivated {
+        project_id: "pulse-flags".into(),
+        work_id: "wi-1".into(),
+        title: "Add Rust search & audit API".into(),
+        agent_name: "codex".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::WorkActivated {
+        project_id: "pulse-flags".into(),
+        work_id: "wi-2".into(),
+        title: "Add Vite search bar & audit drawer".into(),
+        agent_name: "claude".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::LeaseUpdated {
+        project_id: "pulse-flags".into(),
+        lease_id: "lease-codex-1".into(),
+        harness: "codex".into(),
+        worker_id: "node-5375328f404040a083b21dde5b56b11c".into(),
+        thread_id: "codex-pulse-flags".into(),
+        stack_revision: 4,
+        claimed_work_ids: vec!["wi-1".into()],
+        state: "active".into(),
+        negotiation_round: 0,
+        role: Some("backend".into()),
+        owned_paths: vec!["backend/**".into(), "docs/API_CONTRACT.md".into()],
+        worktree_path: None,
+        note: Some("Codex owns Rust backend".into()),
+    });
+    engine.apply(anvil_iso::VizEvent::LeaseUpdated {
+        project_id: "pulse-flags".into(),
+        lease_id: "lease-claude-1".into(),
+        harness: "claude".into(),
+        worker_id: "node-5375328f404040a083b21dde5b56b11c".into(),
+        thread_id: "claude-pulse-flags".into(),
+        stack_revision: 5,
+        claimed_work_ids: vec!["wi-2".into()],
+        state: "active".into(),
+        negotiation_round: 0,
+        role: Some("ui".into()),
+        owned_paths: vec!["frontend/**".into()],
+        worktree_path: None,
+        note: Some("Claude owns Vite UI".into()),
+    });
+    engine.apply(anvil_iso::VizEvent::FeederDispatched {
+        project_id: "pulse-flags".into(),
+        worker_id: "node-5375328f404040a083b21dde5b56b11c".into(),
+        harness: "codex".into(),
+        model: "gpt-6.2-sol".into(),
+        mode: "prompt".into(),
+        work_ids: vec!["wi-1".into()],
+        prompt_preview: "Implement backend search endpoint".into(),
+        disposition: "started".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::FeederDispatched {
+        project_id: "pulse-flags".into(),
+        worker_id: "node-5375328f404040a083b21dde5b56b11c".into(),
+        harness: "claude".into(),
+        model: "claude-opus-5-5".into(),
+        mode: "prompt".into(),
+        work_ids: vec!["wi-2".into()],
+        prompt_preview: "Build Vite search + audit panel".into(),
+        disposition: "started".into(),
+    });
+
+    let scene = engine.render_scene();
+
+    // 1. Both Builder Bays exist simultaneously with non-overlapping x footprints!
+    let codex_pad = scene.primitives.iter().find_map(|p| match p {
+        anvil_iso::RenderPrimitive::Box { id, x, w, .. } if id == "pbuilder_pad_pulse-flags" => {
+            Some((x, w))
+        }
+        _ => None,
+    });
+    let claude_pad = scene.primitives.iter().find_map(|p| match p {
+        anvil_iso::RenderPrimitive::Box { id, x, w, .. }
+            if id == "pbuilder_bay_pulse-flags_claude_pad" =>
+        {
+            Some((x, w))
+        }
+        _ => None,
+    });
+    let (&cx, &cw) = codex_pad.expect("Codex bay pad rendered");
+    let (&lx, &_lw) = claude_pad.expect("Claude bay pad rendered");
+    assert!(
+        cx + cw < lx,
+        "Codex bay ({cx}..{}) must sit strictly left of Claude bay ({lx}..)",
+        cx + cw
+    );
+
+    // 2. Separate Lease Pods + Scope Isolation Seam Barrier + upgraded 2x hub socket
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pbuilder_lease_pulse-flags" && lbl == "L:wi-1"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pbuilder_lease_pulse-flags_claude" && lbl == "L:wi-2"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pbuilder_seam_pulse-flags_codex_claude" && lbl == "LOCK"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "psocket_pulse-flags" && lbl == "2×"
+    )));
+
+    // 3. Both bays render distinct ModelTag pills with clean resolved host label (NO raw node-UUID!)
+    let codex_tag = scene.primitives.iter().find_map(|p| match p {
+        anvil_iso::RenderPrimitive::ModelTag {
+            id,
+            model_label,
+            detail,
+            ..
+        } if id == "pbuilder_model_tag_pulse-flags" => Some((model_label.clone(), detail.clone())),
+        _ => None,
+    });
+    let claude_tag = scene.primitives.iter().find_map(|p| match p {
+        anvil_iso::RenderPrimitive::ModelTag {
+            id,
+            model_label,
+            detail,
+            ..
+        } if id == "pbuilder_model_tag_pulse-flags_claude" => {
+            Some((model_label.clone(), detail.clone()))
+        }
+        _ => None,
+    });
+    let (c_model, c_detail) = codex_tag.expect("Codex ModelTag present");
+    let (l_model, l_detail) = claude_tag.expect("Claude ModelTag present");
+    assert_eq!(c_model, "codex · gpt-6.2-sol");
+    assert_eq!(l_model, "claude · claude-opus-5-5");
+    assert!(
+        c_detail.as_deref().unwrap_or("").contains("ubuntu-wsl")
+            && !c_detail.as_deref().unwrap_or("").contains("node-5375"),
+        "expected clean ubuntu-wsl host label, got {c_detail:?}"
+    );
+    assert!(
+        l_detail.as_deref().unwrap_or("").contains("ubuntu-wsl")
+            && l_detail.as_deref().unwrap_or("").contains("[UI]"),
+        "expected [UI] + ubuntu-wsl on Claude ModelTag, got {l_detail:?}"
+    );
 }
 
 fn assert_unique_ids(elements: &[Value]) {

@@ -645,6 +645,18 @@ pub enum VizEvent {
         negotiation_round: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(default)]
+        harness: String,
+        #[serde(default)]
+        worker_id: String,
+        #[serde(default)]
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owned_paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
     },
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {

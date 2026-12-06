@@ -9,4 +9,7 @@ pub mod manager;
 pub use anvil_categorizer::{
     ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
 };
-pub use manager::{HarnessProjectOrganizer, build_stack_contract_markdown};
+pub use manager::{
+    HarnessProjectOrganizer, build_stack_contract_markdown,
+    build_stack_contract_markdown_for_harness,
+};

@@ -5,7 +5,10 @@ use anvil_categorizer::{
     ProjectOrganizeRequest, ProjectStackOrganizer,
 };
 use anvil_messages::{BurstId, InMemoryHistoryStore};
-use anvil_project_manager::{HarnessProjectOrganizer, build_stack_contract_markdown};
+use anvil_project_manager::{
+    HarnessProjectOrganizer, build_stack_contract_markdown,
+    build_stack_contract_markdown_for_harness,
+};
 use anvil_projects::{
     HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, LeaseState, LocalGitLogReader,
     NewHarnessEvent, NewWorkItem, Project, ProjectId, ProjectRegistry, StackLease, WorkItemId,
@@ -974,4 +977,186 @@ async fn checkpoint_blocks_duplicate_result_publish_unless_run_completed_open_wo
     let deliveries2 = outbound.flush_now().await;
     assert_eq!(deliveries2.len(), 1);
     assert!(deliveries2[0].content.contains("circle simulation"));
+}
+
+#[tokio::test]
+async fn multi_builder_concurrent_leases_enforce_disjoint_scopes_and_render_peer_contracts() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(
+            Project::new("pulse-flags", "Pulse Flags")
+                .with_summary("Rust backend (Codex) + Vite UI (Claude)")
+                .with_workspace(
+                    WorkspaceBinding::local("/tmp/pulse-flags-demo").with_git_verified(true),
+                ),
+        )
+        .await
+        .unwrap();
+
+    let mock = MockModel::new();
+    // Turn 1: Queue wi-1 (codex) + wi-2 (claude)
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![
+            ToolCall::new(
+                "mb-1",
+                "add_todo",
+                json!({
+                    "title": "Rust rollout API",
+                    "prompt": "Add PATCH /api/flags/:key in backend/",
+                    "priority": 5,
+                    "agent_name": "codex"
+                }),
+            ),
+            ToolCall::new(
+                "mb-2",
+                "add_todo",
+                json!({
+                    "title": "Vite rollout UI",
+                    "prompt": "Build interactive sliders in frontend/",
+                    "priority": 5,
+                    "agent_name": "claude"
+                }),
+            ),
+        ],
+    ))
+    // Turn 2: Broker Codex backend lease on backend/** + docs/API_CONTRACT.md
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "mb-3",
+            "broker_lease",
+            json!({
+                "claimed_work_ids": ["wi-1"],
+                "state": "active",
+                "harness": "codex",
+                "role": "backend",
+                "owned_paths": ["backend/**", "docs/API_CONTRACT.md"],
+                "note": "Codex owns Rust API & contract"
+            }),
+        )],
+    ))
+    // Turn 3: Attempt overlapping Claude lease on backend/src/flags.rs -> MUST FAIL with LEASE CONFLICT!
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "mb-4",
+            "broker_lease",
+            json!({
+                "claimed_work_ids": ["wi-2"],
+                "state": "active",
+                "harness": "claude",
+                "role": "ui",
+                "owned_paths": ["frontend/**", "backend/src/flags.rs"],
+                "note": "Conflicting test lease"
+            }),
+        )],
+    ))
+    // Turn 4: Broker clean disjoint Claude lease on frontend/** -> MUST SUCCEED concurrently with Codex!
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "mb-5",
+            "broker_lease",
+            json!({
+                "claimed_work_ids": ["wi-2"],
+                "state": "active",
+                "harness": "claude",
+                "role": "ui",
+                "owned_paths": ["frontend/**"],
+                "note": "Claude owns Vite UI only"
+            }),
+        )],
+    ))
+    // Turn 5: Inspect working thread -> must report BOTH open leases
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "mb-6",
+            "inspect_working_thread",
+            json!({ "tail_count": 5 }),
+        )],
+    ))
+    .push_response(ModelResponse::text(
+        "Brokered concurrent disjoint leases for codex (wi-1, backend/**) and claude (wi-2, frontend/**).",
+    ));
+
+    let organizer = HarnessProjectOrganizer::new(mock);
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+
+    let global_context = registry.global_context().await.unwrap();
+    let out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-multi-builder".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Build Rust API + Vite UI in parallel".into(),
+                directive: "Use Codex for backend/** and Claude for frontend/** with disjoint leases.".into(),
+                priority: 5,
+                source_message_ids: vec!["msg-mb-1".into()],
+                target_work_id: None,
+                history_tail: Vec::new(),
+                global_context,
+                project_context: String::new(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("pm run ok");
+    assert_eq!(out.tool_calls_executed, 6);
+
+    let mut saw_conflict = false;
+    let mut saw_both_in_inspect = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            success,
+            result_summary,
+            ..
+        } = ev
+        {
+            if tool_call_id == "mb-4" {
+                assert!(!success, "overlapping lease must be rejected");
+                assert!(result_summary.contains("LEASE CONFLICT"));
+                saw_conflict = true;
+            }
+            if tool_call_id == "mb-6" {
+                assert!(success);
+                assert!(result_summary.contains("active_leases (2)"));
+                saw_both_in_inspect = true;
+            }
+        }
+    }
+    assert!(saw_conflict, "expected deterministic LEASE CONFLICT rejection");
+    assert!(saw_both_in_inspect, "expected inspect_working_thread to show both open leases");
+
+    // Verify both leases remain open concurrently in ProjectRegistry
+    let open_leases = registry.list_active_leases(&pid).await.unwrap();
+    assert_eq!(open_leases.len(), 2);
+
+    // Verify per-harness stack-contract.md gives each builder its OWN scope and peer DO NOT TOUCH!
+    let codex_md =
+        build_stack_contract_markdown_for_harness(&registry, &pid, HarnessKind::Codex).await;
+    assert!(codex_md.contains("YOUR OWNED PATHS (Authorized To Edit):"));
+    assert!(codex_md.contains("backend/**"));
+    assert!(codex_md.contains("PEER ACTIVE BUILDERS"));
+    assert!(codex_md.contains("STRICT DO NOT TOUCH"));
+    assert!(codex_md.contains("frontend/**"));
+    assert!(codex_md.contains("Rust rollout API"));
+    assert!(codex_md.contains("ACTIVE WORK ON PEER BUILDERS"));
+
+    let claude_md =
+        build_stack_contract_markdown_for_harness(&registry, &pid, HarnessKind::Claude).await;
+    assert!(claude_md.contains("frontend/**"));
+    assert!(claude_md.contains("STRICT DO NOT TOUCH"));
+    assert!(claude_md.contains("backend/**"));
+    assert!(claude_md.contains("Vite rollout UI"));
 }

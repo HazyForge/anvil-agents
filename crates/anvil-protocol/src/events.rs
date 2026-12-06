@@ -146,12 +146,32 @@ pub enum DaemonEvent {
         stack_revision: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
+        #[serde(default)]
+        agent_name: String,
     },
     LeaseChanged {
         project_id: String,
         lease_id: String,
         state: String,
         summary: String,
+        #[serde(default)]
+        harness: String,
+        #[serde(default)]
+        worker_id: String,
+        #[serde(default)]
+        thread_id: String,
+        #[serde(default)]
+        stack_revision: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        claimed_work_ids: Vec<String>,
+        #[serde(default)]
+        negotiation_round: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owned_paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
     },
     WorkspaceHostStatusChanged {
         project_id: String,

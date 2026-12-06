@@ -109,12 +109,51 @@ pub struct WorkItemViz {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuilderSlotViz {
+    pub harness: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_local_worker")]
+    pub worker_id: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default = "default_unbound_status")]
+    pub status: String,
+    #[serde(default)]
+    pub active_tool: Option<String>,
+    #[serde(default)]
+    pub rolling_summary: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub owned_paths: Vec<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub lease_state: Option<String>,
+    #[serde(default)]
+    pub claimed_work_ids: Vec<String>,
+    #[serde(default)]
+    pub lease_round: u8,
+    #[serde(default)]
+    pub lease_note: Option<String>,
+    #[serde(default)]
+    pub stack_revision: u64,
+    #[serde(default)]
+    pub last_active_tick: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectVizState {
     pub id: String,
     pub name: String,
     pub summary: String,
     pub default_agent: String,
     pub active: Option<WorkItemViz>,
+    #[serde(default)]
+    pub active_items: Vec<WorkItemViz>,
     pub queued: Vec<WorkItemViz>,
     pub recent_terminal: Vec<WorkItemViz>,
     pub kb_docs: Vec<String>,
@@ -158,6 +197,9 @@ pub struct ProjectVizState {
     pub active_lease_round: u8,
     #[serde(default)]
     pub active_lease_note: Option<String>,
+    /// Per-harness concurrent Builder Bays (e.g. `codex` backend + `claude` UI side-by-side).
+    #[serde(default)]
+    pub builder_slots: BTreeMap<String, BuilderSlotViz>,
     // Live Isometric Filesystem Tree state (populated when git_repo / folder workspace is acquired)
     #[serde(default)]
     pub fs_entries: Vec<FsTreeEntryViz>,
@@ -1810,6 +1852,7 @@ impl IsoSceneEngine {
                         summary,
                         default_agent,
                         active: None,
+                        active_items: Vec::new(),
                         queued: Vec::new(),
                         recent_terminal: Vec::new(),
                         kb_docs: vec!["overview".to_string()],
@@ -1833,6 +1876,7 @@ impl IsoSceneEngine {
                         active_lease_claimed: Vec::new(),
                         active_lease_round: 0,
                         active_lease_note: None,
+                        builder_slots: BTreeMap::new(),
                         fs_entries: Vec::new(),
                         fs_file_edit_seq: BTreeMap::new(),
                         fs_diff_previews: BTreeMap::new(),
@@ -1907,6 +1951,8 @@ impl IsoSceneEngine {
                 item.status = "active".to_string();
                 item.title = title;
                 item.agent_name = agent_name;
+                proj.active_items.retain(|w| w.id != work_id);
+                proj.active_items.push(item.clone());
                 proj.active = Some(item);
                 proj.last_event_note = Some(format!("active {work_id}"));
                 proj.last_touched_tick = tick;
@@ -1922,6 +1968,9 @@ impl IsoSceneEngine {
                 {
                     active.progress_note = Some(progress.clone());
                 }
+                if let Some(active) = proj.active_items.iter_mut().find(|w| w.id == work_id) {
+                    active.progress_note = Some(progress.clone());
+                }
                 proj.last_event_note = Some(format!("progress: {}", truncate(&progress, 28)));
                 proj.last_touched_tick = tick;
             }
@@ -1934,6 +1983,9 @@ impl IsoSceneEngine {
                 if let Some(active) = proj.active.as_mut()
                     && active.id == work_id
                 {
+                    active.steering_notes.push(directive.clone());
+                }
+                if let Some(active) = proj.active_items.iter_mut().find(|w| w.id == work_id) {
                     active.steering_notes.push(directive.clone());
                 } else if let Some(q) = proj.queued.iter_mut().find(|w| w.id == work_id) {
                     q.steering_notes.push(directive.clone());
@@ -1966,10 +2018,21 @@ impl IsoSceneEngine {
                 result_summary,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
-                let mut item = proj
-                    .active
-                    .take()
-                    .filter(|w| w.id == work_id)
+                let removed_from_vec = proj
+                    .active_items
+                    .iter()
+                    .position(|w| w.id == work_id)
+                    .map(|idx| proj.active_items.remove(idx));
+                let removed_from_primary = if proj.active.as_ref().is_some_and(|w| w.id == work_id) {
+                    proj.active.take()
+                } else {
+                    None
+                };
+                if proj.active.is_none() {
+                    proj.active = proj.active_items.last().cloned();
+                }
+                let mut item = removed_from_vec
+                    .or(removed_from_primary)
                     .unwrap_or(WorkItemViz {
                         id: work_id.clone(),
                         title,
@@ -1994,14 +2057,25 @@ impl IsoSceneEngine {
                 reason,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
-                let removed = if proj.active.as_ref().is_some_and(|w| w.id == work_id) {
+                let removed_from_vec = proj
+                    .active_items
+                    .iter()
+                    .position(|w| w.id == work_id)
+                    .map(|idx| proj.active_items.remove(idx));
+                let removed_from_primary = if proj.active.as_ref().is_some_and(|w| w.id == work_id) {
                     proj.active.take()
                 } else {
+                    None
+                };
+                if proj.active.is_none() {
+                    proj.active = proj.active_items.last().cloned();
+                }
+                let removed = removed_from_vec.or(removed_from_primary).or_else(|| {
                     proj.queued
                         .iter()
                         .position(|w| w.id == work_id)
                         .map(|idx| proj.queued.remove(idx))
-                };
+                });
                 let mut item = removed.unwrap_or(WorkItemViz {
                     id: work_id.clone(),
                     title: title.clone(),
@@ -2032,10 +2106,21 @@ impl IsoSceneEngine {
                 error,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
-                let mut item = proj
-                    .active
-                    .take()
-                    .filter(|w| w.id == work_id)
+                let removed_from_vec = proj
+                    .active_items
+                    .iter()
+                    .position(|w| w.id == work_id)
+                    .map(|idx| proj.active_items.remove(idx));
+                let removed_from_primary = if proj.active.as_ref().is_some_and(|w| w.id == work_id) {
+                    proj.active.take()
+                } else {
+                    None
+                };
+                if proj.active.is_none() {
+                    proj.active = proj.active_items.last().cloned();
+                }
+                let mut item = removed_from_vec
+                    .or(removed_from_primary)
                     .unwrap_or(WorkItemViz {
                         id: work_id.clone(),
                         title,
@@ -2108,12 +2193,39 @@ impl IsoSceneEngine {
                 if git_repo_state == "host_offline" {
                     proj.builder_status = "host_offline".to_string();
                     proj.builder_active_tool = None;
+                    for slot in proj.builder_slots.values_mut() {
+                        if slot.worker_id == proj.worker_id || slot.worker_id == "local" {
+                            slot.status = "host_offline".to_string();
+                            slot.active_tool = None;
+                        }
+                    }
                 } else if git_repo_state == "acquired"
                     && matches!(proj.builder_status.as_str(), "unbound" | "host_offline")
                 {
                     proj.builder_status = "idle".to_string();
                 } else if git_repo_state != "acquired" && proj.builder_status == "idle" {
                     proj.builder_status = "unbound".to_string();
+                }
+                let pref_h = normalize_harness_key(&proj.builder_harness);
+                let pref_worker = proj.worker_id.clone();
+                let pref_model = proj.builder_model.clone();
+                let target_status = if git_repo_state == "host_offline" {
+                    "host_offline".to_string()
+                } else if git_repo_state == "acquired" {
+                    "idle".to_string()
+                } else {
+                    "unbound".to_string()
+                };
+                let slot = ensure_builder_slot(proj, &pref_h, tick);
+                slot.worker_id = pref_worker;
+                if !pref_model.trim().is_empty() {
+                    slot.model = pref_model;
+                }
+                if matches!(slot.status.as_str(), "unbound" | "host_offline")
+                    || target_status == "host_offline"
+                    || (target_status == "unbound" && slot.status == "idle")
+                {
+                    slot.status = target_status;
                 }
                 proj.last_event_note = Some(if builder_paused {
                     "builder paused".to_string()
@@ -2147,18 +2259,31 @@ impl IsoSceneEngine {
                         proj.external_threads.push(thread_id);
                     }
                 } else {
-                    proj.worker_id = worker_id;
-                    proj.builder_harness = harness;
+                    let slot_h = normalize_harness_key(&harness);
+                    proj.worker_id = worker_id.clone();
+                    proj.builder_harness = slot_h.clone();
                     if !model.trim().is_empty() {
-                        proj.builder_model = model;
+                        proj.builder_model = model.clone();
                     }
-                    proj.builder_thread_id = Some(thread_id);
+                    proj.builder_thread_id = Some(thread_id.clone());
                     proj.builder_status = status.clone();
-                    proj.builder_active_tool = active_tool;
+                    proj.builder_active_tool = active_tool.clone();
                     if !rolling_summary.trim().is_empty() {
-                        proj.builder_summary = rolling_summary;
+                        proj.builder_summary = rolling_summary.clone();
                     }
-                    proj.last_event_note = Some(format!("builder: {status}"));
+                    let slot = ensure_builder_slot(proj, &slot_h, tick);
+                    slot.worker_id = worker_id;
+                    if !model.trim().is_empty() {
+                        slot.model = model;
+                    }
+                    slot.thread_id = Some(thread_id);
+                    slot.status = status.clone();
+                    slot.active_tool = active_tool;
+                    if !rolling_summary.trim().is_empty() {
+                        slot.rolling_summary = rolling_summary;
+                    }
+                    slot.last_active_tick = tick;
+                    proj.last_event_note = Some(format!("{slot_h}: {status}"));
                 }
                 proj.last_touched_tick = tick;
             }
@@ -2172,18 +2297,35 @@ impl IsoSceneEngine {
                 summary,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
-                proj.builder_thread_id = Some(thread_id);
+                let slot_h = find_builder_slot_harness_for_thread(proj, &thread_id);
+                proj.builder_thread_id = Some(thread_id.clone());
+                let slot_note = {
+                    let slot = ensure_builder_slot(proj, &slot_h, tick);
+                    slot.thread_id = Some(thread_id);
+                    slot.last_active_tick = tick;
+                    if phase == "started" {
+                        slot.status = "busy".to_string();
+                        slot.active_tool = Some(tool_name.clone());
+                        format!("{slot_h} tool: {tool_name}…")
+                    } else {
+                        slot.active_tool = None;
+                        if !summary.trim().is_empty() {
+                            slot.rolling_summary = summary.clone();
+                        }
+                        if is_error {
+                            format!("{slot_h} tool ! {tool_name}")
+                        } else {
+                            format!("{slot_h} tool ✓ {tool_name}")
+                        }
+                    }
+                };
                 if phase == "started" {
                     proj.builder_status = "busy".to_string();
                     proj.builder_active_tool = Some(tool_name.clone());
-                    proj.last_event_note = Some(format!("pi tool: {tool_name}…"));
+                    proj.last_event_note = Some(slot_note);
                 } else {
                     proj.builder_active_tool = None;
-                    proj.last_event_note = Some(if is_error {
-                        format!("pi tool ! {tool_name}")
-                    } else {
-                        format!("pi tool ✓ {tool_name}")
-                    });
+                    proj.last_event_note = Some(slot_note);
                     if !summary.trim().is_empty() {
                         proj.builder_summary = summary.clone();
                     }
@@ -2205,10 +2347,9 @@ impl IsoSceneEngine {
                                     }
                                 })
                                 .collect();
-                            let harness = proj.builder_harness.clone();
                             apply_fs_file_edits(
                                 proj,
-                                &harness,
+                                &slot_h,
                                 &tool_name,
                                 &inferred,
                                 &statuses,
@@ -2231,20 +2372,33 @@ impl IsoSceneEngine {
                 disposition,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
+                let slot_h = normalize_harness_key(&harness);
                 proj.worker_id = worker_id.clone();
-                proj.builder_harness = harness.clone();
+                proj.builder_harness = slot_h.clone();
                 if !model.trim().is_empty() {
                     proj.builder_model = model.clone();
                 }
                 proj.builder_status = "busy".to_string();
-                proj.last_event_note = Some(format!("feed ({mode}) → {harness}"));
+                {
+                    let slot = ensure_builder_slot(proj, &slot_h, tick);
+                    slot.worker_id = worker_id.clone();
+                    if !model.trim().is_empty() {
+                        slot.model = model.clone();
+                    }
+                    slot.status = "busy".to_string();
+                    if !work_ids.is_empty() {
+                        slot.claimed_work_ids = work_ids.clone();
+                    }
+                    slot.last_active_tick = tick;
+                }
+                proj.last_event_note = Some(format!("feed ({mode}) → {slot_h}"));
                 proj.last_touched_tick = tick;
                 self.feeder_flows.push(FeederFlowViz {
                     id: format!("feed_{project_id}_{tick}"),
                     project_id,
                     direction: "feed".to_string(),
                     worker_id,
-                    harness,
+                    harness: slot_h,
                     model: Some(model),
                     mode_or_reason: format!("{mode} ({disposition})"),
                     work_ids,
@@ -2262,22 +2416,43 @@ impl IsoSceneEngine {
                 reason,
                 delta_preview,
             } => {
+                let slot_h = normalize_harness_key(&harness);
                 let model = {
                     let proj = self.ensure_project(&project_id, tick);
-                    if reason.contains("settled") || reason.contains("idle") {
-                        proj.builder_status = "idle".to_string();
-                        proj.builder_active_tool = None;
+                    let settled = reason.contains("settled") || reason.contains("idle");
+                    let slot_model = {
+                        let slot = ensure_builder_slot(proj, &slot_h, tick);
+                        if !worker_id.trim().is_empty() {
+                            slot.worker_id = worker_id.clone();
+                        }
+                        if settled {
+                            slot.status = "idle".to_string();
+                            slot.active_tool = None;
+                        }
+                        slot.last_active_tick = tick;
+                        slot.model.clone()
+                    };
+                    if settled {
+                        let any_busy = proj.builder_slots.values().any(|s| s.status == "busy");
+                        if !any_busy {
+                            proj.builder_status = "idle".to_string();
+                            proj.builder_active_tool = None;
+                        }
                     }
-                    proj.last_event_note = Some(format!("checkpoint: {reason}"));
+                    proj.last_event_note = Some(format!("checkpoint ({slot_h}): {reason}"));
                     proj.last_touched_tick = tick;
-                    proj.builder_model.clone()
+                    if slot_model.trim().is_empty() {
+                        proj.builder_model.clone()
+                    } else {
+                        slot_model
+                    }
                 };
                 self.feeder_flows.push(FeederFlowViz {
                     id: format!("chk_{project_id}_{tick}"),
                     project_id,
                     direction: "checkpoint".to_string(),
                     worker_id,
-                    harness,
+                    harness: slot_h,
                     model: Some(model),
                     mode_or_reason: reason,
                     work_ids: Vec::new(),
@@ -2291,10 +2466,16 @@ impl IsoSceneEngine {
             VizEvent::LeaseUpdated {
                 project_id,
                 lease_id,
+                harness,
+                worker_id,
+                thread_id,
                 stack_revision,
                 claimed_work_ids,
                 state,
                 negotiation_round,
+                role,
+                owned_paths,
+                worktree_path,
                 note,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
@@ -2304,13 +2485,56 @@ impl IsoSceneEngine {
                 proj.active_lease_claimed = claimed_work_ids.clone();
                 proj.active_lease_round = negotiation_round;
                 proj.active_lease_note = note.clone();
+
+                let slot_h = if !harness.trim().is_empty() {
+                    normalize_harness_key(&harness)
+                } else if let Some((existing_h, _)) = proj
+                    .builder_slots
+                    .iter()
+                    .find(|(_, s)| s.lease_id.as_deref() == Some(lease_id.as_str()))
+                {
+                    existing_h.clone()
+                } else {
+                    normalize_harness_key(&proj.builder_harness)
+                };
+                {
+                    let slot = ensure_builder_slot(proj, &slot_h, tick);
+                    if !worker_id.trim().is_empty() {
+                        slot.worker_id = worker_id;
+                    }
+                    if !thread_id.trim().is_empty() {
+                        slot.thread_id = Some(thread_id);
+                    }
+                    if role.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+                        slot.role = role;
+                    }
+                    if !owned_paths.is_empty() {
+                        slot.owned_paths = owned_paths;
+                    }
+                    if worktree_path
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                    {
+                        slot.worktree_path = worktree_path;
+                    }
+                    slot.lease_id = Some(lease_id.clone());
+                    slot.lease_state = Some(state.clone());
+                    slot.claimed_work_ids = claimed_work_ids.clone();
+                    slot.lease_round = negotiation_round;
+                    slot.lease_note = note.clone();
+                    slot.stack_revision = stack_revision;
+                    slot.last_active_tick = tick;
+                    if slot.status == "unbound" {
+                        slot.status = "idle".to_string();
+                    }
+                }
                 let claimed_txt = if claimed_work_ids.is_empty() {
                     "none".to_string()
                 } else {
                     claimed_work_ids.join(",")
                 };
                 proj.last_event_note = Some(format!(
-                    "lease {state} [{claimed_txt}] r{stack_revision}"
+                    "{slot_h} lease {state} [{claimed_txt}] r{stack_revision}"
                 ));
                 proj.last_touched_tick = tick;
             }
@@ -3896,6 +4120,7 @@ impl IsoSceneEngine {
                 summary: String::new(),
                 default_agent: "default".to_string(),
                 active: None,
+                active_items: Vec::new(),
                 queued: Vec::new(),
                 recent_terminal: Vec::new(),
                 kb_docs: vec!["overview".to_string()],
@@ -3919,6 +4144,7 @@ impl IsoSceneEngine {
                 active_lease_claimed: Vec::new(),
                 active_lease_round: 0,
                 active_lease_note: None,
+                builder_slots: BTreeMap::new(),
                 fs_entries: Vec::new(),
                 fs_file_edit_seq: BTreeMap::new(),
                 fs_diff_previews: BTreeMap::new(),
@@ -3936,6 +4162,142 @@ impl IsoSceneEngine {
             &mut self.projects[idx]
         }
     }
+}
+
+pub(crate) fn normalize_harness_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        default_pi_harness()
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn default_model_for_harness(harness: &str) -> String {
+    match harness.trim().to_ascii_lowercase().as_str() {
+        "claude" => "claude-opus-5-5".to_string(),
+        "codex" => "gpt-6.2-sol".to_string(),
+        "agy" => "agy".to_string(),
+        _ => default_pi_model(),
+    }
+}
+
+fn ensure_builder_slot<'a>(
+    proj: &'a mut ProjectVizState,
+    harness: &str,
+    tick: u64,
+) -> &'a mut BuilderSlotViz {
+    let key = normalize_harness_key(harness);
+    let fallback_worker = proj.worker_id.clone();
+    let fallback_status = if proj.git_repo_state == "host_offline" {
+        "host_offline".to_string()
+    } else if proj.git_repo_state == "acquired" {
+        "idle".to_string()
+    } else {
+        "unbound".to_string()
+    };
+    let fallback_model = if proj.builder_harness.eq_ignore_ascii_case(&key)
+        && !proj.builder_model.trim().is_empty()
+    {
+        proj.builder_model.clone()
+    } else {
+        default_model_for_harness(&key)
+    };
+    proj.builder_slots
+        .entry(key.clone())
+        .or_insert_with(|| BuilderSlotViz {
+            harness: key,
+            model: fallback_model,
+            worker_id: fallback_worker,
+            thread_id: None,
+            status: fallback_status,
+            active_tool: None,
+            rolling_summary: String::new(),
+            role: None,
+            owned_paths: Vec::new(),
+            worktree_path: None,
+            lease_id: None,
+            lease_state: None,
+            claimed_work_ids: Vec::new(),
+            lease_round: 0,
+            lease_note: None,
+            stack_revision: 0,
+            last_active_tick: tick,
+        })
+}
+
+fn find_builder_slot_harness_for_thread(proj: &ProjectVizState, thread_id: &str) -> String {
+    if let Some((h, _)) = proj
+        .builder_slots
+        .iter()
+        .find(|(_, s)| s.thread_id.as_deref() == Some(thread_id))
+    {
+        return h.clone();
+    }
+    let lower = thread_id.to_ascii_lowercase();
+    for prefix in ["claude", "codex", "agy", "pi"] {
+        if lower.starts_with(&format!("{prefix}-")) || lower.starts_with(&format!("{prefix}_")) {
+            return prefix.to_string();
+        }
+    }
+    normalize_harness_key(&proj.builder_harness)
+}
+
+fn harness_sort_rank(harness: &str) -> (u8, &str) {
+    match harness {
+        "codex" => (0, harness),
+        "claude" => (1, harness),
+        "agy" => (2, harness),
+        "pi" => (3, harness),
+        other => (4, other),
+    }
+}
+
+pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlotViz> {
+    if proj.builder_slots.is_empty() {
+        return vec![BuilderSlotViz {
+            harness: normalize_harness_key(&proj.builder_harness),
+            model: proj.builder_model.clone(),
+            worker_id: proj.worker_id.clone(),
+            thread_id: proj.builder_thread_id.clone(),
+            status: proj.builder_status.clone(),
+            active_tool: proj.builder_active_tool.clone(),
+            rolling_summary: proj.builder_summary.clone(),
+            role: None,
+            owned_paths: Vec::new(),
+            worktree_path: None,
+            lease_id: proj.active_lease_id.clone(),
+            lease_state: proj.active_lease_state.clone(),
+            claimed_work_ids: proj.active_lease_claimed.clone(),
+            lease_round: proj.active_lease_round,
+            lease_note: proj.active_lease_note.clone(),
+            stack_revision: proj.stack_revision,
+            last_active_tick: proj.last_touched_tick,
+        }];
+    }
+    let mut slots: Vec<BuilderSlotViz> = proj.builder_slots.values().cloned().collect();
+    if slots.len() > 1 {
+        let has_real_non_pi = slots.iter().any(|s| s.harness != "pi");
+        if has_real_non_pi {
+            slots.retain(|s| {
+                if s.harness != "pi" {
+                    return true;
+                }
+                let untouched_placeholder = s.thread_id.is_none()
+                    && s.lease_id.is_none()
+                    && s.rolling_summary.trim().is_empty()
+                    && matches!(s.status.as_str(), "unbound" | "idle")
+                    && !proj.builder_harness.eq_ignore_ascii_case("pi");
+                !untouched_placeholder
+            });
+        }
+    }
+    slots.sort_by(|a, b| {
+        harness_sort_rank(&a.harness)
+            .cmp(&harness_sort_rank(&b.harness))
+            .then_with(|| a.harness.cmp(&b.harness))
+    });
+    slots
 }
 
 pub(crate) fn effective_worktrees(proj: &ProjectVizState) -> Vec<WorktreeViz> {

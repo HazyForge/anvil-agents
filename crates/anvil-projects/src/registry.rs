@@ -314,16 +314,32 @@ impl ProjectRegistry {
         self.store.list_threads(project_id).await
     }
 
-    /// Upsert a brokered `StackLease` (enforcing strictly 1 open lease per project) and emit [`ProjectEvent::LeaseUpdated`].
+    /// Upsert a brokered `StackLease` (at most 1 open lease per `(worker_id, harness_kind)` per project,
+    /// enabling distinct builders to hold concurrent disjoint leases) and emit [`ProjectEvent::LeaseUpdated`].
     pub async fn upsert_lease(&self, lease: StackLease) -> Result<()> {
         self.store.upsert_lease(&lease).await?;
         let _ = self.events.send(ProjectEvent::LeaseUpdated { lease });
         Ok(())
     }
 
-    /// Fetch the current open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
+    /// Fetch the most recent open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
     pub async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
         self.store.get_active_lease(project_id).await
+    }
+
+    /// Fetch ALL currently open `StackLease`s across all active builders on a project (newest first).
+    pub async fn list_active_leases(&self, project_id: &ProjectId) -> Result<Vec<StackLease>> {
+        self.store.list_active_leases(project_id).await
+    }
+
+    /// Fetch the currently open `StackLease` held by a specific `harness` on `project_id`, if any.
+    pub async fn get_active_lease_for_harness(
+        &self,
+        project_id: &ProjectId,
+        harness: HarnessKind,
+    ) -> Result<Option<StackLease>> {
+        let leases = self.store.list_active_leases(project_id).await?;
+        Ok(leases.into_iter().find(|l| l.harness_kind == harness))
     }
 
     /// List recent `StackLease` records for a project (newest first).

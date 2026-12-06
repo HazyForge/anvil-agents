@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS project_leases (
     negotiation_round INTEGER NOT NULL DEFAULT 0,
     baseline_git_head TEXT,
     note TEXT,
+    role TEXT,
+    owned_paths_json TEXT NOT NULL DEFAULT '[]',
+    worktree_path TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, lease_id)
@@ -147,6 +150,15 @@ impl SqliteProjectStore {
         );
         let _ = conn.execute(
             "ALTER TABLE projects ADD COLUMN stack_revision INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE project_leases ADD COLUMN role TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE project_leases ADD COLUMN owned_paths_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE project_leases ADD COLUMN worktree_path TEXT",
             [],
         );
         Ok(Self {
@@ -390,19 +402,31 @@ impl ProjectStore for SqliteProjectStore {
                 let now_str = format_ts(&Utc::now());
                 tx.execute(
                     "UPDATE project_leases
-                     SET state = 'released', updated_at = ?3
-                     WHERE project_id = ?1 AND lease_id != ?2 AND state IN ('active', 'negotiating', 'waiting_for_user')",
-                    params![lease.project_id.as_str(), &lease.lease_id, &now_str],
+                     SET state = 'released', updated_at = ?5
+                     WHERE project_id = ?1
+                       AND lease_id != ?2
+                       AND worker_id = ?3
+                       AND harness_kind = ?4
+                       AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                    params![
+                        lease.project_id.as_str(),
+                        &lease.lease_id,
+                        lease.worker_id.as_str(),
+                        lease.harness_kind.as_str(),
+                        &now_str
+                    ],
                 )
                 .map_err(sqlite_err)?;
             }
             let claimed_json = serde_json::to_string(&lease.claimed_work_ids)?;
+            let owned_paths_json = serde_json::to_string(&lease.owned_paths)?;
             tx.execute(
                 "INSERT INTO project_leases (
                     project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
                     claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                    role, owned_paths_json, worktree_path,
                     created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(project_id, lease_id) DO UPDATE SET
                    thread_id = excluded.thread_id,
                    worker_id = excluded.worker_id,
@@ -413,6 +437,9 @@ impl ProjectStore for SqliteProjectStore {
                    negotiation_round = excluded.negotiation_round,
                    baseline_git_head = excluded.baseline_git_head,
                    note = excluded.note,
+                   role = excluded.role,
+                   owned_paths_json = excluded.owned_paths_json,
+                   worktree_path = excluded.worktree_path,
                    updated_at = excluded.updated_at",
                 params![
                     lease.project_id.as_str(),
@@ -426,6 +453,9 @@ impl ProjectStore for SqliteProjectStore {
                     lease.negotiation_round as i64,
                     &lease.baseline_git_head,
                     &lease.note,
+                    &lease.role,
+                    owned_paths_json,
+                    &lease.worktree_path,
                     format_ts(&lease.created_at),
                     format_ts(&lease.updated_at),
                 ],
@@ -438,23 +468,32 @@ impl ProjectStore for SqliteProjectStore {
     }
 
     async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
+        let mut active = self.list_active_leases(project_id).await?;
+        Ok(active.drain(..).next())
+    }
+
+    async fn list_active_leases(&self, project_id: &ProjectId) -> Result<Vec<StackLease>> {
         let pid = project_id.as_str().to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
                             claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                            role, owned_paths_json, worktree_path,
                             created_at, updated_at
                      FROM project_leases
                      WHERE project_id = ?1 AND state IN ('active', 'negotiating', 'waiting_for_user')
-                     ORDER BY updated_at DESC
-                     LIMIT 1",
+                     ORDER BY updated_at DESC",
                 )
                 .map_err(sqlite_err)?;
-            stmt.query_row(params![&pid], map_lease_row)
-                .optional()
-                .map_err(sqlite_err)?
-                .transpose()
+            let rows = stmt
+                .query_map(params![&pid], map_lease_row)
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)??);
+            }
+            Ok(out)
         })
         .await
     }
@@ -467,6 +506,7 @@ impl ProjectStore for SqliteProjectStore {
                 .prepare(
                     "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
                             claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                            role, owned_paths_json, worktree_path,
                             created_at, updated_at
                      FROM project_leases
                      WHERE project_id = ?1
@@ -1062,8 +1102,11 @@ fn map_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StackLease>
     let negotiation_round: i64 = row.get(8)?;
     let baseline_git_head: Option<String> = row.get(9)?;
     let note: Option<String> = row.get(10)?;
-    let created_at: String = row.get(11)?;
-    let updated_at: String = row.get(12)?;
+    let role: Option<String> = row.get(11)?;
+    let owned_paths_json: String = row.get(12)?;
+    let worktree_path: Option<String> = row.get(13)?;
+    let created_at: String = row.get(14)?;
+    let updated_at: String = row.get(15)?;
 
     Ok((|| -> Result<StackLease> {
         Ok(StackLease {
@@ -1078,6 +1121,9 @@ fn map_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StackLease>
             negotiation_round: negotiation_round.clamp(0, 255) as u8,
             baseline_git_head,
             note,
+            role,
+            owned_paths: serde_json::from_str(&owned_paths_json).unwrap_or_default(),
+            worktree_path,
             created_at: parse_ts(&created_at)?,
             updated_at: parse_ts(&updated_at)?,
         })

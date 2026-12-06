@@ -584,8 +584,13 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
     }
     case "lease_updated": {
       const state = s("state") || "active";
+      const harness = s("harness");
+      const role = s("role");
       const claimed = Array.isArray(ev.claimed_work_ids)
         ? (ev.claimed_work_ids as string[]).join(", ")
+        : "";
+      const owned = Array.isArray(ev.owned_paths)
+        ? (ev.owned_paths as string[]).join(", ")
         : "";
       const note = s("note");
       const leaseColor =
@@ -598,9 +603,11 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
               : state === "settled"
                 ? "#15803d"
                 : "#64748b";
+      const targetPrefix = harness ? ` ${harness}${role ? `[${role}]` : ""}` : "";
+      const scopePart = owned ? ` · scope=${owned}` : "";
       return {
         badge: `LEASE ${state.toUpperCase()}`,
-        detail: `${s("project_id")} r${n("stack_revision")} [${claimed || "none"}]${note ? ` · ${note.slice(0, 64)}` : ""}`,
+        detail: `${s("project_id")}${targetPrefix} r${n("stack_revision")} [${claimed || "none"}]${scopePart}${note ? ` · ${note.slice(0, 64)}` : ""}`,
         color: leaseColor,
       };
     }
@@ -5066,6 +5073,18 @@ export default function App() {
                   ]);
                   const pastEvents = timelineEvents.slice(0, timelineCursor);
                   // Reconstruct per-project Builder + StackLease status at exact timelineCursor so scrubbing rewinds & replays!
+                  type BayTimeState = {
+                    harness: string;
+                    model?: string;
+                    status: string;
+                    activeTool?: string;
+                    role?: string;
+                    ownedPaths?: string[];
+                    worktreePath?: string;
+                    leaseState?: string;
+                    claimed?: string[];
+                    leaseNote?: string;
+                  };
                   const timeStateByProject = new Map<
                     string,
                     {
@@ -5086,6 +5105,7 @@ export default function App() {
                       leaseNote?: string;
                       desiredWorktreeLimit?: number;
                       worktreeCount?: number;
+                      bays: Record<string, BayTimeState>;
                     }
                   >();
                   for (const ev of pastEvents) {
@@ -5098,6 +5118,19 @@ export default function App() {
                       model: "gpt-6.2-sol",
                       status: "unbound",
                       paused: false,
+                      bays: {},
+                    };
+                    const ensureBay = (hRaw?: unknown): BayTimeState => {
+                      const h = (typeof hRaw === "string" && hRaw.trim() ? hRaw : curr.harness)
+                        .trim()
+                        .toLowerCase();
+                      if (!curr.bays[h]) {
+                        curr.bays[h] = {
+                          harness: h,
+                          status: curr.gitState === "acquired" ? "idle" : "unbound",
+                        };
+                      }
+                      return curr.bays[h];
                     };
                     if (ev.type === "project_properties_updated") {
                       curr.gitState = String(ev.git_repo_state ?? curr.gitState);
@@ -5113,6 +5146,11 @@ export default function App() {
                       if (curr.gitState === "acquired" && curr.status === "unbound") {
                         curr.status = "idle";
                       }
+                      const bay = ensureBay(curr.harness);
+                      bay.model = curr.model;
+                      if (curr.gitState === "acquired" && bay.status === "unbound") {
+                        bay.status = "idle";
+                      }
                     } else if (ev.type === "workspace_worktrees_snapshot") {
                       if (Array.isArray(ev.worktrees)) {
                         curr.worktreeCount = ev.worktrees.length;
@@ -5121,35 +5159,75 @@ export default function App() {
                         curr.desiredWorktreeLimit = ev.desired_worktree_limit;
                       }
                     } else if (ev.type === "feeder_dispatched") {
+                      const bay = ensureBay(ev.harness);
+                      bay.status = "busy";
+                      if (typeof ev.model === "string" && ev.model.trim()) {
+                        bay.model = ev.model.split("/").pop() ?? ev.model;
+                      }
+                      if (Array.isArray(ev.work_ids) && ev.work_ids.length > 0) {
+                        bay.claimed = ev.work_ids as string[];
+                      }
+                      curr.harness = bay.harness;
                       curr.status = "busy";
-                      curr.lastNote = `Fed (${String(ev.mode ?? "prompt")}): ${String(ev.prompt_preview ?? "").slice(0, 90)}`;
+                      curr.lastNote = `Fed ${bay.harness} (${String(ev.mode ?? "prompt")}): ${String(ev.prompt_preview ?? "").slice(0, 90)}`;
                     } else if (ev.type === "builder_tool_activity") {
                       const phase = String(ev.phase ?? "");
                       const tool = String(ev.tool_name ?? "tool");
+                      const tid = String(ev.thread_id ?? "").toLowerCase();
+                      const inferredHarness =
+                        ["claude", "codex", "agy", "pi"].find(
+                          (h) => tid.startsWith(`${h}-`) || tid.startsWith(`${h}_`),
+                        ) ?? curr.harness;
+                      const bay = ensureBay(inferredHarness);
+                      bay.status = "busy";
+                      bay.activeTool = phase === "started" ? tool : undefined;
                       curr.status = "busy";
                       curr.activeTool = phase === "started" ? tool : undefined;
-                      curr.lastNote = `${phase === "started" ? "▶" : ev.is_error ? "!" : "✓"} ${tool}: ${String(ev.summary ?? "").slice(0, 90)}`;
+                      curr.lastNote = `${bay.harness} ${phase === "started" ? "▶" : ev.is_error ? "!" : "✓"} ${tool}: ${String(ev.summary ?? "").slice(0, 90)}`;
                     } else if (ev.type === "builder_thread_updated" && ev.ownership !== "external") {
-                      curr.status = String(ev.status ?? curr.status);
+                      const bay = ensureBay(ev.harness);
+                      bay.status = String(ev.status ?? bay.status);
                       if (typeof ev.model === "string" && ev.model.trim()) {
-                        curr.model = ev.model.split("/").pop() ?? curr.model;
+                        bay.model = ev.model.split("/").pop() ?? ev.model;
+                        curr.model = bay.model;
                       }
+                      curr.harness = bay.harness;
+                      curr.status = String(ev.status ?? curr.status);
                       if (typeof ev.rolling_summary === "string" && ev.rolling_summary.trim()) {
                         curr.lastNote = ev.rolling_summary.slice(0, 140);
                       }
                     } else if (ev.type === "builder_checkpoint_received") {
-                      curr.status = "idle";
-                      curr.activeTool = undefined;
-                      curr.lastNote = `Checkpoint (${String(ev.reason ?? "settled")}) → Project Floor AI`;
+                      const bay = ensureBay(ev.harness);
+                      bay.status = "idle";
+                      bay.activeTool = undefined;
+                      const anyBusy = Object.values(curr.bays).some((b) => b.status === "busy");
+                      if (!anyBusy) {
+                        curr.status = "idle";
+                        curr.activeTool = undefined;
+                      }
+                      curr.lastNote = `Checkpoint (${bay.harness} · ${String(ev.reason ?? "settled")}) → Project Floor AI`;
                     } else if (ev.type === "lease_updated") {
-                      curr.leaseId = String(ev.lease_id ?? "");
-                      curr.leaseState = String(ev.state ?? "active");
-                      curr.leaseClaimed = Array.isArray(ev.claimed_work_ids)
+                      const bay = ensureBay(ev.harness);
+                      bay.leaseState = String(ev.state ?? "active");
+                      bay.claimed = Array.isArray(ev.claimed_work_ids)
                         ? (ev.claimed_work_ids as string[])
                         : [];
+                      if (typeof ev.role === "string" && ev.role.trim()) {
+                        bay.role = ev.role.trim();
+                      }
+                      if (Array.isArray(ev.owned_paths) && ev.owned_paths.length > 0) {
+                        bay.ownedPaths = ev.owned_paths as string[];
+                      }
+                      if (typeof ev.worktree_path === "string" && ev.worktree_path.trim()) {
+                        bay.worktreePath = ev.worktree_path.trim();
+                      }
+                      bay.leaseNote = typeof ev.note === "string" ? ev.note : undefined;
+                      curr.leaseId = String(ev.lease_id ?? "");
+                      curr.leaseState = bay.leaseState;
+                      curr.leaseClaimed = bay.claimed;
                       curr.leaseRev = Number(ev.stack_revision ?? 0);
                       curr.leaseRound = Number(ev.negotiation_round ?? 0);
-                      curr.leaseNote = typeof ev.note === "string" ? ev.note : undefined;
+                      curr.leaseNote = bay.leaseNote;
                     }
                     timeStateByProject.set(pid, curr);
                   }
@@ -5247,58 +5325,134 @@ export default function App() {
                                         : status.toUpperCase()}
                                   </span>
                                 </div>
-                                {leaseState && (
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      alignItems: "center",
-                                      gap: 6,
-                                      flexWrap: "wrap",
-                                      marginTop: 4,
-                                      padding: "4px 6px",
-                                      borderRadius: 6,
-                                      background:
-                                        leaseState === "waiting_for_user"
-                                          ? "#fef3c7"
-                                          : leaseState === "negotiating"
-                                            ? "#ffedd5"
-                                            : leaseState === "active"
-                                              ? "#ecfeff"
-                                              : leaseState === "settled"
-                                                ? "#f0fdf4"
-                                                : "#f1f5f9",
-                                      fontSize: 10.5,
-                                    }}
-                                  >
-                                    <strong
-                                      style={{
-                                        color:
-                                          leaseState === "waiting_for_user"
-                                            ? "#b45309"
-                                            : leaseState === "negotiating"
-                                              ? "#c2410c"
-                                              : leaseState === "active"
-                                                ? "#0e7490"
-                                                : leaseState === "settled"
-                                                  ? "#15803d"
-                                                  : "#475569",
-                                      }}
-                                    >
-                                      LEASE · {leaseState.toUpperCase()}
-                                    </strong>
-                                    <span style={{ color: "#334155", fontFamily: "monospace" }}>
-                                      [{leaseClaimed.length > 0 ? leaseClaimed.join(", ") : "none"}]
-                                    </span>
-                                    {leaseRound > 0 && (
-                                      <span style={{ color: "#c2410c", fontWeight: 600 }}>
-                                        round {leaseRound}/2
-                                      </span>
-                                    )}
-                                    {leaseNote && (
-                                      <span style={{ color: "#475569" }}>— {leaseNote.slice(0, 88)}</span>
-                                    )}
-                                  </div>
-                                )}
+                                {(() => {
+                                  const bayList = Object.values(ts?.bays ?? {}).filter(
+                                    (b) =>
+                                      b.harness !== "pi" ||
+                                      b.leaseState ||
+                                      b.status === "busy" ||
+                                      Object.keys(ts?.bays ?? {}).length === 1,
+                                  );
+                                  if (bayList.length >= 2) {
+                                    return (
+                                      <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                                        {bayList.map((bay) => {
+                                          const badgeBg =
+                                            bay.harness === "codex"
+                                              ? "#dbeafe"
+                                              : bay.harness === "claude"
+                                                ? "#f3e8ff"
+                                                : "#ecfeff";
+                                          const badgeFg =
+                                            bay.harness === "codex"
+                                              ? "#1d4ed8"
+                                              : bay.harness === "claude"
+                                                ? "#7e22ce"
+                                                : "#0e7490";
+                                          return (
+                                            <div
+                                              key={`${project.id}-bay-${bay.harness}`}
+                                              style={{
+                                                display: "flex",
+                                                alignItems: "center",
+                                                gap: 6,
+                                                flexWrap: "wrap",
+                                                padding: "4px 6px",
+                                                borderRadius: 6,
+                                                background: bay.status === "busy" ? "#fff7ed" : "#f8fafc",
+                                                border: `1px solid ${bay.status === "busy" ? "#fdba74" : "#e2e8f0"}`,
+                                                fontSize: 10.5,
+                                              }}
+                                            >
+                                              <span
+                                                style={{
+                                                  padding: "1px 5px",
+                                                  borderRadius: 4,
+                                                  fontWeight: 700,
+                                                  background: badgeBg,
+                                                  color: badgeFg,
+                                                }}
+                                              >
+                                                {bay.harness.toUpperCase()}
+                                                {bay.role ? ` · ${bay.role.toUpperCase()}` : ""}
+                                              </span>
+                                              <span style={{ color: "#334155", fontWeight: 600 }}>
+                                                {bay.activeTool ? `BUSY · ${bay.activeTool}` : bay.status}
+                                              </span>
+                                              {bay.leaseState && (
+                                                <span style={{ color: "#0e7490", fontFamily: "monospace" }}>
+                                                  L:{bay.leaseState}
+                                                  {bay.claimed && bay.claimed.length > 0
+                                                    ? `[${bay.claimed.join(",")}]`
+                                                    : ""}
+                                                </span>
+                                              )}
+                                              {bay.ownedPaths && bay.ownedPaths.length > 0 && (
+                                                <span style={{ color: "#15803d", fontFamily: "monospace" }}>
+                                                  {bay.ownedPaths.join(", ")}
+                                                </span>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    leaseState && (
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          gap: 6,
+                                          flexWrap: "wrap",
+                                          marginTop: 4,
+                                          padding: "4px 6px",
+                                          borderRadius: 6,
+                                          background:
+                                            leaseState === "waiting_for_user"
+                                              ? "#fef3c7"
+                                              : leaseState === "negotiating"
+                                                ? "#ffedd5"
+                                                : leaseState === "active"
+                                                  ? "#ecfeff"
+                                                  : leaseState === "settled"
+                                                    ? "#f0fdf4"
+                                                    : "#f1f5f9",
+                                          fontSize: 10.5,
+                                        }}
+                                      >
+                                        <strong
+                                          style={{
+                                            color:
+                                              leaseState === "waiting_for_user"
+                                                ? "#b45309"
+                                                : leaseState === "negotiating"
+                                                  ? "#c2410c"
+                                                  : leaseState === "active"
+                                                    ? "#0e7490"
+                                                    : leaseState === "settled"
+                                                      ? "#15803d"
+                                                      : "#475569",
+                                          }}
+                                        >
+                                          LEASE · {leaseState.toUpperCase()}
+                                        </strong>
+                                        <span style={{ color: "#334155", fontFamily: "monospace" }}>
+                                          [{leaseClaimed.length > 0 ? leaseClaimed.join(", ") : "none"}]
+                                        </span>
+                                        {leaseRound > 0 && (
+                                          <span style={{ color: "#c2410c", fontWeight: 600 }}>
+                                            round {leaseRound}/2
+                                          </span>
+                                        )}
+                                        {leaseNote && (
+                                          <span style={{ color: "#475569" }}>— {leaseNote.slice(0, 88)}</span>
+                                        )}
+                                      </div>
+                                    )
+                                  );
+                                })()}
                                 {ts?.workspacePath && (
                                   <div className="stack-project-summary" style={{ fontFamily: "monospace", fontSize: 10 }}>
                                     {ts.workerId}:{ts.workspacePath}

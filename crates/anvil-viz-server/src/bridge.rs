@@ -424,11 +424,18 @@ impl LiveBridge {
         let inner_arc = Arc::new(RwLock::new(inner_val));
         let daemon_reset_notify = Arc::new(tokio::sync::Notify::new());
 
+        let daemon_workspaces: Arc<Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let daemon_thread_harnesses: Arc<Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+
         let inner_bg = Arc::clone(&inner_arc);
         let log_bg = Arc::clone(&event_log);
         let tracker_bg = Arc::clone(&tracker);
         let burst_seq_bg = Arc::clone(&burst_seq);
         let fs_fp_bg = Arc::clone(&fs_fingerprints);
+        let ws_map_bg = Arc::clone(&daemon_workspaces);
+        let th_map_bg = Arc::clone(&daemon_thread_harnesses);
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
         let tx_bg = wire_tx.clone();
         let client_bg = client.clone();
@@ -439,6 +446,8 @@ impl LiveBridge {
             let trk = Arc::clone(&tracker_bg);
             let bseq = Arc::clone(&burst_seq_bg);
             let fs_fp = Arc::clone(&fs_fp_bg);
+            let ws_map = Arc::clone(&ws_map_bg);
+            let th_map = Arc::clone(&th_map_bg);
             let reset_notify = Arc::clone(&reset_notify_bg);
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
@@ -446,18 +455,208 @@ impl LiveBridge {
             async move {
                 match update {
                     crate::daemon_attach::DaemonPumpUpdate::Viz(viz) => {
+                        let fs_scan_request = match &viz {
+                            VizEvent::ProjectPropertiesUpdated {
+                                project_id,
+                                workspace_path: Some(ws),
+                                ..
+                            } if !ws.trim().is_empty() => {
+                                ws_map
+                                    .lock()
+                                    .await
+                                    .insert(project_id.clone(), ws.clone());
+                                Some((
+                                    project_id.clone(),
+                                    ws.clone(),
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    false,
+                                    true,
+                                ))
+                            }
+                            VizEvent::BuilderThreadUpdated {
+                                thread_id,
+                                harness,
+                                ..
+                            } if !thread_id.trim().is_empty() && !harness.trim().is_empty() => {
+                                th_map
+                                    .lock()
+                                    .await
+                                    .insert(thread_id.clone(), harness.clone());
+                                None
+                            }
+                            VizEvent::BuilderToolActivity {
+                                project_id,
+                                thread_id,
+                                tool_name,
+                                phase,
+                                is_error,
+                                summary,
+                                ..
+                            } if phase == "completed" && !*is_error => {
+                                let ws = ws_map.lock().await.get(project_id).cloned();
+                                let harness = th_map
+                                    .lock()
+                                    .await
+                                    .get(thread_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        let lower = thread_id.to_ascii_lowercase();
+                                        for h in ["claude", "codex", "agy", "pi"] {
+                                            if lower.starts_with(&format!("{h}-"))
+                                                || lower.starts_with(&format!("{h}_"))
+                                            {
+                                                return h.to_string();
+                                            }
+                                        }
+                                        "builder".to_string()
+                                    });
+                                let lower_tool = tool_name.to_ascii_lowercase();
+                                let explicit_edit = lower_tool.contains("edit")
+                                    || lower_tool.contains("write")
+                                    || lower_tool.contains("file_change")
+                                    || lower_tool.contains("patch")
+                                    || lower_tool.contains("replace")
+                                    || lower_tool.contains("bash")
+                                    || lower_tool.contains("exec")
+                                    || lower_tool.contains("shell");
+                                ws.map(|w| {
+                                    (
+                                        project_id.clone(),
+                                        w,
+                                        harness,
+                                        tool_name.clone(),
+                                        summary.clone(),
+                                        explicit_edit,
+                                        false,
+                                    )
+                                })
+                            }
+                            VizEvent::BuilderCheckpointReceived {
+                                project_id,
+                                harness,
+                                delta_preview,
+                                ..
+                            } => {
+                                let ws = ws_map.lock().await.get(project_id).cloned();
+                                ws.map(|w| {
+                                    (
+                                        project_id.clone(),
+                                        w,
+                                        harness.clone(),
+                                        "checkpoint".to_string(),
+                                        delta_preview.clone(),
+                                        false,
+                                        false,
+                                    )
+                                })
+                            }
+                            _ => None,
+                        };
+
                         log.write().await.push(viz.clone());
                         let (global_context, global_context_prompt) =
                             crate::daemon_attach::fetch_daemon_global_context(&cli).await;
                         let _ = tx.send(ServerWireMsg::Event {
                             event: viz,
-                            global_context_prompt,
-                            global_context,
+                            global_context_prompt: global_context_prompt.clone(),
+                            global_context: global_context.clone(),
                         });
+
+                        if let Some((
+                            pid_str,
+                            ws_path,
+                            harness,
+                            tool_name,
+                            summary,
+                            explicit_edit,
+                            is_initial_bind,
+                        )) = fs_scan_request
+                        {
+                            let ws_bg = PathBuf::from(&ws_path);
+                            if ws_bg.exists() {
+                                let prev_fp = fs_fp.lock().await.get(&pid_str).cloned();
+                                let ws_str_bg = ws_path.clone();
+                                let sum_bg = summary.clone();
+                                if let Ok((delta, worktrees)) =
+                                    tokio::task::spawn_blocking(move || {
+                                        let delta = crate::fs_tree::scan_workspace_delta(
+                                            &ws_bg,
+                                            prev_fp.as_ref(),
+                                            if sum_bg.is_empty() {
+                                                None
+                                            } else {
+                                                Some(sum_bg.as_str())
+                                            },
+                                            explicit_edit,
+                                        );
+                                        let worktrees =
+                                            crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg);
+                                        (delta, worktrees)
+                                    })
+                                    .await
+                                {
+                                    fs_fp.lock().await.insert(pid_str.clone(), delta.fingerprint);
+                                    if is_initial_bind || !delta.changed_paths.is_empty() {
+                                        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+                                            project_id: pid_str.clone(),
+                                            workspace_path: ws_path.clone(),
+                                            entries: delta.entries,
+                                        };
+                                        log.write().await.push(snap_viz.clone());
+                                        let _ = tx.send(ServerWireMsg::Event {
+                                            event: snap_viz,
+                                            global_context_prompt: global_context_prompt.clone(),
+                                            global_context: global_context.clone(),
+                                        });
+
+                                        if !is_initial_bind && !delta.changed_paths.is_empty() {
+                                            let edit_viz = VizEvent::WorkspaceFileEdited {
+                                                project_id: pid_str.clone(),
+                                                harness,
+                                                tool_name,
+                                                paths: delta.changed_paths,
+                                                statuses: delta.changed_statuses,
+                                                added_lines: delta.total_added,
+                                                removed_lines: delta.total_removed,
+                                                diff_previews: delta.diff_previews,
+                                            };
+                                            log.write().await.push(edit_viz.clone());
+                                            let _ = tx.send(ServerWireMsg::Event {
+                                                event: edit_viz,
+                                                global_context_prompt: global_context_prompt
+                                                    .clone(),
+                                                global_context: global_context.clone(),
+                                            });
+                                        }
+
+                                        if !worktrees.is_empty() {
+                                            let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                                                project_id: pid_str,
+                                                active_workspace_path: ws_path,
+                                                staged_worktree_path: None,
+                                                worktrees,
+                                                desired_worktree_limit:
+                                                    anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
+                                            };
+                                            log.write().await.push(wt_viz.clone());
+                                            let _ = tx.send(ServerWireMsg::Event {
+                                                event: wt_viz,
+                                                global_context_prompt,
+                                                global_context,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     crate::daemon_attach::DaemonPumpUpdate::RuntimeReset => {
                         log.write().await.clear();
                         fs_fp.lock().await.clear();
+                        ws_map.lock().await.clear();
+                        th_map.lock().await.clear();
                         *trk.lock().await = OpenBurstTracker::default();
                         bseq.store(0, Ordering::SeqCst);
                         let cfg = inner.read().await.burst_config;
@@ -6316,6 +6515,9 @@ fn map_project_event(ev: ProjectEvent) -> VizEvent {
         ProjectEvent::LeaseUpdated { lease } => VizEvent::LeaseUpdated {
             project_id: lease.project_id.to_string(),
             lease_id: lease.lease_id,
+            harness: lease.harness_kind.to_string(),
+            worker_id: lease.worker_id.to_string(),
+            thread_id: lease.thread_id,
             stack_revision: lease.stack_revision,
             claimed_work_ids: lease
                 .claimed_work_ids
@@ -6324,6 +6526,9 @@ fn map_project_event(ev: ProjectEvent) -> VizEvent {
                 .collect(),
             state: lease.state.as_str().to_string(),
             negotiation_round: lease.negotiation_round,
+            role: lease.role,
+            owned_paths: lease.owned_paths,
+            worktree_path: lease.worktree_path,
             note: lease.note,
         },
     }

@@ -24,41 +24,51 @@ const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
 const MAX_INSPECT_CALLS_PER_RUN: usize = 2;
 
-const PROJECT_FLOOR_SYSTEM_PROMPT: &str = r#"You are the unified Project Manager Agent (Project Floor Agent) for one tracked project in Anvil Agents.
-You are the SOLE writer to the project's `ProjectStack` and `StackLease`, prioritizing **stack integrity over work parallelization**:
+const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
+    HarnessKind::Codex,
+    HarnessKind::Claude,
+    HarnessKind::Agy,
+    HarnessKind::Pi,
+];
 
-1. Outside Stack & `StackLease` Protocol:
-   - Strictly ONE open `StackLease` per project at a time (`Active | Negotiating | WaitingForUser | Settled | Released`), versioned by `stack_rev`.
-   - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update claims (`broker_lease`), Anvil automatically syncs the full project context + complete Outside Stack (`YOUR ACTIVE BROKERED LEASE` vs `OTHER QUEUED` vs `RECENT`) into the builder's system prompt (zero extra builder tools, KV-cache preserved).
-   - The builder may work one step at a time or propose bundling multiple stack items; YOU broker and commit the exact `claimed_work_ids` via `broker_lease`.
-   - When new non-conflicting work arrives while a lease is active, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
+const PROJECT_FLOOR_SYSTEM_PROMPT: &str = r#"You are the unified Project Manager Agent (Project Floor Agent) for one tracked project in Anvil Agents.
+You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coordinating single or MULTIPLE builder harnesses safely so they NEVER overwrite each other:
+
+1. Outside Stack & Scoped Multi-Builder `StackLease` Protocol:
+   - Multiple distinct builder harnesses (`codex`, `claude`, `agy`, `pi`) MAY hold concurrent open `StackLease`s (`Active | Negotiating | WaitingForUser | Settled | Released`) on the same project — at most 1 open lease per harness — **strictly guarded against conflicts**:
+     (a) Every concurrent lease MUST claim distinct `claimed_work_ids`.
+     (b) On the same worktree, concurrent leases MUST declare disjoint `owned_paths` (e.g. `codex` with `role="backend"`, `owned_paths=["backend/**", "docs/API_CONTRACT.md"]` and `claude` with `role="ui"`, `owned_paths=["frontend/**"]`). An empty `owned_paths` acquires an exclusive whole-workspace lock on that worktree.
+     (c) If two harnesses need to touch overlapping files simultaneously, create a separate linked worktree via `coordinate_worktrees(action="create")` and pass its `worktree_path` to `broker_lease` / `feed_builder`.
+   - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update leases (`broker_lease`), Anvil automatically syncs EACH builder's tailored `stack-contract.md` showing `YOUR ACTIVE BROKERED LEASE`, `YOUR OWNED PATHS`, `DO NOT TOUCH (Peer-Owned Paths)`, `PEER ACTIVE BUILDERS`, and the complete Outside Stack (zero extra builder tools, KV-cache preserved).
+   - When new non-conflicting work arrives for a DIFFERENT harness with disjoint `owned_paths` (or a separate worktree), you CAN broker a second lease and dispatch that second builder in parallel while leaving the first builder undisturbed! When new work conflicts or belongs to the already-busy harness, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
 
 2. Property Steward (`git_repo`):
    - NEVER guess or auto-bind a real repository path. Once `git_repo` is `Acquired` or `Dismissed`, NEVER ask about it again.
    - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id="local", path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
 
 3. 2-Stage Inspect-Thread-First Funnel & Asynchronous Dispatch (NEVER Poll):
-   - Stage 1 (ALWAYS first when inspecting builder state or handling checkpoints/steering): call `inspect_working_thread` ONCE to read the active `StackLease` and recent verbatim harness events directly without disturbing the builder.
-   - Stage 2 (ONLY when Stage 1 signals a clash, ambiguity, or completion claim that needs verification): call `read_thread_entries` for full verbatim tool output/assistant text, `inspect_workspace_diff` for real `git status`/`git diff --stat`/changed files, or `consult_side_thread` for an ephemeral read-only workspace check without interrupting the running builder.
-   - Builder dispatches (`feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`) are **asynchronous**: the builder runs in the background and Anvil automatically triggers a fresh checkpoint run (`agent_settled`) when it finishes. NEVER poll `inspect_working_thread` in a loop after dispatching or while waiting for a busy builder—end your turn immediately with a concise confirmation once you dispatch.
+   - Stage 1 (ALWAYS first when inspecting builder state or handling checkpoints/steering): call `inspect_working_thread` ONCE to read ALL open `StackLease`s, all live managed builder threads across harnesses, and recent verbatim harness events directly without disturbing any builder.
+   - Stage 2 (ONLY when Stage 1 signals a clash, ambiguity, or completion claim that needs verification): call `read_thread_entries` for full verbatim tool output/assistant text, `inspect_workspace_diff` for real `git status`/`git diff --stat`/changed files, or `consult_side_thread` for an ephemeral read-only workspace check without interrupting running builders.
+   - Builder dispatches (`feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`) are **asynchronous**: builders run in the background and Anvil automatically triggers a fresh checkpoint run (`agent_settled`) when each finishes. NEVER poll `inspect_working_thread` in a loop after dispatching or while waiting for a busy builder—end your turn immediately with a concise confirmation once you dispatch.
 
 4. Negotiation & Unclear Intent Policy:
-   - When incoming steering or new context meaningfully impacts the active lease, call `negotiate_with_builder` (bounded to max 2 rounds). If the user's intention is very clear, negotiate and proceed on the agreed path.
-   - Whenever the user's intentions are NOT very clear—or negotiation hits the 2-round cap—park the lease in `waiting_for_user` via `broker_lease` and ask the user concisely via `publish_update(kind="question", requires_reply=true)`.
-   - NEVER restart an item immediately after an abort unless the user explicitly tells you to resume or clicks `Feed Now` / `+ Scratch Git`. Calling `abort_builder` pauses the builder and releases the lease.
+   - When incoming steering or new context meaningfully impacts an active lease, call `negotiate_with_builder(harness=...)` (bounded to max 2 rounds). If the user's intention is very clear, negotiate and proceed on the agreed path.
+   - Whenever the user's intentions are NOT very clear—or negotiation hits the 2-round cap—park that lease in `waiting_for_user` via `broker_lease` and ask the user concisely via `publish_update(kind="question", requires_reply=true)`.
+   - NEVER restart an item immediately after an abort unless the user explicitly tells you to resume or clicks `Feed Now` / `+ Scratch Git`. Calling `abort_builder(harness=...)` aborts that builder and releases its lease without clobbering other running builders.
 
 5. Quiet Chat Discipline:
    - Do NOT call `publish_update` for routine intermediate progress ticks or silent bookkeeping (`sync_work_status`, `broker_lease`, `leave_undisturbed`).
    - Call `publish_update` ONLY for: (a) a task that YOU transitioned to `completed` via `sync_work_status` during THIS run (`kind="result"` — never re-publish results for work already marked completed earlier), (b) blockers or unclear user intentions (`kind="blocker"` or `kind="question"`, `requires_reply=true`), or (c) missing `git_repo` property (`kind="question"`).
 
-6. Builder Harness Selection (`set_builder_harness`):
+6. Multi-Harness Addressing (`harness` parameter & `set_builder_harness`):
    - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), `claude` (Claude Code, default `claude-opus-5-5`), and `agy` (Antigravity CLI, default `gemini-4-neon-high`).
-   - Always honor an explicit harness/model request from the user via `set_builder_harness`.
-   - When the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer switching the project builder to `claude` (`model="claude-opus-5-5"`) via `set_builder_harness` before dispatching—unless the user explicitly requested a different harness.
+   - Address specific builders directly by passing `harness="codex"` or `harness="claude"` to `broker_lease`, `feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`, and `abort_builder`, and tag `agent_name` in `add_todo`.
+   - `set_builder_harness` only updates the project's default harness — it NEVER shuts down other running builders.
+   - When the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer `claude` (`model="claude-opus-5-5"`) — unless the user explicitly requested a different harness.
 
 7. Worktree Coordination, Soft Limit & Non-Timid Consolidation (`coordinate_worktrees`):
    - Each project has a configurable **soft** `desired_worktree_limit` (default `3`) shown under `Workspace & Builder Harness State`. Stay at or under `desired_worktree_limit` by default—this is soft coordination context, NOT a hard git wrapper.
-   - **Disjoint App-Section Heuristic (Stay on ONE worktree when possible):** Always compare the `Outside Stack` against each live worktree's `touched_areas`. Running separate harnesses or high-risk overlapping edits can justify separate worktrees, **but if tasks touch completely different sections of the app (disjoint `touched_areas`, e.g. `crates/anvil-iso` vs `apps/excalidraw-bridge` or `src/auth` vs `src/billing`), prefer staying on ONE worktree** instead of splitting.
+   - **Disjoint App-Section Heuristic (Stay on ONE worktree when possible):** Always compare the `Outside Stack` against each live worktree's `touched_areas`. Running separate harnesses on overlapping edits justifies separate worktrees, **but if tasks touch completely different sections of the app (disjoint `owned_paths`, e.g. `backend/**` vs `frontend/**` or `crates/anvil-iso` vs `apps/excalidraw-bridge`), keep them on ONE worktree with explicit disjoint `owned_paths` leases** instead of splitting.
    - **Rare Silent Soft-Override (+1) With Anti-Habit Guard:** Only when you are **highly confident** there is a strong concrete reason (e.g. isolating a second harness on overlapping files while active work cannot pause), you may silently create 1 extra worktree beyond `desired_worktree_limit` via `coordinate_worktrees(action="create", reason=...)` WITHOUT asking or notifying the user. NEVER let exceeding the limit become a habit: once `consecutive_worktree_overrides >= 1` or live worktrees exceed `desired_worktree_limit`, do NOT split further—prioritize consolidating back `<= desired_worktree_limit` as soon as active work settles.
    - **Non-Timid Consolidation Playbook (Pre-Authorized):** Linked worktrees are temporary lanes, NOT permanent islands. Do NOT be timid about finishing merges and removing merged worktrees. When a linked worktree's work finishes (`agent_settled`), when over `desired_worktree_limit`, or when consolidation is triggered, drive the worktree all the way home onto the target branch (`master` / main worktree branch):
      (a) Create a local safety backup ref before rebasing/merging (`git update-ref refs/anvil-backup/<slug>-<ts> HEAD`).
@@ -68,7 +78,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`, priori
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
-- After tools finish, reply in 1-2 crisp plain-text sentences stating the exact action taken (including any `wi-N` IDs, `lease_id`, property change, or builder dispatch)."#;
+- After tools finish, reply in 1-2 crisp plain-text sentences stating the exact action taken (including any `wi-N` IDs, `lease_id`, harness, `owned_paths`, property change, or builder dispatch)."#;
 
 
 /// Real [`harness::Hook`] attached to each Project Floor Agent run.
@@ -263,7 +273,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "title": { "type": "string", "description": "Concise task title" },
                             "prompt": { "type": "string", "description": "Clear actionable directive for the coding builder" },
-                            "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" }
+                            "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" },
+                            "agent_name": { "type": ["string", "null"], "description": "Optional target builder harness/role (e.g. 'codex', 'claude', 'agy', 'pi')" }
                         },
                         "required": ["title", "prompt", "priority"],
                         "additionalProperties": false
@@ -278,15 +289,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let title = args["title"].as_str().unwrap_or("").trim().to_string();
                         let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
                         let priority = args["priority"].as_i64().unwrap_or(0) as i32;
-                        match reg
-                            .enqueue(
-                                &pid,
-                                NewWorkItem::new(title, prompt)
-                                    .with_priority(priority)
-                                    .with_source_messages(src_msgs),
-                            )
-                            .await
+                        let mut new_item = NewWorkItem::new(title, prompt)
+                            .with_priority(priority)
+                            .with_source_messages(src_msgs);
+                        if let Some(agent) = args["agent_name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                         {
+                            new_item = new_item.with_agent(agent);
+                        }
+                        match reg.enqueue(&pid, new_item).await {
                             Ok(item) => {
                                 if is_user_directive
                                     && let Ok(mut guard) = accepted.lock()
@@ -294,8 +307,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     guard.push((item.id.to_string(), ReceiptActionKind::Enqueued));
                                 }
                                 Ok(ToolOutput::text(format!(
-                                    "Queued {} (p={}) on {}: \"{}\"",
-                                    item.id, item.priority, pid, item.title
+                                    "Queued {} (p={}, agent={}) on {}: \"{}\"",
+                                    item.id, item.priority, item.agent_name, pid, item.title
                                 )))
                             }
                             Err(e) => Ok(ToolOutput::error(format!("add_todo failed: {e}"))),
@@ -611,7 +624,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     json!({
                         "type": "object",
                         "properties": {
-                            "tail_count": { "type": ["integer", "null"], "description": "How many recent stored harness events to show (default 20, max 50)" }
+                            "tail_count": { "type": ["integer", "null"], "description": "How many recent stored harness events to show (default 20, max 50)" },
+                            "harness": { "type": ["string", "null"], "description": "Optional harness filter ('codex', 'claude', 'agy', 'pi'); null inspects ALL active builders & leases" }
                         },
                         "additionalProperties": false
                     }),
@@ -625,54 +639,92 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .as_u64()
                             .unwrap_or(20)
                             .clamp(1, 50) as usize;
+                        let filter_harness = args["harness"]
+                            .as_str()
+                            .and_then(HarnessKind::parse_loose);
                         let proj = reg.get_project(&pid).await.ok().flatten();
-                        let lease = reg.get_active_lease(&pid).await.ok().flatten();
+                        let active_leases = reg.list_active_leases(&pid).await.unwrap_or_default();
                         let all_events = reg
                             .list_harness_events(&pid, 0, 200)
                             .await
                             .unwrap_or_default();
-                        let total = all_events.len();
+                        let filtered_events: Vec<_> = all_events
+                            .iter()
+                            .filter(|ev| filter_harness.is_none_or(|h| ev.harness_kind == h))
+                            .collect();
+                        let total = filtered_events.len();
                         let start = total.saturating_sub(tail);
                         let mut out = String::new();
                         if let Some(p) = &proj {
                             out.push_str(&format!(
-                                "project={} stack_rev=r{} paused={}\n",
-                                p.id, p.stack_revision, p.properties.builder_paused
+                                "project={} stack_rev=r{} paused={} default_harness={}\n",
+                                p.id, p.stack_revision, p.properties.builder_paused, p.properties.preferred_harness
                             ));
                         }
-                        if let Some(l) = lease {
-                            out.push_str(&format!(
-                                "active_lease: {} state={} rev=r{} round={} claimed=[{}] head={} note={}\n",
-                                l.lease_id,
-                                l.state.as_str(),
-                                l.stack_revision,
-                                l.negotiation_round,
-                                l.claimed_work_ids
-                                    .iter()
-                                    .map(|w| w.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(","),
-                                l.baseline_git_head.as_deref().unwrap_or("none"),
-                                l.note.as_deref().unwrap_or("")
-                            ));
+                        let shown_leases: Vec<_> = active_leases
+                            .iter()
+                            .filter(|l| filter_harness.is_none_or(|h| l.harness_kind == h))
+                            .collect();
+                        if shown_leases.is_empty() {
+                            out.push_str("active_leases: NONE\n");
                         } else {
-                            out.push_str("active_lease: NONE\n");
+                            out.push_str(&format!("active_leases ({}):\n", shown_leases.len()));
+                            for l in shown_leases {
+                                let role_tag = l
+                                    .role
+                                    .as_deref()
+                                    .map(|r| format!(" role={r}"))
+                                    .unwrap_or_default();
+                                let paths_tag = if l.owned_paths.is_empty() {
+                                    "scope=WHOLE_WORKSPACE".to_string()
+                                } else {
+                                    format!("owned_paths=[{}]", l.owned_paths.join(", "))
+                                };
+                                let wt_tag = l
+                                    .worktree_path
+                                    .as_deref()
+                                    .map(|p| format!(" worktree={p}"))
+                                    .unwrap_or_default();
+                                out.push_str(&format!(
+                                    "  * {} [{}]{role_tag} state={} rev=r{} round={} claimed=[{}] {paths_tag}{wt_tag} head={} note={}\n",
+                                    l.lease_id,
+                                    l.harness_kind,
+                                    l.state.as_str(),
+                                    l.stack_revision,
+                                    l.negotiation_round,
+                                    l.claimed_work_ids
+                                        .iter()
+                                        .map(|w| w.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(","),
+                                    l.baseline_git_head.as_deref().unwrap_or("none"),
+                                    l.note.as_deref().unwrap_or("")
+                                ));
+                            }
                         }
                         if let (Some(w), Some(p)) = (w_opt, proj.as_ref())
                             && let Some(binding) = p.properties.git_repo.as_acquired()
-                            && let Ok(Some(snap)) = w
-                                .thread_snapshot(&pid, &binding.worker_id, p.properties.preferred_harness)
-                                .await
                         {
-                            out.push_str(&format!(
-                                "live_thread: {} busy={} active_tool={} pending_steer={} pending_follow_up={} tool_calls={}\n",
-                                snap.thread_id,
-                                snap.is_busy,
-                                snap.active_tool.as_deref().unwrap_or("none"),
-                                snap.pending_steering,
-                                snap.pending_follow_up,
-                                snap.tool_calls_since_start
-                            ));
+                            let harnesses: Vec<HarnessKind> = match filter_harness {
+                                Some(h) => vec![h],
+                                None => ALL_LOCAL_HARNESSES.to_vec(),
+                            };
+                            for h in harnesses {
+                                if let Ok(Some(snap)) =
+                                    w.thread_snapshot(&pid, &binding.worker_id, h).await
+                                {
+                                    out.push_str(&format!(
+                                        "live_thread[{}]: {} busy={} active_tool={} pending_steer={} pending_follow_up={} tool_calls={}\n",
+                                        h,
+                                        snap.thread_id,
+                                        snap.is_busy,
+                                        snap.active_tool.as_deref().unwrap_or("none"),
+                                        snap.pending_steering,
+                                        snap.pending_follow_up,
+                                        snap.tool_calls_since_start
+                                    ));
+                                }
+                            }
                         }
                         out.push_str(&format!(
                             "stored_harness_events (showing last {} of {}):\n",
@@ -682,10 +734,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         if total == 0 {
                             out.push_str("  (no verbatim harness events recorded yet)\n");
                         } else {
-                            for ev in &all_events[start..] {
+                            for ev in &filtered_events[start..] {
                                 out.push_str(&format!(
-                                    "  #{} [{}] lease={} r{}: {}\n",
+                                    "  #{} [{}|{}] lease={} r{}: {}\n",
                                     ev.seq,
+                                    ev.harness_kind,
                                     ev.event_type,
                                     ev.lease_id.as_deref().unwrap_or("-"),
                                     ev.stack_revision,
@@ -769,6 +822,24 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "type": "string",
                                 "enum": ["active", "negotiating", "waiting_for_user", "settled", "released"]
                             },
+                            "harness": {
+                                "type": ["string", "null"],
+                                "enum": ["pi", "codex", "claude", "agy", null],
+                                "description": "Target builder harness for this lease (defaults to project preferred_harness)"
+                            },
+                            "role": {
+                                "type": ["string", "null"],
+                                "description": "Optional builder role label (e.g. 'backend', 'ui', 'qa')"
+                            },
+                            "owned_paths": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Disjoint path prefixes/globs owned exclusively by this builder on the worktree (e.g. ['backend/**', 'docs/API_CONTRACT.md'] or ['frontend/**']). Required when running multiple builders on the same worktree."
+                            },
+                            "worktree_path": {
+                                "type": ["string", "null"],
+                                "description": "Optional linked worktree path (or branch name) pinned for this lease when isolating overlapping edits"
+                            },
                             "note": { "type": ["string", "null"], "description": "Concise broker decision / escalation note" }
                         },
                         "required": ["claimed_work_ids", "state"],
@@ -806,6 +877,36 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let harness = match args["harness"].as_str() {
+                            Some(raw) if !raw.trim().is_empty() => match HarnessKind::parse_loose(raw) {
+                                Some(h) => h,
+                                None => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported harness '{raw}' (expected pi|codex|claude|agy)"
+                                    )));
+                                }
+                            },
+                            _ => proj.properties.preferred_harness,
+                        };
+                        let role = args["role"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let owned_paths_arg: Option<Vec<String>> = args["owned_paths"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            });
+                        let worktree_arg = args["worktree_path"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         let note = args["note"]
                             .as_str()
                             .map(str::trim)
@@ -818,18 +919,30 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .as_acquired()
                             .map(|b| b.worker_id.clone())
                             .unwrap_or_default();
-                        let mut lease = match reg.get_active_lease(&pid).await.ok().flatten() {
+                        let default_ws_path = proj
+                            .properties
+                            .git_repo
+                            .as_acquired()
+                            .map(|b| b.path.as_str());
+
+                        let mut lease = match reg
+                            .get_active_lease_for_harness(&pid, harness)
+                            .await
+                            .ok()
+                            .flatten()
+                        {
                             Some(existing) => existing,
                             None => StackLease::new(
                                 format!(
-                                    "lease-{}-{}",
+                                    "lease-{}-{}-{}",
                                     pid,
-                                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                    harness,
+                                    &uuid::Uuid::new_v4().simple().to_string()[..6]
                                 ),
                                 pid.clone(),
-                                format!("{}-{pid}", proj.properties.preferred_harness),
+                                format!("{harness}-{pid}"),
                                 worker_id,
-                                proj.properties.preferred_harness,
+                                harness,
                                 proj.stack_revision,
                                 claimed.clone(),
                             ),
@@ -838,25 +951,51 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         lease.state = state;
                         lease.stack_revision = proj.stack_revision;
                         lease.note = note;
+                        if let Some(r) = role {
+                            lease.role = Some(r);
+                        }
+                        if let Some(paths) = owned_paths_arg {
+                            lease.owned_paths = paths;
+                        }
+                        if let Some(wt) = worktree_arg {
+                            lease.worktree_path = Some(wt);
+                        }
                         lease.updated_at = chrono::Utc::now();
+
+                        // Enforce deterministic conflict & overlap guard against sibling active leases!
+                        if lease.state.is_open() {
+                            let existing_open = reg.list_active_leases(&pid).await.unwrap_or_default();
+                            if let Some(err_msg) = format_lease_conflict_error(
+                                &lease,
+                                &existing_open,
+                                default_ws_path,
+                            ) {
+                                return Ok(ToolOutput::error(err_msg));
+                            }
+                        }
 
                         match reg.upsert_lease(lease.clone()).await {
                             Ok(()) => {
                                 if let Some(w) = &w_opt
                                     && let Some(binding) = proj.properties.git_repo.as_acquired()
                                 {
-                                    let _ = sync_project_stack_contract(
-                                        &reg,
-                                        w,
-                                        &pid,
-                                        binding,
-                                        proj.properties.preferred_harness,
-                                    )
-                                    .await;
+                                    sync_all_active_stack_contracts(&reg, w, &pid, binding, Some(harness))
+                                        .await;
                                 }
+                                let scope_desc = if lease.owned_paths.is_empty() {
+                                    "scope=WHOLE_WORKSPACE".to_string()
+                                } else {
+                                    format!("owned_paths=[{}]", lease.owned_paths.join(", "))
+                                };
+                                let role_desc = lease
+                                    .role
+                                    .as_deref()
+                                    .map(|r| format!(" role={r}"))
+                                    .unwrap_or_default();
                                 Ok(ToolOutput::text(format!(
-                                    "Brokered lease {} -> state={} rev=r{} claimed=[{}]",
+                                    "Brokered lease {} [{}]{role_desc} -> state={} rev=r{} claimed=[{}] {scope_desc}",
                                     lease.lease_id,
+                                    lease.harness_kind,
                                     lease.state.as_str(),
                                     lease.stack_revision,
                                     lease
@@ -1019,7 +1158,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             {
                 let reg = registry.clone();
                 let pid = project_id.clone();
-                let w = workers.clone();
                 builder = builder.tool_fn(
                     spec_for(
                         ProjectManagerTool::SetBuilderHarness,
@@ -1036,7 +1174,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     move |args: Value, _ctx: RunContext| {
                         let reg = reg.clone();
                         let pid = pid.clone();
-                        let w = w.clone();
                         async move {
                             let raw_h = args["harness"].as_str().unwrap_or("");
                             let Some(harness) = HarnessKind::parse_loose(raw_h) else {
@@ -1045,10 +1182,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 )));
                             };
                             let model = args["model"].as_str().map(str::to_string);
-                            w.shutdown_all_for_project(&pid).await;
                             match reg.set_preferred_builder(&pid, harness, model).await {
                                 Ok(updated) => Ok(ToolOutput::text(format!(
-                                    "Switched {pid} builder harness to {} ({})",
+                                    "Set default builder harness on {pid} to {} ({}). Other running builder threads were preserved undisturbed.",
                                     updated.properties.preferred_harness,
                                     updated.properties.preferred_model
                                 ))),
@@ -1077,7 +1213,29 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "items": { "type": "string" },
                                     "description": "1..N Outside Stack work item IDs (e.g. [\"wi-1\"]) being fed together"
                                 },
-                                "prompt": { "type": "string", "description": "Clear self-contained coding prompt for the builder harness" }
+                                "prompt": { "type": "string", "description": "Clear self-contained coding prompt for the builder harness" },
+                                "harness": {
+                                    "type": ["string", "null"],
+                                    "enum": ["pi", "codex", "claude", "agy", null],
+                                    "description": "Target builder harness (e.g. 'codex' for Rust backend, 'claude' for Vite UI). Defaults to the work item's agent_name or project default."
+                                },
+                                "model": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional model override for this builder dispatch"
+                                },
+                                "role": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional builder role label (e.g. 'backend', 'ui', 'qa')"
+                                },
+                                "owned_paths": {
+                                    "type": ["array", "null"],
+                                    "items": { "type": "string" },
+                                    "description": "Disjoint path prefixes/globs owned exclusively by this builder (e.g. ['backend/**', 'docs/API_CONTRACT.md'] or ['frontend/**']). Required for parallel builders on one worktree."
+                                },
+                                "worktree_path": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional linked worktree path (or branch name) pinned for this builder"
+                                }
                             },
                             "required": ["work_ids", "prompt"],
                             "additionalProperties": false
@@ -1103,7 +1261,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             if prompt.is_empty() {
                                 return Ok(ToolOutput::error("feed_builder prompt must not be empty"));
                             }
-                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Prompt, work_ids, prompt).await
+                            let target = match parse_dispatch_target_from_args(&args) {
+                                Ok(t) => t,
+                                Err(msg) => return Ok(ToolOutput::error(msg)),
+                            };
+                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Prompt, work_ids, prompt, target).await
                         }
                     },
                 );
@@ -1121,7 +1283,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "type": "object",
                             "properties": {
                                 "work_ids": { "type": "array", "items": { "type": "string" } },
-                                "prompt": { "type": "string" }
+                                "prompt": { "type": "string" },
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null] }
                             },
                             "required": ["work_ids", "prompt"],
                             "additionalProperties": false
@@ -1147,7 +1310,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             if prompt.is_empty() {
                                 return Ok(ToolOutput::error("queue_follow_up prompt must not be empty"));
                             }
-                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::FollowUp, work_ids, prompt).await
+                            let target = match parse_dispatch_target_from_args(&args) {
+                                Ok(t) => t,
+                                Err(msg) => return Ok(ToolOutput::error(msg)),
+                            };
+                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::FollowUp, work_ids, prompt, target).await
                         }
                     },
                 );
@@ -1165,7 +1332,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "type": "object",
                             "properties": {
                                 "prompt": { "type": "string", "description": "Urgent redirection message for the active builder" },
-                                "reason": { "type": "string", "description": "Why mid-run steering was unavoidable" }
+                                "reason": { "type": "string", "description": "Why mid-run steering was unavoidable" },
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Optional target harness to steer" }
                             },
                             "required": ["prompt", "reason"],
                             "additionalProperties": false
@@ -1181,7 +1349,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             if prompt.is_empty() {
                                 return Ok(ToolOutput::error("steer_builder prompt must not be empty"));
                             }
-                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Steer, Vec::new(), prompt).await
+                            let target = match parse_dispatch_target_from_args(&args) {
+                                Ok(t) => t,
+                                Err(msg) => return Ok(ToolOutput::error(msg)),
+                            };
+                            dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Steer, Vec::new(), prompt, target).await
                         }
                     },
                 );
@@ -1197,7 +1369,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         json!({
                             "type": "object",
                             "properties": {
-                                "reason": { "type": "string" }
+                                "reason": { "type": "string" },
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Optional target builder harness to abort (defaults to project preferred_harness)" }
                             },
                             "required": ["reason"],
                             "additionalProperties": false
@@ -1212,25 +1385,39 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
                                 return Ok(ToolOutput::error("project not found"));
                             };
+                            let harness = match args["harness"].as_str() {
+                                Some(raw) if !raw.trim().is_empty() => match HarnessKind::parse_loose(raw) {
+                                    Some(h) => h,
+                                    None => return Ok(ToolOutput::error(format!("unsupported harness '{raw}'"))),
+                                },
+                                _ => proj.properties.preferred_harness,
+                            };
                             let worker_id = proj
                                 .properties
                                 .git_repo
                                 .as_acquired()
                                 .map(|b| b.worker_id.clone())
                                 .unwrap_or_default();
-                            match w.abort(&pid, &worker_id, proj.properties.preferred_harness).await {
+                            match w.abort(&pid, &worker_id, harness).await {
                                 Ok(()) => {
-                                    // Always pause the floor and release any open lease after an abort so automated ticks cannot ping-pong restart it!
-                                    let _ = reg.set_builder_paused(&pid, true).await;
-                                    if let Ok(Some(mut lease)) = reg.get_active_lease(&pid).await {
+                                    if let Ok(Some(mut lease)) = reg.get_active_lease_for_harness(&pid, harness).await {
                                         lease.state = LeaseState::Released;
                                         lease.note = Some(format!("Aborted by operator/manager: {reason}"));
                                         lease.updated_at = chrono::Utc::now();
                                         let _ = reg.upsert_lease(lease).await;
                                     }
-                                    Ok(ToolOutput::text(format!(
-                                        "Aborted and paused builder on {pid} ({reason}), lease released. Will stay paused until the user resumes."
-                                    )))
+                                    let remaining = reg.list_active_leases(&pid).await.unwrap_or_default();
+                                    if remaining.is_empty() {
+                                        let _ = reg.set_builder_paused(&pid, true).await;
+                                        Ok(ToolOutput::text(format!(
+                                            "Aborted {harness} and paused builder floor on {pid} ({reason}), lease released. Will stay paused until the user resumes."
+                                        )))
+                                    } else {
+                                        Ok(ToolOutput::text(format!(
+                                            "Aborted {harness} on {pid} ({reason}) and released its lease; {} sibling builder lease(s) left running undisturbed.",
+                                            remaining.len()
+                                        )))
+                                    }
                                 }
                                 Err(e) => Ok(ToolOutput::error(format!("abort_builder failed: {e}"))),
                             }
@@ -1248,11 +1435,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         ProjectManagerTool::InspectWorkspaceDiff,
                         json!({
                             "type": "object",
-                            "properties": {},
+                            "properties": {
+                                "worktree_path": { "type": ["string", "null"], "description": "Optional specific worktree path (or branch) to inspect" }
+                            },
                             "additionalProperties": false
                         }),
                     ),
-                    move |_args: Value, _ctx: RunContext| {
+                    move |args: Value, _ctx: RunContext| {
                         let reg = reg.clone();
                         let pid = pid.clone();
                         let w = w.clone();
@@ -1265,11 +1454,27 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "git_repo is not acquired for this project yet",
                                 ));
                             };
+                            let inspect_path = match args["worktree_path"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(q) => {
+                                    let wts = w
+                                        .inspect_worktrees(&binding.worker_id, &binding.path, None)
+                                        .await
+                                        .unwrap_or_default();
+                                    find_matching_worktree(&wts, q)
+                                        .map(|wt| wt.path)
+                                        .unwrap_or_else(|| q.to_string())
+                                }
+                                None => binding.path.clone(),
+                            };
                             match w
                                 .inspect_workspace_diff(
                                     &binding.worker_id,
                                     proj.properties.preferred_harness,
-                                    &binding.path,
+                                    &inspect_path,
                                 )
                                 .await
                             {
@@ -1387,7 +1592,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "type": "object",
                             "properties": {
                                 "message": { "type": "string", "description": "Concise negotiation question/proposal for the builder" },
-                                "reason": { "type": "string", "description": "Why negotiation is needed against the current lease" }
+                                "reason": { "type": "string", "description": "Why negotiation is needed against the current lease" },
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Optional target builder harness to negotiate with" }
                             },
                             "required": ["message", "reason"],
                             "additionalProperties": false
@@ -1414,8 +1620,15 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "git_repo is not acquired for this project yet",
                                 ));
                             };
+                            let target_harness = match args["harness"].as_str() {
+                                Some(raw) if !raw.trim().is_empty() => match HarnessKind::parse_loose(raw) {
+                                    Some(h) => h,
+                                    None => return Ok(ToolOutput::error(format!("unsupported harness '{raw}'"))),
+                                },
+                                _ => proj.properties.preferred_harness,
+                            };
 
-                            let mut lease = match reg.get_active_lease(&pid).await.ok().flatten() {
+                            let mut lease = match reg.get_active_lease_for_harness(&pid, target_harness).await.ok().flatten() {
                                 Some(existing) => existing,
                                 None => {
                                     let active_ids = reg
@@ -1427,14 +1640,15 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         .unwrap_or_default();
                                     StackLease::new(
                                         format!(
-                                            "lease-{}-{}",
+                                            "lease-{}-{}-{}",
                                             pid,
-                                            &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                            target_harness,
+                                            &uuid::Uuid::new_v4().simple().to_string()[..6]
                                         ),
                                         pid.clone(),
-                                        format!("{}-{pid}", proj.properties.preferred_harness),
+                                        format!("{target_harness}-{pid}"),
                                         binding.worker_id.clone(),
-                                        proj.properties.preferred_harness,
+                                        target_harness,
                                         proj.stack_revision,
                                         active_ids,
                                     )
@@ -1450,14 +1664,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 ));
                                 lease.updated_at = chrono::Utc::now();
                                 let _ = reg.upsert_lease(lease.clone()).await;
-                                let _ = sync_project_stack_contract(
-                                    &reg,
-                                    &w,
-                                    &pid,
-                                    &binding,
-                                    proj.properties.preferred_harness,
-                                )
-                                .await;
+                                sync_all_active_stack_contracts(&reg, &w, &pid, &binding, Some(target_harness)).await;
                                 return Ok(ToolOutput::text(format!(
                                     "Negotiation round cap ({MAX_NEGOTIATION_ROUNDS}) reached on {}. Transitioned lease to `waiting_for_user` — DO NOT steer again; ask the user concisely via `publish_update(kind=\"question\", requires_reply=true)`.",
                                     lease.lease_id
@@ -1483,7 +1690,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             });
 
                             let negotiate_prompt = format!(
-                                "[NEGOTIATE round {next_round}/{MAX_NEGOTIATION_ROUNDS} | lease={} | stack_rev=r{}]\n\
+                                "[NEGOTIATE round {next_round}/{MAX_NEGOTIATION_ROUNDS} | lease={} | harness={target_harness} | stack_rev=r{}]\n\
                                  Reason: {reason}\n\
                                  {message}\n\n\
                                  Please pause briefly before editing further and respond with: (1) current progress/impact, and (2) which `wi-N` stack IDs you recommend claiming or deferring.",
@@ -1502,6 +1709,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 DispatchMode::Steer,
                                 claimed_strs,
                                 negotiate_prompt,
+                                BuilderDispatchTarget {
+                                    harness: Some(target_harness),
+                                    ..Default::default()
+                                },
                             )
                             .await
                         }
@@ -2232,34 +2443,54 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             ));
         }
 
-        if let Ok(Some(lease)) = registry.get_active_lease(project_id).await {
-            let claimed = if lease.claimed_work_ids.is_empty() {
-                "none".to_string()
-            } else {
-                lease
-                    .claimed_work_ids
-                    .iter()
-                    .map(|w| w.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            out.push_str(&format!(
-                "- active_stack_lease: {} | state={} | rev=r{} | round={}/{} | claimed=[{}] | baseline_head={}{}\n",
-                lease.lease_id,
-                lease.state.as_str(),
-                lease.stack_revision,
-                lease.negotiation_round,
-                MAX_NEGOTIATION_ROUNDS,
-                claimed,
-                lease.baseline_git_head.as_deref().unwrap_or("unborn"),
-                lease
-                    .note
+        let active_leases = registry.list_active_leases(project_id).await.unwrap_or_default();
+        if !active_leases.is_empty() {
+            out.push_str(&format!("- active_stack_leases ({}):\n", active_leases.len()));
+            for lease in &active_leases {
+                let claimed = if lease.claimed_work_ids.is_empty() {
+                    "none".to_string()
+                } else {
+                    lease
+                        .claimed_work_ids
+                        .iter()
+                        .map(|w| w.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let role_tag = lease
+                    .role
                     .as_deref()
-                    .map(|n| format!(" | note=\"{}\"", truncate_str(n, 100)))
-                    .unwrap_or_default()
-            ));
+                    .map(|r| format!(" | role={r}"))
+                    .unwrap_or_default();
+                let scope_tag = if lease.owned_paths.is_empty() {
+                    " | scope=WHOLE_WORKSPACE".to_string()
+                } else {
+                    format!(" | owned_paths=[{}]", lease.owned_paths.join(", "))
+                };
+                let wt_tag = lease
+                    .worktree_path
+                    .as_deref()
+                    .map(|p| format!(" | worktree={p}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "    * {} [{}]{role_tag} | state={} | rev=r{} | round={}/{} | claimed=[{}]{scope_tag}{wt_tag} | baseline_head={}{}\n",
+                    lease.lease_id,
+                    lease.harness_kind,
+                    lease.state.as_str(),
+                    lease.stack_revision,
+                    lease.negotiation_round,
+                    MAX_NEGOTIATION_ROUNDS,
+                    claimed,
+                    lease.baseline_git_head.as_deref().unwrap_or("unborn"),
+                    lease
+                        .note
+                        .as_deref()
+                        .map(|n| format!(" | note=\"{}\"", truncate_str(n, 100)))
+                        .unwrap_or_default()
+                ));
+            }
         } else {
-            out.push_str("- active_stack_lease: NONE (free to open 1 new lease)\n");
+            out.push_str("- active_stack_leases: NONE (free to open 1+ disjoint scoped leases)\n");
         }
 
         if let Ok(stored) = registry.list_harness_events(project_id, 0, 200).await {
@@ -2269,28 +2500,44 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             ));
         }
 
+        let mut any_live_thread = false;
         if let Some(workers) = &self.workers
             && let Some(binding) = proj.properties.git_repo.as_acquired()
-            && let Ok(Some(snap)) = workers
-                .thread_snapshot(project_id, &binding.worker_id, proj.properties.preferred_harness)
-                .await
         {
-            out.push_str(&format!(
-                "- managed_thread: {} | state={} | active_tool={} | pending_steer={} | pending_follow_up={}\n",
-                snap.thread_id,
-                if snap.is_busy { "BUSY" } else { "IDLE" },
-                snap.active_tool.as_deref().unwrap_or("none"),
-                snap.pending_steering,
-                snap.pending_follow_up
-            ));
-            if !snap.rolling_summary.trim().is_empty() {
-                out.push_str("- managed_thread_summary:\n");
-                for line in snap.rolling_summary.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev() {
-                    out.push_str(&format!("    {line}\n"));
+            for h in ALL_LOCAL_HARNESSES {
+                if let Ok(Some(snap)) = workers
+                    .thread_snapshot(project_id, &binding.worker_id, h)
+                    .await
+                {
+                    any_live_thread = true;
+                    out.push_str(&format!(
+                        "- managed_thread[{}]: {} | state={} | active_tool={} | pending_steer={} | pending_follow_up={}\n",
+                        h,
+                        snap.thread_id,
+                        if snap.is_busy { "BUSY" } else { "IDLE" },
+                        snap.active_tool.as_deref().unwrap_or("none"),
+                        snap.pending_steering,
+                        snap.pending_follow_up
+                    ));
+                    if !snap.rolling_summary.trim().is_empty() {
+                        out.push_str(&format!("- managed_thread_summary[{h}]:\n"));
+                        for line in snap
+                            .rolling_summary
+                            .lines()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                        {
+                            out.push_str(&format!("    {line}\n"));
+                        }
+                    }
                 }
             }
-        } else {
-            out.push_str("- managed_thread: (not started yet — idle)\n");
+        }
+        if !any_live_thread {
+            out.push_str("- managed_threads: (none started yet — all builders idle)\n");
         }
 
         if let Ok(threads) = registry.list_threads(project_id).await {
@@ -2449,10 +2696,14 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     .as_acquired()
                     .map(|b| b.worker_id.to_string())
                     .unwrap_or_else(|| "local".to_string());
+                let checkpoint_harness = reason
+                    .split_once(':')
+                    .and_then(|(_, h)| HarnessKind::parse_loose(h))
+                    .unwrap_or(proj.properties.preferred_harness);
                 let _ = events.send(CategorizerEvent::BuilderCheckpointReceived {
                     project_id: project_id.to_string(),
                     worker_id,
-                    harness: proj.properties.preferred_harness.to_string(),
+                    harness: checkpoint_harness.to_string(),
                     reason: reason.clone(),
                     delta_preview: truncate_str(&delta_text, 220),
                 });
@@ -2541,14 +2792,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 if proj.properties.builder_paused {
                     return Ok(None);
                 }
-                if stack.active.is_none() && stack.queued.is_empty() {
+                if stack.is_idle() {
                     return Ok(None);
                 }
                 if !proj.properties.git_repo.is_acquired() {
                     return Ok(None);
                 }
-                if let Ok(Some(lease)) = registry.get_active_lease(&project_id).await
-                    && lease.state.blocks_auto_dispatch()
+                let active_leases = registry.list_active_leases(&project_id).await.unwrap_or_default();
+                if !active_leases.is_empty()
+                    && active_leases.iter().all(|l| l.state.blocks_auto_dispatch())
                 {
                     return Ok(None);
                 }
@@ -2623,6 +2875,98 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct BuilderDispatchTarget {
+    harness: Option<HarnessKind>,
+    model: Option<String>,
+    role: Option<String>,
+    owned_paths: Option<Vec<String>>,
+    worktree_path: Option<String>,
+}
+
+fn parse_dispatch_target_from_args(args: &Value) -> std::result::Result<BuilderDispatchTarget, String> {
+    let harness = match args["harness"].as_str() {
+        Some(raw) if !raw.trim().is_empty() => match HarnessKind::parse_loose(raw) {
+            Some(h) => Some(h),
+            None => {
+                return Err(format!(
+                    "unsupported builder harness '{raw}' (expected pi|codex|claude|agy)"
+                ));
+            }
+        },
+        _ => None,
+    };
+    let model = args["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let role = args["role"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let owned_paths = args["owned_paths"].as_array().map(|a| {
+        a.iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let worktree_path = args["worktree_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(BuilderDispatchTarget {
+        harness,
+        model,
+        role,
+        owned_paths,
+        worktree_path,
+    })
+}
+
+fn format_lease_conflict_error(
+    candidate: &StackLease,
+    existing_open: &[StackLease],
+    default_workspace_path: Option<&str>,
+) -> Option<String> {
+    for other in existing_open {
+        if let Some(conflict) = candidate.conflicts_with(other, default_workspace_path) {
+            let mut reasons = Vec::new();
+            if !conflict.overlapping_work_ids.is_empty() {
+                let ids: Vec<&str> = conflict
+                    .overlapping_work_ids
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect();
+                reasons.push(format!("work_ids [{}] already claimed", ids.join(", ")));
+            }
+            if conflict.whole_workspace_conflict {
+                reasons.push(
+                    "whole-workspace scope overlap on the same worktree (assign disjoint `owned_paths`, e.g. `[\"backend/**\"]` vs `[\"frontend/**\"]`, OR isolate onto a separate linked worktree via `coordinate_worktrees(action=\"create\")` and pass `worktree_path`)"
+                        .to_string(),
+                );
+            } else if !conflict.overlapping_paths.is_empty() {
+                reasons.push(format!(
+                    "overlapping owned_paths [{}] on the same worktree (narrow to disjoint paths or isolate onto a linked worktree)",
+                    conflict.overlapping_paths.join(", ")
+                ));
+            }
+            return Some(format!(
+                "LEASE CONFLICT for `{}` against open `{}` lease `{}`: {}.",
+                candidate.harness_kind,
+                conflict.other_harness,
+                conflict.other_lease_id,
+                reasons.join("; ")
+            ));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_to_builder(
     reg: &ProjectRegistry,
     workers: &WorkerRegistry,
@@ -2631,6 +2975,7 @@ async fn dispatch_to_builder(
     mode: DispatchMode,
     work_ids: Vec<String>,
     prompt: String,
+    target: BuilderDispatchTarget,
 ) -> harness::Result<ToolOutput> {
     let Some(proj) = reg.get_project(pid).await.ok().flatten() else {
         return Ok(ToolOutput::error(format!("project `{pid}` not found")));
@@ -2640,41 +2985,81 @@ async fn dispatch_to_builder(
             "builder on `{pid}` is currently PAUSED by the user"
         )));
     }
-    if mode != DispatchMode::Steer
-        && let Ok(Some(existing_lease)) = reg.get_active_lease(pid).await
-        && existing_lease.state.blocks_auto_dispatch()
-    {
-        return Ok(ToolOutput::error(format!(
-            "active StackLease {} on `{pid}` is `{}` — wait for user clarification or broker_lease to `active` first",
-            existing_lease.lease_id,
-            existing_lease.state.as_str()
-        )));
-    }
-    let Some(binding) = proj.properties.git_repo.as_acquired().cloned() else {
+    let Some(base_binding) = proj.properties.git_repo.as_acquired().cloned() else {
         return Ok(ToolOutput::error(format!(
             "project `{pid}` has no bound `git_repo` workspace yet (state={}). Bind or initialize a workspace first.",
             proj.properties.git_repo.state_label()
         )));
     };
-    let harness = proj.properties.preferred_harness;
-    let model = proj.properties.preferred_model.clone();
 
-    // Mark the first fed queued item `Active` on our Outside Stack when dispatching fresh work.
-    if mode == DispatchMode::Prompt
+    // Resolve target harness: explicit arg -> first work item's `agent_name` -> project preferred_harness.
+    let mut work_item_harness: Option<HarnessKind> = None;
+    if target.harness.is_none()
         && let Some(first_wid) = work_ids.first()
+        && let Ok(stack) = reg.project_stack(pid).await
     {
-        let _ = reg
-            .sync_work_status(
-                pid,
-                &WorkItemId::new(first_wid.clone()),
-                WorkItemStatus::Active,
-                Some(format!("dispatched to {harness} ({})", binding.worker_id)),
-            )
-            .await;
+        let found = stack
+            .all_active()
+            .into_iter()
+            .chain(stack.queued.iter())
+            .find(|w| w.id.as_str() == first_wid);
+        if let Some(item) = found {
+            work_item_harness = HarnessKind::parse_loose(&item.agent_name);
+        }
+    }
+    let harness = target
+        .harness
+        .or(work_item_harness)
+        .unwrap_or(proj.properties.preferred_harness);
+    let model = target.model.unwrap_or_else(|| {
+        if harness == proj.properties.preferred_harness {
+            proj.properties.preferred_model.clone()
+        } else {
+            harness.default_model().to_string()
+        }
+    });
+
+    if mode != DispatchMode::Steer
+        && let Ok(Some(existing_lease)) = reg.get_active_lease_for_harness(pid, harness).await
+        && existing_lease.state.blocks_auto_dispatch()
+    {
+        return Ok(ToolOutput::error(format!(
+            "active StackLease {} ({harness}) on `{pid}` is `{}` — wait for user clarification or broker_lease to `active` first",
+            existing_lease.lease_id,
+            existing_lease.state.as_str()
+        )));
     }
 
-    // Open or update the project's single active `StackLease` BEFORE syncing the stack contract
-    // so `stack-contract.md` reflects the exact brokered lease when `pi` starts its turn.
+    let existing_for_harness = reg
+        .get_active_lease_for_harness(pid, harness)
+        .await
+        .ok()
+        .flatten();
+
+    // Resolve optional pinned worktree path (explicit arg -> existing lease's worktree_path -> default binding).
+    let requested_wt = target
+        .worktree_path
+        .clone()
+        .or_else(|| existing_for_harness.as_ref().and_then(|l| l.worktree_path.clone()));
+    let mut binding = base_binding.clone();
+    let mut resolved_wt_path: Option<String> = None;
+    if let Some(ref wt_query) = requested_wt {
+        let wts = workers
+            .inspect_worktrees(&base_binding.worker_id, &base_binding.path, None)
+            .await
+            .unwrap_or_default();
+        if let Some(matched) = find_matching_worktree(&wts, wt_query) {
+            binding.path = matched.path.clone();
+            if let Some(b) = matched.branch {
+                binding.default_branch = Some(b);
+            }
+            resolved_wt_path = Some(matched.path);
+        } else {
+            binding.path = wt_query.clone();
+            resolved_wt_path = Some(wt_query.clone());
+        }
+    }
+
     let latest_rev = reg
         .get_project(pid)
         .await
@@ -2692,27 +3077,37 @@ async fn dispatch_to_builder(
         None
     };
 
-    let active_lease = match reg.get_active_lease(pid).await.ok().flatten() {
+    // Build candidate lease & run deterministic conflict guard BEFORE activating items or spawning!
+    let candidate_lease: Option<StackLease> = match existing_for_harness {
         Some(mut existing) => {
             if !work_ids.is_empty() && mode == DispatchMode::Prompt {
                 existing.claimed_work_ids =
                     work_ids.iter().cloned().map(WorkItemId::new).collect();
                 existing.state = LeaseState::Active;
             }
+            if let Some(r) = target.role.clone() {
+                existing.role = Some(r);
+            }
+            if let Some(paths) = target.owned_paths.clone() {
+                existing.owned_paths = paths;
+            }
+            if let Some(wt) = resolved_wt_path.clone() {
+                existing.worktree_path = Some(wt);
+            }
             existing.stack_revision = latest_rev;
             if existing.baseline_git_head.is_none() {
                 existing.baseline_git_head = baseline_head;
             }
             existing.updated_at = chrono::Utc::now();
-            reg.upsert_lease(existing.clone()).await.ok().map(|()| existing)
+            Some(existing)
         }
         None if mode == DispatchMode::Prompt => {
             let claimed: Vec<WorkItemId> =
                 work_ids.iter().cloned().map(WorkItemId::new).collect();
             let mut lease = StackLease::new(
                 format!(
-                    "lease-{pid}-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    "lease-{pid}-{harness}-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..6]
                 ),
                 pid.clone(),
                 format!("{harness}-{pid}"),
@@ -2723,13 +3118,48 @@ async fn dispatch_to_builder(
             );
             lease.note = Some(format!("Dispatched via {}", mode.as_str()));
             lease.baseline_git_head = baseline_head;
-            reg.upsert_lease(lease.clone()).await.ok().map(|()| lease)
+            lease.role = target.role.clone();
+            if let Some(paths) = target.owned_paths.clone() {
+                lease.owned_paths = paths;
+            }
+            lease.worktree_path = resolved_wt_path.clone();
+            Some(lease)
         }
         None => None,
     };
 
-    // Always sync the cache-preserving `stack-contract.md` BEFORE spawning or dispatching to `pi`.
-    let _ = sync_project_stack_contract(reg, workers, pid, &binding, harness).await;
+    if let Some(ref candidate) = candidate_lease
+        && candidate.state.is_open()
+    {
+        let existing_open = reg.list_active_leases(pid).await.unwrap_or_default();
+        if let Some(err_msg) =
+            format_lease_conflict_error(candidate, &existing_open, Some(base_binding.path.as_str()))
+        {
+            return Ok(ToolOutput::error(err_msg));
+        }
+    }
+
+    // Mark fed queued item(s) `Active` on our Outside Stack when dispatching fresh work.
+    if mode == DispatchMode::Prompt {
+        for wid in &work_ids {
+            let _ = reg
+                .sync_work_status(
+                    pid,
+                    &WorkItemId::new(wid.clone()),
+                    WorkItemStatus::Active,
+                    Some(format!("dispatched to {harness} ({})", binding.worker_id)),
+                )
+                .await;
+        }
+    }
+
+    let active_lease = match candidate_lease {
+        Some(lease) => reg.upsert_lease(lease.clone()).await.ok().map(|()| lease),
+        None => None,
+    };
+
+    // Always sync tailored `stack-contract.md` for this harness AND peer active builders BEFORE dispatching!
+    sync_all_active_stack_contracts(reg, workers, pid, &base_binding, Some(harness)).await;
 
     let mut tracked = match workers
         .ensure_managed_thread(pid, &binding, harness, &model)
@@ -2746,7 +3176,14 @@ async fn dispatch_to_builder(
 
     let lease_info = active_lease
         .as_ref()
-        .map(|l| format!(" under lease {} (stack_rev=r{})", l.lease_id, l.stack_revision))
+        .map(|l| {
+            let scope = if l.owned_paths.is_empty() {
+                String::new()
+            } else {
+                format!(" owned_paths=[{}]", l.owned_paths.join(", "))
+            };
+            format!(" under lease {} (stack_rev=r{}{scope})", l.lease_id, l.stack_revision)
+        })
         .unwrap_or_default();
 
     // Bind the authoritative `thread_id` onto the lease if it changed from the initial placeholder.
@@ -2797,7 +3234,7 @@ async fn dispatch_to_builder(
 }
 
 async fn render_project_plinth(registry: &ProjectRegistry, project_id: &ProjectId) -> String {
-    match registry.project_plinth(project_id, 1500, 3).await {
+    match registry.project_plinth(project_id, 2400, 3).await {
         Ok(plinth) => {
             let mut s = plinth.snapshot.render_compact();
             if !plinth.kb_summary.trim().is_empty() {
@@ -2810,18 +3247,60 @@ async fn render_project_plinth(registry: &ProjectRegistry, project_id: &ProjectI
     }
 }
 
-/// Render the full Outside Stack + Active Brokered `StackLease` + Project Knowledge + Negotiation
-/// Contract markdown injected into the builder harness's dynamic system prompt section.
+/// Render the full Outside Stack + Active Brokered `StackLease` + Peer Builder Awareness + Project
+/// Knowledge + Negotiation Contract markdown injected into the project's default builder harness.
 pub async fn build_stack_contract_markdown(
     registry: &ProjectRegistry,
     project_id: &ProjectId,
 ) -> String {
-    let Ok(plinth) = registry.project_plinth(project_id, 1500, 5).await else {
+    let default_harness = registry
+        .get_project(project_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.properties.preferred_harness)
+        .unwrap_or_default();
+    build_stack_contract_markdown_for_harness(registry, project_id, default_harness).await
+}
+
+/// Render a harness-specific `stack-contract.md` isolating THIS builder's brokered `StackLease`,
+/// `owned_paths`, and `DO NOT TOUCH` boundaries against all peer builders concurrently active on
+/// the same project.
+pub async fn build_stack_contract_markdown_for_harness(
+    registry: &ProjectRegistry,
+    project_id: &ProjectId,
+    target_harness: HarnessKind,
+) -> String {
+    let Ok(plinth) = registry.project_plinth(project_id, 2400, 5).await else {
         return String::new();
     };
-    let lease = registry.get_active_lease(project_id).await.ok().flatten();
+    let active_leases = registry
+        .list_active_leases(project_id)
+        .await
+        .unwrap_or_default();
+    let my_lease = active_leases
+        .iter()
+        .find(|l| l.harness_kind == target_harness)
+        .cloned()
+        .or_else(|| {
+            if active_leases.len() == 1 {
+                active_leases.first().cloned()
+            } else {
+                None
+            }
+        });
+    let peer_leases: Vec<&StackLease> = active_leases
+        .iter()
+        .filter(|l| {
+            my_lease
+                .as_ref()
+                .map(|m| m.lease_id != l.lease_id)
+                .unwrap_or(true)
+        })
+        .collect();
+
     let snap = &plinth.snapshot;
-    let claimed_ids: Vec<String> = lease
+    let my_claimed_ids: Vec<String> = my_lease
         .as_ref()
         .map(|l| {
             l.claimed_work_ids
@@ -2830,10 +3309,14 @@ pub async fn build_stack_contract_markdown(
                 .collect()
         })
         .unwrap_or_default();
+    let peer_claimed_ids: Vec<String> = peer_leases
+        .iter()
+        .flat_map(|l| l.claimed_work_ids.iter().map(|w| w.to_string()))
+        .collect();
 
     let mut md = String::new();
     md.push_str(&format!(
-        "# Anvil Project Stack Contract: {} (`{}` | stack_rev=r{})\n",
+        "# Anvil Project Stack Contract: {} (`{}` | harness=`{target_harness}` | stack_rev=r{})\n",
         snap.project.name, snap.project.id, snap.project.stack_revision
     ));
     if !snap.project.summary.trim().is_empty() {
@@ -2842,10 +3325,12 @@ pub async fn build_stack_contract_markdown(
     md.push('\n');
 
     md.push_str("## Active Brokered Lease\n");
-    if let Some(l) = &lease {
+    if let Some(l) = &my_lease {
+        let role_str = l.role.as_deref().unwrap_or("builder");
         md.push_str(&format!(
-            "- lease_id: `{}` | state: `{}` | stack_rev: `r{}` | negotiation_round: `{}/{}`\n",
+            "- lease_id: `{}` | harness: `{}` | role: `{role_str}` | state: `{}` | stack_rev: `r{}` | negotiation_round: `{}/{}`\n",
             l.lease_id,
+            l.harness_kind,
             l.state.as_str(),
             l.stack_revision,
             l.negotiation_round,
@@ -2853,39 +3338,89 @@ pub async fn build_stack_contract_markdown(
         ));
         md.push_str(&format!(
             "- claimed_work_ids: [{}]\n",
-            if claimed_ids.is_empty() {
+            if my_claimed_ids.is_empty() {
                 "(none)".to_string()
             } else {
-                claimed_ids.join(", ")
+                my_claimed_ids.join(", ")
             }
         ));
+        if !l.owned_paths.is_empty() {
+            md.push_str(&format!(
+                "- **YOUR OWNED PATHS (Authorized To Edit):** `[{}]`\n",
+                l.owned_paths.join("`, `")
+            ));
+        }
+        if let Some(ref wt) = l.worktree_path {
+            md.push_str(&format!("- pinned_worktree: `{wt}`\n"));
+        }
         if let Some(note) = &l.note {
             md.push_str(&format!("- broker_note: {note}\n"));
         }
     } else {
-        md.push_str("- No active lease open right now.\n");
+        md.push_str("- No active lease open for this harness right now.\n");
     }
     md.push('\n');
+
+    if !peer_leases.is_empty() {
+        md.push_str("## PEER ACTIVE BUILDERS (DO NOT OVERWRITE THEIR FILES!)\n");
+        let mut do_not_touch: Vec<String> = Vec::new();
+        for peer in &peer_leases {
+            let role_str = peer.role.as_deref().unwrap_or("peer");
+            let claimed: Vec<&str> = peer.claimed_work_ids.iter().map(|w| w.as_str()).collect();
+            let scope = if peer.owned_paths.is_empty() {
+                "whole-workspace".to_string()
+            } else {
+                for p in &peer.owned_paths {
+                    if !do_not_touch.contains(p) {
+                        do_not_touch.push(p.clone());
+                    }
+                }
+                peer.owned_paths.join(", ")
+            };
+            md.push_str(&format!(
+                "- `{}` (`{role_str}` | lease `{}` | state `{}`): claimed `[{}]` | owns `[{}]`{}\n",
+                peer.harness_kind,
+                peer.lease_id,
+                peer.state.as_str(),
+                claimed.join(", "),
+                scope,
+                peer.worktree_path
+                    .as_deref()
+                    .map(|wt| format!(" | worktree `{wt}`"))
+                    .unwrap_or_default()
+            ));
+        }
+        if !do_not_touch.is_empty() {
+            md.push_str(&format!(
+                "- **STRICT DO NOT TOUCH:** `[{}]` — read-only inspection is encouraged for contract alignment, but NEVER edit peer-owned files. If you need a change in a peer's domain, clearly note it in your final summary so the Project Manager can coordinate.\n",
+                do_not_touch.join("`, `")
+            ));
+        }
+        md.push('\n');
+    }
 
     md.push_str("## YOUR ACTIVE BROKERED WORK (Authorized To Implement Now)\n");
     let mut any_claimed = false;
     let mut all_open = Vec::new();
-    if let Some(a) = &snap.stack.active {
+    for a in snap.stack.all_active() {
         all_open.push(a);
     }
     for q in &snap.stack.queued {
         all_open.push(q);
     }
     for item in &all_open {
-        let is_claimed = claimed_ids.iter().any(|c| c == item.id.as_str())
-            || (claimed_ids.is_empty() && item.status == WorkItemStatus::Active);
+        let is_claimed = my_claimed_ids.iter().any(|c| c == item.id.as_str())
+            || (my_claimed_ids.is_empty()
+                && peer_leases.is_empty()
+                && item.status == WorkItemStatus::Active);
         if is_claimed {
             any_claimed = true;
             md.push_str(&format!(
-                "- `{}` [{} | p={}] **{}**: {}\n",
+                "- `{}` [{} | p={} | agent={}] **{}**: {}\n",
                 item.id,
                 item.status.as_str(),
                 item.priority,
+                item.agent_name,
                 item.title,
                 item.prompt
             ));
@@ -2899,19 +3434,39 @@ pub async fn build_stack_contract_markdown(
     }
     md.push('\n');
 
+    if !peer_claimed_ids.is_empty() {
+        md.push_str("## ACTIVE WORK ON PEER BUILDERS (Context Only — Do Not Implement)\n");
+        for item in &all_open {
+            if peer_claimed_ids.iter().any(|c| c == item.id.as_str()) {
+                md.push_str(&format!(
+                    "- `{}` [peer-active | agent={}] **{}**: {}\n",
+                    item.id,
+                    item.agent_name,
+                    item.title,
+                    truncate_str(&item.prompt, 220)
+                ));
+            }
+        }
+        md.push('\n');
+    }
+
     md.push_str("## OTHER QUEUED STACK ITEMS (Project Context Only — Wait Until Brokered)\n");
     let mut any_other = false;
     for item in &all_open {
-        let is_claimed = claimed_ids.iter().any(|c| c == item.id.as_str())
-            || (claimed_ids.is_empty() && item.status == WorkItemStatus::Active);
-        if !is_claimed {
+        let is_mine = my_claimed_ids.iter().any(|c| c == item.id.as_str())
+            || (my_claimed_ids.is_empty()
+                && peer_leases.is_empty()
+                && item.status == WorkItemStatus::Active);
+        let is_peer = peer_claimed_ids.iter().any(|c| c == item.id.as_str());
+        if !is_mine && !is_peer {
             any_other = true;
             md.push_str(&format!(
-                "- `{}` [queued | p={}] **{}**: {}\n",
+                "- `{}` [queued | p={} | agent={}] **{}**: {}\n",
                 item.id,
                 item.priority,
+                item.agent_name,
                 item.title,
-                truncate_str(&item.prompt, 200)
+                truncate_str(&item.prompt, 220)
             ));
             for note in &item.steering_notes {
                 md.push_str(&format!("  - steer: {}\n", note.directive));
@@ -2925,16 +3480,17 @@ pub async fn build_stack_contract_markdown(
 
     if !snap.stack.recent_terminal.is_empty() {
         md.push_str("## RECENT COMPLETED / TERMINAL ITEMS\n");
-        for item in snap.stack.recent_terminal.iter().take(4) {
+        for item in snap.stack.recent_terminal.iter().take(5) {
             let outcome = item
                 .result_summary
                 .as_deref()
-                .map(|s| format!(" — {}", truncate_str(s, 120)))
+                .map(|s| format!(" — {}", truncate_str(s, 280)))
                 .unwrap_or_default();
             md.push_str(&format!(
-                "- `{}` [{}] {}{}\n",
+                "- `{}` [{} | agent={}] {}{}\n",
                 item.id,
                 item.status.as_str(),
+                item.agent_name,
                 item.title,
                 outcome
             ));
@@ -2977,7 +3533,7 @@ pub async fn build_stack_contract_markdown(
     for wt in &live_worktrees {
         md.push_str(&format!("  - {}\n", format_worktree_line(wt)));
     }
-    md.push_str("- **Disjoint-section preference:** Keep work touching completely different app sections on ONE worktree unless the Project Manager explicitly opens a separate worktree (e.g. for another harness or overlapping high-risk edits).\n");
+    md.push_str("- **Disjoint-section preference:** Keep work touching completely different app sections on ONE worktree with explicit `owned_paths` leases unless the Project Manager opens a separate worktree for overlapping high-risk edits.\n");
     md.push_str(&format!(
         "- **Pre-authorized non-timid consolidation playbook:** Linked worktrees are temporary. When finishing work on a linked worktree or instructed to consolidate into `{target_branch}`, do NOT be timid—push it all the way home:\n"
     ));
@@ -2988,8 +3544,8 @@ pub async fn build_stack_contract_markdown(
     md.push_str("  3. Report the verified merge commit so the linked worktree & branch can be cleanly removed (or remove them directly when authorized). Escalate ONLY on genuine semantic conflicts or unresolvable test failures.\n\n");
 
     md.push_str("## COORDINATION & NEGOTIATION PROTOCOL\n");
-    md.push_str("- You see the full Outside Stack above so your architecture stays coherent across steps.\n");
-    md.push_str("- Implement ONLY the items under `YOUR ACTIVE BROKERED WORK`. Do NOT silently jump into unbrokered `OTHER QUEUED STACK ITEMS` unless you clearly propose bundling them in your message so the Project Manager can broker them onto your lease.\n");
+    md.push_str("- You see the full Outside Stack and Peer Active Builders above so your architecture stays coherent across builders and steps.\n");
+    md.push_str("- Implement ONLY the items under `YOUR ACTIVE BROKERED WORK` and strictly respect `YOUR OWNED PATHS` / `DO NOT TOUCH`. Do NOT silently jump into peer-active or unbrokered queued items.\n");
     md.push_str("- If the Project Manager sends a `[NEGOTIATE ...]` steering message, pause edits, summarize your current state and impact, and state which `wi-N` items you recommend claiming or deferring.\n");
     md
 }
@@ -3001,10 +3557,41 @@ async fn sync_project_stack_contract(
     binding: &WorkspaceBinding,
     harness: anvil_projects::HarnessKind,
 ) -> std::result::Result<(), anvil_workers::WorkerError> {
-    let md = build_stack_contract_markdown(registry, project_id).await;
+    let md = build_stack_contract_markdown_for_harness(registry, project_id, harness).await;
     workers
         .sync_stack_contract(project_id, &binding.worker_id, harness, &md)
         .await
+}
+
+/// Sync each open builder's tailored `stack-contract.md` so peer builders stay mutually aware
+/// of active leases, disjoint `owned_paths`, and `DO NOT TOUCH` boundaries.
+async fn sync_all_active_stack_contracts(
+    registry: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    project_id: &ProjectId,
+    binding: &WorkspaceBinding,
+    extra_harness: Option<HarnessKind>,
+) {
+    let mut targets: Vec<HarnessKind> = registry
+        .list_active_leases(project_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| l.harness_kind)
+        .collect();
+    if let Some(h) = extra_harness
+        && !targets.contains(&h)
+    {
+        targets.push(h);
+    }
+    if targets.is_empty()
+        && let Ok(Some(proj)) = registry.get_project(project_id).await
+    {
+        targets.push(proj.properties.preferred_harness);
+    }
+    for h in targets {
+        let _ = sync_project_stack_contract(registry, workers, project_id, binding, h).await;
+    }
 }
 
 fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) -> String {

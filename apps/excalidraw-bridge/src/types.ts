@@ -607,6 +607,9 @@ export interface StackLeaseSnapshot {
   claimed_work_ids: string[];
   state: "active" | "negotiating" | "waiting_for_user" | "settled" | "released" | string;
   negotiation_round: number;
+  role?: string | null;
+  owned_paths?: string[];
+  worktree_path?: string | null;
   baseline_git_head?: string | null;
   note?: string | null;
   created_at: string;

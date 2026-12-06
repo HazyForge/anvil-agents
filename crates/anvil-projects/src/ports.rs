@@ -40,11 +40,15 @@ pub trait ProjectStore: Send + Sync {
     /// List all tracked builder threads for a project (managed first, then newest updated).
     async fn list_threads(&self, project_id: &ProjectId) -> Result<Vec<TrackedThread>>;
 
-    /// Upsert a `StackLease` record (at most one open lease per project).
+    /// Upsert a `StackLease` record (at most one open lease per `(worker_id, harness_kind)` per project,
+    /// allowing distinct builders to hold concurrent scoped leases without clobbering each other).
     async fn upsert_lease(&self, lease: &StackLease) -> Result<()>;
 
     /// Fetch the most recent open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
     async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>>;
+
+    /// List ALL currently open `StackLease`s (`Active`, `Negotiating`, or `WaitingForUser`) for a project (newest first).
+    async fn list_active_leases(&self, project_id: &ProjectId) -> Result<Vec<StackLease>>;
 
     /// List `StackLease` history for a project (newest first).
     async fn list_leases(&self, project_id: &ProjectId, limit: usize) -> Result<Vec<StackLease>>;

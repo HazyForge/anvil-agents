@@ -141,9 +141,14 @@ impl ProjectStore for InMemoryProjectStore {
         }
         let list = guard.leases.entry(lease.project_id.clone()).or_default();
         if lease.state.is_open() {
-            // Enforce stack integrity: at most ONE open lease per project at a time.
+            // At most one open lease per `(worker_id, harness_kind)` on a project, allowing
+            // distinct builders (e.g. codex + claude) to hold concurrent scoped leases!
             for other in list.iter_mut() {
-                if other.lease_id != lease.lease_id && other.state.is_open() {
+                if other.lease_id != lease.lease_id
+                    && other.state.is_open()
+                    && other.worker_id == lease.worker_id
+                    && other.harness_kind == lease.harness_kind
+                {
                     other.state = crate::types::LeaseState::Released;
                     other.updated_at = Utc::now();
                 }
@@ -158,14 +163,19 @@ impl ProjectStore for InMemoryProjectStore {
     }
 
     async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
+        let mut active = self.list_active_leases(project_id).await?;
+        Ok(active.drain(..).next())
+    }
+
+    async fn list_active_leases(&self, project_id: &ProjectId) -> Result<Vec<StackLease>> {
         let guard = self.inner.read().await;
-        let found = guard.leases.get(project_id).and_then(|list| {
-            list.iter()
-                .rev()
-                .find(|l| l.state.is_open())
-                .cloned()
-        });
-        Ok(found)
+        let mut list: Vec<StackLease> = guard
+            .leases
+            .get(project_id)
+            .map(|all| all.iter().filter(|l| l.state.is_open()).cloned().collect())
+            .unwrap_or_default();
+        list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Ok(list)
     }
 
     async fn list_leases(&self, project_id: &ProjectId, limit: usize) -> Result<Vec<StackLease>> {
@@ -478,14 +488,14 @@ fn sorted_work_items(raw: Option<&Vec<WorkItem>>) -> Vec<WorkItem> {
 }
 
 pub(crate) fn build_stack(items: Vec<WorkItem>, recent_terminal_limit: usize) -> ProjectStack {
-    let mut active = None;
+    let mut active_items = Vec::new();
     let mut queued = Vec::new();
     let mut recent_terminal = Vec::new();
 
     for item in items {
         match item.status {
-            WorkItemStatus::Active if active.is_none() => active = Some(item),
-            WorkItemStatus::Active | WorkItemStatus::Queued => queued.push(item),
+            WorkItemStatus::Active => active_items.push(item),
+            WorkItemStatus::Queued => queued.push(item),
             _ => {
                 if recent_terminal.len() < recent_terminal_limit {
                     recent_terminal.push(item);
@@ -494,8 +504,10 @@ pub(crate) fn build_stack(items: Vec<WorkItem>, recent_terminal_limit: usize) ->
         }
     }
 
+    let active = active_items.first().cloned();
     ProjectStack {
         active,
+        active_items,
         queued,
         recent_terminal,
     }

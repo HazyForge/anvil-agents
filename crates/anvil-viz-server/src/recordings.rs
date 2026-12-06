@@ -431,10 +431,16 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
         VizEvent::LeaseUpdated {
             project_id: "edge-telemetry".into(),
             lease_id: "lease-remote-1".into(),
+            harness: "agy".into(),
+            worker_id: "archlinux-wsl".into(),
+            thread_id: "agy-edge-telemetry".into(),
             stack_revision: 1,
             claimed_work_ids: vec!["wi-1".into()],
             state: "active".into(),
             negotiation_round: 0,
+            role: Some("telemetry".into()),
+            owned_paths: vec!["src/metrics.rs".into()],
+            worktree_path: None,
             note: Some("Leader (ubuntu-wsl) brokered StackLease for remote builder on archlinux-wsl".into()),
         },
     );
@@ -719,10 +725,16 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
         VizEvent::LeaseUpdated {
             project_id: "edge-telemetry".into(),
             lease_id: "lease-remote-1".into(),
+            harness: "agy".into(),
+            worker_id: "archlinux-wsl".into(),
+            thread_id: "agy-edge-telemetry".into(),
             stack_revision: 2,
             claimed_work_ids: vec![],
             state: "settled".into(),
             negotiation_round: 0,
+            role: Some("telemetry".into()),
+            owned_paths: vec!["src/metrics.rs".into()],
+            worktree_path: None,
             note: Some("Verified remote workspace diff and closed StackLease".into()),
         },
     );

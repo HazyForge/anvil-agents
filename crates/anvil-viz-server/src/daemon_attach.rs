@@ -262,53 +262,76 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             title,
             status,
             priority,
+            agent_name,
             summary,
             ..
-        } => match status.as_str() {
-            "active" => vec![VizEvent::WorkActivated {
-                project_id: project_id.clone(),
-                work_id: work_item_id.clone(),
-                title: title.clone(),
-                agent_name: "default".to_string(),
-            }],
-            "completed" => vec![VizEvent::WorkCompleted {
-                project_id: project_id.clone(),
-                work_id: work_item_id.clone(),
-                title: title.clone(),
-                result_summary: summary.clone(),
-            }],
-            "cancelled" => vec![VizEvent::WorkCancelled {
-                project_id: project_id.clone(),
-                work_id: work_item_id.clone(),
-                title: title.clone(),
-                reason: summary.clone(),
-            }],
-            "failed" => vec![VizEvent::WorkFailed {
-                project_id: project_id.clone(),
-                work_id: work_item_id.clone(),
-                title: title.clone(),
-                error: summary.clone(),
-            }],
-            _ => vec![VizEvent::WorkQueued {
-                project_id: project_id.clone(),
-                work_id: work_item_id.clone(),
-                title: title.clone(),
-                priority: *priority,
-                agent_name: "default".to_string(),
-            }],
-        },
+        } => {
+            let resolved_agent = if agent_name.trim().is_empty() {
+                "default".to_string()
+            } else {
+                agent_name.clone()
+            };
+            match status.as_str() {
+                "active" => vec![VizEvent::WorkActivated {
+                    project_id: project_id.clone(),
+                    work_id: work_item_id.clone(),
+                    title: title.clone(),
+                    agent_name: resolved_agent,
+                }],
+                "completed" => vec![VizEvent::WorkCompleted {
+                    project_id: project_id.clone(),
+                    work_id: work_item_id.clone(),
+                    title: title.clone(),
+                    result_summary: summary.clone(),
+                }],
+                "cancelled" => vec![VizEvent::WorkCancelled {
+                    project_id: project_id.clone(),
+                    work_id: work_item_id.clone(),
+                    title: title.clone(),
+                    reason: summary.clone(),
+                }],
+                "failed" => vec![VizEvent::WorkFailed {
+                    project_id: project_id.clone(),
+                    work_id: work_item_id.clone(),
+                    title: title.clone(),
+                    error: summary.clone(),
+                }],
+                _ => vec![VizEvent::WorkQueued {
+                    project_id: project_id.clone(),
+                    work_id: work_item_id.clone(),
+                    title: title.clone(),
+                    priority: *priority,
+                    agent_name: resolved_agent,
+                }],
+            }
+        }
         DaemonEvent::LeaseChanged {
             project_id,
             lease_id,
+            harness,
+            worker_id,
+            thread_id,
+            stack_revision,
+            claimed_work_ids,
             state,
+            negotiation_round,
+            role,
+            owned_paths,
+            worktree_path,
             summary,
         } => vec![VizEvent::LeaseUpdated {
             project_id: project_id.clone(),
             lease_id: lease_id.clone(),
-            stack_revision: 0,
-            claimed_work_ids: Vec::new(),
+            harness: harness.clone(),
+            worker_id: worker_id.clone(),
+            thread_id: thread_id.clone(),
+            stack_revision: *stack_revision,
+            claimed_work_ids: claimed_work_ids.clone(),
             state: state.clone(),
-            negotiation_round: 0,
+            negotiation_round: *negotiation_round,
+            role: role.clone(),
+            owned_paths: owned_paths.clone(),
+            worktree_path: worktree_path.clone(),
             note: if summary.is_empty() {
                 None
             } else {

@@ -443,7 +443,10 @@ impl LeaseState {
 
 /// Explicit brokered ownership contract over 1..N Outside Stack items for a single builder thread.
 ///
-/// Strictly at most ONE open `StackLease` exists per project at a time (stack integrity over parallelization).
+/// Multiple distinct harnesses (e.g. `codex` on backend + `claude` on UI) may hold concurrent open
+/// `StackLease`s on the same project as long as they claim distinct work items AND either disjoint
+/// `owned_paths` on the same worktree OR isolated `worktree_path` checkouts. Within the same
+/// `(worker_id, harness_kind)`, at most one open lease exists at a time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackLease {
     pub lease_id: String,
@@ -464,8 +467,67 @@ pub struct StackLease {
     pub baseline_git_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Optional builder role label for multi-builder coordination (e.g. `"backend"`, `"ui"`, `"qa"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Disjoint path prefixes/globs owned exclusively by this leased builder (e.g. `["backend/**", "docs/API_CONTRACT.md"]`).
+    /// Empty means whole-workspace exclusive ownership on this worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
+    /// Optional git worktree path pinned for this lease (`None` uses the project's default bound workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Normalize a path prefix or glob pattern (e.g. `./backend/**` -> `backend`) for overlap checks.
+pub fn normalize_lease_scope_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix('/') {
+        s = rest.to_string();
+    }
+    loop {
+        if let Some(rest) = s.strip_suffix("/**") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_suffix("/*") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_suffix('/') {
+            s = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    if s == "*" || s == "**" || s == "." {
+        String::new()
+    } else {
+        s
+    }
+}
+
+/// Returns `true` if two normalized scope paths overlap (identical, nested prefix, or either is whole-repo `""`).
+pub fn lease_scope_paths_overlap(a: &str, b: &str) -> bool {
+    let na = normalize_lease_scope_path(a);
+    let nb = normalize_lease_scope_path(b);
+    if na.is_empty() || nb.is_empty() {
+        return true;
+    }
+    na == nb
+        || na.starts_with(&format!("{nb}/"))
+        || nb.starts_with(&format!("{na}/"))
+}
+
+/// Structured conflict description when two concurrent leases would collide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseConflict {
+    pub other_lease_id: String,
+    pub other_harness: HarnessKind,
+    pub overlapping_work_ids: Vec<WorkItemId>,
+    pub overlapping_paths: Vec<String>,
+    pub whole_workspace_conflict: bool,
 }
 
 impl StackLease {
@@ -491,13 +553,128 @@ impl StackLease {
             negotiation_round: 0,
             baseline_git_head: None,
             note: None,
+            role: None,
+            owned_paths: Vec::new(),
+            worktree_path: None,
             created_at: now,
             updated_at: now,
         }
     }
 
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        let r = role.into();
+        let trimmed = r.trim();
+        if !trimmed.is_empty() {
+            self.role = Some(trimmed.to_string());
+        }
+        self
+    }
+
+    pub fn with_owned_paths<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.owned_paths = paths
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_worktree_path(mut self, path: impl Into<String>) -> Self {
+        let p = path.into();
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            self.worktree_path = Some(trimmed.to_string());
+        }
+        self
+    }
+
     pub fn claims_item(&self, work_id: &WorkItemId) -> bool {
         self.claimed_work_ids.iter().any(|w| w == work_id)
+    }
+
+    /// Check whether this candidate open lease conflicts with another open lease on the same project.
+    ///
+    /// Two leases on different `(worker_id, harness_kind)` conflict if:
+    /// 1. They claim any overlapping `WorkItemId`, OR
+    /// 2. They share the same effective workspace/worktree path (resolved against `default_workspace_path`)
+    ///    AND either lease holds a whole-repo lock (`owned_paths.is_empty()`) or any owned path overlaps.
+    pub fn conflicts_with(
+        &self,
+        other: &StackLease,
+        default_workspace_path: Option<&str>,
+    ) -> Option<LeaseConflict> {
+        if !self.state.is_open() || !other.state.is_open() {
+            return None;
+        }
+        if self.lease_id == other.lease_id
+            || (self.worker_id == other.worker_id && self.harness_kind == other.harness_kind)
+        {
+            return None;
+        }
+
+        let overlapping_work_ids: Vec<WorkItemId> = self
+            .claimed_work_ids
+            .iter()
+            .filter(|w| other.claims_item(w))
+            .cloned()
+            .collect();
+
+        let my_ws = self
+            .worktree_path
+            .as_deref()
+            .or(default_workspace_path)
+            .map(str::trim)
+            .unwrap_or("");
+        let other_ws = other
+            .worktree_path
+            .as_deref()
+            .or(default_workspace_path)
+            .map(str::trim)
+            .unwrap_or("");
+        let same_worktree = my_ws == other_ws || my_ws.is_empty() || other_ws.is_empty();
+
+        let mut overlapping_paths = Vec::new();
+        let mut whole_workspace_conflict = false;
+
+        if same_worktree {
+            if self.owned_paths.is_empty() || other.owned_paths.is_empty() {
+                whole_workspace_conflict = true;
+            } else {
+                for a in &self.owned_paths {
+                    for b in &other.owned_paths {
+                        if lease_scope_paths_overlap(a, b) {
+                            let label = if a == b {
+                                a.clone()
+                            } else {
+                                format!("{a} <-> {b}")
+                            };
+                            if !overlapping_paths.contains(&label) {
+                                overlapping_paths.push(label);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if overlapping_work_ids.is_empty()
+            && overlapping_paths.is_empty()
+            && !whole_workspace_conflict
+        {
+            None
+        } else {
+            Some(LeaseConflict {
+                other_lease_id: other.lease_id.clone(),
+                other_harness: other.harness_kind,
+                overlapping_work_ids,
+                overlapping_paths,
+                whole_workspace_conflict,
+            })
+        }
     }
 
     pub fn transition(&mut self, state: LeaseState, note: Option<String>) {
