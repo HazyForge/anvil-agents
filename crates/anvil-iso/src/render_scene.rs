@@ -2045,6 +2045,348 @@ impl IsoSceneEngine {
                 }),
             });
 
+            // -----------------------------------------------------------------
+            // INTERNAL PROJECT SIGNAL APRON (West side beside IN dock):
+            //   1) Event Listener (`plistener_*`, y=0.6..2.35): watches OnStackDrained / OnAgentSettled
+            //   2) Project Timer (`ptimer_*`, y=2.65..4.4): periodic scheduled triggers
+            //   3) Internal Signal Input Port (`p_sig_in_*`, y=7.95..9.8): dedicated non-splitter ingress
+            // -----------------------------------------------------------------
+            let armed_listeners: Vec<&crate::scene::ConfiguredTriggerViz> = proj
+                .configured_triggers
+                .values()
+                .filter(|t| {
+                    t.enabled && (t.has_stack_drained_listener || t.has_agent_settled_listener)
+                })
+                .collect();
+            let armed_timers: Vec<&crate::scene::ConfiguredTriggerViz> = proj
+                .configured_triggers
+                .values()
+                .filter(|t| t.enabled && t.timer_interval_secs.is_some())
+                .collect();
+            let latest_sig = proj.recent_signals.last();
+            let sig_is_fresh = latest_sig
+                .is_some_and(|s| self.event_count.saturating_sub(s.tick) <= 6);
+            let listener_firing = sig_is_fresh
+                && latest_sig.is_some_and(|s| s.source_kind == "listener");
+            let timer_firing = sig_is_fresh
+                && latest_sig.is_some_and(|s| s.source_kind == "timer");
+            let agent_proposing = sig_is_fresh
+                && latest_sig.is_some_and(|s| s.source_kind == "agent");
+
+            // 1. Event Listener Module (`EVT`)
+            let listener_armed = !armed_listeners.is_empty();
+            let listener_pal = if listener_firing {
+                IsoPalette::Orange
+            } else if listener_armed {
+                IsoPalette::Cyan
+            } else {
+                IsoPalette::Grey
+            };
+            let listener_fields: Vec<(String, String)> = if armed_listeners.is_empty() {
+                vec![("Status".into(), "No event listeners configured".into())]
+            } else {
+                armed_listeners
+                    .iter()
+                    .map(|l| {
+                        let mut kinds = Vec::new();
+                        if l.has_stack_drained_listener {
+                            kinds.push("on_stack_drained");
+                        }
+                        if l.has_agent_settled_listener {
+                            kinds.push("on_agent_settled");
+                        }
+                        (l.profile_id.clone(), format!("{} [{}]", l.profile_name, kinds.join(", ")))
+                    })
+                    .collect()
+            };
+            primitives.push(RenderPrimitive::Box {
+                id: format!("plistener_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x - 2.1,
+                y: pcell.y + 0.6,
+                z: 0.0,
+                w: 2.0,
+                d: 1.75,
+                h: if listener_firing {
+                    1.45
+                } else if listener_armed {
+                    1.05
+                } else {
+                    0.55
+                },
+                palette: listener_pal,
+                opacity: if listener_armed || listener_firing { 0.96 } else { 0.58 },
+                dashed: !listener_armed && !listener_firing,
+                struck: false,
+                face_label: Some(if listener_firing {
+                    "EVT!".into()
+                } else if listener_armed {
+                    format!("EVT·{}", armed_listeners.len())
+                } else {
+                    "EVT".into()
+                }),
+                anim: if listener_firing {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: format!("Project Event Listener — {}", proj.name),
+                    badge: if listener_firing {
+                        "FIRING".into()
+                    } else if listener_armed {
+                        format!("{} ARMED", armed_listeners.len())
+                    } else {
+                        "IDLE".into()
+                    },
+                    accent: if listener_firing { "#ea580c" } else { "#0e7490" }.into(),
+                    subtitle: Some(
+                        "Watches project stack lifecycle (e.g. on_stack_drained) and sends packets straight into the SIG input port".into(),
+                    ),
+                    body: latest_sig
+                        .filter(|s| s.source_kind == "listener")
+                        .map(|s| format!("Last fired ({}): {}", s.trigger_reason, s.summary)),
+                    fields: listener_fields,
+                }),
+            });
+
+            // 2. Project Timer Module (`TMR`)
+            let timer_armed = !armed_timers.is_empty();
+            let shortest_interval = armed_timers
+                .iter()
+                .filter_map(|t| t.timer_interval_secs)
+                .min();
+            let timer_label = if timer_firing {
+                "TMR!".to_string()
+            } else if let Some(secs) = shortest_interval {
+                if secs >= 60 && secs % 60 == 0 {
+                    format!("{}m", secs / 60)
+                } else {
+                    format!("{secs}s")
+                }
+            } else {
+                "TMR".to_string()
+            };
+            let timer_pal = if timer_firing {
+                IsoPalette::Orange
+            } else if timer_armed {
+                IsoPalette::Blue
+            } else {
+                IsoPalette::Grey
+            };
+            let timer_fields: Vec<(String, String)> = if armed_timers.is_empty() {
+                vec![("Status".into(), "No project timers configured".into())]
+            } else {
+                armed_timers
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.profile_id.clone(),
+                            format!(
+                                "{} (every {}s)",
+                                t.profile_name,
+                                t.timer_interval_secs.unwrap_or(0)
+                            ),
+                        )
+                    })
+                    .collect()
+            };
+            primitives.push(RenderPrimitive::Box {
+                id: format!("ptimer_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x - 2.1,
+                y: pcell.y + 2.65,
+                z: 0.0,
+                w: 2.0,
+                d: 1.75,
+                h: if timer_firing {
+                    1.45
+                } else if timer_armed {
+                    1.05
+                } else {
+                    0.55
+                },
+                palette: timer_pal,
+                opacity: if timer_armed || timer_firing { 0.96 } else { 0.58 },
+                dashed: !timer_armed && !timer_firing,
+                struck: false,
+                face_label: Some(timer_label),
+                anim: if timer_firing {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: format!("Project Timer — {}", proj.name),
+                    badge: if timer_firing {
+                        "TICKING".into()
+                    } else if timer_armed {
+                        format!("{} ARMED", armed_timers.len())
+                    } else {
+                        "IDLE".into()
+                    },
+                    accent: if timer_firing { "#ea580c" } else { "#1d4ed8" }.into(),
+                    subtitle: Some(
+                        "Scheduled periodic timer emitting direct Internal Signal packets into this project's SIG input port".into(),
+                    ),
+                    body: latest_sig
+                        .filter(|s| s.source_kind == "timer")
+                        .map(|s| format!("Last tick ({}): {}", s.trigger_reason, s.summary)),
+                    fields: timer_fields,
+                }),
+            });
+
+            // 3. Dedicated Internal Project Signal Input Port (`SIG`) — completely distinct from Splitter `IN·A`
+            let sig_count = proj.recent_signals.len();
+            let sig_port_pal = if sig_is_fresh {
+                IsoPalette::Orange
+            } else if sig_count > 0 || listener_armed || timer_armed {
+                IsoPalette::Purple
+            } else {
+                IsoPalette::Grey
+            };
+            let mut sig_fields = vec![
+                ("Project".into(), proj.id.clone()),
+                ("Total Internal Signals".into(), sig_count.to_string()),
+            ];
+            if let Some(sig) = latest_sig {
+                sig_fields.push(("Latest Source".into(), format!("{} ({})", sig.source_label, sig.source_kind)));
+                sig_fields.push(("Trigger".into(), sig.trigger_reason.clone()));
+                if !sig.completed_work_ids.is_empty() {
+                    sig_fields.push(("Completed Batch".into(), sig.completed_work_ids.join(", ")));
+                }
+                if !sig.proposed_work_titles.is_empty() {
+                    sig_fields.push(("Proposed Work".into(), sig.proposed_work_titles.join(" · ")));
+                }
+            }
+            primitives.push(RenderPrimitive::PortDock {
+                id: format!("p_sig_in_{}", proj.id),
+                node_id: node_key.clone(),
+                role: "input".into(),
+                x: pcell.x - 2.1,
+                y: pcell.y + 7.95,
+                z: 0.0,
+                w: 2.0,
+                d: 1.85,
+                facing: IsoDir::NegX,
+                stencil: "SIG".into(),
+                palette: sig_port_pal,
+                active: sig_is_fresh || sig_count > 0,
+                queued_count: sig_count,
+                inspect: Some(InspectInfo {
+                    title: format!("{} Internal Signal Port (SIG)", proj.name),
+                    badge: if sig_is_fresh {
+                        "INCOMING".into()
+                    } else {
+                        format!("{sig_count} signals")
+                    },
+                    accent: if sig_is_fresh { "#ea580c" } else { "#7e22ce" }.into(),
+                    subtitle: Some(
+                        "Direct internal project ingress from Listeners, Timers, and Specialist Agents (bypasses Chat Splitter)".into(),
+                    ),
+                    body: latest_sig.map(|s| s.summary.clone()),
+                    fields: sig_fields,
+                }),
+            });
+
+            // Live Internal Signal Packet cube + wire routing into PM AI when a signal arrives
+            if let Some(sig) = latest_sig {
+                let pkt_label = if sig.source_kind == "timer" {
+                    "TMR".to_string()
+                } else if sig.source_kind == "agent" {
+                    "PROP".to_string()
+                } else {
+                    "DRAIN".to_string()
+                };
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("psig_pkt_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x - 1.75,
+                    y: pcell.y + 8.3,
+                    z: 0.95,
+                    w: 1.3,
+                    d: 1.15,
+                    h: if sig_is_fresh { 1.05 } else { 0.65 },
+                    palette: if sig_is_fresh {
+                        IsoPalette::Orange
+                    } else if sig.source_kind == "agent" {
+                        IsoPalette::Purple
+                    } else if sig.source_kind == "timer" {
+                        IsoPalette::Blue
+                    } else {
+                        IsoPalette::Cyan
+                    },
+                    opacity: if sig_is_fresh { 1.0 } else { 0.82 },
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(pkt_label),
+                    anim: if sig_is_fresh {
+                        AnimHint::PulseActive
+                    } else {
+                        AnimHint::DropIn
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("Internal Packet · {}", sig.source_label),
+                        badge: sig.source_kind.to_ascii_uppercase(),
+                        accent: "#7e22ce".into(),
+                        subtitle: Some(format!("Trigger: {} → PM AI", sig.trigger_reason)),
+                        body: Some(sig.summary.clone()),
+                        fields: vec![
+                            ("Signal ID".into(), sig.signal_id.clone()),
+                            (
+                                "Completed History".into(),
+                                if sig.completed_work_ids.is_empty() {
+                                    "(none)".into()
+                                } else {
+                                    sig.completed_work_ids.join(", ")
+                                },
+                            ),
+                            (
+                                "Proposed Work".into(),
+                                if sig.proposed_work_titles.is_empty() {
+                                    "(none)".into()
+                                } else {
+                                    sig.proposed_work_titles.join(" · ")
+                                },
+                            ),
+                        ],
+                    }),
+                });
+                let sig_src_coord = if listener_firing || sig.source_kind == "listener" {
+                    pcell.add(-1.1, 1.48, 1.15)
+                } else if timer_firing || sig.source_kind == "timer" {
+                    pcell.add(-1.1, 3.52, 1.15)
+                } else {
+                    pcell.add(4.9, 9.6, 1.55)
+                };
+                let sig_port_top = pcell.add(-1.1, 8.88, 1.45);
+                let sig_color = if sig_is_fresh {
+                    "#ea580c"
+                } else if agent_proposing || sig.source_kind == "agent" {
+                    "#7e22ce"
+                } else if sig.source_kind == "timer" {
+                    "#1d4ed8"
+                } else {
+                    "#0e7490"
+                };
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_sig_src_to_port_{}", proj.id),
+                    from: sig_src_coord,
+                    to: sig_port_top,
+                    color: sig_color.into(),
+                    dashed: !sig_is_fresh,
+                    animated: sig_is_fresh,
+                });
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_sig_port_to_pm_{}", proj.id),
+                    from: sig_port_top,
+                    to: pcell.add(2.0, 6.2, 2.2),
+                    color: sig_color.into(),
+                    dashed: !sig_is_fresh,
+                    animated: sig_is_fresh,
+                });
+            }
+
             // Floor slab
             primitives.push(RenderPrimitive::Box {
                 id: format!("pfloor_{}", proj.id),
@@ -2575,6 +2917,79 @@ impl IsoSceneEngine {
                                 ("Agent".into(), item.agent_name.clone()),
                             ],
                         }),
+                    });
+                }
+            }
+
+            // Growing Completed Work Stack History (`pdone_*`, Green stacked slabs on Plinth front-left slot x=7.8..11.2, y=5.7..8.3)
+            let completed_history: Vec<&crate::scene::WorkItemViz> = proj
+                .recent_terminal
+                .iter()
+                .filter(|w| w.status == "completed")
+                .collect();
+            if !completed_history.is_empty() {
+                let hist_inspect = Some(InspectInfo {
+                    title: format!("Completed Work Stack History — {}", proj.name),
+                    badge: format!("{} DONE", completed_history.len()),
+                    accent: "#15803d".into(),
+                    subtitle: Some(
+                        "Durable completed stack history automatically fed to Listeners, Specialist Agents, and follow-up builders (e.g. AGY grill-me)".into(),
+                    ),
+                    body: Some(
+                        completed_history
+                            .iter()
+                            .map(|w| {
+                                format!(
+                                    "• {} [{}] {} — {}",
+                                    w.id,
+                                    w.agent_name,
+                                    w.title,
+                                    w.result_summary.as_deref().unwrap_or("completed")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    fields: completed_history
+                        .iter()
+                        .take(6)
+                        .map(|w| (w.id.clone(), format!("[{}] {}", w.agent_name, w.title)))
+                        .collect(),
+                });
+                let shown_count = completed_history.len().min(6);
+                for (hidx, item) in completed_history.iter().take(shown_count).enumerate() {
+                    let hz = 1.75 + (hidx as f64) * 0.56;
+                    let is_top = hidx + 1 == shown_count;
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("pdone_{}_{}", proj.id, item.id),
+                        node_id: node_key.clone(),
+                        x: pcell.x + 7.8,
+                        y: pcell.y + 5.7,
+                        z: hz,
+                        w: 3.4,
+                        d: 2.55,
+                        h: 0.46,
+                        palette: IsoPalette::Green,
+                        opacity: 0.96,
+                        dashed: false,
+                        struck: false,
+                        face_label: if is_top {
+                            Some(format!("✓{}", completed_history.len()))
+                        } else {
+                            None
+                        },
+                        anim: AnimHint::DropIn,
+                        inspect: hist_inspect.clone(),
+                    });
+                }
+                if listener_firing {
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_history_to_listener_{}", proj.id),
+                        from: pcell.add(9.5, 6.95, 1.75 + (shown_count as f64) * 0.56),
+                        to: pcell.add(-1.1, 1.48, 1.45),
+                        color: "#15803d".into(),
+                        dashed: true,
+                        animated: true,
                     });
                 }
             }

@@ -27,10 +27,11 @@ use anvil_messages::{
 };
 use anvil_project_manager::HarnessProjectOrganizer;
 use anvil_projects::{
-    AgentProfile, HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase,
-    LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
-    ProjectRegistry, ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
-    WorkItem, WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
+    AgentProfile, AgentTrigger, HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore,
+    KnowledgeBase, LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project,
+    ProjectEvent, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
+    ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
+    WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
 };
 use anvil_protocol::{
     ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatWidgetDto, ClientRequest,
@@ -141,6 +142,8 @@ pub struct AnvilRuntime {
     llm_status: LlmProviderStatus,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
+    stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
+    timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
 }
 
 impl AnvilRuntime {
@@ -290,6 +293,8 @@ impl AnvilRuntime {
             llm_status,
             tasks: Arc::new(Mutex::new(Vec::new())),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
+            stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
+            timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
         };
 
         runtime
@@ -478,6 +483,10 @@ impl AnvilRuntime {
             g.floor_tx = floor_tx;
         }
 
+        {
+            self.stack_drained_watermarks.lock().await.clear();
+            self.timer_last_fired.lock().await.clear();
+        }
         self.spawn_background_loops(
             burst_rx,
             floor_rx,
@@ -1476,10 +1485,27 @@ impl AnvilRuntime {
                 }
                 parsed.updated_at = Utc::now();
                 match self.registry().upsert_agent_profile(parsed).await {
-                    Ok(saved) => DaemonWireFrame::ok(
-                        req_id,
-                        ClientResponsePayload::Json(json!({ "profile": saved })),
-                    ),
+                    Ok(saved) => {
+                        let has_stack_drained = saved.stack_drained_trigger().is_some();
+                        let has_agent_settled = saved.triggers.iter().any(|t| {
+                            matches!(t, AgentTrigger::OnAgentSettled { .. })
+                        });
+                        let timer_secs = saved.timer_trigger().map(|(s, _)| s);
+                        let _ = self.emit_event(DaemonEvent::AgentProfileChanged {
+                            project_id: saved.project_id.to_string(),
+                            profile_id: saved.id.clone(),
+                            profile_name: saved.name.clone(),
+                            enabled: saved.enabled,
+                            action: "upserted".to_string(),
+                            has_stack_drained_listener: has_stack_drained,
+                            has_agent_settled_listener: has_agent_settled,
+                            timer_interval_secs: timer_secs,
+                        });
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({ "profile": saved })),
+                        )
+                    }
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
@@ -1496,19 +1522,105 @@ impl AnvilRuntime {
                     .delete_agent_profile(&pid, &profile_id)
                     .await
                 {
-                    Ok(deleted) => DaemonWireFrame::ok(
-                        req_id,
-                        ClientResponsePayload::Json(json!({
-                            "deleted": deleted,
-                            "project_id": pid.as_str(),
-                            "profile_id": profile_id,
-                        })),
-                    ),
+                    Ok(deleted) => {
+                        if deleted {
+                            let _ = self.emit_event(DaemonEvent::AgentProfileChanged {
+                                project_id: pid.to_string(),
+                                profile_id: profile_id.clone(),
+                                profile_name: profile_id.clone(),
+                                enabled: false,
+                                action: "deleted".to_string(),
+                                has_stack_drained_listener: false,
+                                has_agent_settled_listener: false,
+                                timer_interval_secs: None,
+                            });
+                        }
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "deleted": deleted,
+                                "project_id": pid.as_str(),
+                                "profile_id": profile_id,
+                            })),
+                        )
+                    }
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
                     ),
                 }
+            }
+            ClientRequest::FireProjectSignal {
+                project_id,
+                source_kind,
+                source_id,
+                summary,
+                profile_id,
+            } => {
+                let pid = ProjectId::new(project_id);
+                let kind = match source_kind.trim().to_ascii_lowercase().as_str() {
+                    "timer" => ProjectSignalSourceKind::Timer,
+                    "agent" => ProjectSignalSourceKind::Agent,
+                    _ => ProjectSignalSourceKind::Listener,
+                };
+                let resolved_profile_id = profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some(source_id.clone()));
+                let profile_label = if let Some(ref prof_id) = resolved_profile_id {
+                    self.registry()
+                        .get_agent_profile(&pid, prof_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|p| p.name)
+                        .unwrap_or_else(|| source_id.clone())
+                } else {
+                    source_id.clone()
+                };
+                let completed_ids: Vec<String> = self
+                    .registry()
+                    .completed_work_history(&pid, 10)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|w| w.id.to_string())
+                    .collect();
+                let signal_id = format!("sig-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                let packet = ProjectSignalPacket {
+                    signal_id: signal_id.clone(),
+                    project_id: pid.clone(),
+                    source_kind: kind,
+                    source_id: source_id.clone(),
+                    source_label: profile_label,
+                    trigger_reason: if kind == ProjectSignalSourceKind::Timer {
+                        "timer_manual_fire".to_string()
+                    } else {
+                        "manual_signal".to_string()
+                    },
+                    summary: summary
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("Manual {} trigger for `{source_id}`", kind.as_str())),
+                    completed_work_ids: completed_ids,
+                    profile_id: resolved_profile_id,
+                    proposed_work_items: Vec::new(),
+                    created_at: Utc::now(),
+                };
+                let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                    project_id: pid.clone(),
+                    signal: Box::new(packet),
+                });
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({
+                        "signal_id": signal_id,
+                        "project_id": pid.as_str(),
+                        "source_kind": kind.as_str(),
+                        "source_id": source_id,
+                    })),
+                )
             }
             ClientRequest::CreatePairingCode {
                 label,
@@ -1950,6 +2062,7 @@ impl AnvilRuntime {
                             } else {
                                 agent_name.clone()
                             },
+                            origin: "user".to_string(),
                             source_message_ids: Vec::new(),
                             steering_notes: Vec::new(),
                             progress_note: None,
@@ -2086,6 +2199,13 @@ impl AnvilRuntime {
                             }
                         }
                         ProjectFloorTrigger::PropertyMissing { .. } => {}
+                        ProjectFloorTrigger::InternalSignal { .. } => {
+                            if let Ok(Some(proj)) = rt.registry().get_project(&pid).await
+                                && proj.properties.builder_paused
+                            {
+                                continue;
+                            }
+                        }
                     }
                     let _ = org.handle_trigger(trigger, &rt.registry(), &ev_tx).await;
                 }
@@ -2428,6 +2548,95 @@ impl AnvilRuntime {
             }));
         }
 
+        // 6. Project Timer Scheduler: checks configured `AgentTrigger::Timer { interval_secs }` profiles
+        //    and sends direct `ProjectFloorTrigger::InternalSignal` packets into the project's SIG port!
+        {
+            let rt = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if !rt.leadership.is_leader() {
+                        continue;
+                    }
+                    let Ok(projects) = rt.registry().list_projects().await else {
+                        continue;
+                    };
+                    let now = std::time::Instant::now();
+                    for proj in projects {
+                        if proj.properties.builder_paused {
+                            continue;
+                        }
+                        let Ok(profiles) = rt.registry().list_agent_profiles(&proj.id).await else {
+                            continue;
+                        };
+                        for profile in profiles {
+                            let Some((interval_secs, timer_prompt)) = profile.timer_trigger() else {
+                                continue;
+                            };
+                            let key = (proj.id.clone(), profile.id.clone());
+                            let due = {
+                                let mut map = rt.timer_last_fired.lock().await;
+                                match map.get(&key) {
+                                    None => {
+                                        map.insert(key.clone(), now);
+                                        false
+                                    }
+                                    Some(prev)
+                                        if now.duration_since(*prev)
+                                            >= Duration::from_secs(interval_secs) =>
+                                    {
+                                        map.insert(key.clone(), now);
+                                        true
+                                    }
+                                    Some(_) => false,
+                                }
+                            };
+                            if !due {
+                                continue;
+                            }
+                            let completed_ids: Vec<String> = rt
+                                .registry()
+                                .completed_work_history(&proj.id, 10)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|w| w.id.to_string())
+                                .collect();
+                            let packet = ProjectSignalPacket {
+                                signal_id: format!(
+                                    "sig-tmr-{}",
+                                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                ),
+                                project_id: proj.id.clone(),
+                                source_kind: ProjectSignalSourceKind::Timer,
+                                source_id: profile.id.clone(),
+                                source_label: profile.name.clone(),
+                                trigger_reason: format!("timer_tick:{interval_secs}s"),
+                                summary: timer_prompt
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "Scheduled {interval_secs}s timer fired for `{}`",
+                                            profile.name
+                                        )
+                                    }),
+                                completed_work_ids: completed_ids,
+                                profile_id: Some(profile.id.clone()),
+                                proposed_work_items: Vec::new(),
+                                created_at: Utc::now(),
+                            };
+                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                project_id: proj.id.clone(),
+                                signal: Box::new(packet),
+                            });
+                        }
+                    }
+                }
+            }));
+        }
+
         // 6. OutboundChatBus -> durable `OutboundDelivered` + notification hooks + VizTelemetry.
         {
             let mut out_rx = self.outbound_bus().subscribe();
@@ -2639,6 +2848,39 @@ impl AnvilRuntime {
                 });
                 return;
             }
+            CategorizerEvent::ProjectSignalEmitted {
+                signal_id,
+                project_id,
+                source_kind,
+                source_id,
+                source_label,
+                trigger_reason,
+                summary,
+                completed_work_ids,
+                proposed_work_titles,
+            } => {
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: "local_chat".to_string(),
+                    project_id: Some(project_id.clone()),
+                    activity: ChatActivityState::Thinking {
+                        summary: format!(
+                            "Internal {source_kind} signal ({trigger_reason}) → {project_id}"
+                        ),
+                    },
+                });
+                let _ = self.emit_event(DaemonEvent::ProjectSignalEmitted {
+                    signal_id: signal_id.clone(),
+                    project_id: project_id.clone(),
+                    source_kind: source_kind.clone(),
+                    source_id: source_id.clone(),
+                    source_label: source_label.clone(),
+                    trigger_reason: trigger_reason.clone(),
+                    summary: summary.clone(),
+                    completed_work_ids: completed_work_ids.clone(),
+                    proposed_work_titles: proposed_work_titles.clone(),
+                });
+                return;
+            }
             _ => {}
         }
         if let Ok(payload) = serde_json::to_value(&ev) {
@@ -2679,6 +2921,7 @@ impl AnvilRuntime {
                 project_id,
                 work_item,
             } => {
+                let is_completed = work_item.status == anvil_projects::WorkItemStatus::Completed;
                 let rev = self.project_revision(&project_id).await;
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
@@ -2693,7 +2936,11 @@ impl AnvilRuntime {
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
                     agent_name: work_item.agent_name,
+                    origin: work_item.origin,
                 });
+                if is_completed {
+                    self.check_stack_drained_listeners(&project_id).await;
+                }
             }
             ProjectEvent::WorkCancelled {
                 project_id,
@@ -2711,6 +2958,7 @@ impl AnvilRuntime {
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
                     agent_name: work_item.agent_name,
+                    origin: work_item.origin,
                 });
             }
             ProjectEvent::WorkFailed {
@@ -2729,6 +2977,7 @@ impl AnvilRuntime {
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
                     agent_name: work_item.agent_name,
+                    origin: work_item.origin,
                 });
             }
             ProjectEvent::WorkProgressUpdated {
@@ -2737,14 +2986,14 @@ impl AnvilRuntime {
                 progress,
             } => {
                 let rev = self.project_revision(&project_id).await;
-                let (title, agent_name) = self
+                let (title, agent_name, origin) = self
                     .registry()
                     .store()
                     .get_work_item(&project_id, &work_item_id)
                     .await
                     .ok()
                     .flatten()
-                    .map(|w| (w.title, w.agent_name))
+                    .map(|w| (w.title, w.agent_name, w.origin))
                     .unwrap_or_default();
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
@@ -2756,6 +3005,7 @@ impl AnvilRuntime {
                     stack_revision: rev,
                     prompt: None,
                     agent_name,
+                    origin,
                 });
             }
             ProjectEvent::WorkSteered {
@@ -2764,7 +3014,7 @@ impl AnvilRuntime {
                 note,
             } => {
                 let rev = self.project_revision(&project_id).await;
-                let (title, status, priority, agent_name) = self
+                let (title, status, priority, agent_name, origin) = self
                     .registry()
                     .store()
                     .get_work_item(&project_id, &work_item_id)
@@ -2777,9 +3027,18 @@ impl AnvilRuntime {
                             w.status.as_str().to_string(),
                             w.priority,
                             w.agent_name,
+                            w.origin,
                         )
                     })
-                    .unwrap_or_else(|| (String::new(), "active".to_string(), 0, String::new()));
+                    .unwrap_or_else(|| {
+                        (
+                            String::new(),
+                            "active".to_string(),
+                            0,
+                            String::new(),
+                            "user".to_string(),
+                        )
+                    });
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
                     work_item_id: work_item_id.to_string(),
@@ -2790,9 +3049,12 @@ impl AnvilRuntime {
                     stack_revision: rev,
                     prompt: None,
                     agent_name,
+                    origin,
                 });
             }
             ProjectEvent::LeaseUpdated { lease } => {
+                let lease_closed = !lease.state.is_open();
+                let lease_pid = lease.project_id.clone();
                 let _ = self.emit_event(DaemonEvent::LeaseChanged {
                     project_id: lease.project_id.to_string(),
                     lease_id: lease.lease_id,
@@ -2815,6 +3077,9 @@ impl AnvilRuntime {
                     skills: lease.skills,
                     context_policy: lease.context_policy.as_str().to_string(),
                 });
+                if lease_closed {
+                    self.check_stack_drained_listeners(&lease_pid).await;
+                }
             }
             ProjectEvent::ThreadUpdated { thread } => {
                 let _ = self.emit_event(DaemonEvent::BuilderThreadChanged {
@@ -2838,6 +3103,94 @@ impl AnvilRuntime {
                     });
                 }
             }
+        }
+    }
+
+    /// Fire any configured `AgentTrigger::OnStackDrained` Event Listeners when a project's
+    /// active + queued work stack is completely drained AND all open leases are settled/released.
+    async fn check_stack_drained_listeners(&self, project_id: &ProjectId) {
+        if !self.leadership.is_leader() {
+            return;
+        }
+        let Ok(Some(proj)) = self.registry().get_project(project_id).await else {
+            return;
+        };
+        if proj.properties.builder_paused {
+            return;
+        }
+        let Ok(stack) = self.registry().project_stack(project_id).await else {
+            return;
+        };
+        if !stack.is_idle() {
+            return;
+        }
+        let open_leases = self
+            .registry()
+            .list_active_leases(project_id)
+            .await
+            .unwrap_or_default();
+        if !open_leases.is_empty() {
+            return;
+        }
+        let Ok(profiles) = self.registry().list_agent_profiles(project_id).await else {
+            return;
+        };
+        let matching: Vec<(AgentProfile, bool)> = profiles
+            .into_iter()
+            .filter_map(|p| p.stack_drained_trigger().map(|ignore_int| (p, ignore_int)))
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        let completed = self
+            .registry()
+            .completed_work_history(project_id, 20)
+            .await
+            .unwrap_or_default();
+        if completed.is_empty() {
+            return;
+        }
+        for (profile, ignore_internal_work) in matching {
+            let eligible: Vec<String> = completed
+                .iter()
+                .filter(|w| !ignore_internal_work || !w.is_internal())
+                .map(|w| w.id.to_string())
+                .collect();
+            if eligible.is_empty() {
+                continue;
+            }
+            let batch_sig = eligible.join(",");
+            let key = (project_id.clone(), profile.id.clone());
+            {
+                let mut watermarks = self.stack_drained_watermarks.lock().await;
+                if watermarks.get(&key).map(String::as_str) == Some(batch_sig.as_str()) {
+                    continue;
+                }
+                watermarks.insert(key, batch_sig);
+            }
+            let packet = ProjectSignalPacket {
+                signal_id: format!(
+                    "sig-lst-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                ),
+                project_id: project_id.clone(),
+                source_kind: ProjectSignalSourceKind::Listener,
+                source_id: profile.id.clone(),
+                source_label: profile.name.clone(),
+                trigger_reason: "stack_drained".to_string(),
+                summary: format!(
+                    "Work stack drained (0 active, 0 queued, 0 open leases) after completing [{}].",
+                    eligible.join(", ")
+                ),
+                completed_work_ids: eligible,
+                profile_id: Some(profile.id.clone()),
+                proposed_work_items: Vec::new(),
+                created_at: Utc::now(),
+            };
+            let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                project_id: project_id.clone(),
+                signal: Box::new(packet),
+            });
         }
     }
 
@@ -3192,6 +3545,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::TriggerFeeder { .. }
             | ClientRequest::UpsertAgentProfile { .. }
             | ClientRequest::DeleteAgentProfile { .. }
+            | ClientRequest::FireProjectSignal { .. }
     )
 }
 

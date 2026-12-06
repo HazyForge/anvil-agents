@@ -4321,6 +4321,83 @@ impl LiveBridge {
             .map_err(|e| e.to_string())
     }
 
+    /// Manually fire a Listener, Timer, or Agent internal signal packet directly into a project's `SIG` port.
+    pub async fn fire_project_signal(
+        &self,
+        project_id: String,
+        source_kind: String,
+        source_id: String,
+        summary: Option<String>,
+        profile_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::FireProjectSignal {
+                        project_id,
+                        source_kind,
+                        source_id,
+                        summary,
+                        profile_id,
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                return Ok(val);
+            }
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        let pid = ProjectId::new(&project_id);
+        let reg = self.registry().await;
+        let completed_ids: Vec<String> = reg
+            .completed_work_history(&pid, 10)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id.to_string())
+            .collect();
+        let kind = match source_kind.trim().to_ascii_lowercase().as_str() {
+            "timer" => anvil_projects::ProjectSignalSourceKind::Timer,
+            "agent" => anvil_projects::ProjectSignalSourceKind::Agent,
+            _ => anvil_projects::ProjectSignalSourceKind::Listener,
+        };
+        let resolved_profile = profile_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(source_id.clone()));
+        let signal_id = format!("sig-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let mut packet = anvil_projects::ProjectSignalPacket::new(
+            signal_id.clone(),
+            pid.clone(),
+            kind,
+            source_id.clone(),
+            source_id.clone(),
+            if kind == anvil_projects::ProjectSignalSourceKind::Timer {
+                "timer_manual_fire"
+            } else {
+                "manual_signal"
+            },
+            summary.unwrap_or_else(|| format!("Manual {} signal", kind.as_str())),
+        );
+        packet.completed_work_ids = completed_ids;
+        packet.profile_id = resolved_profile;
+        let tx = { self.inner.read().await.floor_tx.clone() };
+        let _ = tx.send(ProjectFloorTrigger::InternalSignal {
+            project_id: pid,
+            signal: Box::new(packet),
+        });
+        Ok(serde_json::json!({
+            "signal_id": signal_id,
+            "project_id": project_id,
+            "source_kind": kind.as_str(),
+            "source_id": source_id,
+        }))
+    }
+
     /// Rescan a project's bound workspace (or an explicitly requested sibling git worktree),
     /// emit `WorkspaceTreeSnapshot` + `WorkspaceWorktreesSnapshot`, and return
     /// `(resolved_workspace_path, entries, worktrees)`.
@@ -4979,6 +5056,13 @@ fn spawn_wiring_tasks(
                         }
                     }
                     ProjectFloorTrigger::PropertyMissing { .. } => {}
+                    ProjectFloorTrigger::InternalSignal { .. } => {
+                        if let Ok(Some(proj)) = reg.get_project(&pid).await
+                            && proj.properties.builder_paused
+                        {
+                            continue;
+                        }
+                    }
                 }
                 debounce.lock().await.mark_started(&pid, Instant::now());
                 let _ = org.handle_trigger(trigger, &reg, &ev_tx).await;
@@ -6493,6 +6577,27 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             skills,
             summary,
             findings,
+        },
+        CategorizerEvent::ProjectSignalEmitted {
+            signal_id,
+            project_id,
+            source_kind,
+            source_id,
+            source_label,
+            trigger_reason,
+            summary,
+            completed_work_ids,
+            proposed_work_titles,
+        } => VizEvent::ProjectSignalEmitted {
+            signal_id,
+            project_id,
+            source_kind,
+            source_id,
+            source_label,
+            trigger_reason,
+            summary,
+            completed_work_ids,
+            proposed_work_titles,
         },
     }
 }

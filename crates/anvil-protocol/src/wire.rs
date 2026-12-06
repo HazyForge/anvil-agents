@@ -263,6 +263,16 @@ pub enum ClientRequest {
         project_id: String,
         profile_id: String,
     },
+    FireProjectSignal {
+        project_id: String,
+        /// `"listener"`, `"timer"`, or `"agent"`.
+        source_kind: String,
+        source_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+    },
 
     // --- Device Pairing & Notification Hooks ---
     CreatePairingCode {

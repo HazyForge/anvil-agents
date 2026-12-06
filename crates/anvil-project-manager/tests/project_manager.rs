@@ -12,8 +12,8 @@ use anvil_project_manager::{
 use anvil_projects::{
     AgentProfile, AgentTrigger, ContextPolicy, HarnessKind, InMemoryKnowledgeBase,
     InMemoryProjectStore, LeaseAccess, LeaseState, LocalGitLogReader, NewHarnessEvent, NewWorkItem,
-    Project, ProjectId, ProjectRegistry, StackLease, WorkItemId, WorkItemStatus, WorkerId,
-    WorkspaceBinding,
+    Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, StackLease,
+    WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
 };
 use anvil_workers::WorkerRegistry;
 use harness::adapters::MockModel;
@@ -1553,6 +1553,193 @@ async fn specialist_agent_hub_and_spoke_readonly_lease_and_composed_skills() {
         }
     }
     assert_eq!(auto_statuses, vec!["running", "pass"]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn internal_stack_drained_signal_summons_specialist_proposes_agy_grill_me_with_work_history() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-pm-drain-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let skill_dir = tmp.join(".anvil/skills/grill-me");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "# Grill Me\nInterrogate completed implementation assumptions and edge cases.\n",
+    )
+    .unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(
+            Project::new("pulse-flags", "Pulse Flags")
+                .with_summary("Rust + Vite flags")
+                .with_workspace(
+                    WorkspaceBinding::local(tmp.to_string_lossy().to_string())
+                        .with_git_verified(true),
+                ),
+        )
+        .await
+        .unwrap();
+
+    // Complete 2 user-origin work items so Completed Work Stack History is populated.
+    let wi1 = registry
+        .enqueue(&pid, NewWorkItem::new("Stats API", "Add GET /api/flags/stats").with_agent("codex"))
+        .await
+        .unwrap();
+    let wi2 = registry
+        .enqueue(&pid, NewWorkItem::new("Stats Bar", "Show stats bar in UI").with_agent("claude"))
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid, &wi1.id, WorkItemStatus::Completed, Some("Added GET /api/flags/stats + tests".into()))
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid, &wi2.id, WorkItemStatus::Completed, Some("Added dashboard stats bar".into()))
+        .await
+        .unwrap();
+
+    let profile = AgentProfile::new(
+        pid.clone(),
+        "post-batch-griller",
+        "Post-Batch Griller",
+        "When the stack drains, proposes an AGY read-only grill-me review over completed work history.",
+        "Call propose_work_item targeting agy with grill-me skill and read_only access, then submit_report.",
+    )
+    .with_triggers(vec![AgentTrigger::OnStackDrained {
+        ignore_internal_work: true,
+    }]);
+    registry.upsert_agent_profile(profile).await.unwrap();
+
+    let mock = MockModel::new();
+    // Specialist turn 1: propose_work_item for agy + grill-me
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "sp-prop-1",
+            "propose_work_item",
+            json!({
+                "title": "AGY Grill-Me Review of wi-1 & wi-2",
+                "prompt": "Run grill-me against the new stats endpoint and dashboard bar.",
+                "priority": 5,
+                "target_harness": "agy",
+                "access": "read_only",
+                "skills": ["grill-me"],
+                "role": "griller"
+            }),
+        )],
+    ))
+    // Specialist turn 2: submit_report
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "sp-sub-1",
+            "submit_report",
+            json!({
+                "outcome": "findings",
+                "summary": "Proposed AGY grill-me session over completed batch [wi-1, wi-2].",
+                "findings": ["Ready for post-batch architectural grill-me pass"],
+                "suggested_next_step": "Enqueue wi-3 with origin internal:post-batch-griller and dispatch agy."
+            }),
+        )],
+    ))
+    // Specialist turn 3: text
+    .push_response(ModelResponse::text("Proposed AGY grill-me review."))
+    // PM turn 1: enqueue wi-3 with internal origin + broker ReadOnly AGY lease with grill-me skill
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![
+            ToolCall::new(
+                "pm-add-1",
+                "add_todo",
+                json!({
+                    "title": "AGY Grill-Me Review of wi-1 & wi-2",
+                    "prompt": "Run grill-me against the new stats endpoint and dashboard bar.",
+                    "priority": 5,
+                    "agent_name": "agy",
+                    "origin": "internal:post-batch-griller"
+                }),
+            ),
+            ToolCall::new(
+                "pm-lease-1",
+                "broker_lease",
+                json!({
+                    "claimed_work_ids": ["wi-3"],
+                    "state": "active",
+                    "harness": "agy",
+                    "role": "griller",
+                    "access": "read_only",
+                    "skills": ["grill-me"],
+                    "context_policy": "project_only"
+                }),
+            ),
+        ],
+    ))
+    .push_response(ModelResponse::text("Enqueued internal wi-3 and brokered AGY ReadOnly lease with grill-me."));
+
+    let organizer = HarnessProjectOrganizer::new(mock);
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    let mut sig = ProjectSignalPacket::new(
+        "sig-lst-test",
+        pid.clone(),
+        ProjectSignalSourceKind::Listener,
+        "post-batch-griller",
+        "Post-Batch Griller",
+        "stack_drained",
+        "Work stack drained after [wi-2, wi-1]",
+    );
+    sig.completed_work_ids = vec!["wi-2".into(), "wi-1".into()];
+    sig.profile_id = Some("post-batch-griller".into());
+
+    let out = organizer
+        .handle_trigger(
+            ProjectFloorTrigger::InternalSignal {
+                project_id: pid.clone(),
+                signal: Box::new(sig),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("internal signal handled")
+        .expect("pm output");
+    assert_eq!(out.tool_calls_executed, 2);
+
+    // Verify wi-3 persisted with internal origin (preventing infinite OnStackDrained loops!)
+    let stack = registry.project_stack(&pid).await.unwrap();
+    let wi3 = stack
+        .queued
+        .iter()
+        .find(|w| w.id.as_str() == "wi-3")
+        .expect("wi-3 queued");
+    assert_eq!(wi3.origin, "internal:post-batch-griller");
+    assert!(wi3.is_internal());
+
+    // Verify AGY's stack-contract.md includes BOTH Completed Work Stack History (wi-1, wi-2) AND composed grill-me skill!
+    let agy_md = build_stack_contract_markdown_for_harness(&registry, &pid, HarnessKind::Agy).await;
+    assert!(agy_md.contains("## COMPLETED WORK STACK HISTORY"));
+    assert!(agy_md.contains("Added GET /api/flags/stats + tests"));
+    assert!(agy_md.contains("Added dashboard stats bar"));
+    assert!(agy_md.contains("## COMPOSED SKILLS"));
+    assert!(agy_md.contains("Interrogate completed implementation assumptions and edge cases."));
+    assert!(agy_md.contains("READ-ONLY LEASE"));
+
+    // Verify BOTH listener signal AND specialist proposal signal were emitted!
+    let mut signal_kinds = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectSignalEmitted { source_kind, .. } = ev {
+            signal_kinds.push(source_kind);
+        }
+    }
+    assert_eq!(signal_kinds, vec!["listener", "agent"]);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

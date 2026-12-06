@@ -18,6 +18,116 @@ pub enum AgentTrigger {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         path_globs: Vec<String>,
     },
+    /// Project Event Listener: fires when the project's work stack drains to idle
+    /// (0 active items, 0 queued items, 0 open leases) after completing work.
+    /// Defaults `ignore_internal_work = true` so post-drain reviews never recursively loop.
+    OnStackDrained {
+        #[serde(default = "default_true")]
+        ignore_internal_work: bool,
+    },
+    /// Project Timer: fires periodically on `interval_secs` directly into the project's
+    /// internal signal port (bypassing the chat splitter).
+    Timer {
+        interval_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+}
+
+/// Origin category for an internal project signal packet (separate from user chat/splitter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSignalSourceKind {
+    /// Event listener attached to project stack/lifecycle transitions (e.g. `on_stack_drained`).
+    Listener,
+    /// Periodic or scheduled timer attached directly to the project.
+    Timer,
+    /// Floor Specialist Agent proposing follow-up work to the Project Manager.
+    Agent,
+}
+
+impl ProjectSignalSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Listener => "listener",
+            Self::Timer => "timer",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// Concrete follow-up work item proposed by a Specialist Agent, Listener, or Timer for the
+/// Project Manager to evaluate and enqueue/dispatch using its normal stack & builder tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedWorkItem {
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<LeaseAccess>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// Typed internal packet delivered directly into a project's Internal Signal Input Port
+/// (bypassing the Chat Burst / Splitter) so the Project Manager decides how to act on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSignalPacket {
+    pub signal_id: String,
+    pub project_id: ProjectId,
+    pub source_kind: ProjectSignalSourceKind,
+    /// Stable ID of the firing listener, timer, or specialist profile (e.g. `"post-batch-griller"`).
+    pub source_id: String,
+    /// Human-readable label shown in PM prompts and Iso Studio.
+    pub source_label: String,
+    /// Concrete trigger reason (e.g. `"stack_drained"`, `"timer_tick"`, `"manual_fire"`).
+    pub trigger_reason: String,
+    /// Concise summary / directive delivered into the Project Manager.
+    pub summary: String,
+    /// Completed work-item IDs (from Work Stack History) that triggered or inform this packet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_work_ids: Vec<String>,
+    /// Optional specialist profile ID to run before handing proposals to the PM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Optional concrete work items proposed for the PM to queue/dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_work_items: Vec<ProposedWorkItem>,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+}
+
+impl ProjectSignalPacket {
+    pub fn new(
+        signal_id: impl Into<String>,
+        project_id: impl Into<ProjectId>,
+        source_kind: ProjectSignalSourceKind,
+        source_id: impl Into<String>,
+        source_label: impl Into<String>,
+        trigger_reason: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            signal_id: signal_id.into(),
+            project_id: project_id.into(),
+            source_kind,
+            source_id: source_id.into(),
+            source_label: source_label.into(),
+            trigger_reason: trigger_reason.into(),
+            summary: summary.into(),
+            completed_work_ids: Vec::new(),
+            profile_id: None,
+            proposed_work_items: Vec::new(),
+            created_at: Utc::now(),
+        }
+    }
 }
 
 /// Reusable Floor / Specialist Agent profile with a focused job, low-pollution skill/tool
@@ -218,6 +328,33 @@ impl AgentProfile {
         }
         false
     }
+
+    /// Returns `Some(ignore_internal_work)` if this enabled profile has an `OnStackDrained` listener trigger.
+    pub fn stack_drained_trigger(&self) -> Option<bool> {
+        if !self.enabled {
+            return None;
+        }
+        self.triggers.iter().find_map(|t| match t {
+            AgentTrigger::OnStackDrained {
+                ignore_internal_work,
+            } => Some(*ignore_internal_work),
+            _ => None,
+        })
+    }
+
+    /// Returns `Some((interval_secs, prompt))` if this enabled profile has a `Timer` trigger.
+    pub fn timer_trigger(&self) -> Option<(u64, Option<&str>)> {
+        if !self.enabled {
+            return None;
+        }
+        self.triggers.iter().find_map(|t| match t {
+            AgentTrigger::Timer {
+                interval_secs,
+                prompt,
+            } if *interval_secs > 0 => Some((*interval_secs, prompt.as_deref())),
+            _ => None,
+        })
+    }
 }
 
 /// Sanitize a profile ID into a clean lowercase slug (`a-z0-9-_`).
@@ -273,6 +410,8 @@ pub struct SpecialistAgentReport {
     pub commands_run: Vec<SpecialistCommandOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills_loaded: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_work_items: Vec<ProposedWorkItem>,
 }
 
 impl SpecialistAgentReport {
@@ -310,6 +449,22 @@ impl SpecialistAgentReport {
             out.push_str("- Findings:\n");
             for f in &self.findings {
                 out.push_str(&format!("  - {f}\n"));
+            }
+        }
+        if !self.proposed_work_items.is_empty() {
+            out.push_str("- Proposed Work Items for Project Manager:\n");
+            for item in &self.proposed_work_items {
+                let h = item.target_harness.as_deref().unwrap_or("default");
+                let acc = item.access.map(|a| a.as_str()).unwrap_or("read_write");
+                let sk = if item.skills.is_empty() {
+                    String::new()
+                } else {
+                    format!(" skills=[{}]", item.skills.join(", "))
+                };
+                out.push_str(&format!(
+                    "  - **{}** [harness=`{h}` | access=`{acc}` | p={}{sk}]: {}\n",
+                    item.title, item.priority, item.prompt
+                ));
             }
         }
         if let Some(ref next) = self.suggested_next_step

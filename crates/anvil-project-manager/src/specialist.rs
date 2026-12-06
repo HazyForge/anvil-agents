@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anvil_categorizer::CategorizerEvent;
-use anvil_projects::{AgentProfile, SpecialistAgentReport, SpecialistCommandOutcome};
+use anvil_projects::{
+    AgentProfile, LeaseAccess, ProposedWorkItem, SpecialistAgentReport, SpecialistCommandOutcome,
+};
 use anvil_workers::{render_composed_skills_markdown, resolve_skill_sources};
 use harness::prelude::*;
 use serde_json::{Value, json};
@@ -154,6 +156,7 @@ where
 
     let commands_run: Arc<Mutex<Vec<SpecialistCommandOutcome>>> =
         Arc::new(Mutex::new(Vec::new()));
+    let proposed_items: Arc<Mutex<Vec<ProposedWorkItem>>> = Arc::new(Mutex::new(Vec::new()));
     let submitted: Arc<Mutex<Option<SubmittedVerdict>>> = Arc::new(Mutex::new(None));
 
     let mut system_prompt = format!(
@@ -161,16 +164,17 @@ where
          - Profile ID: `{}`\n\
          - Name: {}\n\
          - Job: {}\n\
-         - Workspace Access: `{}` (do NOT attempt to edit files directly; report structured findings to the Project Manager)\n\
+         - Workspace Access: `{}` (do NOT attempt to edit files directly; report structured findings or propose follow-up work packets to the Project Manager)\n\
          - Context Policy: `{}` (isolated context — rely strictly on your instructions, composed skills, and tool evidence)\n\n\
          ## Your Job Instructions\n{}\n\n\
          ## Output Protocol (Hub-and-Spoke to Project Manager)\n\
          1. Inspect only what your job requires using your narrow tools (do not waste turns).\n\
-         2. When done, ALWAYS call `submit_report` with:\n\
-            - `outcome`: `\"pass\"` (all job criteria met), `\"findings\"` (concrete missed items, rule violations, or failed checks for the PM to route back to the builder), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
+         2. If your job calls for spinning up a builder harness (e.g. `agy` with `skills=[\"grill-me\"]` and `access=\"read_only\"`) or queueing concrete follow-up work for the Project Manager, call `propose_work_item(...)` — this sends a structured work packet into the Project Manager's internal input port so the PM can enqueue & dispatch it.\n\
+         3. When done, ALWAYS call `submit_report` with:\n\
+            - `outcome`: `\"pass\"` (all job criteria met), `\"findings\"` (concrete missed items, rule violations, failed checks, or proposed follow-up work for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
             - `summary`: crisp 1-3 sentence summary.\n\
             - `findings`: concrete bullet strings (exact file paths, rule names, or command errors; empty if `pass`).\n\
-            - `suggested_next_step`: concise recommendation for the Project Manager (which builder to steer/follow-up, or confirm safe to settle).\n",
+            - `suggested_next_step`: concise recommendation for the Project Manager (which builder to launch/steer, or confirm safe to settle).\n",
         profile.id,
         profile.name,
         profile.description,
@@ -479,6 +483,91 @@ where
     }
 
     {
+        let proposed_ref = Arc::clone(&proposed_items);
+        builder = builder.tool_fn(
+            ToolSpec::new(
+                "propose_work_item",
+                "Propose a structured work item packet for the Project Manager's Internal Input Port (the PM decides whether to enqueue and dispatch the target builder harness with the requested skills/access).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Concise title for the proposed work item" },
+                        "prompt": { "type": "string", "description": "Complete self-contained directive for the target builder harness (referencing completed work history/files)" },
+                        "priority": { "type": ["integer", "null"], "description": "Optional integer priority (default 0)" },
+                        "target_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Recommended coding builder harness (e.g. 'agy', 'codex', 'claude')" },
+                        "access": { "type": ["string", "null"], "enum": ["read_write", "read_only", null], "description": "Recommended lease access ('read_only' for reviews/grilling, 'read_write' for code changes)" },
+                        "skills": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Explicit skill names to compose onto the target builder (e.g. ['grill-me'])" },
+                        "owned_paths": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional owned_paths when access is read_write" },
+                        "role": { "type": ["string", "null"], "description": "Optional builder role label (e.g. 'griller', 'reviewer')" }
+                    },
+                    "required": ["title", "prompt"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args: Value, _ctx: RunContext| {
+                let proposed_ref = Arc::clone(&proposed_ref);
+                async move {
+                    let title = args["title"].as_str().unwrap_or("").trim().to_string();
+                    let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                    if title.is_empty() || prompt.is_empty() {
+                        return Ok(ToolOutput::error(
+                            "propose_work_item requires non-empty `title` and `prompt`",
+                        ));
+                    }
+                    let priority = args["priority"].as_i64().unwrap_or(0) as i32;
+                    let target_harness = args["target_harness"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let access = args["access"].as_str().and_then(LeaseAccess::parse_loose);
+                    let skills: Vec<String> = args["skills"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::trim))
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let owned_paths: Vec<String> = args["owned_paths"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::trim))
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let role = args["role"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let item = ProposedWorkItem {
+                        title: title.clone(),
+                        prompt,
+                        priority,
+                        target_harness: target_harness.clone(),
+                        access,
+                        skills: skills.clone(),
+                        owned_paths,
+                        role,
+                    };
+                    proposed_ref.lock().unwrap().push(item);
+                    Ok(ToolOutput::text(format!(
+                        "Queued proposed work packet for Project Manager: \"{title}\" (harness={}, skills=[{}]). Remember to call `submit_report` when done.",
+                        target_harness.as_deref().unwrap_or("default"),
+                        skills.join(", ")
+                    )))
+                }
+            },
+        );
+    }
+
+    {
         let submitted_ref = Arc::clone(&submitted);
         builder = builder.tool_fn(
             ToolSpec::new(
@@ -555,6 +644,7 @@ where
         Ok(harness) => match harness.run(user_prompt).await {
             Ok(run_out) => {
                 let cmds = commands_run.lock().unwrap().clone();
+                let proposed = proposed_items.lock().unwrap().clone();
                 let any_cmd_failed = cmds.iter().any(|c| !c.passed);
                 let verdict = submitted.lock().unwrap().clone();
                 match verdict {
@@ -581,6 +671,7 @@ where
                             suggested_next_step: v.suggested_next_step,
                             commands_run: cmds,
                             skills_loaded: loaded_skill_names.clone(),
+                            proposed_work_items: proposed,
                         }
                     }
                     None => SpecialistAgentReport {
@@ -590,7 +681,7 @@ where
                         trigger: trigger.to_string(),
                         access: profile.access,
                         target_harness: target_harness.clone(),
-                        outcome: if any_cmd_failed {
+                        outcome: if any_cmd_failed || !proposed.is_empty() {
                             "findings".to_string()
                         } else {
                             "pass".to_string()
@@ -604,6 +695,7 @@ where
                         suggested_next_step: None,
                         commands_run: cmds,
                         skills_loaded: loaded_skill_names.clone(),
+                        proposed_work_items: proposed,
                     },
                 }
             }
@@ -620,6 +712,7 @@ where
                 suggested_next_step: Some("Inspect specialist error or re-invoke manually".into()),
                 commands_run: commands_run.lock().unwrap().clone(),
                 skills_loaded: loaded_skill_names.clone(),
+                proposed_work_items: proposed_items.lock().unwrap().clone(),
             },
         },
         Err(err) => SpecialistAgentReport {
@@ -635,6 +728,7 @@ where
             suggested_next_step: None,
             commands_run: Vec::new(),
             skills_loaded: loaded_skill_names.clone(),
+            proposed_work_items: Vec::new(),
         },
     };
 

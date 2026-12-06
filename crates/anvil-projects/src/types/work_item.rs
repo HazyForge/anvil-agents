@@ -56,6 +56,10 @@ impl SteeringNote {
     }
 }
 
+fn default_user_origin() -> String {
+    "user".to_string()
+}
+
 /// Input specification for queueing a new work item onto a project's job stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewWorkItem {
@@ -67,6 +71,9 @@ pub struct NewWorkItem {
     pub agent_name: Option<String>,
     #[serde(default)]
     pub source_message_ids: Vec<String>,
+    /// Where this item originated (`"user"` for chat/splitter directives, or `"internal:<source>"` for listeners/timers/specialists).
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 impl NewWorkItem {
@@ -77,6 +84,7 @@ impl NewWorkItem {
             priority: 0,
             agent_name: None,
             source_message_ids: Vec::new(),
+            origin: None,
         }
     }
 
@@ -87,6 +95,13 @@ impl NewWorkItem {
 
     pub fn with_agent(mut self, agent_name: impl Into<String>) -> Self {
         self.agent_name = Some(agent_name.into());
+        self
+    }
+
+    pub fn with_origin(mut self, origin: impl Into<String>) -> Self {
+        let o = origin.into();
+        let trimmed = o.trim();
+        self.origin = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
     }
 
@@ -110,6 +125,8 @@ pub struct WorkItem {
     pub status: WorkItemStatus,
     pub priority: i32,
     pub agent_name: String,
+    #[serde(default = "default_user_origin")]
+    pub origin: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_message_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,4 +138,10 @@ pub struct WorkItem {
     pub result_summary: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl WorkItem {
+    pub fn is_internal(&self) -> bool {
+        self.origin.trim().starts_with("internal:")
+    }
 }

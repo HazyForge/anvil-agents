@@ -175,6 +175,29 @@ pub struct SpecialistAgentViz {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfiguredTriggerViz {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub enabled: bool,
+    pub has_stack_drained_listener: bool,
+    pub has_agent_settled_listener: bool,
+    pub timer_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSignalViz {
+    pub signal_id: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub source_label: String,
+    pub trigger_reason: String,
+    pub summary: String,
+    pub completed_work_ids: Vec<String>,
+    pub proposed_work_titles: Vec<String>,
+    pub tick: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectVizState {
     pub id: String,
     pub name: String,
@@ -232,6 +255,12 @@ pub struct ProjectVizState {
     /// Active/recent Floor Specialist Agents docked beside this project's PM hub (Option 1 hub-and-spoke).
     #[serde(default)]
     pub specialist_agents: BTreeMap<String, SpecialistAgentViz>,
+    /// Configured Event Listeners & Project Timers armed on this project's internal signal apron.
+    #[serde(default)]
+    pub configured_triggers: BTreeMap<String, ConfiguredTriggerViz>,
+    /// Recent internal signal packets delivered straight into this project's `SIG` input port.
+    #[serde(default)]
+    pub recent_signals: Vec<ProjectSignalViz>,
     // Live Isometric Filesystem Tree state (populated when git_repo / folder workspace is acquired)
     #[serde(default)]
     pub fs_entries: Vec<FsTreeEntryViz>,
@@ -1919,6 +1948,8 @@ impl IsoSceneEngine {
                         active_lease_note: None,
                         builder_slots: BTreeMap::new(),
                         specialist_agents: BTreeMap::new(),
+                        configured_triggers: BTreeMap::new(),
+                        recent_signals: Vec::new(),
                         fs_entries: Vec::new(),
                         fs_file_edit_seq: BTreeMap::new(),
                         fs_diff_previews: BTreeMap::new(),
@@ -2636,6 +2667,65 @@ impl IsoSceneEngine {
                     },
                 );
                 proj.last_event_note = Some(format!("agent {profile_id}: {status}"));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::ProjectSignalEmitted {
+                signal_id,
+                project_id,
+                source_kind,
+                source_id,
+                source_label,
+                trigger_reason,
+                summary,
+                completed_work_ids,
+                proposed_work_titles,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.recent_signals.push(ProjectSignalViz {
+                    signal_id,
+                    source_kind: source_kind.clone(),
+                    source_id: source_id.clone(),
+                    source_label: source_label.clone(),
+                    trigger_reason: trigger_reason.clone(),
+                    summary,
+                    completed_work_ids,
+                    proposed_work_titles,
+                    tick,
+                });
+                if proj.recent_signals.len() > 16 {
+                    let drop_n = proj.recent_signals.len() - 16;
+                    proj.recent_signals.drain(0..drop_n);
+                }
+                proj.last_event_note =
+                    Some(format!("signal {source_kind} ({trigger_reason}) → {source_id}"));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::AgentProfileChanged {
+                project_id,
+                profile_id,
+                profile_name,
+                enabled,
+                action,
+                has_stack_drained_listener,
+                has_agent_settled_listener,
+                timer_interval_secs,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if action == "deleted" {
+                    proj.configured_triggers.remove(&profile_id);
+                } else {
+                    proj.configured_triggers.insert(
+                        profile_id.clone(),
+                        ConfiguredTriggerViz {
+                            profile_id: profile_id.clone(),
+                            profile_name,
+                            enabled,
+                            has_stack_drained_listener,
+                            has_agent_settled_listener,
+                            timer_interval_secs,
+                        },
+                    );
+                }
                 proj.last_touched_tick = tick;
             }
             VizEvent::WorkspaceTreeSnapshot {
@@ -4246,6 +4336,8 @@ impl IsoSceneEngine {
                 active_lease_note: None,
                 builder_slots: BTreeMap::new(),
                 specialist_agents: BTreeMap::new(),
+                configured_triggers: BTreeMap::new(),
+                recent_signals: Vec::new(),
                 fs_entries: Vec::new(),
                 fs_file_edit_seq: BTreeMap::new(),
                 fs_diff_previews: BTreeMap::new(),

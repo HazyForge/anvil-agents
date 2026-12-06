@@ -2893,6 +2893,85 @@ fn default_pi_property_never_fabricates_phantom_second_bay_when_codex_leases_fir
     assert_eq!(count_bays(&engine.render_scene()), 2);
 }
 
+#[test]
+fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "pulse-flags".into(),
+        name: "Pulse Flags".into(),
+        summary: "Test listener, timer, internal signal port, and completed history stack".into(),
+        default_agent: "codex".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "pulse-flags".into(),
+        profile_id: "post-batch-griller".into(),
+        profile_name: "Post-Batch Griller".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: true,
+        has_agent_settled_listener: false,
+        timer_interval_secs: Some(300),
+    });
+    engine.apply(anvil_iso::VizEvent::WorkCompleted {
+        project_id: "pulse-flags".into(),
+        work_id: "wi-1".into(),
+        title: "Add Rust stats API".into(),
+        result_summary: "Implemented GET /api/flags/stats".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::WorkCompleted {
+        project_id: "pulse-flags".into(),
+        work_id: "wi-2".into(),
+        title: "Add Vite stats bar".into(),
+        result_summary: "Rendered dashboard stats bar".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectSignalEmitted {
+        signal_id: "sig-lst-1".into(),
+        project_id: "pulse-flags".into(),
+        source_kind: "listener".into(),
+        source_id: "post-batch-griller".into(),
+        source_label: "Post-Batch Griller".into(),
+        trigger_reason: "stack_drained".into(),
+        summary: "Work stack drained after [wi-1, wi-2]".into(),
+        completed_work_ids: vec!["wi-1".into(), "wi-2".into()],
+        proposed_work_titles: vec!["AGY Grill-Me Review".into()],
+    });
+
+    let scene = engine.render_scene();
+    // 1. Listener (EVT!), Timer (5m), Internal Signal Port (SIG), and Internal Packet (DRAIN) all render!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "plistener_pulse-flags" && lbl == "EVT!"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "ptimer_pulse-flags" && lbl == "5m"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::PortDock { id, stencil, .. }
+            if id == "p_sig_in_pulse-flags" && stencil == "SIG"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "psig_pkt_pulse-flags" && lbl == "DRAIN"
+    )));
+    // 2. Completed Work Stack History renders stacked green slabs (`✓2`) + wire to listener!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id.starts_with("pdone_pulse-flags_") && lbl == "✓2"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, .. }
+            if id == "conn_history_to_listener_pulse-flags"
+    )));
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

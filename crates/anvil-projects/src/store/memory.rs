@@ -324,6 +324,10 @@ impl ProjectStore for InMemoryProjectStore {
             status: WorkItemStatus::Queued,
             priority: input.priority,
             agent_name: input.agent_name.unwrap_or(default_agent),
+            origin: input
+                .origin
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "user".to_string()),
             source_message_ids: input.source_message_ids,
             steering_notes: Vec::new(),
             progress_note: None,

@@ -9,8 +9,8 @@ pub mod work_item;
 pub mod worker;
 
 pub use agent_profile::{
-    AgentProfile, AgentTrigger, SpecialistAgentReport, SpecialistCommandOutcome,
-    sanitize_profile_id,
+    AgentProfile, AgentTrigger, ProjectSignalPacket, ProjectSignalSourceKind, ProposedWorkItem,
+    SpecialistAgentReport, SpecialistCommandOutcome, sanitize_profile_id,
 };
 pub use context::{GlobalProjectContext, ProjectSnapshot};
 pub use event::ProjectEvent;

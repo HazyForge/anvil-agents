@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     status TEXT NOT NULL,
     priority INTEGER NOT NULL,
     agent_name TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'user',
     source_message_ids_json TEXT NOT NULL DEFAULT '[]',
     steering_notes_json TEXT NOT NULL DEFAULT '[]',
     progress_note TEXT,
@@ -182,6 +183,10 @@ impl SqliteProjectStore {
         );
         let _ = conn.execute(
             "ALTER TABLE project_leases ADD COLUMN context_policy TEXT NOT NULL DEFAULT 'project_only'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE work_items ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'",
             [],
         );
         Ok(Self {
@@ -792,6 +797,10 @@ impl ProjectStore for SqliteProjectStore {
                 status: WorkItemStatus::Queued,
                 priority: input.priority,
                 agent_name: input.agent_name.unwrap_or(default_agent),
+                origin: input
+                    .origin
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "user".to_string()),
                 source_message_ids: input.source_message_ids,
                 steering_notes: Vec::new(),
                 progress_note: None,
@@ -807,8 +816,8 @@ impl ProjectStore for SqliteProjectStore {
                 "INSERT INTO work_items (
                     project_id, id, seq, title, prompt, status, priority, agent_name,
                     source_message_ids_json, steering_notes_json, progress_note, result_summary,
-                    created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    created_at, updated_at, origin
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     item.project_id.as_str(),
                     item.id.as_str(),
@@ -824,6 +833,7 @@ impl ProjectStore for SqliteProjectStore {
                     &item.result_summary,
                     &now_str,
                     &now_str,
+                    &item.origin,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -901,7 +911,7 @@ impl ProjectStore for SqliteProjectStore {
                 .query_row(
                     "SELECT project_id, id, title, prompt, status, priority, agent_name,
                             source_message_ids_json, steering_notes_json, progress_note,
-                            result_summary, created_at, updated_at
+                            result_summary, created_at, updated_at, origin
                      FROM work_items WHERE project_id = ?1 AND id = ?2",
                     params![pid.as_str(), &wi_id],
                     map_work_item_row,
@@ -926,7 +936,7 @@ impl ProjectStore for SqliteProjectStore {
                 .prepare(
                     "SELECT project_id, id, title, prompt, status, priority, agent_name,
                             source_message_ids_json, steering_notes_json, progress_note,
-                            result_summary, created_at, updated_at
+                            result_summary, created_at, updated_at, origin
                      FROM work_items WHERE project_id = ?1 AND id = ?2",
                 )
                 .map_err(sqlite_err)?;
@@ -1020,8 +1030,8 @@ impl ProjectStore for SqliteProjectStore {
                 "INSERT INTO work_items (
                     project_id, id, seq, title, prompt, status, priority, agent_name,
                     source_message_ids_json, steering_notes_json, progress_note, result_summary,
-                    created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    created_at, updated_at, origin
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(project_id, id) DO UPDATE SET
                     title = excluded.title,
                     prompt = excluded.prompt,
@@ -1032,7 +1042,8 @@ impl ProjectStore for SqliteProjectStore {
                     steering_notes_json = excluded.steering_notes_json,
                     progress_note = excluded.progress_note,
                     result_summary = excluded.result_summary,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    origin = excluded.origin",
                 params![
                     item.project_id.as_str(),
                     item.id.as_str(),
@@ -1048,6 +1059,7 @@ impl ProjectStore for SqliteProjectStore {
                     &item.result_summary,
                     format_ts(&item.created_at),
                     format_ts(&item.updated_at),
+                    &item.origin,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -1155,7 +1167,7 @@ fn list_work_items_sync(conn: &Connection, project_id: &str) -> Result<Vec<WorkI
         .prepare(
             "SELECT project_id, id, title, prompt, status, priority, agent_name,
                     source_message_ids_json, steering_notes_json, progress_note,
-                    result_summary, created_at, updated_at
+                    result_summary, created_at, updated_at, origin
              FROM work_items
              WHERE project_id = ?1
              ORDER BY
@@ -1352,6 +1364,7 @@ fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkIte
     let result_summary: Option<String> = row.get(10)?;
     let created_at: String = row.get(11)?;
     let updated_at: String = row.get(12)?;
+    let origin: String = row.get(13).unwrap_or_else(|_| "user".to_string());
 
     Ok((|| -> Result<WorkItem> {
         Ok(WorkItem {
@@ -1362,6 +1375,11 @@ fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkIte
             status: parse_status(&status)?,
             priority,
             agent_name,
+            origin: if origin.trim().is_empty() {
+                "user".to_string()
+            } else {
+                origin
+            },
             source_message_ids: serde_json::from_str(&src_json)?,
             steering_notes: serde_json::from_str(&steer_json)?,
             progress_note,

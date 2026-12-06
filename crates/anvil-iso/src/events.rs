@@ -67,6 +67,8 @@ pub enum VizEventKind {
     BuilderCheckpointReceived,
     LeaseUpdated,
     SpecialistAgentUpdated,
+    ProjectSignalEmitted,
+    AgentProfileChanged,
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
@@ -114,6 +116,8 @@ impl VizEventKind {
             Self::BuilderCheckpointReceived => "builder_checkpoint_received",
             Self::LeaseUpdated => "lease_updated",
             Self::SpecialistAgentUpdated => "specialist_agent_updated",
+            Self::ProjectSignalEmitted => "project_signal_emitted",
+            Self::AgentProfileChanged => "agent_profile_changed",
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
@@ -683,6 +687,36 @@ pub enum VizEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<String>,
     },
+    /// Internal system signal packet delivered directly into a project's Internal Input Port (`SIG`)
+    /// from an Event Listener (`on_stack_drained`), Project Timer, or Specialist Agent.
+    ProjectSignalEmitted {
+        signal_id: String,
+        project_id: String,
+        /// `"listener"`, `"timer"`, or `"agent"`.
+        source_kind: String,
+        source_id: String,
+        source_label: String,
+        trigger_reason: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        completed_work_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proposed_work_titles: Vec<String>,
+    },
+    /// Configured Specialist Agent / Listener / Timer profile added, updated, or removed on a project.
+    AgentProfileChanged {
+        project_id: String,
+        profile_id: String,
+        profile_name: String,
+        enabled: bool,
+        action: String,
+        #[serde(default)]
+        has_stack_drained_listener: bool,
+        #[serde(default)]
+        has_agent_settled_listener: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timer_interval_secs: Option<u64>,
+    },
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {
         project_id: String,
@@ -761,6 +795,8 @@ impl VizEvent {
             Self::BuilderCheckpointReceived { .. } => VizEventKind::BuilderCheckpointReceived,
             Self::LeaseUpdated { .. } => VizEventKind::LeaseUpdated,
             Self::SpecialistAgentUpdated { .. } => VizEventKind::SpecialistAgentUpdated,
+            Self::ProjectSignalEmitted { .. } => VizEventKind::ProjectSignalEmitted,
+            Self::AgentProfileChanged { .. } => VizEventKind::AgentProfileChanged,
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,

@@ -315,6 +315,14 @@ export const bridgeApi = {
       project_id,
       profile_id,
     }),
+  fireProjectSignal: (req: {
+    project_id: string;
+    source_kind: "listener" | "timer" | "agent";
+    source_id: string;
+    summary?: string;
+    profile_id?: string;
+  }) =>
+    postJson<{ ok: boolean; signal: Record<string, unknown> }>("/api/projects/signals/fire", req),
   publishOutbound: (req: {
     source_component: string;
     kind: "progress_report" | "blocker" | "question" | "result";

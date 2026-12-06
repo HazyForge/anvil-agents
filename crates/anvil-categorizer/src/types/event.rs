@@ -143,6 +143,22 @@ pub enum CategorizerEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<String>,
     },
+    /// Internal system signal packet sent directly into a project's Internal Signal Input Port
+    /// from an Event Listener (e.g. `on_stack_drained`), Project Timer, or Specialist Agent.
+    ProjectSignalEmitted {
+        signal_id: String,
+        project_id: String,
+        /// `"listener"`, `"timer"`, or `"agent"`.
+        source_kind: String,
+        source_id: String,
+        source_label: String,
+        trigger_reason: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        completed_work_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proposed_work_titles: Vec<String>,
+    },
     /// System / assistant emitted an outbound reply persisted to `HistoryStore` for the Chat Window.
     AssistantReplied {
         burst_id: BurstId,

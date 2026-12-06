@@ -633,6 +633,8 @@ export interface AgentProfileSnapshot {
   triggers?: Array<
     | { kind: "manual" }
     | { kind: "on_agent_settled"; harnesses?: string[]; path_globs?: string[] }
+    | { kind: "on_stack_drained"; ignore_internal_work?: boolean }
+    | { kind: "timer"; interval_secs: number; prompt?: string | null }
   >;
   model?: string | null;
   enabled: boolean;

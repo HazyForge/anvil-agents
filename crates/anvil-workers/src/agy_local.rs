@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    ContextPolicy, HarnessKind, LeaseAccess, ProjectId, ThreadStatus, TrackedThread, WorkerId,
+    WorkspaceBinding,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::skills::BuilderLaunchScope;
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -35,6 +37,7 @@ struct ManagedAgyProcess {
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -108,6 +111,7 @@ pub struct AgyLocalAdapter {
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedAgyProcess>>>,
+    launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
 }
 
@@ -133,6 +137,7 @@ impl AgyLocalAdapter {
             events_tx,
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
+            launch_scopes: RwLock::new(HashMap::new()),
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -240,6 +245,18 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         Ok(())
     }
 
+    async fn configure_launch_scope(
+        &self,
+        project_id: &ProjectId,
+        scope: BuilderLaunchScope,
+    ) -> Result<()> {
+        self.launch_scopes
+            .write()
+            .await
+            .insert(project_id.clone(), scope);
+        Ok(())
+    }
+
     async fn consult_side_thread(
         &self,
         binding: &WorkspaceBinding,
@@ -323,10 +340,18 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         model: &str,
     ) -> Result<TrackedThread> {
         let agy_model = normalize_agy_model(model);
+        let scope = self
+            .launch_scopes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
 
         if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
             let same_ws = existing.state.read().await.workspace_path == binding.path;
-            if same_ws && existing.is_alive().await {
+            let same_scope = !existing.launch_scope.requires_respawn_compared_to(&scope);
+            if same_ws && same_scope && existing.is_alive().await {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -368,13 +393,17 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .arg("--output-format")
             .arg("stream-json")
             .arg("--model")
-            .arg(&agy_model)
-            .arg("--disable-slash-commands");
+            .arg(&agy_model);
+        if scope.context_policy != ContextPolicy::HostDefault {
+            cmd.arg("--disable-slash-commands");
+        }
+        if scope.access == LeaseAccess::ReadOnly {
+            cmd.arg("--sandbox");
+        } else if let Some(ref mode) = self.mode {
+            cmd.arg("--mode").arg(mode);
+        }
         if self.skip_permissions {
             cmd.arg("--dangerously-skip-permissions");
-        }
-        if let Some(ref mode) = self.mode {
-            cmd.arg("--mode").arg(mode);
         }
         if let Some(ref sid) = resume_session_id {
             cmd.arg("--conversation").arg(sid);
@@ -457,6 +486,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             child: Mutex::new(child),
             stdin: stdin_arc,
             state: Arc::clone(&state),
+            launch_scope: scope,
             aborted_flag,
             reader_task,
             stderr_task,

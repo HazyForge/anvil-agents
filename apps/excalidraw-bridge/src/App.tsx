@@ -654,6 +654,53 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         color,
       };
     }
+    case "project_signal_emitted": {
+      const kind = (s("source_kind") || "listener").toLowerCase();
+      const pid = s("project_id");
+      const label = s("source_label") || s("source_id") || "signal";
+      const reason = s("trigger_reason");
+      const proposed = Array.isArray(ev.proposed_work_titles)
+        ? (ev.proposed_work_titles as string[])
+        : [];
+      const doneIds = Array.isArray(ev.completed_work_ids)
+        ? (ev.completed_work_ids as string[])
+        : [];
+      const badge =
+        kind === "timer"
+          ? "TIMER → SIG"
+          : kind === "agent"
+            ? "PROPOSAL → SIG"
+            : "LISTENER → SIG";
+      const color =
+        kind === "timer" ? "#1d4ed8" : kind === "agent" ? "#7e22ce" : "#0e7490";
+      const tail =
+        proposed.length > 0
+          ? `proposes: ${proposed.join(", ")}`
+          : doneIds.length > 0
+            ? `done=[${doneIds.join(", ")}]`
+            : s("summary");
+      return {
+        badge,
+        detail: `${pid} · ${label} (${reason}) → SIG${tail ? ` · ${tail.slice(0, 96)}` : ""}`,
+        color,
+      };
+    }
+    case "agent_profile_changed": {
+      const pid = s("project_id");
+      const name = s("profile_name") || s("profile_id");
+      const action = s("action") || "upserted";
+      const parts: string[] = [];
+      if (ev.has_stack_drained_listener) parts.push("on_stack_drained");
+      if (ev.has_agent_settled_listener) parts.push("on_agent_settled");
+      if (typeof ev.timer_interval_secs === "number" && ev.timer_interval_secs > 0) {
+        parts.push(`timer:${ev.timer_interval_secs}s`);
+      }
+      return {
+        badge: action === "deleted" ? "AGENT REMOVED" : "TRIGGER ARMED",
+        detail: `${pid} · ${name}${parts.length > 0 ? ` [${parts.join(", ")}]` : ""}`,
+        color: action === "deleted" ? "#64748b" : "#0f766e",
+      };
+    }
     case "workspace_tree_snapshot": {
       const count = Array.isArray(ev.entries) ? ev.entries.length : 0;
       return {
@@ -1698,6 +1745,8 @@ export default function App() {
         ev.type === "builder_checkpoint_received" ||
         ev.type === "lease_updated" ||
         ev.type === "specialist_agent_updated" ||
+        ev.type === "project_signal_emitted" ||
+        ev.type === "agent_profile_changed" ||
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
@@ -2927,7 +2976,9 @@ export default function App() {
         t === "builder_checkpoint_received" ||
         t === "project_properties_updated" ||
         t === "lease_updated" ||
-        t === "specialist_agent_updated"
+        t === "specialist_agent_updated" ||
+        t === "project_signal_emitted" ||
+        t === "agent_profile_changed"
       ) {
         count++;
       }
@@ -5114,6 +5165,8 @@ export default function App() {
                     "builder_checkpoint_received",
                     "lease_updated",
                     "specialist_agent_updated",
+                    "project_signal_emitted",
+                    "agent_profile_changed",
                     "work_activated",
                     "work_completed",
                   ]);
@@ -5167,6 +5220,23 @@ export default function App() {
                       worktreeCount?: number;
                       bays: Record<string, BayTimeState>;
                       specialists: Record<string, SpecialistTimeState>;
+                      triggers: Record<
+                        string,
+                        {
+                          profileId: string;
+                          profileName: string;
+                          hasStackDrained: boolean;
+                          hasAgentSettled: boolean;
+                          timerSecs?: number;
+                        }
+                      >;
+                      lastSignal?: {
+                        kind: string;
+                        label: string;
+                        reason: string;
+                        summary: string;
+                        proposed: string[];
+                      };
                     }
                   >();
                   for (const ev of pastEvents) {
@@ -5181,6 +5251,7 @@ export default function App() {
                       paused: false,
                       bays: {},
                       specialists: {},
+                      triggers: {},
                     };
                     const ensureBay = (hRaw?: unknown): BayTimeState => {
                       const h = (typeof hRaw === "string" && hRaw.trim() ? hRaw : curr.harness)
@@ -5324,6 +5395,35 @@ export default function App() {
                         findings: Array.isArray(ev.findings) ? (ev.findings as string[]) : [],
                       };
                       curr.lastNote = `Specialist ${spName}: ${spStatus} → PM`;
+                    } else if (ev.type === "agent_profile_changed") {
+                      const profId = String(ev.profile_id ?? "");
+                      if (profId) {
+                        if (ev.action === "deleted" || ev.enabled === false) {
+                          delete curr.triggers[profId];
+                        } else {
+                          curr.triggers[profId] = {
+                            profileId: profId,
+                            profileName: String(ev.profile_name ?? profId),
+                            hasStackDrained: Boolean(ev.has_stack_drained_listener),
+                            hasAgentSettled: Boolean(ev.has_agent_settled_listener),
+                            timerSecs:
+                              typeof ev.timer_interval_secs === "number"
+                                ? ev.timer_interval_secs
+                                : undefined,
+                          };
+                        }
+                      }
+                    } else if (ev.type === "project_signal_emitted") {
+                      curr.lastSignal = {
+                        kind: String(ev.source_kind ?? "listener"),
+                        label: String(ev.source_label ?? ev.source_id ?? "signal"),
+                        reason: String(ev.trigger_reason ?? ""),
+                        summary: String(ev.summary ?? ""),
+                        proposed: Array.isArray(ev.proposed_work_titles)
+                          ? (ev.proposed_work_titles as string[])
+                          : [],
+                      };
+                      curr.lastNote = `Signal (${curr.lastSignal.kind}:${curr.lastSignal.reason}) → SIG port`;
                     }
                     timeStateByProject.set(pid, curr);
                   }
@@ -5622,6 +5722,81 @@ export default function App() {
                                         </div>
                                       );
                                     })}
+                                  </div>
+                                )}
+                                {(Object.values(ts?.triggers ?? {}).length > 0 || ts?.lastSignal) && (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 4,
+                                      marginTop: 4,
+                                      padding: "4px 6px",
+                                      borderRadius: 6,
+                                      background: "#f5f3ff",
+                                      border: "1px solid #ddd6fe",
+                                      fontSize: 10.5,
+                                    }}
+                                  >
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                      <strong style={{ color: "#6d28d9" }}>INTERNAL SIGNALS (SIG)</strong>
+                                      {Object.values(ts?.triggers ?? {}).map((tr) => (
+                                        <span
+                                          key={`${project.id}-trg-${tr.profileId}`}
+                                          style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 4,
+                                            padding: "1px 5px",
+                                            borderRadius: 4,
+                                            background: "#ede9fe",
+                                            color: "#5b21b6",
+                                            fontFamily: "monospace",
+                                            fontSize: 10,
+                                          }}
+                                        >
+                                          {tr.hasStackDrained ? "EVT:drain" : ""}
+                                          {tr.timerSecs ? `${tr.hasStackDrained ? "+" : ""}TMR:${tr.timerSecs}s` : ""}
+                                          {!tr.hasStackDrained && !tr.timerSecs ? "EVT:settled" : ""}
+                                          {` (${tr.profileId})`}
+                                          {connectedToRustServer && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                runServerAction(() =>
+                                                  bridgeApi.fireProjectSignal({
+                                                    project_id: project.id,
+                                                    source_kind: tr.timerSecs && !tr.hasStackDrained ? "timer" : "listener",
+                                                    source_id: tr.profileId,
+                                                    profile_id: tr.profileId,
+                                                  })
+                                                )
+                                              }
+                                              style={{
+                                                border: "none",
+                                                background: "#7c3aed",
+                                                color: "#fff",
+                                                borderRadius: 3,
+                                                padding: "0 4px",
+                                                fontSize: 9.5,
+                                                cursor: "pointer",
+                                              }}
+                                              title={`Fire internal signal for ${tr.profileName} now`}
+                                            >
+                                              Fire
+                                            </button>
+                                          )}
+                                        </span>
+                                      ))}
+                                    </div>
+                                    {ts?.lastSignal && (
+                                      <div style={{ color: "#4c1d95", fontSize: 10 }}>
+                                        Latest: <strong>{ts.lastSignal.kind.toUpperCase()}</strong> ({ts.lastSignal.reason}) —{" "}
+                                        {ts.lastSignal.proposed.length > 0
+                                          ? `proposes ${ts.lastSignal.proposed.join(", ")}`
+                                          : ts.lastSignal.summary.slice(0, 110)}
+                                      </div>
+                                    )}
                                   </div>
                                 )}
                                 {ts?.workspacePath && (

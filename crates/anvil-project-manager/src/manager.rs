@@ -87,7 +87,12 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
 8. Floor Specialist Agents (Hub-and-Spoke via Project Manager — `invoke_agent`):
    - Projects may configure lightweight, isolated `harness-core` Specialist Floor Agents (listed under `Configured Specialist Floor Agents`), each owning ONE specific job (e.g. Lean 4 proof checks, API/spec contract enforcement, coding-rules auditing, release checks, or progress nudges) with strictly scoped skills/tools and `read_only` access by default.
    - You may invoke any configured specialist on demand via `invoke_agent(profile_id, task, target_harness?)`. Specialists with `on_agent_settled` triggers ALSO run automatically whenever a matching builder settles, and their structured `Specialist Agent Reports` are delivered straight back to YOU.
-   - **Hub-and-Spoke Findings Handoff:** Specialist agents never edit code or message builders directly — they return `pass`, `findings`, or `escalate` to YOU. When a specialist reports concrete `findings` (missed checks, contract drift, rule violations, or failed verification commands), do NOT prematurely mark the work `completed` or settle its lease: route a concise, targeted follow-up (`feed_builder` or `queue_follow_up`) back to the owning builder harness referencing the exact findings, and settle once verified!
+   - **Hub-and-Spoke Findings Handoff:** Specialist agents never edit code or message builders directly — they return `pass`, `findings`, `escalate`, or structured `propose_work_item` packets back to YOU. When a specialist reports concrete `findings` (missed checks, contract drift, rule violations, or failed verification commands), do NOT prematurely mark the work `completed` or settle its lease: route a concise, targeted follow-up (`feed_builder` or `queue_follow_up`) back to the owning builder harness referencing the exact findings, and settle once verified!
+
+9. Internal Project Signals (Event Listeners, Project Timers, & Completed Work Stack History):
+   - Besides user chat clauses (arriving via the Splitter), a project can receive direct **Internal Project Signals** (`on_stack_drained` listener, `timer` schedule, or specialist work proposals) through its own Internal Input Port.
+   - Each project maintains a durable **Completed Work Stack History** (`wi-1`, `wi-2`, ... with builder harness, origin, and summaries) that is automatically injected into your context AND into every builder's `stack-contract.md`.
+   - When an Internal Signal delivers a proposed follow-up work item (for example, launching `agy` with `access="read_only"` and `skills=["grill-me"]` once the stack drains), evaluate it and — if appropriate — queue it with `add_todo(..., origin="internal:<source_id>")` and dispatch it via `feed_builder` with the requested `harness`, `access`, and `skills`! Passing `origin="internal:<source_id>"` prevents infinite listener recursion while keeping the work tracked cleanly on the Outside Stack.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -287,7 +292,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "title": { "type": "string", "description": "Concise task title" },
                             "prompt": { "type": "string", "description": "Clear actionable directive for the coding builder" },
                             "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" },
-                            "agent_name": { "type": ["string", "null"], "description": "Optional target builder harness/role (e.g. 'codex', 'claude', 'agy', 'pi')" }
+                            "agent_name": { "type": ["string", "null"], "description": "Optional target builder harness/role (e.g. 'codex', 'claude', 'agy', 'pi')" },
+                            "origin": { "type": ["string", "null"], "description": "Optional origin tag: omit/'user' for user requests, or 'internal:<source_id>' when queueing from an Internal Project Signal (listener/timer/specialist)" }
                         },
                         "required": ["title", "prompt", "priority"],
                         "additionalProperties": false
@@ -311,6 +317,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .filter(|s| !s.is_empty())
                         {
                             new_item = new_item.with_agent(agent);
+                        }
+                        if let Some(origin) = args["origin"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            new_item = new_item.with_origin(origin);
                         }
                         match reg.enqueue(&pid, new_item).await {
                             Ok(item) => {
@@ -2817,6 +2830,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 };
                                 format!("on_agent_settled(h={h}, paths={g})")
                             }
+                            AgentTrigger::OnStackDrained {
+                                ignore_internal_work,
+                            } => {
+                                if *ignore_internal_work {
+                                    "on_stack_drained(user_work)".to_string()
+                                } else {
+                                    "on_stack_drained(all)".to_string()
+                                }
+                            }
+                            AgentTrigger::Timer { interval_secs, .. } => {
+                                format!("timer(every {interval_secs}s)")
+                            }
                         })
                         .collect();
                     let skills_part = if p.skills.is_empty() {
@@ -2839,6 +2864,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     ));
                 }
             }
+        }
+
+        let completed_md = render_completed_work_history(registry, project_id, 8).await;
+        if !completed_md.is_empty() {
+            out.push('\n');
+            out.push_str(&completed_md);
         }
         out.push('\n');
         out
@@ -3213,6 +3244,211 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                      - If the builder is already BUSY on non-conflicting work, call `leave_undisturbed` (or `queue_follow_up`).\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                      ## GlobalProjectContext\n{}\n",
+                    live_global.render_for_prompt()
+                );
+
+                match self
+                    .execute_floor_run(
+                        call_id.clone(),
+                        burst_id.clone(),
+                        project_id.clone(),
+                        Vec::new(),
+                        prompt,
+                        false,
+                        registry,
+                        events,
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ResponderCompleted {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: out.model.clone().or(configured_model),
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.summary.clone(),
+                        });
+                        Ok(Some(out))
+                    }
+                    Err(e) => {
+                        let _ = events.send(CategorizerEvent::ResponderFailed {
+                            call_id,
+                            burst_id,
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: configured_model,
+                            error: e.to_string(),
+                        });
+                        Err(e)
+                    }
+                }
+            }
+            ProjectFloorTrigger::InternalSignal { project_id, signal } => {
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                if proj.properties.builder_paused {
+                    return Ok(None);
+                }
+
+                // 1. Emit the incoming Listener / Timer / Agent internal packet visibly into the project's SIG port!
+                let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
+                    signal_id: signal.signal_id.clone(),
+                    project_id: project_id.to_string(),
+                    source_kind: signal.source_kind.as_str().to_string(),
+                    source_id: signal.source_id.clone(),
+                    source_label: signal.source_label.clone(),
+                    trigger_reason: signal.trigger_reason.clone(),
+                    summary: signal.summary.clone(),
+                    completed_work_ids: signal.completed_work_ids.clone(),
+                    proposed_work_titles: signal
+                        .proposed_work_items
+                        .iter()
+                        .map(|p| p.title.clone())
+                        .collect(),
+                });
+
+                let completed_history_md =
+                    render_completed_work_history(registry, &project_id, 10).await;
+                let ws_path = proj
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.path.clone());
+
+                // 2. If this signal summons a configured Floor Specialist Agent, run it in its isolated
+                //    `harness-core` loop with the Completed Work Stack History so it can inspect & propose work!
+                let mut specialist_report_md = String::new();
+                let mut all_proposed = signal.proposed_work_items.clone();
+                if let Some(ref prof_id) = signal.profile_id
+                    && let Ok(Some(profile)) = registry.get_agent_profile(&project_id, prof_id).await
+                    && profile.enabled
+                {
+                    let spec_ctx = format!(
+                        "Internal Project Signal: source=`{}` ({}) | reason=`{}`\n\
+                         Summary: {}\n\
+                         Completed work IDs in batch: [{}]\n\n\
+                         {}\n\
+                         Inspect any files you need, call `propose_work_item(...)` if follow-up builder work (e.g. starting `agy` with `grill-me`) should be sent to the Project Manager, and ALWAYS finish with `submit_report`.",
+                        signal.source_id,
+                        signal.source_kind.as_str(),
+                        signal.trigger_reason,
+                        signal.summary,
+                        signal.completed_work_ids.join(", "),
+                        if completed_history_md.is_empty() {
+                            "## Completed Work Stack History\n- (no completed items yet)\n".to_string()
+                        } else {
+                            completed_history_md.clone()
+                        }
+                    );
+                    let report = run_specialist_agent(
+                        self.model.clone(),
+                        &profile,
+                        ws_path.as_deref().map(Path::new),
+                        &signal.trigger_reason,
+                        &spec_ctx,
+                        None,
+                        events,
+                    )
+                    .await;
+                    if !report.proposed_work_items.is_empty() {
+                        let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
+                            signal_id: format!("sig-agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                            project_id: project_id.to_string(),
+                            source_kind: "agent".to_string(),
+                            source_id: profile.id.clone(),
+                            source_label: profile.name.clone(),
+                            trigger_reason: format!("{}:proposal", signal.trigger_reason),
+                            summary: report.summary.clone(),
+                            completed_work_ids: signal.completed_work_ids.clone(),
+                            proposed_work_titles: report
+                                .proposed_work_items
+                                .iter()
+                                .map(|p| p.title.clone())
+                                .collect(),
+                        });
+                        all_proposed.extend(report.proposed_work_items.clone());
+                    }
+                    specialist_report_md = report.render_for_pm();
+                }
+
+                let live_global = registry.global_context().await.unwrap_or_default();
+                let plinth_text = render_project_plinth(registry, &project_id).await;
+                let builder_ctx = self.render_builder_context(&project_id, registry).await;
+                let burst_id = BurstId::generate();
+                let call_id = format!("floor-sig-{project_id}-{}", uuid::Uuid::new_v4().simple());
+                let configured_model = self.model_name().map(str::to_string);
+                let _ = events.send(CategorizerEvent::ResponderStarted {
+                    call_id: call_id.clone(),
+                    burst_id: burst_id.clone(),
+                    lane: "project".to_string(),
+                    project_id: Some(project_id.to_string()),
+                    model: configured_model.clone(),
+                    uses_global_context: true,
+                    input_preview: format!(
+                        "[internal:{}:{}] {}",
+                        signal.source_kind.as_str(),
+                        signal.trigger_reason,
+                        signal.source_label
+                    ),
+                    context_preview: plinth_text.clone(),
+                });
+
+                let internal_origin = format!("internal:{}", signal.source_id);
+                let mut proposed_block = String::new();
+                if !all_proposed.is_empty() {
+                    proposed_block.push_str("## Proposed Work Items From Internal Signal (Ready For PM Decision)\n");
+                    for (idx, item) in all_proposed.iter().enumerate() {
+                        let harness_str = item.target_harness.as_deref().unwrap_or("default");
+                        let access_str = item.access.map(|a| a.as_str()).unwrap_or("read_write");
+                        let skills_str = if item.skills.is_empty() {
+                            "[]".to_string()
+                        } else {
+                            format!("[{}]", item.skills.join(", "))
+                        };
+                        let role_str = item.role.as_deref().unwrap_or("specialist-task");
+                        proposed_block.push_str(&format!(
+                            "{}. **{}** (target_harness=`{harness_str}`, access=`{access_str}`, role=`{role_str}`, skills=`{skills_str}`, priority={})\n   Prompt: {}\n",
+                            idx + 1,
+                            item.title,
+                            item.priority,
+                            item.prompt
+                        ));
+                    }
+                    proposed_block.push('\n');
+                }
+
+                let prompt = format!(
+                    "## Trigger: Internal Project Signal ({} · {} · source=`{}`)\n\
+                     This packet arrived directly into `{project_id}`'s Internal Signal Input Port (not from user chat / Splitter).\n\
+                     - Signal summary: {}\n\
+                     - Completed batch work IDs: [{}]\n\
+                     - Required `origin` tag if you enqueue work from this signal: `\"{internal_origin}\"` (pass `origin=\"{internal_origin}\"` to `add_todo` so listeners do not loop infinitely!)\n\n\
+                     {}\
+                     {}\
+                     ## Instructions For Project Manager\n\
+                     1. Decide using your normal tools whether to accept and enqueue/dispatch the proposed work item(s) above.\n\
+                     2. If accepting a proposed work item (such as launching `agy` with `access=\"read_only\"` and `skills=[\"grill-me\"]`), call:\n\
+                        - `add_todo(title=..., prompt=..., priority=..., agent_name=<target_harness>, origin=\"{internal_origin}\")`\n\
+                        - `feed_builder(work_ids=[<new wi-N>], harness=<target_harness>, access=<access>, role=<role>, skills=<skills>, context_policy=\"project_only\", prompt=...)`\n\
+                     3. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\
+                     4. If no action is warranted, call `keep_stack_unchanged`.\n\n\
+                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                     ## GlobalProjectContext\n{}\n",
+                    signal.source_kind.as_str(),
+                    signal.trigger_reason,
+                    signal.source_id,
+                    signal.summary,
+                    signal.completed_work_ids.join(", "),
+                    if specialist_report_md.is_empty() {
+                        String::new()
+                    } else {
+                        format!("## Specialist Agent Report\n{specialist_report_md}\n")
+                    },
+                    proposed_block,
                     live_global.render_for_prompt()
                 );
 
@@ -3704,6 +3940,32 @@ async fn dispatch_to_builder(
     }
 }
 
+async fn render_completed_work_history(
+    registry: &ProjectRegistry,
+    project_id: &ProjectId,
+    limit: usize,
+) -> String {
+    let Ok(items) = registry.completed_work_history(project_id, limit).await else {
+        return String::new();
+    };
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("## Completed Work Stack History (last {} completed)\n", items.len());
+    for item in items {
+        let outcome = item
+            .result_summary
+            .as_deref()
+            .map(|s| format!(" — {}", truncate_str(s.trim(), 360)))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- `{}` [agent={} | origin={}] **{}**{}\n",
+            item.id, item.agent_name, item.origin, item.title, outcome
+        ));
+    }
+    out
+}
+
 async fn render_project_plinth(registry: &ProjectRegistry, project_id: &ProjectId) -> String {
     match registry.project_plinth(project_id, 2400, 3).await {
         Ok(plinth) => {
@@ -3960,7 +4222,25 @@ pub async fn build_stack_contract_markdown_for_harness(
     }
     md.push('\n');
 
-    if !snap.stack.recent_terminal.is_empty() {
+    let completed_history = registry
+        .completed_work_history(project_id, 10)
+        .await
+        .unwrap_or_default();
+    if !completed_history.is_empty() {
+        md.push_str("## COMPLETED WORK STACK HISTORY (Context On Recently Completed Work)\n");
+        for item in &completed_history {
+            let outcome = item
+                .result_summary
+                .as_deref()
+                .map(|s| format!(" — {}", truncate_str(s.trim(), 420)))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- `{}` [completed | agent={} | origin={}] **{}**{}\n",
+                item.id, item.agent_name, item.origin, item.title, outcome
+            ));
+        }
+        md.push('\n');
+    } else if !snap.stack.recent_terminal.is_empty() {
         md.push_str("## RECENT COMPLETED / TERMINAL ITEMS\n");
         for item in snap.stack.recent_terminal.iter().take(5) {
             let outcome = item

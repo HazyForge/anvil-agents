@@ -1,5 +1,5 @@
 use anvil_messages::{BurstId, StoredMessage};
-use anvil_projects::{GlobalProjectContext, ProjectId, ProjectRegistry};
+use anvil_projects::{GlobalProjectContext, ProjectId, ProjectRegistry, ProjectSignalPacket};
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
@@ -48,6 +48,13 @@ pub enum ProjectFloorTrigger {
         project_id: ProjectId,
         property: String,
     },
+    /// Internal system signal delivered straight into this project's Internal Input Port
+    /// (from an Event Listener like `OnStackDrained`, a Project Timer, or a Specialist Agent),
+    /// bypassing the Chat Burst / Splitter so the PM decides what work to enqueue/dispatch.
+    InternalSignal {
+        project_id: ProjectId,
+        signal: Box<ProjectSignalPacket>,
+    },
 }
 
 impl ProjectFloorTrigger {
@@ -56,7 +63,8 @@ impl ProjectFloorTrigger {
             Self::UserDirective(req) => &req.project_id,
             Self::ThreadCheckpoint { project_id, .. }
             | Self::OutsideStackChanged { project_id, .. }
-            | Self::PropertyMissing { project_id, .. } => project_id,
+            | Self::PropertyMissing { project_id, .. }
+            | Self::InternalSignal { project_id, .. } => project_id,
         }
     }
 
@@ -68,6 +76,14 @@ impl ProjectFloorTrigger {
             Self::ThreadCheckpoint { reason, .. } => format!("[checkpoint] {reason}"),
             Self::OutsideStackChanged { reason, .. } => format!("[stack_changed] {reason}"),
             Self::PropertyMissing { property, .. } => format!("[property_missing] {property}"),
+            Self::InternalSignal { signal, .. } => {
+                format!(
+                    "[internal:{}:{}] {}",
+                    signal.source_kind.as_str(),
+                    signal.trigger_reason,
+                    signal.source_label
+                )
+            }
         }
     }
 }

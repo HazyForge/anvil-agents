@@ -69,6 +69,7 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/projects/agents", get(list_project_agents))
         .route("/api/projects/agents/upsert", post(upsert_project_agent))
         .route("/api/projects/agents/delete", post(delete_project_agent))
+        .route("/api/projects/signals/fire", post(fire_project_signal))
         .route("/api/projects/fs-tree", get(project_fs_tree))
         .route("/api/projects/file-diff", get(project_file_diff))
         .route("/api/projects/open-in-editor", post(project_open_in_editor))
@@ -878,6 +879,41 @@ async fn delete_project_agent(
             StatusCode::OK,
             Json(json!({ "ok": true, "deleted": deleted })),
         ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct FireProjectSignalReq {
+    project_id: String,
+    #[serde(default = "default_listener_kind")]
+    source_kind: String,
+    source_id: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
+}
+
+fn default_listener_kind() -> String {
+    "listener".to_string()
+}
+
+async fn fire_project_signal(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<FireProjectSignalReq>,
+) -> impl IntoResponse {
+    match bridge
+        .fire_project_signal(
+            req.project_id,
+            req.source_kind,
+            req.source_id,
+            req.summary,
+            req.profile_id,
+        )
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "signal": res }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

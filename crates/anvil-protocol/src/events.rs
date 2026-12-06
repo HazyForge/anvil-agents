@@ -148,6 +148,8 @@ pub enum DaemonEvent {
         prompt: Option<String>,
         #[serde(default)]
         agent_name: String,
+        #[serde(default)]
+        origin: String,
     },
     LeaseChanged {
         project_id: String,
@@ -194,6 +196,32 @@ pub enum DaemonEvent {
         summary: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<String>,
+    },
+    ProjectSignalEmitted {
+        signal_id: String,
+        project_id: String,
+        source_kind: String,
+        source_id: String,
+        source_label: String,
+        trigger_reason: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        completed_work_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proposed_work_titles: Vec<String>,
+    },
+    AgentProfileChanged {
+        project_id: String,
+        profile_id: String,
+        profile_name: String,
+        enabled: bool,
+        action: String,
+        #[serde(default)]
+        has_stack_drained_listener: bool,
+        #[serde(default)]
+        has_agent_settled_listener: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timer_interval_secs: Option<u64>,
     },
     WorkspaceHostStatusChanged {
         project_id: String,
@@ -278,6 +306,8 @@ impl DaemonEvent {
             | Self::WorkItemChanged { .. }
             | Self::LeaseChanged { .. }
             | Self::SpecialistAgentUpdated { .. }
+            | Self::ProjectSignalEmitted { .. }
+            | Self::AgentProfileChanged { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
 

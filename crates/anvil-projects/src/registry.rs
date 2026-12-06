@@ -805,6 +805,22 @@ impl ProjectRegistry {
         Ok(doc)
     }
 
+    /// Return completed work items from this project's Work Stack History (newest first, up to `limit`)
+    /// so Listeners, Specialist Agents, and follow-up builders (e.g. AGY running `grill-me`) can
+    /// receive full structured context on what was completed.
+    pub async fn completed_work_history(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+    ) -> Result<Vec<WorkItem>> {
+        let items = self.store.list_work_items(project_id).await?;
+        Ok(items
+            .into_iter()
+            .filter(|w| w.status == WorkItemStatus::Completed)
+            .take(limit)
+            .collect())
+    }
+
     async fn require_item(&self, project_id: &ProjectId, id: &WorkItemId) -> Result<WorkItem> {
         self.store
             .get_work_item(project_id, id)
