@@ -2524,9 +2524,18 @@ impl IsoSceneEngine {
                     slot.lease_note = note.clone();
                     slot.stack_revision = stack_revision;
                     slot.last_active_tick = tick;
-                    if slot.status == "unbound" {
+                    if matches!(state.as_str(), "settled" | "released") {
+                        slot.status = "idle".to_string();
+                        slot.active_tool = None;
+                    } else if slot.status == "unbound" {
                         slot.status = "idle".to_string();
                     }
+                }
+                if matches!(state.as_str(), "settled" | "released")
+                    && !proj.builder_slots.values().any(|s| s.status == "busy")
+                {
+                    proj.builder_status = "idle".to_string();
+                    proj.builder_active_tool = None;
                 }
                 let claimed_txt = if claimed_work_ids.is_empty() {
                     "none".to_string()

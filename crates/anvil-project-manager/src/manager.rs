@@ -500,7 +500,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let work_id = WorkItemId::new(wid);
                         let was_open_before = status == WorkItemStatus::Completed
                             && reg.project_stack(&pid).await.ok().is_some_and(|st| {
-                                st.active.as_ref().is_some_and(|w| w.id == work_id)
+                                st.all_active().into_iter().any(|w| w.id == work_id)
                                     || st.queued.iter().any(|w| w.id == work_id)
                             });
                         match reg
@@ -1635,8 +1635,20 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         .project_stack(&pid)
                                         .await
                                         .ok()
-                                        .and_then(|s| s.active)
-                                        .map(|a| vec![a.id])
+                                        .map(|s| {
+                                            let target_name = target_harness.to_string();
+                                            let matched: Vec<_> = s
+                                                .all_active()
+                                                .into_iter()
+                                                .filter(|w| w.agent_name.eq_ignore_ascii_case(&target_name))
+                                                .map(|w| w.id.clone())
+                                                .collect();
+                                            if !matched.is_empty() {
+                                                matched
+                                            } else {
+                                                s.all_active().into_iter().map(|w| w.id.clone()).collect()
+                                            }
+                                        })
                                         .unwrap_or_default();
                                     StackLease::new(
                                         format!(

@@ -790,10 +790,13 @@ fn spawn_agy_stdout_reader(
                 continue;
             };
 
-            // Update conversation_id & model whenever agy announces them
-            let mut thread_id = {
+            // Update conversation_id & model whenever agy announces them;
+            // re-emit `ThreadStarted` when the real conversation UUID replaces our placeholder.
+            let (mut thread_id, announced_new_thread) = {
                 let mut st = ctx.state.write().await;
+                let mut changed_thread: Option<(String, String, String)> = None;
                 if let Some(cid) = extract_agy_conversation_id(&val) {
+                    let changed = st.thread_id != cid;
                     st.thread_id = cid.to_string();
                     st.session_ref = cid.to_string();
                     let ws_path = st.workspace_path.clone();
@@ -801,6 +804,13 @@ fn spawn_agy_stdout_reader(
                         .write()
                         .await
                         .insert(ctx.project_id.clone(), (ws_path, cid.to_string()));
+                    if changed {
+                        changed_thread = Some((
+                            st.thread_id.clone(),
+                            st.session_ref.clone(),
+                            st.model.clone(),
+                        ));
+                    }
                 }
                 if let Some(m) = val
                     .get("init")
@@ -809,9 +819,22 @@ fn spawn_agy_stdout_reader(
                     && !m.trim().is_empty()
                 {
                     st.model = m.to_string();
+                    if let Some((_, _, ref mut model_slot)) = changed_thread {
+                        *model_slot = st.model.clone();
+                    }
                 }
-                st.thread_id.clone()
+                (st.thread_id.clone(), changed_thread)
             };
+            if let Some((new_tid, new_ref, new_model)) = announced_new_thread {
+                let _ = ctx.events_tx.send(CanonicalThreadEvent::ThreadStarted {
+                    project_id: ctx.project_id.clone(),
+                    thread_id: new_tid,
+                    worker_id: ctx.worker_id.clone(),
+                    harness_kind: HarnessKind::Agy,
+                    model: new_model,
+                    session_ref: new_ref,
+                });
+            }
 
             // Record substantive raw JSONL events verbatim (compacting giant init tool lists > 4KB)
             if let Some((ev_type, summary)) = summarize_agy_raw_event(&val) {

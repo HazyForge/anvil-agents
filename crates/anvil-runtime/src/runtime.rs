@@ -2043,7 +2043,14 @@ impl AnvilRuntime {
                             model,
                             session_ref,
                         } => {
-                            let t = TrackedThread::new_managed(
+                            let is_live_busy = rt
+                                .workers()
+                                .thread_snapshot(&project_id, &worker_id, harness_kind)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|s| s.is_busy);
+                            let mut t = TrackedThread::new_managed(
                                 thread_id.clone(),
                                 project_id.clone(),
                                 worker_id.clone(),
@@ -2051,14 +2058,32 @@ impl AnvilRuntime {
                                 session_ref,
                                 model.clone(),
                             );
+                            if is_live_busy {
+                                t.status = ThreadStatus::Busy;
+                            }
                             let _ = rt.registry().upsert_thread(t).await;
+                            // Keep any open StackLease for this harness bound to the authoritative thread_id
+                            if let Ok(Some(mut lease)) = rt
+                                .registry()
+                                .get_active_lease_for_harness(&project_id, harness_kind)
+                                .await
+                                && lease.thread_id != thread_id
+                            {
+                                lease.thread_id = thread_id.clone();
+                                lease.updated_at = chrono::Utc::now();
+                                let _ = rt.registry().upsert_lease(lease).await;
+                            }
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
                                 worker_id: worker_id.to_string(),
                                 harness: harness_kind.to_string(),
                                 model,
-                                status: "idle".to_string(),
+                                status: if is_live_busy {
+                                    "busy".to_string()
+                                } else {
+                                    "idle".to_string()
+                                },
                                 active_tool: None,
                                 rolling_summary: String::new(),
                             });
@@ -2780,6 +2805,23 @@ impl AnvilRuntime {
             && let Some(parsed) = HarnessKind::parse_loose(prefix)
         {
             return (wid, parsed);
+        }
+        // Check live worker adapters across all harnesses before falling back to project default,
+        // so real provider session UUIDs (Claude/Codex/Agy/Pi) never misattribute to a sibling bay.
+        for candidate_harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+        ] {
+            if let Ok(Some(snap)) = self
+                .workers()
+                .thread_snapshot(project_id, &wid, candidate_harness)
+                .await
+                && snap.thread_id == thread_id
+            {
+                return (wid, candidate_harness);
+            }
         }
         (wid, default_harness)
     }

@@ -494,7 +494,7 @@ impl LiveBridge {
                                 is_error,
                                 summary,
                                 ..
-                            } if phase == "completed" && !*is_error => {
+                            } if matches!(phase.as_str(), "completed" | "finished") && !*is_error => {
                                 let ws = ws_map.lock().await.get(project_id).cloned();
                                 let harness = th_map
                                     .lock()

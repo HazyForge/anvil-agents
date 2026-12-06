@@ -1159,4 +1159,110 @@ async fn multi_builder_concurrent_leases_enforce_disjoint_scopes_and_render_peer
     assert!(claude_md.contains("STRICT DO NOT TOUCH"));
     assert!(claude_md.contains("backend/**"));
     assert!(claude_md.contains("Vite rollout UI"));
+
+    // Activate BOTH wi-1 (codex) and wi-2 (claude) concurrently, then complete the 2nd active item (wi-2)
+    // in a checkpoint run while wi-1 is still active -> publish_update(kind="result") MUST succeed!
+    registry
+        .sync_work_status(&pid, &WorkItemId::new("wi-1"), WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid, &WorkItemId::new("wi-2"), WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+
+    let history = Arc::new(anvil_messages::InMemoryHistoryStore::new());
+    let outbound = Arc::new(
+        anvil_categorizer::OutboundChatBus::spawn(
+            history,
+            None,
+            anvil_categorizer::OutboundBatchConfig {
+                quiet_window_ms: 10_000,
+                max_window_ms: 60_000,
+                ..anvil_categorizer::OutboundBatchConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mock_chk = MockModel::new();
+    mock_chk
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![
+                ToolCall::new(
+                    "chk-1",
+                    "sync_work_status",
+                    json!({
+                        "work_id": "wi-2",
+                        "status": "completed",
+                        "note": "Vite rollout UI built and verified"
+                    }),
+                ),
+                ToolCall::new(
+                    "chk-2",
+                    "broker_lease",
+                    json!({
+                        "action": "settle",
+                        "harness": "claude",
+                        "claimed_work_ids": ["wi-2"],
+                        "note": "Frontend complete"
+                    }),
+                ),
+            ],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "chk-3",
+                "publish_update",
+                json!({
+                    "kind": "result",
+                    "content": "Frontend UI (wi-2) is complete and verified while Codex finishes backend wi-1.",
+                    "requires_reply": false
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Published frontend completion result."));
+
+    let organizer_chk = HarnessProjectOrganizer::new(mock_chk)
+        .with_outbound(Arc::clone(&outbound) as Arc<dyn anvil_categorizer::OutboundPublisher>);
+    let (ev_tx2, mut ev_rx2) = broadcast::channel(32);
+    let chk_out = organizer_chk
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled:claude".into(),
+                delta_text: "claude settled (idle)".into(),
+            },
+            &registry,
+            &ev_tx2,
+        )
+        .await
+        .expect("checkpoint ok")
+        .expect("checkpoint output");
+    assert!(
+        chk_out.published_to_outbound,
+        "completing 2nd concurrent active item (wi-2) must allow publish_update(result)"
+    );
+    let mut saw_pub_ok = false;
+    while let Ok(ev) = ev_rx2.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_name,
+            success,
+            ..
+        } = ev
+            && tool_name == "publish_update"
+        {
+            assert!(success, "publish_update(result) for wi-2 must NOT be blocked");
+            saw_pub_ok = true;
+        }
+    }
+    assert!(saw_pub_ok);
+    let deliveries = outbound.flush_now().await;
+    assert_eq!(deliveries.len(), 1);
+    assert!(
+        deliveries[0].content.contains("Frontend UI"),
+        "unexpected outbound content: {}",
+        deliveries[0].content
+    );
 }

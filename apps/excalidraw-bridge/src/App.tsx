@@ -5222,6 +5222,14 @@ export default function App() {
                         bay.worktreePath = ev.worktree_path.trim();
                       }
                       bay.leaseNote = typeof ev.note === "string" ? ev.note : undefined;
+                      if (bay.leaseState === "settled" || bay.leaseState === "released") {
+                        bay.status = "idle";
+                        bay.activeTool = undefined;
+                        if (!Object.values(curr.bays).some((b) => b.status === "busy")) {
+                          curr.status = "idle";
+                          curr.activeTool = undefined;
+                        }
+                      }
                       curr.leaseId = String(ev.lease_id ?? "");
                       curr.leaseState = bay.leaseState;
                       curr.leaseClaimed = bay.claimed;
