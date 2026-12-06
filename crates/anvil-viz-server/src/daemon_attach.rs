@@ -414,6 +414,11 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             has_stack_drained_listener,
             has_agent_settled_listener,
             timer_interval_secs,
+            description,
+            access,
+            skills,
+            allowed_tools,
+            model,
         } => vec![VizEvent::AgentProfileChanged {
             project_id: project_id.clone(),
             profile_id: profile_id.clone(),
@@ -423,6 +428,11 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             has_stack_drained_listener: *has_stack_drained_listener,
             has_agent_settled_listener: *has_agent_settled_listener,
             timer_interval_secs: *timer_interval_secs,
+            description: description.clone(),
+            access: access.clone(),
+            skills: skills.clone(),
+            allowed_tools: allowed_tools.clone(),
+            model: model.clone(),
         }],
         DaemonEvent::KbDocWritten {
             project_id,

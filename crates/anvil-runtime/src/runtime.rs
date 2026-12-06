@@ -1501,6 +1501,11 @@ impl AnvilRuntime {
                             has_stack_drained_listener: has_stack_drained,
                             has_agent_settled_listener: has_agent_settled,
                             timer_interval_secs: timer_secs,
+                            description: saved.description.clone(),
+                            access: saved.access.as_str().to_string(),
+                            skills: saved.skills.clone(),
+                            allowed_tools: saved.allowed_tools.clone(),
+                            model: saved.model.clone(),
                         });
                         DaemonWireFrame::ok(
                             req_id,
@@ -1534,6 +1539,11 @@ impl AnvilRuntime {
                                 has_stack_drained_listener: false,
                                 has_agent_settled_listener: false,
                                 timer_interval_secs: None,
+                                description: String::new(),
+                                access: String::new(),
+                                skills: Vec::new(),
+                                allowed_tools: Vec::new(),
+                                model: None,
                             });
                         }
                         DaemonWireFrame::ok(

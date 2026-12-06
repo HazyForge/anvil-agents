@@ -24,6 +24,12 @@ pub const MAX_VISIBLE_WORKTREES: usize = 5;
 pub const WT_BOARD_W: f64 = 10.8;
 /// Bridge channel width between the 3D Worktrees Board and the staged FS Tree plinth.
 pub const WT_BOARD_GAP: f64 = 1.6;
+/// Isometric width (along `+x`) of one Hook / Timer Mini LLM Factory bay on a project's Agents Floor.
+pub const AGENT_BAY_W: f64 = 10.2;
+/// Aisle gap between side-by-side Hook / Timer Mini LLM Factory bays.
+pub const AGENT_BAY_GAP: f64 = 1.0;
+/// Total depth (along `+y`) of a project's dedicated Hook & Timer Agents Floor.
+pub const AGENT_FLOOR_D: f64 = 13.2;
 
 /// Compute the 3D bounding box of a single structural primitive, returning `(node_id, bounds)`.
 /// Cross-node edges (`Connector`, `BeltRun`, `ConveyorParcel`, `FileEditBeam`) and floating HUD
@@ -250,6 +256,38 @@ pub fn fs_island_dimensions(
     } else {
         (tree_w, tree_d)
     }
+}
+
+/// Count unique configured/active Hook, Timer, or Specialist Agent bays on a project's Agents Floor.
+pub fn agents_floor_bay_count(proj: &ProjectVizState) -> usize {
+    let mut ids: BTreeSet<&str> = BTreeSet::new();
+    for id in proj.configured_triggers.keys() {
+        ids.insert(id.as_str());
+    }
+    for id in proj.specialist_agents.keys() {
+        ids.insert(id.as_str());
+    }
+    ids.len().min(4)
+}
+
+/// Single-source-of-truth `(total_w, total_d)` dimensions of a project's dedicated Hook & Timer Agents Floor.
+/// Returns `(0.0, 0.0)` when the project has no configured hook/timer/specialist agents.
+pub fn agents_floor_dimensions(proj: &ProjectVizState) -> (f64, f64) {
+    let n = agents_floor_bay_count(proj);
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let w = 1.6 + (n as f64) * AGENT_BAY_W + ((n.saturating_sub(1)) as f64) * AGENT_BAY_GAP;
+    (w, AGENT_FLOOR_D)
+}
+
+/// Local bounds of a project's Hook & Timer Agents Floor relative to its anchor (`min_x = 0, min_y = 0`).
+pub fn agents_floor_local_bounds(proj: &ProjectVizState) -> IsoBounds {
+    let (w, d) = agents_floor_dimensions(proj);
+    if w <= 0.0 {
+        return IsoBounds::new(0.0, 0.0, 0.0, AGENT_BAY_W + 1.6, AGENT_FLOOR_D, 5.2);
+    }
+    IsoBounds::new(0.0, 0.0, 0.0, w, d, 5.2)
 }
 
 /// Local bounds of an FS Island relative to its anchor (`min_x = 0, min_y = 0`).

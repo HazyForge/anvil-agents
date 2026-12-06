@@ -6,6 +6,7 @@
 //! follow up with Codex/Claude, update KB, or settle a lease.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,14 +15,155 @@ use anvil_projects::{
     AgentProfile, LeaseAccess, ProposedWorkItem, SpecialistAgentReport, SpecialistCommandOutcome,
 };
 use anvil_workers::{render_composed_skills_markdown, resolve_skill_sources};
+use async_trait::async_trait;
+use harness::openai::response_model;
 use harness::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 const MAX_SPECIALIST_TURNS: usize = 8;
 const MAX_READ_BYTES: usize = 16_000;
 const MAX_CMD_OUTPUT_CHARS: usize = 3_000;
 const CMD_TIMEOUT_SECS: u64 = 60;
+
+/// Live `harness::Hook` attached to every Floor Specialist Agent mini LLM factory so its real
+/// `llm_turn` invocations and narrow tool executions (`git_diff`, `read_file`, `grep`,
+/// `propose_work_item`, `submit_report`, etc.) light up live on the Hook & Timer Agents Floor.
+struct SpecialistToolVizHook {
+    factory_id: String,
+    call_id: String,
+    events_tx: broadcast::Sender<CategorizerEvent>,
+    turn_seq: AtomicU64,
+    model_inflight: AtomicBool,
+}
+
+impl SpecialistToolVizHook {
+    fn new(
+        project_id: &str,
+        profile_id: &str,
+        call_id: String,
+        events_tx: broadcast::Sender<CategorizerEvent>,
+    ) -> Self {
+        Self {
+            factory_id: format!("specialist:{project_id}:{profile_id}"),
+            call_id,
+            events_tx,
+            turn_seq: AtomicU64::new(0),
+            model_inflight: AtomicBool::new(false),
+        }
+    }
+
+    fn current_model_invocation_id(&self) -> String {
+        let turn = self.turn_seq.load(Ordering::Relaxed).max(1);
+        format!("{}:llm_turn:t{turn}", self.call_id)
+    }
+}
+
+#[async_trait]
+impl Hook for SpecialistToolVizHook {
+    fn name(&self) -> &str {
+        "anvil-specialist-factory-viz-hook"
+    }
+
+    async fn before_model(
+        &self,
+        request: &mut ModelRequest,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        let turn = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.model_inflight.store(true, Ordering::Relaxed);
+        let inv_id = format!("{}:llm_turn:t{turn}", self.call_id);
+        let summary = format!(
+            "turn {turn} · {} msg · {} tool(s)",
+            request.messages.len(),
+            request.tools.len()
+        );
+        let _ = self.events_tx.send(CategorizerEvent::FactoryCapabilityStarted {
+            factory_id: self.factory_id.clone(),
+            call_id: self.call_id.clone(),
+            invocation_id: inv_id,
+            capability_name: "llm_turn".to_string(),
+            capability_kind: "hook".to_string(),
+            arguments_summary: summary,
+        });
+        Ok(HookAction::Continue)
+    }
+
+    async fn after_model(
+        &self,
+        response: &mut ModelResponse,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        self.model_inflight.store(false, Ordering::Relaxed);
+        let inv_id = self.current_model_invocation_id();
+        let model_name = response_model(&response.message).unwrap_or("model");
+        let usage = response
+            .usage
+            .as_ref()
+            .map(|u| format!(" ({} in / {} out)", u.input_tokens, u.output_tokens))
+            .unwrap_or_default();
+        let _ = self.events_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+            factory_id: self.factory_id.clone(),
+            call_id: self.call_id.clone(),
+            invocation_id: inv_id,
+            capability_name: "llm_turn".to_string(),
+            capability_kind: "hook".to_string(),
+            success: true,
+            result_summary: format!("{model_name} · {:?}{usage}", response.stop_reason),
+        });
+        Ok(HookAction::Continue)
+    }
+
+    async fn before_tool(
+        &self,
+        call: &mut ToolCall,
+        _ctx: &RunContext,
+    ) -> harness::Result<ToolHookAction> {
+        let _ = self.events_tx.send(CategorizerEvent::FactoryCapabilityStarted {
+            factory_id: self.factory_id.clone(),
+            call_id: self.call_id.clone(),
+            invocation_id: call.id.clone(),
+            capability_name: call.name.clone(),
+            capability_kind: "tool".to_string(),
+            arguments_summary: truncate_chars(&call.arguments.to_string(), 140),
+        });
+        Ok(ToolHookAction::Continue)
+    }
+
+    async fn after_tool(
+        &self,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        let _ = self.events_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+            factory_id: self.factory_id.clone(),
+            call_id: self.call_id.clone(),
+            invocation_id: call.id.clone(),
+            capability_name: call.name.clone(),
+            capability_kind: "tool".to_string(),
+            success: !output.is_error,
+            result_summary: truncate_chars(&output.content, 160),
+        });
+        Ok(HookAction::Continue)
+    }
+
+    async fn on_error(&self, error: &HarnessError, _ctx: &RunContext) {
+        if self.model_inflight.swap(false, Ordering::Relaxed) {
+            let inv_id = self.current_model_invocation_id();
+            let _ = self.events_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                factory_id: self.factory_id.clone(),
+                call_id: self.call_id.clone(),
+                invocation_id: inv_id,
+                capability_name: "llm_turn".to_string(),
+                capability_kind: "hook".to_string(),
+                success: false,
+                result_summary: truncate_chars(&error.to_string(), 160),
+            });
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SubmittedVerdict {
@@ -187,8 +329,51 @@ where
         system_prompt.push_str(&skills_md);
     }
 
+    let call_id = format!(
+        "spec-{}-{}",
+        profile.id,
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let factory_id = format!("specialist:{}:{}", profile.project_id, profile.id);
+    let ctx_inv_id = format!("{call_id}:context_read");
+    let _ = events_tx.send(CategorizerEvent::FactoryCapabilityStarted {
+        factory_id: factory_id.clone(),
+        call_id: call_id.clone(),
+        invocation_id: ctx_inv_id.clone(),
+        capability_name: "context_read".to_string(),
+        capability_kind: "contract".to_string(),
+        arguments_summary: format!(
+            "trigger={trigger} · {} skill(s) · {} chars context",
+            loaded_skill_names.len(),
+            task_context.len()
+        ),
+    });
+    let _ = events_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+        factory_id,
+        call_id: call_id.clone(),
+        invocation_id: ctx_inv_id,
+        capability_name: "context_read".to_string(),
+        capability_kind: "contract".to_string(),
+        success: true,
+        result_summary: if loaded_skill_names.is_empty() {
+            format!("loaded project context ({} chars)", task_context.len())
+        } else {
+            format!(
+                "loaded skills [{}] + context ({} chars)",
+                loaded_skill_names.join(", "),
+                task_context.len()
+            )
+        },
+    });
+
     let mut builder = Harness::builder(model)
         .system_prompt(system_prompt)
+        .hook(SpecialistToolVizHook::new(
+            profile.project_id.as_str(),
+            &profile.id,
+            call_id,
+            events_tx.clone(),
+        ))
         .max_turns(MAX_SPECIALIST_TURNS);
 
     let ws_opt: Option<PathBuf> = workspace_path.map(Path::to_path_buf);

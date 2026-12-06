@@ -5,7 +5,8 @@ use anvil_tools::{CapabilityKind, HarnessFactoryId, ProjectManagerTool, ToolGrou
 use crate::belt_router::{BeltRouter, BeltSpec, BeltTerminal, ObstacleRect};
 use crate::events::VizEventKind;
 use crate::floor_layout::{
-    MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, fs_island_dimensions, fs_tree_plinth_dimensions,
+    AGENT_BAY_GAP, AGENT_BAY_W, MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, agents_floor_bay_count,
+    agents_floor_dimensions, fs_island_dimensions, fs_tree_plinth_dimensions,
     preferred_project_slot, sync_node_group_bounds, worktree_board_dimensions,
 };
 use crate::grid::IsoCoord;
@@ -2356,8 +2357,25 @@ impl IsoSceneEngine {
                     pcell.add(-1.1, 1.48, 1.15)
                 } else if timer_firing || sig.source_kind == "timer" {
                     pcell.add(-1.1, 3.52, 1.15)
+                } else if agents_floor_bay_count(proj) > 0 {
+                    let ag_cell = self.agents_floor_anchor_for(pidx, &proj.id);
+                    let mut bay_ids: Vec<&str> = proj
+                        .configured_triggers
+                        .keys()
+                        .chain(proj.specialist_agents.keys())
+                        .map(String::as_str)
+                        .collect();
+                    bay_ids.sort_unstable();
+                    bay_ids.dedup();
+                    let bidx = bay_ids
+                        .iter()
+                        .position(|id| *id == sig.source_id.as_str())
+                        .unwrap_or(0)
+                        .min(3);
+                    let bx = ag_cell.x + 0.8 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+                    IsoCoord::new(bx + 5.0, ag_cell.y + 5.1, 3.6)
                 } else {
-                    pcell.add(4.9, 9.6, 1.55)
+                    pcell.add(3.6, 6.4, 3.6)
                 };
                 let sig_port_top = pcell.add(-1.1, 8.88, 1.45);
                 let sig_color = if sig_is_fresh {
@@ -3058,120 +3076,9 @@ impl IsoSceneEngine {
                 }
             }
 
-            // -----------------------------------------------------------------
-            // FLOOR SPECIALIST AGENT DOCK (Hub-and-Spoke pods between Socket & Tool Deck)
-            // -----------------------------------------------------------------
-            for (sidx, spec) in proj.specialist_agents.values().take(4).enumerate() {
-                let sx = pcell.x + 3.6 + (sidx as f64) * 3.0;
-                let sy = pcell.y + 8.9;
-                let is_running = spec.status == "running";
-                let is_findings = matches!(spec.status.as_str(), "findings" | "escalate");
-                let is_err = spec.status == "error";
-                let (spec_pal, spec_h, spec_anim, spec_badge, spec_accent, spec_prefix) =
-                    if is_running {
-                        (
-                            IsoPalette::Orange,
-                            1.35,
-                            AnimHint::PulseActive,
-                            "RUNNING…".to_string(),
-                            "#ea580c",
-                            "●",
-                        )
-                    } else if is_err {
-                        (
-                            IsoPalette::Red,
-                            0.95,
-                            AnimHint::Static,
-                            "ERROR".to_string(),
-                            "#dc2626",
-                            "×",
-                        )
-                    } else if is_findings {
-                        (
-                            IsoPalette::Yellow,
-                            1.18,
-                            AnimHint::PulseActive,
-                            format!("FINDINGS ({})", spec.findings.len().max(1)),
-                            "#d97706",
-                            "!",
-                        )
-                    } else {
-                        (
-                            IsoPalette::Green,
-                            0.96,
-                            AnimHint::DropIn,
-                            "PASS ✓".to_string(),
-                            "#15803d",
-                            "✓",
-                        )
-                    };
-                let short_slug = shorten_wt_label(&spec.profile_id, 9);
-                let mut spec_fields = vec![
-                    ("Profile ID".into(), spec.profile_id.clone()),
-                    ("Access".into(), spec.access.clone()),
-                    ("Trigger".into(), spec.trigger.clone()),
-                    ("Runs".into(), spec.run_count.to_string()),
-                ];
-                if let Some(ref th) = spec.target_harness {
-                    spec_fields.push(("Target Harness".into(), th.clone()));
-                }
-                if !spec.skills.is_empty() {
-                    spec_fields.push(("Skills".into(), spec.skills.join(", ")));
-                }
-                for (fidx, finding) in spec.findings.iter().take(6).enumerate() {
-                    spec_fields.push((format!("Finding #{}", fidx + 1), finding.clone()));
-                }
-                primitives.push(RenderPrimitive::Box {
-                    id: format!("pspec_{}_{}", proj.id, spec.profile_id),
-                    node_id: node_key.clone(),
-                    x: sx,
-                    y: sy,
-                    z: 0.65,
-                    w: 2.6,
-                    d: 1.45,
-                    h: spec_h,
-                    palette: spec_pal,
-                    opacity: 0.98,
-                    dashed: spec.access == "read_only" && !is_running,
-                    struck: is_err,
-                    face_label: Some(format!("{spec_prefix} {short_slug}")),
-                    anim: spec_anim,
-                    inspect: Some(InspectInfo {
-                        title: format!("Specialist Agent: {}", spec.profile_name),
-                        badge: spec_badge,
-                        accent: spec_accent.into(),
-                        subtitle: Some(format!(
-                            "Hub-and-spoke to PM · {} · {}",
-                            spec.access, spec.trigger
-                        )),
-                        body: Some(if spec.summary.trim().is_empty() {
-                            "Isolated low-pollution specialist floor agent.".into()
-                        } else {
-                            spec.summary.clone()
-                        }),
-                        fields: spec_fields,
-                    }),
-                });
-                let pod_top = IsoCoord::new(sx + 1.3, sy + 0.72, 0.65 + spec_h);
-                let pm_hub = pcell.add(3.6, 6.4, 3.6);
-                let (conn_from, conn_to, conn_color, conn_dashed, conn_anim) = if is_running {
-                    (pm_hub, pod_top, "#ea580c", false, true)
-                } else if is_findings {
-                    (pod_top, pm_hub, "#d97706", true, true)
-                } else if is_err {
-                    (pod_top, pm_hub, "#dc2626", true, false)
-                } else {
-                    (pod_top, pm_hub, "#15803d", false, false)
-                };
-                primitives.push(RenderPrimitive::Connector {
-                    id: format!("conn_spec_{}_{}", proj.id, spec.profile_id),
-                    from: conn_from,
-                    to: conn_to,
-                    color: conn_color.into(),
-                    dashed: conn_dashed,
-                    animated: conn_anim,
-                });
-            }
+            // Specialist Hook & Timer Agents render on their own dedicated side floor
+            // (`agents:{project_id}`) emitted in Zone 5 via `emit_project_agents_floor`, keeping
+            // the main Project Floor clean without hovering cubes.
 
             // -----------------------------------------------------------------
             // EXPANDED AI FACTORY TOOL DECK: All Registered Project Manager Tools!
@@ -4651,6 +4558,23 @@ impl IsoSceneEngine {
                     pidx,
                     proj,
                     pcell,
+                    &mut nodes,
+                    &mut primitives,
+                );
+            }
+
+            // -----------------------------------------------------------------
+            // ZONE 5: DEDICATED HOOK & TIMER AGENTS FLOOR (`agents:<project_id>`)
+            // Renders every hook-based, timer-based, or specialist agent as a full
+            // Mini LLM Factory on a dedicated side platform with live context-read
+            // wires (Work History + FS Island), curated skills, and per-tool cubes!
+            // -----------------------------------------------------------------
+            if agents_floor_bay_count(proj) > 0 {
+                self.emit_project_agents_floor(
+                    pidx,
+                    proj,
+                    pcell,
+                    builder_bound,
                     &mut nodes,
                     &mut primitives,
                 );
@@ -6943,6 +6867,932 @@ impl IsoSceneEngine {
             primitives,
             routes,
             active_route_id: self.latest_route_id.clone(),
+        }
+    }
+
+    /// Emit the dedicated draggable Hook & Timer Agents Floor (`agents:<project_id>`) positioned
+    /// on the side of its parent project. Each configured/active hook, timer, or specialist agent
+    /// renders as its own full Mini LLM Factory (housing + dark pedestal + distinct green LLM box
+    /// + `ModelTag`), with trigger intake (`HOOK·DRAIN` / `HOOK·SETTLE` / `TMR·Nm`), context-read
+    /// wires from the project's Completed Work Stack History (`✓N`) and FS Island, curated skills,
+    /// and a live per-agent Mini Tool Deck driven by `SpecialistToolVizHook`.
+    fn emit_project_agents_floor(
+        &self,
+        pidx: usize,
+        proj: &ProjectVizState,
+        pcell: IsoCoord,
+        builder_bound: bool,
+        nodes: &mut Vec<DraggableNodeInfo>,
+        primitives: &mut Vec<RenderPrimitive>,
+    ) {
+        let ag_node_id = format!("agents:{}", proj.id);
+        let ag_cell = self.agents_floor_anchor_for(pidx, &proj.id);
+        let (floor_w, floor_d) = agents_floor_dimensions(proj);
+        if floor_w <= 0.0 {
+            return;
+        }
+
+        // Merge configured triggers + active/recent specialist runs into a stable sorted list.
+        let mut profile_ids: Vec<String> = proj
+            .configured_triggers
+            .keys()
+            .chain(proj.specialist_agents.keys())
+            .cloned()
+            .collect();
+        profile_ids.sort();
+        profile_ids.dedup();
+        profile_ids.truncate(4);
+        if profile_ids.is_empty() {
+            return;
+        }
+
+        let any_running = profile_ids.iter().any(|pid| {
+            let fid = format!("specialist:{}:{pid}", proj.id);
+            proj.specialist_agents
+                .get(pid)
+                .is_some_and(|s| s.status == "running")
+                || self
+                    .factory_capability_calls
+                    .iter()
+                    .any(|c| c.factory_id == fid && c.status == "calling")
+        });
+        let any_findings = profile_ids.iter().any(|pid| {
+            proj.specialist_agents
+                .get(pid)
+                .is_some_and(|s| matches!(s.status.as_str(), "findings" | "escalate"))
+        });
+
+        let floor_accent = if any_running {
+            "#ea580c"
+        } else if any_findings {
+            "#7e22ce"
+        } else {
+            "#0e7490"
+        };
+
+        nodes.push(DraggableNodeInfo {
+            node_id: ag_node_id.clone(),
+            label: format!("Agents · {}", proj.id),
+            anchor: ag_cell,
+            width: floor_w,
+            depth: floor_d,
+            bounds: IsoBounds::from_box(ag_cell.x, ag_cell.y, ag_cell.z, floor_w, floor_d, 5.2),
+            accent: floor_accent.into(),
+        });
+
+        let completed_items: Vec<&crate::scene::WorkItemViz> = proj
+            .recent_terminal
+            .iter()
+            .filter(|w| w.status == "completed")
+            .collect();
+
+        // Dedicated Hook & Timer Agents Floor Base Slab
+        primitives.push(RenderPrimitive::Box {
+            id: format!("agents_pad_{}", proj.id),
+            node_id: ag_node_id.clone(),
+            x: ag_cell.x,
+            y: ag_cell.y,
+            z: 0.0,
+            w: floor_w,
+            d: floor_d,
+            h: 0.38,
+            palette: if any_running {
+                IsoPalette::Orange
+            } else {
+                IsoPalette::Cyan
+            },
+            opacity: 0.24,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: format!("Hook & Timer Agents Floor — {}", proj.name),
+                badge: format!(
+                    "{} {}",
+                    profile_ids.len(),
+                    if profile_ids.len() == 1 { "AGENT" } else { "AGENTS" }
+                ),
+                accent: floor_accent.into(),
+                subtitle: Some(
+                    "Dedicated side floor hosting hook-based and timer-based Mini LLM Factories with isolated context reads and narrow tools".into(),
+                ),
+                body: Some(
+                    "Each bay is an isolated harness-core LLM factory that reads project history/workspace context and feeds proposals or findings back to the Project Manager.".into(),
+                ),
+                fields: vec![
+                    ("Project".into(), proj.id.clone()),
+                    ("Completed History".into(), format!("{} item(s)", completed_items.len())),
+                    ("Configured Bays".into(), profile_ids.join(", ")),
+                ],
+            }),
+        });
+
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: format!("agents_caption_{}", proj.id),
+            node_id: ag_node_id.clone(),
+            at: ag_cell.add(floor_w * 0.5, floor_d + 0.55, 0.0),
+            title: format!("HOOK & TIMER AGENTS · {}", proj.name.to_ascii_uppercase()),
+            metric: Some(format!(
+                "{} mini LLM {}",
+                profile_ids.len(),
+                if profile_ids.len() == 1 { "factory" } else { "factories" }
+            )),
+            color: floor_accent.into(),
+        });
+
+        let pm_default_model = self
+            .project_calls
+            .get(&proj.id)
+            .and_then(|c| c.model.clone())
+            .or_else(|| self.categorizer_call.model.clone());
+        let fs_cell = self.fs_anchor_for(pidx, &proj.id);
+        let latest_sig = proj.recent_signals.last();
+        let sig_is_fresh = latest_sig
+            .is_some_and(|s| self.event_count.saturating_sub(s.tick) <= 6);
+
+        for (bidx, profile_id) in profile_ids.iter().enumerate() {
+            let trig = proj.configured_triggers.get(profile_id);
+            let spec = proj.specialist_agents.get(profile_id);
+            let factory_key = format!("specialist:{}:{profile_id}", proj.id);
+            let cap_history: Vec<&FactoryCapabilityCallViz> = self
+                .factory_capability_calls
+                .iter()
+                .filter(|c| c.factory_id == factory_key)
+                .collect();
+
+            let active_cap = cap_history
+                .iter()
+                .rev()
+                .find(|c| c.status == "calling")
+                .copied();
+            let is_running = spec.is_some_and(|s| s.status == "running") || active_cap.is_some();
+            let is_findings = spec
+                .is_some_and(|s| matches!(s.status.as_str(), "findings" | "escalate"));
+            let is_err = spec.is_some_and(|s| s.status == "error");
+            let is_pass = spec.is_some_and(|s| s.status == "pass");
+            let is_enabled = trig.map(|t| t.enabled).unwrap_or(true);
+
+            let has_drain = trig.is_some_and(|t| t.has_stack_drained_listener)
+                || spec.is_some_and(|s| s.trigger.contains("stack_drained"));
+            let has_settled = trig.is_some_and(|t| t.has_agent_settled_listener)
+                || spec.is_some_and(|s| s.trigger.contains("agent_settled"));
+            let timer_secs = trig.and_then(|t| t.timer_interval_secs);
+
+            let profile_name = spec
+                .map(|s| s.profile_name.clone())
+                .or_else(|| trig.map(|t| t.profile_name.clone()))
+                .unwrap_or_else(|| profile_id.clone());
+            let access = spec
+                .map(|s| s.access.clone())
+                .or_else(|| trig.map(|t| t.access.clone()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "read_only".to_string());
+            let skills: Vec<String> = {
+                let mut s = spec.map(|x| x.skills.clone()).unwrap_or_default();
+                if s.is_empty()
+                    && let Some(t) = trig
+                {
+                    s = t.skills.clone();
+                }
+                s
+            };
+            let description = trig
+                .map(|t| t.description.clone())
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if has_drain {
+                        "Hook-triggered specialist watching OnStackDrained".into()
+                    } else if let Some(secs) = timer_secs {
+                        format!("Scheduled timer specialist (every {secs}s)")
+                    } else if has_settled {
+                        "Hook-triggered specialist watching OnAgentSettled".into()
+                    } else {
+                        "Isolated low-pollution specialist Mini LLM Factory".into()
+                    }
+                });
+
+            let bx = ag_cell.x + 0.8 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+            let by = ag_cell.y + 0.6;
+
+            // 1. Bay Foundation Plinth
+            let (bay_pal, bay_accent) = if is_running {
+                (IsoPalette::Orange, "#ea580c")
+            } else if is_err {
+                (IsoPalette::Red, "#dc2626")
+            } else if is_findings {
+                (IsoPalette::Purple, "#7e22ce")
+            } else if is_pass {
+                (IsoPalette::Green, "#15803d")
+            } else if timer_secs.is_some() && !has_drain && !has_settled {
+                (IsoPalette::Blue, "#1d4ed8")
+            } else if is_enabled {
+                (IsoPalette::Cyan, "#0e7490")
+            } else {
+                (IsoPalette::Grey, "#64748b")
+            };
+
+            let trigger_summary = if has_drain {
+                "hook: on_stack_drained".to_string()
+            } else if let Some(secs) = timer_secs {
+                if secs >= 60 && secs % 60 == 0 {
+                    format!("timer: every {}m", secs / 60)
+                } else {
+                    format!("timer: every {secs}s")
+                }
+            } else if has_settled {
+                "hook: on_agent_settled".to_string()
+            } else {
+                spec.map(|s| format!("trigger: {}", s.trigger))
+                    .unwrap_or_else(|| "on-demand (PM)".to_string())
+            };
+
+            let mut bay_fields = vec![
+                ("Profile ID".into(), profile_id.clone()),
+                ("Trigger".into(), trigger_summary.clone()),
+                ("Access".into(), access.clone()),
+                (
+                    "Skills".into(),
+                    if skills.is_empty() {
+                        "(none)".into()
+                    } else {
+                        skills.join(", ")
+                    },
+                ),
+                (
+                    "Runs".into(),
+                    spec.map(|s| s.run_count).unwrap_or(0).to_string(),
+                ),
+            ];
+            if let Some(s) = spec {
+                for (fidx, f) in s.findings.iter().take(5).enumerate() {
+                    bay_fields.push((format!("Finding #{}", fidx + 1), f.clone()));
+                }
+            }
+
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_bay_{}_{}", proj.id, profile_id),
+                node_id: ag_node_id.clone(),
+                x: bx,
+                y: by,
+                z: 0.38,
+                w: AGENT_BAY_W,
+                d: 12.0,
+                h: 0.28,
+                palette: bay_pal,
+                opacity: if is_enabled || is_running { 0.34 } else { 0.16 },
+                dashed: !is_enabled,
+                struck: is_err,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Agent Bay: {profile_name}"),
+                    badge: if is_running {
+                        "RUNNING…".into()
+                    } else if is_findings {
+                        format!("FINDINGS ({})", spec.map(|s| s.findings.len()).unwrap_or(1).max(1))
+                    } else if is_pass {
+                        "PASS ✓".into()
+                    } else if is_err {
+                        "ERROR".into()
+                    } else if is_enabled {
+                        "ARMED".into()
+                    } else {
+                        "DISABLED".into()
+                    },
+                    accent: bay_accent.into(),
+                    subtitle: Some(format!("{trigger_summary} · {access}")),
+                    body: Some(
+                        spec.map(|s| s.summary.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| description.clone()),
+                    ),
+                    fields: bay_fields.clone(),
+                }),
+            });
+
+            // 2. Trigger Intake Port (`HOOK·DRAIN`, `HOOK·SETTLE`, `TMR·30m`, or `PM·CALL`)
+            let this_sig_fresh = sig_is_fresh
+                && latest_sig.is_some_and(|s| s.source_id == *profile_id);
+            let (trig_label, trig_badge_txt, trig_pal, trig_bg) = if has_drain {
+                (
+                    if is_running || this_sig_fresh {
+                        "HOOK!"
+                    } else {
+                        "HOOK"
+                    }
+                    .to_string(),
+                    "⚡ DRAIN".to_string(),
+                    if is_running || this_sig_fresh {
+                        IsoPalette::Orange
+                    } else {
+                        IsoPalette::Cyan
+                    },
+                    if is_running || this_sig_fresh {
+                        "#ea580c"
+                    } else {
+                        "#0e7490"
+                    },
+                )
+            } else if let Some(secs) = timer_secs {
+                let dur = if secs >= 60 && secs % 60 == 0 {
+                    format!("{}m", secs / 60)
+                } else {
+                    format!("{secs}s")
+                };
+                (
+                    format!("TMR·{dur}"),
+                    format!("⏱ {dur}"),
+                    if is_running || this_sig_fresh {
+                        IsoPalette::Orange
+                    } else {
+                        IsoPalette::Blue
+                    },
+                    if is_running || this_sig_fresh {
+                        "#ea580c"
+                    } else {
+                        "#1d4ed8"
+                    },
+                )
+            } else if has_settled {
+                (
+                    "SETTLE".to_string(),
+                    "⚡ SETTLE".to_string(),
+                    if is_running || this_sig_fresh {
+                        IsoPalette::Orange
+                    } else {
+                        IsoPalette::Cyan
+                    },
+                    if is_running || this_sig_fresh {
+                        "#ea580c"
+                    } else {
+                        "#0e7490"
+                    },
+                )
+            } else {
+                (
+                    "PM".to_string(),
+                    "ON-DEMAND".to_string(),
+                    if is_running {
+                        IsoPalette::Orange
+                    } else {
+                        IsoPalette::Purple
+                    },
+                    if is_running { "#ea580c" } else { "#7e22ce" },
+                )
+            };
+
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_trig_{}_{}", proj.id, profile_id),
+                node_id: ag_node_id.clone(),
+                x: bx + 0.45,
+                y: by + 0.45,
+                z: 0.66,
+                w: 3.3,
+                d: 1.65,
+                h: if is_running || this_sig_fresh { 1.05 } else { 0.72 },
+                palette: trig_pal,
+                opacity: 0.96,
+                dashed: !is_enabled,
+                struck: false,
+                face_label: Some(trig_label),
+                anim: if is_running || this_sig_fresh {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: format!("Trigger Intake · {profile_name}"),
+                    badge: trig_badge_txt.clone(),
+                    accent: trig_bg.into(),
+                    subtitle: Some(trigger_summary.clone()),
+                    body: Some(description.clone()),
+                    fields: vec![
+                        ("Project".into(), proj.id.clone()),
+                        ("Profile".into(), profile_id.clone()),
+                        ("Enabled".into(), is_enabled.to_string()),
+                    ],
+                }),
+            });
+
+            primitives.push(RenderPrimitive::IsoBadge {
+                id: format!("spec_trig_badge_{}_{}", proj.id, profile_id),
+                node_id: ag_node_id.clone(),
+                at: IsoCoord::new(bx + 2.1, by + 1.25, 1.95),
+                text: format!(
+                    "{} · {}",
+                    trig_badge_txt,
+                    shorten_wt_label(&profile_name, 14)
+                ),
+                bg: trig_bg.into(),
+                fg: "#ffffff".into(),
+                pulse: is_running || this_sig_fresh,
+                inspect: None,
+            });
+
+            // 3. Context Reader Port (`READ·CTX`) — shows live context read (Work History, Skills, Workspace)
+            let ctx_cap = cap_history
+                .iter()
+                .rev()
+                .find(|c| c.capability_name == "context_read")
+                .copied();
+            let ctx_active = is_running
+                || ctx_cap.is_some_and(|c| c.status == "calling")
+                || active_cap.is_some_and(|c| {
+                    matches!(
+                        c.capability_name.as_str(),
+                        "read_file" | "git_diff" | "grep" | "list_files"
+                    )
+                });
+            let ctx_label = if !skills.is_empty() {
+                format!("CTX·{}", shorten_wt_label(&skills[0], 7))
+            } else {
+                "READ·CTX".to_string()
+            };
+            let mut ctx_fields = vec![
+                ("Isolation".into(), format!("{access} · low-pollution")),
+                (
+                    "Skills Loaded".into(),
+                    if skills.is_empty() {
+                        "(none)".into()
+                    } else {
+                        skills.join(", ")
+                    },
+                ),
+                (
+                    "Completed History".into(),
+                    if completed_items.is_empty() {
+                        "(none yet)".into()
+                    } else {
+                        completed_items
+                            .iter()
+                            .map(|w| format!("{}: {}", w.id, w.title))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    },
+                ),
+            ];
+            if let Some(c) = ctx_cap {
+                ctx_fields.push(("Context Read".into(), c.arguments_summary.clone()));
+                if let Some(ref res) = c.result_summary {
+                    ctx_fields.push(("Loaded".into(), res.clone()));
+                }
+            }
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_ctx_{}_{}", proj.id, profile_id),
+                node_id: ag_node_id.clone(),
+                x: bx + 4.1,
+                y: by + 0.45,
+                z: 0.66,
+                w: 5.65,
+                d: 1.65,
+                h: if ctx_active { 0.96 } else { 0.68 },
+                palette: if ctx_active {
+                    IsoPalette::Orange
+                } else if ctx_cap.is_some() || !skills.is_empty() {
+                    IsoPalette::Cyan
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: 0.95,
+                dashed: access == "read_only" && !ctx_active,
+                struck: false,
+                face_label: Some(ctx_label),
+                anim: if ctx_active {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: format!("Context Reader · {profile_name}"),
+                    badge: if ctx_active {
+                        "READING…".into()
+                    } else if ctx_cap.is_some() {
+                        "READ ✓".into()
+                    } else {
+                        access.to_ascii_uppercase()
+                    },
+                    accent: if ctx_active { "#ea580c" } else { "#0e7490" }.into(),
+                    subtitle: Some(
+                        "Reads Completed Work Stack History, curated repo skills, and read-only workspace files".into(),
+                    ),
+                    body: ctx_cap
+                        .and_then(|c| c.result_summary.clone())
+                        .or_else(|| Some("Isolated context envelope (no host global skill pollution).".into())),
+                    fields: ctx_fields,
+                }),
+            });
+
+            // 4. Real Mini LLM Factory Building (Housing + Dark Pedestal + Green Model Box + ModelTag!)
+            let llm_turn_cap = cap_history
+                .iter()
+                .rev()
+                .find(|c| c.capability_name == "llm_turn")
+                .copied();
+            let resolved_model = trig
+                .and_then(|t| t.model.clone())
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| {
+                    llm_turn_cap
+                        .and_then(|c| c.result_summary.as_deref())
+                        .and_then(|s| s.split(" · ").next())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "model")
+                        .map(str::to_string)
+                })
+                .or_else(|| pm_default_model.clone());
+
+            let llm_status = if is_running {
+                "calling"
+            } else if is_err {
+                "failed"
+            } else if spec.is_some() {
+                "completed"
+            } else {
+                "idle"
+            };
+            let llm_detail = if is_running {
+                active_cap
+                    .map(|c| format!("{}…", c.capability_name))
+                    .unwrap_or_else(|| "running…".to_string())
+            } else if is_findings {
+                format!(
+                    "findings ({})",
+                    spec.map(|s| s.findings.len()).unwrap_or(1).max(1)
+                )
+            } else if is_pass {
+                "pass ✓".to_string()
+            } else if is_err {
+                "error".to_string()
+            } else if is_enabled {
+                "armed".to_string()
+            } else {
+                "disabled".to_string()
+            };
+
+            let spec_llm_state = LlmCallSiteState {
+                status: llm_status.to_string(),
+                call_id: llm_turn_cap.map(|c| c.call_id.clone()),
+                burst_id: None,
+                model: resolved_model,
+                input_tokens: 0,
+                output_tokens: 0,
+                total_calls: cap_history
+                    .iter()
+                    .filter(|c| c.capability_name == "llm_turn")
+                    .count()
+                    .max(spec.map(|s| s.run_count).unwrap_or(0)),
+                input_preview: ctx_cap.map(|c| c.arguments_summary.clone()),
+                output_preview: spec
+                    .map(|s| s.summary.clone())
+                    .filter(|s| !s.trim().is_empty()),
+                context_preview: Some(format!(
+                    "Profile: {profile_name} ({profile_id})\nTrigger: {trigger_summary}\nAccess: {access}\nSkills: {}\nCompleted History: {} item(s)",
+                    if skills.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        skills.join(", ")
+                    },
+                    completed_items.len()
+                )),
+                error: if is_err {
+                    spec.map(|s| s.summary.clone())
+                } else {
+                    None
+                },
+            };
+
+            let llm_origin = IsoCoord::new(bx + 2.8, by + 2.45, 0.66);
+            emit_llm_building(
+                primitives,
+                LlmBuildingSpec {
+                    prefix: &format!("spec_llm_{}_{}", proj.id, profile_id),
+                    node_id: &ag_node_id,
+                    origin: llm_origin,
+                    w: 4.6,
+                    d: 4.2,
+                    housing_h: 1.3,
+                    building_title: &format!("{} (Mini LLM Factory)", profile_name),
+                    building_subtitle: &format!(
+                        "{} · {} · {}",
+                        trigger_summary,
+                        access,
+                        if skills.is_empty() {
+                            "isolated context".to_string()
+                        } else {
+                            format!("skills: {}", skills.join(", "))
+                        }
+                    ),
+                    accent: bay_accent,
+                    state: &spec_llm_state,
+                    detail_override: Some(llm_detail),
+                    context_fallback: &description,
+                },
+            );
+
+            // Internal feed wires inside the bay: Trigger Intake -> LLM & Context Reader -> LLM
+            let llm_center = IsoCoord::new(bx + 5.1, by + 4.55, 3.3);
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_spec_trig_llm_{}_{}", proj.id, profile_id),
+                from: IsoCoord::new(bx + 2.1, by + 2.1, 1.4),
+                to: IsoCoord::new(bx + 3.4, by + 3.3, 2.3),
+                color: trig_bg.into(),
+                dashed: !is_running && !this_sig_fresh,
+                animated: is_running || this_sig_fresh,
+            });
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_spec_ctx_llm_{}_{}", proj.id, profile_id),
+                from: IsoCoord::new(bx + 6.9, by + 2.1, 1.4),
+                to: IsoCoord::new(bx + 6.3, by + 3.3, 2.3),
+                color: if ctx_active { "#ea580c" } else { "#0e7490" }.into(),
+                dashed: !ctx_active,
+                animated: ctx_active,
+            });
+
+            // 5. Per-Agent Mini Tool Deck (`read_file`, `grep`, `git_diff`, `propose_work_item`, `submit_report`)
+            let mut tool_names: Vec<String> = trig
+                .map(|t| t.allowed_tools.clone())
+                .unwrap_or_default();
+            if tool_names.is_empty() {
+                tool_names = vec![
+                    "git_diff".into(),
+                    "read_file".into(),
+                    "grep".into(),
+                    "propose_work_item".into(),
+                ];
+            }
+            // Include any additional tools observed in live telemetry + always `submit_report`
+            for c in &cap_history {
+                if c.capability_kind == "tool"
+                    && !tool_names.iter().any(|t| t == &c.capability_name)
+                {
+                    tool_names.push(c.capability_name.clone());
+                }
+            }
+            if !tool_names.iter().any(|t| t == "submit_report") {
+                tool_names.push("submit_report".into());
+            }
+            tool_names.truncate(6);
+
+            let tdeck_x = bx + 0.4;
+            let tdeck_y = by + 7.05;
+            let tdeck_w = AGENT_BAY_W - 0.8;
+            let tdeck_d = 4.45;
+            let called_tools_count = tool_names
+                .iter()
+                .filter(|name| {
+                    cap_history
+                        .iter()
+                        .any(|c| c.capability_name == **name)
+                })
+                .count();
+
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_tdeck_{}_{}", proj.id, profile_id),
+                node_id: ag_node_id.clone(),
+                x: tdeck_x,
+                y: tdeck_y,
+                z: 0.66,
+                w: tdeck_w,
+                d: tdeck_d,
+                h: 0.24,
+                palette: if active_cap.is_some_and(|c| c.capability_kind == "tool") {
+                    IsoPalette::Orange
+                } else if called_tools_count > 0 {
+                    IsoPalette::Purple
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: 0.52,
+                dashed: called_tools_count == 0,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("Narrow Tool Deck — {profile_name}"),
+                    badge: format!("{called_tools_count}/{} USED", tool_names.len()),
+                    accent: bay_accent.into(),
+                    subtitle: Some(
+                        "Strictly allowlisted low-pollution tools for this specialist factory".into(),
+                    ),
+                    body: None,
+                    fields: vec![
+                        ("Allowlisted Tools".into(), tool_names.join(", ")),
+                        ("Total Invocations".into(), cap_history.len().to_string()),
+                    ],
+                }),
+            });
+
+            let cols = 3usize;
+            let cell_w = 2.8;
+            let cell_d = 1.8;
+            let col_pitch = 3.05;
+            let row_pitch = 2.05;
+            for (tidx, tname) in tool_names.iter().enumerate() {
+                let col = tidx % cols;
+                let row = tidx / cols;
+                let tx = tdeck_x + 0.25 + (col as f64) * col_pitch;
+                let ty = tdeck_y + 0.3 + (row as f64) * row_pitch;
+
+                let matching: Vec<&FactoryCapabilityCallViz> = cap_history
+                    .iter()
+                    .copied()
+                    .filter(|c| c.capability_name == *tname)
+                    .collect();
+                let latest = matching.last().copied();
+                let is_calling = latest.is_some_and(|c| c.status == "calling");
+                let is_failed = latest.is_some_and(|c| c.status == "failed");
+                let was_called = !matching.is_empty()
+                    || (tname == "propose_work_item"
+                        && proj
+                            .recent_signals
+                            .iter()
+                            .any(|s| s.source_id == *profile_id && s.source_kind == "agent"))
+                    || (tname == "submit_report"
+                        && spec.is_some_and(|s| s.status != "running"));
+
+                let short_tlabel = match tname.as_str() {
+                    "git_diff" => "git diff",
+                    "read_file" => "read",
+                    "list_files" => "files",
+                    "grep" => "grep",
+                    "run_check_command" => "check",
+                    "propose_work_item" => "propose",
+                    "submit_report" => "report",
+                    other => other,
+                };
+                let tool_pal = if is_calling {
+                    IsoPalette::Orange
+                } else if is_failed {
+                    IsoPalette::Red
+                } else if was_called {
+                    match tname.as_str() {
+                        "propose_work_item" => IsoPalette::Purple,
+                        "submit_report" => IsoPalette::Green,
+                        _ => IsoPalette::Cyan,
+                    }
+                } else {
+                    IsoPalette::Grey
+                };
+                let tool_h = if is_calling {
+                    1.22
+                } else if was_called {
+                    0.82
+                } else {
+                    0.44
+                };
+
+                let mut tfields = vec![
+                    ("Tool".into(), tname.clone()),
+                    ("Calls".into(), matching.len().to_string()),
+                ];
+                if let Some(c) = latest {
+                    if !c.arguments_summary.trim().is_empty() {
+                        tfields.push(("Arguments".into(), c.arguments_summary.clone()));
+                    }
+                    if let Some(ref res) = c.result_summary {
+                        tfields.push(("Result".into(), res.clone()));
+                    }
+                }
+
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("spec_tool_{}_{}_{}", proj.id, profile_id, tname),
+                    node_id: ag_node_id.clone(),
+                    x: tx,
+                    y: ty,
+                    z: 0.9,
+                    w: cell_w,
+                    d: cell_d,
+                    h: tool_h,
+                    palette: tool_pal,
+                    opacity: if is_calling || was_called { 0.98 } else { 0.56 },
+                    dashed: !is_calling && !was_called,
+                    struck: is_failed,
+                    face_label: Some(if is_calling {
+                        format!("{short_tlabel}…")
+                    } else if matching.len() > 1 {
+                        format!("{short_tlabel}×{}", matching.len())
+                    } else {
+                        short_tlabel.to_string()
+                    }),
+                    anim: if is_calling {
+                        AnimHint::PulseActive
+                    } else if was_called {
+                        AnimHint::DropIn
+                    } else {
+                        AnimHint::Static
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("{profile_name} · `{tname}`"),
+                        badge: if is_calling {
+                            "CALLING…".into()
+                        } else if is_failed {
+                            "FAILED".into()
+                        } else if was_called {
+                            "USED ✓".into()
+                        } else {
+                            "READY".into()
+                        },
+                        accent: if is_calling { "#ea580c" } else { bay_accent }.into(),
+                        subtitle: Some(format!("Specialist tool on `{profile_id}`")),
+                        body: latest.and_then(|c| c.result_summary.clone()),
+                        fields: tfields,
+                    }),
+                });
+
+                if is_calling {
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_spec_llm_tool_{}_{}_{}", proj.id, profile_id, tname),
+                        from: llm_center,
+                        to: IsoCoord::new(tx + cell_w * 0.5, ty + cell_d * 0.5, 0.9 + tool_h),
+                        color: "#ea580c".into(),
+                        dashed: false,
+                        animated: true,
+                    });
+                }
+            }
+
+            // 6. Cross-Floor Context-Read Wires (TRUTHFUL!)
+            //    (a) Project Completed Work Stack History (`✓N`) -> Specialist Context Reader Port
+            if has_drain || !completed_items.is_empty() {
+                let hist_src = pcell.add(11.1, 7.0, 1.35);
+                let ctx_dst = IsoCoord::new(bx + 6.9, by + 1.25, 1.45);
+                let reading_hist = is_running || this_sig_fresh;
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_hist_to_spec_{}_{}", proj.id, profile_id),
+                    from: hist_src,
+                    to: ctx_dst,
+                    color: if reading_hist {
+                        "#ea580c"
+                    } else if !completed_items.is_empty() {
+                        "#15803d"
+                    } else {
+                        "#0e7490"
+                    }
+                    .into(),
+                    dashed: !reading_hist,
+                    animated: reading_hist,
+                });
+            }
+
+            //    (b) Project FS Island (`fs:<project_id>`) -> Specialist Tool Deck (read_file / git_diff / grep)
+            let ws_tool_active = active_cap.is_some_and(|c| {
+                matches!(
+                    c.capability_name.as_str(),
+                    "git_diff" | "read_file" | "grep" | "list_files"
+                )
+            });
+            let ws_tool_used = cap_history.iter().any(|c| {
+                matches!(
+                    c.capability_name.as_str(),
+                    "git_diff" | "read_file" | "grep" | "list_files"
+                )
+            });
+            if self.show_fs_tree && builder_bound && (is_running || ws_tool_active || ws_tool_used || bidx == 0) {
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_fs_to_spec_{}_{}", proj.id, profile_id),
+                    from: fs_cell.add(4.5 + (bidx as f64) * 3.0, 0.3, 0.8),
+                    to: IsoCoord::new(bx + 4.8, by + 11.4, 1.1),
+                    color: if ws_tool_active || is_running {
+                        "#ea580c"
+                    } else if ws_tool_used {
+                        "#0f766e"
+                    } else {
+                        "#64748b"
+                    }
+                    .into(),
+                    dashed: !ws_tool_active && !is_running,
+                    animated: ws_tool_active || is_running,
+                });
+            }
+
+            //    (c) Output Return Wire: Specialist Findings / Proposals -> Project `SIG` Port or PM Hub
+            let has_proposed = proj
+                .recent_signals
+                .iter()
+                .any(|s| s.source_id == *profile_id && s.source_kind == "agent");
+            if is_findings || has_proposed || is_pass {
+                let target_pt = if has_proposed {
+                    pcell.add(-1.1, 8.88, 1.55)
+                } else {
+                    pcell.add(7.6, 5.4, 2.8)
+                };
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_spec_out_{}_{}", proj.id, profile_id),
+                    from: IsoCoord::new(bx + 2.8, by + 4.6, 2.6),
+                    to: target_pt,
+                    color: if this_sig_fresh {
+                        "#ea580c"
+                    } else if has_proposed || is_findings {
+                        "#7e22ce"
+                    } else {
+                        "#15803d"
+                    }
+                    .into(),
+                    dashed: !this_sig_fresh,
+                    animated: this_sig_fresh || is_running,
+                });
+            }
         }
     }
 

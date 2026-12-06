@@ -182,6 +182,16 @@ pub struct ConfiguredTriggerViz {
     pub has_stack_drained_listener: bool,
     pub has_agent_settled_listener: bool,
     pub timer_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_read_only_access")]
+    pub access: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -902,6 +912,20 @@ impl IsoSceneEngine {
             placer.add_occupied(fs_key, local.at_anchor(anchor));
         }
 
+        // 4. Dedicated Hook & Timer Agents Floors (`agents:{project_id}`)
+        for (slot_idx, proj) in self.projects.iter().enumerate() {
+            if crate::floor_layout::agents_floor_bay_count(proj) == 0 {
+                continue;
+            }
+            let ag_key = format!("agents:{}", proj.id);
+            if exclude_node_id == Some(ag_key.as_str()) {
+                continue;
+            }
+            let local = crate::floor_layout::agents_floor_local_bounds(proj);
+            let anchor = self.agents_floor_anchor_for(slot_idx, &proj.id);
+            placer.add_occupied(ag_key, local.at_anchor(anchor));
+        }
+
         placer
     }
 
@@ -1010,6 +1034,79 @@ impl IsoSceneEngine {
         IsoCoord::new(pcell.x + 18.0, pcell.y + 15.0, 0.0)
     }
 
+    /// Ensure `agents:{project_id}` has a persisted, non-overlapping anchor on the side of its parent
+    /// project (east-north of the Project Floor, directly above `fs:{project_id}`).
+    pub(crate) fn ensure_agents_floor_anchor(
+        &mut self,
+        slot_idx: usize,
+        project_id: &str,
+    ) -> IsoCoord {
+        let ag_key = format!("agents:{project_id}");
+        let parent_key = format!("project:{slot_idx}");
+        let local = self
+            .projects
+            .get(slot_idx)
+            .map(crate::floor_layout::agents_floor_local_bounds)
+            .unwrap_or_else(|| {
+                crate::render_ir::IsoBounds::new(
+                    0.0,
+                    0.0,
+                    0.0,
+                    crate::floor_layout::AGENT_BAY_W + 1.6,
+                    crate::floor_layout::AGENT_FLOOR_D,
+                    5.2,
+                )
+            });
+
+        if let Some(existing) = self.node_anchors.get(&ag_key).copied() {
+            if self.manually_dragged_nodes.contains(&ag_key) {
+                return existing;
+            }
+            let placer = self.build_floor_placer(Some(&ag_key), Some(&parent_key));
+            if placer.is_free(existing, local, 0.5) {
+                return existing;
+            }
+            let chosen = placer.place(
+                existing,
+                local,
+                2.0,
+                self.snap_step,
+                crate::floor_layout::PlacementBias::NearestRadial,
+            );
+            self.node_anchors.insert(ag_key, chosen);
+            return chosen;
+        }
+
+        let pcell = self.anchor(
+            &parent_key,
+            crate::floor_layout::preferred_project_slot(slot_idx),
+        );
+        let preferred = IsoCoord::new(pcell.x + 18.0, pcell.y - 0.5, 0.0);
+        let placer = self.build_floor_placer(Some(&ag_key), Some(&parent_key));
+        let chosen = placer.place(
+            preferred,
+            local,
+            2.0,
+            self.snap_step,
+            crate::floor_layout::PlacementBias::NearestRadial,
+        );
+        self.node_anchors.insert(ag_key, chosen);
+        chosen
+    }
+
+    pub(crate) fn agents_floor_anchor_for(&self, slot_idx: usize, project_id: &str) -> IsoCoord {
+        let ag_key = format!("agents:{project_id}");
+        if let Some(coord) = self.node_anchors.get(&ag_key) {
+            return *coord;
+        }
+        let proj_node_key = format!("project:{slot_idx}");
+        let pcell = self.anchor(
+            &proj_node_key,
+            crate::floor_layout::preferred_project_slot(slot_idx),
+        );
+        IsoCoord::new(pcell.x + 18.0, pcell.y - 0.5, 0.0)
+    }
+
     pub fn snap_step(&self) -> f64 {
         self.snap_step
     }
@@ -1043,6 +1140,16 @@ impl IsoSceneEngine {
         for (slot_idx, pid) in fs_targets {
             self.ensure_fs_anchor(slot_idx, &pid);
         }
+        let ag_targets: Vec<(usize, String)> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| crate::floor_layout::agents_floor_bay_count(p) > 0)
+            .map(|(idx, p)| (idx, p.id.clone()))
+            .collect();
+        for (slot_idx, pid) in ag_targets {
+            self.ensure_agents_floor_anchor(slot_idx, &pid);
+        }
     }
 
     /// Snap a dragged node onto the exact isometric lattice after Excalidraw drag end!
@@ -1059,6 +1166,9 @@ impl IsoSceneEngine {
         } else if let Some(pid) = node_id.strip_prefix("fs:") {
             let slot_idx = self.projects.iter().position(|p| p.id == pid)?;
             self.fs_anchor_for(slot_idx, pid)
+        } else if let Some(pid) = node_id.strip_prefix("agents:") {
+            let slot_idx = self.projects.iter().position(|p| p.id == pid)?;
+            self.agents_floor_anchor_for(slot_idx, pid)
         } else if let Some(idx_str) = node_id.strip_prefix("project:") {
             let slot_idx: usize = idx_str.parse().ok()?;
             crate::floor_layout::preferred_project_slot(slot_idx)
@@ -1124,10 +1234,12 @@ impl IsoSceneEngine {
         self.worktree_scroll_by_project.clear();
         // Clear dynamic anchors for projects & FS islands so fresh replays place cleanly against
         // current core station bounds (while preserving any user-dragged core station positions).
-        self.node_anchors
-            .retain(|k, _| !k.starts_with("project:") && !k.starts_with("fs:"));
-        self.manually_dragged_nodes
-            .retain(|k| !k.starts_with("project:") && !k.starts_with("fs:"));
+        self.node_anchors.retain(|k, _| {
+            !k.starts_with("project:") && !k.starts_with("fs:") && !k.starts_with("agents:")
+        });
+        self.manually_dragged_nodes.retain(|k| {
+            !k.starts_with("project:") && !k.starts_with("fs:") && !k.starts_with("agents:")
+        });
     }
 
     pub fn telemetry(&self) -> SceneTelemetry {
@@ -2668,6 +2780,9 @@ impl IsoSceneEngine {
                 );
                 proj.last_event_note = Some(format!("agent {profile_id}: {status}"));
                 proj.last_touched_tick = tick;
+                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
+                    self.ensure_agents_floor_anchor(slot_idx, &project_id);
+                }
             }
             VizEvent::ProjectSignalEmitted {
                 signal_id,
@@ -2709,6 +2824,11 @@ impl IsoSceneEngine {
                 has_stack_drained_listener,
                 has_agent_settled_listener,
                 timer_interval_secs,
+                description,
+                access,
+                skills,
+                allowed_tools,
+                model,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
                 if action == "deleted" {
@@ -2723,10 +2843,22 @@ impl IsoSceneEngine {
                             has_stack_drained_listener,
                             has_agent_settled_listener,
                             timer_interval_secs,
+                            description,
+                            access: if access.is_empty() {
+                                "read_only".to_string()
+                            } else {
+                                access
+                            },
+                            skills,
+                            allowed_tools,
+                            model,
                         },
                     );
                 }
                 proj.last_touched_tick = tick;
+                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
+                    self.ensure_agents_floor_anchor(slot_idx, &project_id);
+                }
             }
             VizEvent::WorkspaceTreeSnapshot {
                 project_id,

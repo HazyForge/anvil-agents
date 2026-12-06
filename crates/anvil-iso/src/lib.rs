@@ -40,10 +40,12 @@ pub use events::{
     VizEvent, VizEventKind, WorktreeViz,
 };
 pub use floor_layout::{
-    FloorPlacer, OccupiedGroup, PlacementBias, WT_BOARD_GAP, WT_BOARD_W, core_group_local_bounds,
-    fs_island_dimensions, fs_island_local_bounds, fs_tree_plinth_dimensions,
-    preferred_project_slot, project_group_local_bounds, structural_primitive_bounds,
-    sync_node_group_bounds, worktree_board_dimensions,
+    AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, FloorPlacer, OccupiedGroup, PlacementBias,
+    WT_BOARD_GAP, WT_BOARD_W, agents_floor_bay_count, agents_floor_dimensions,
+    agents_floor_local_bounds, core_group_local_bounds, fs_island_dimensions,
+    fs_island_local_bounds, fs_tree_plinth_dimensions, preferred_project_slot,
+    project_group_local_bounds, structural_primitive_bounds, sync_node_group_bounds,
+    worktree_board_dimensions,
 };
 pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};
