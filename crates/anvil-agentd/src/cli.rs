@@ -467,6 +467,11 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
                         for w in widgets {
                             let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
                             println!("  [receipt: {} | {}] {} — {}", r.project_id, r.status, r.goal, r.understood);
+                            if r.items.len() >= 2 {
+                                for it in &r.items {
+                                    println!("     • {} [{}]", it.title, it.status);
+                                }
+                            }
                         }
                         if requires_reply {
                             println!("  [awaiting your reply]");
@@ -507,6 +512,11 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
         for w in &entry.widgets {
             let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
             println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
+            if r.items.len() >= 2 {
+                for it in &r.items {
+                    println!("       • {} [{}]", it.title, it.status);
+                }
+            }
         }
     }
     println!("Type a message and press Enter (Ctrl-D or /quit to exit).\n");
@@ -551,6 +561,11 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
                             for w in widgets {
                                 let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
                                 println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
+                                if r.items.len() >= 2 {
+                                    for it in &r.items {
+                                        println!("       • {} [{}]", it.title, it.status);
+                                    }
+                                }
                             }
                             if requires_reply {
                                 println!("   └─ [reply requested]");

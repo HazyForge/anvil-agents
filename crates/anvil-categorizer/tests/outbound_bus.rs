@@ -16,7 +16,7 @@ use anvil_messages::{
 };
 use anvil_projects::{
     InMemoryKnowledgeBase, InMemoryProjectStore, LocalGitLogReader, NewWorkItem, Project,
-    ProjectId, ProjectRegistry, WorkspaceBinding,
+    ProjectId, ProjectRegistry, WorkItemStatus, WorkspaceBinding,
 };
 use async_trait::async_trait;
 
@@ -788,6 +788,103 @@ async fn burst_pipeline_enforces_single_delivery_path_through_outbound_bus() {
     assert_eq!(delivered[0].mode, OutboundDeliveryMode::Composed);
     assert_eq!(composer_calls.load(Ordering::SeqCst), 1);
     assert_eq!(history.recent(10).await.unwrap().len(), 2);
+
+    bus.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_active_work_items_populate_multi_item_receipt_board() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let reg = new_test_registry();
+    reg.register_project(
+        Project::new("pulsecheck", "Pulsecheck").with_workspace(
+            WorkspaceBinding::local("/tmp/pulsecheck").with_git_verified(true),
+        ),
+    )
+    .await
+    .unwrap();
+    let pid = ProjectId::new("pulsecheck");
+
+    let w1 = reg
+        .enqueue(
+            &pid,
+            NewWorkItem::new(
+                "Add live flag stats endpoint",
+                "Implement GET /api/flags/stats",
+            ),
+        )
+        .await
+        .unwrap();
+    let w2 = reg
+        .enqueue(
+            &pid,
+            NewWorkItem::new(
+                "Display live flag stats in dashboard",
+                "Add compact stats bar to top of dashboard",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Activate BOTH work items simultaneously (parallel multi-builder scenario).
+    reg.sync_work_status(&pid, &w1.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    reg.sync_work_status(&pid, &w2.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let composer: Arc<dyn OutboundComposer> =
+        Arc::new(StubComposer::ok("gpt-6.2-sol", Arc::clone(&calls)));
+    let bus = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        Some(composer),
+        Some(Arc::new(reg.clone())),
+        OutboundBatchConfig {
+            quiet_window_ms: 500,
+            max_window_ms: 2000,
+            max_items: 6,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .expect("spawn bus");
+
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:pulsecheck",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default()
+                .with_subject("Live flag stats")
+                .with_fact("Started backend endpoint and dashboard stats bar in parallel"),
+        )
+        .with_project("pulsecheck")
+        .with_burst("b-parallel")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "pulsecheck".into(),
+            work_ids: vec![w1.id.to_string(), w2.id.to_string()],
+            action: ReceiptActionKind::Enqueued,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let deliveries = bus.flush_now().await;
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].widgets.len(), 1);
+    let ChatWidget::ProjectQueueReceipt(ref r) = deliveries[0].widgets[0];
+    assert_eq!(r.status, QueueReceiptStatus::InProgress);
+    assert_eq!(r.next_step, "Working on 2 tasks in parallel");
+    assert_eq!(
+        r.items.len(),
+        2,
+        "chat receipt todo board must reflect both simultaneous active items: {:?}",
+        r.items
+    );
+    assert_eq!(r.items[0].title, "Add live flag stats endpoint");
+    assert_eq!(r.items[0].status, QueueReceiptStatus::InProgress);
+    assert_eq!(r.items[1].title, "Display live flag stats in dashboard");
+    assert_eq!(r.items[1].status, QueueReceiptStatus::InProgress);
 
     bus.shutdown().await;
 }

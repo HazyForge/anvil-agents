@@ -16,8 +16,8 @@ pub use auth::{
     PairingCodeDto,
 };
 pub use chat::{
-    ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatTimelineEntry, ChatTimelinePage,
-    ChatWidgetDto, PendingReplyItem,
+    ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatTimelineEntry,
+    ChatTimelinePage, ChatWidgetDto, PendingReplyItem,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use events::{DaemonEvent, DaemonEventEnvelope, WorkspaceHostStatus};

@@ -34,7 +34,8 @@ use anvil_projects::{
     WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
 };
 use anvil_protocol::{
-    ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatWidgetDto, ClientRequest,
+    ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatWidgetDto,
+    ClientRequest,
     ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent, DaemonEventEnvelope,
     DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor, FailoverPolicy,
     MeshProviderKind, NodeId, NodeIdentity, PeerRuntimeSnapshot, ProjectOverviewDto,
@@ -3470,6 +3471,7 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
         .map(|w| match w {
             ChatWidget::ProjectQueueReceipt(r) => ChatWidgetDto::QueueReceipt(ChatReceiptDto {
                 receipt_key: r.receipt_key,
+                supersedes_key: r.supersedes_key,
                 project_id: r.project_id,
                 project_name: r.project_name,
                 goal: r.goal,
@@ -3482,6 +3484,15 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
                 } else {
                     Some(r.next_step)
                 },
+                stack_revision: r.stack_revision,
+                items: r
+                    .items
+                    .into_iter()
+                    .map(|it| ChatReceiptItemDto {
+                        title: it.title,
+                        status: it.status.as_str().to_string(),
+                    })
+                    .collect(),
             }),
         })
         .collect();

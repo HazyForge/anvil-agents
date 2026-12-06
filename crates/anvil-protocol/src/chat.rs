@@ -4,10 +4,19 @@ use serde::{Deserialize, Serialize};
 use crate::cursor::{ClientSurface, EventCursor};
 use crate::node::NodeId;
 
+/// One app-verified task row rendered inside a multi-item inline queue receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReceiptItemDto {
+    pub title: String,
+    pub status: String,
+}
+
 /// Validated inline queue receipt attached to a composed chat delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatReceiptDto {
     pub receipt_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_key: Option<String>,
     pub project_id: String,
     pub project_name: String,
     pub goal: String,
@@ -19,6 +28,10 @@ pub struct ChatReceiptDto {
     pub active_work_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_step: Option<String>,
+    #[serde(default)]
+    pub stack_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ChatReceiptItemDto>,
 }
 
 /// Structured chat widget carried on outbound deliveries for mobile/TUI/desktop rendering.

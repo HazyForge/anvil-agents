@@ -1525,6 +1525,79 @@ label.field-label {
   line-height: 1.4;
 }
 
+.queue-receipt-board {
+  list-style: none;
+  margin: 4px 0 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.queue-receipt-board-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: #0f172a;
+}
+
+.queue-receipt-board-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: #15803d;
+}
+
+.queue-receipt-board-dot.status-in_progress {
+  background: #0284c7;
+}
+
+.queue-receipt-board-dot.status-updated {
+  background: #6366f1;
+}
+
+.queue-receipt-board-dot.status-waiting_to_start {
+  background: #d97706;
+}
+
+.queue-receipt-board-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 500;
+  color: #0f172a;
+}
+
+.queue-receipt-board-status {
+  flex: 0 0 auto;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #166534;
+}
+
+.queue-receipt-board-status.status-in_progress {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.queue-receipt-board-status.status-updated {
+  background: #e0e7ff;
+  color: #3730a3;
+}
+
+.queue-receipt-board-status.status-waiting_to_start {
+  background: #fef3c7;
+  color: #92400e;
+}
+
 .queue-receipt-foot {
   display: flex;
   align-items: center;

@@ -225,6 +225,14 @@ pub struct OutboundItemViz {
     pub requires_reply: bool,
 }
 
+/// One app-verified task item displayed inside a multi-item inline Chat receipt board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueReceiptItemViz {
+    pub title: String,
+    /// `"queued"`, `"in_progress"`, `"updated"`, or `"waiting_to_start"`.
+    pub status: String,
+}
+
 /// Validated, inert, read-only inline project queue receipt carried on `VizEvent::OutboundDelivered`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectQueueReceiptViz {
@@ -240,6 +248,8 @@ pub struct ProjectQueueReceiptViz {
     pub understood: String,
     pub next_step: String,
     pub stack_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<QueueReceiptItemViz>,
 }
 
 /// Strictly typed read-only Chat widget union carried on `VizEvent::OutboundDelivered`.

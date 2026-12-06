@@ -727,6 +727,11 @@ export interface VizEvent {
 
 export type QueueReceiptStatus = "queued" | "in_progress" | "updated" | "waiting_to_start";
 
+export interface QueueReceiptItem {
+  title: string;
+  status: QueueReceiptStatus;
+}
+
 export interface ProjectQueueReceiptWidget {
   kind: "project_queue_receipt";
   version: 1;
@@ -739,6 +744,7 @@ export interface ProjectQueueReceiptWidget {
   understood: string;
   next_step: string;
   stack_revision: number;
+  items?: QueueReceiptItem[];
 }
 
 export type ChatWidget = ProjectQueueReceiptWidget;

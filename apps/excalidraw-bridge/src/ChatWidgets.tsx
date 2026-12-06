@@ -1,5 +1,10 @@
 import React from "react";
-import type { ChatWidget, ProjectQueueReceiptWidget, QueueReceiptStatus } from "./types";
+import type {
+  ChatWidget,
+  ProjectQueueReceiptWidget,
+  QueueReceiptItem,
+  QueueReceiptStatus,
+} from "./types";
 
 const ALLOWED_STATUSES: ReadonlySet<QueueReceiptStatus> = new Set([
   "queued",
@@ -43,6 +48,20 @@ export function parseChatWidgets(raw: unknown): ChatWidget[] {
         : 0;
     const supersedes_key = isNonEmptyString(obj.supersedes_key) ? obj.supersedes_key : undefined;
 
+    const parsedItems: QueueReceiptItem[] = [];
+    if (Array.isArray(obj.items)) {
+      for (const rawItem of obj.items) {
+        if (!rawItem || typeof rawItem !== "object") continue;
+        const itemObj = rawItem as Record<string, unknown>;
+        const itemStatus = itemObj.status as QueueReceiptStatus;
+        if (!isNonEmptyString(itemObj.title) || !ALLOWED_STATUSES.has(itemStatus)) continue;
+        parsedItems.push({
+          title: itemObj.title.trim(),
+          status: itemStatus,
+        });
+      }
+    }
+
     valid.push({
       kind: "project_queue_receipt",
       version: 1,
@@ -55,6 +74,7 @@ export function parseChatWidgets(raw: unknown): ChatWidget[] {
       understood: obj.understood.trim(),
       next_step: obj.next_step.trim(),
       stack_revision,
+      items: parsedItems.length > 0 ? parsedItems : undefined,
     });
   }
   return valid;
@@ -73,6 +93,19 @@ function statusLabel(status: QueueReceiptStatus): string {
   }
 }
 
+function itemStatusLabel(status: QueueReceiptStatus): string {
+  switch (status) {
+    case "queued":
+      return "Queued";
+    case "in_progress":
+      return "In progress";
+    case "updated":
+      return "Updated";
+    case "waiting_to_start":
+      return "Waiting";
+  }
+}
+
 interface ReceiptCardProps {
   receipt: ProjectQueueReceiptWidget;
 }
@@ -82,6 +115,13 @@ interface ReceiptCardProps {
  * Never submits input, triggers scheduling, or executes model-supplied UI.
  */
 const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(({ receipt }) => {
+  const boardItems = receipt.items ?? [];
+  const activeCount = boardItems.filter((it) => it.status === "in_progress").length;
+  const headerStatusText =
+    receipt.status === "in_progress" && activeCount >= 2
+      ? `${activeCount} in progress`
+      : statusLabel(receipt.status);
+
   return (
     <div
       className={`queue-receipt-card status-${receipt.status}`}
@@ -89,7 +129,7 @@ const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(({ receip
       data-project-id={receipt.project_id}
       data-status={receipt.status}
       role="status"
-      aria-label={`${receipt.project_name}: ${statusLabel(receipt.status)} — ${receipt.goal}`}
+      aria-label={`${receipt.project_name}: ${headerStatusText} — ${receipt.goal}`}
     >
       <div className="queue-receipt-head">
         <span className="queue-receipt-project">
@@ -97,12 +137,29 @@ const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(({ receip
           <span>{receipt.project_name}</span>
         </span>
         <span className={`queue-receipt-badge status-${receipt.status}`}>
-          {statusLabel(receipt.status)}
+          {headerStatusText}
         </span>
       </div>
 
       <div className="queue-receipt-goal">{receipt.goal}</div>
       <div className="queue-receipt-understood">{receipt.understood}</div>
+
+      {boardItems.length >= 2 && (
+        <ul className="queue-receipt-board" aria-label={`${receipt.project_name} task board`}>
+          {boardItems.map((it, idx) => (
+            <li
+              key={`${receipt.receipt_key}-item-${idx}`}
+              className={`queue-receipt-board-row status-${it.status}`}
+            >
+              <span className={`queue-receipt-board-dot status-${it.status}`} aria-hidden="true" />
+              <span className="queue-receipt-board-title">{it.title}</span>
+              <span className={`queue-receipt-board-status status-${it.status}`}>
+                {itemStatusLabel(it.status)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <div className="queue-receipt-foot">
         <span className="queue-receipt-next">Next: {receipt.next_step}</span>

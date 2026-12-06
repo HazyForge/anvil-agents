@@ -1,5 +1,6 @@
 use anvil_protocol::{
-    ChatReceiptDto, ChatWidgetDto, ClientIdentity, ClientRequest, ClientRequestFrame,
+    ChatReceiptDto, ChatReceiptItemDto, ChatWidgetDto, ClientIdentity, ClientRequest,
+    ClientRequestFrame,
     ClientSurface, DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, EventCursor,
     FailoverPolicy, MeshProviderKind, NodeId, PROTOCOL_VERSION, PeerVoteRequest,
     SubscriptionTopic, WorkspaceHostStatus,
@@ -30,6 +31,7 @@ fn cursor_ordering_and_topic_filtering() {
             content: "Queued your fix.".to_string(),
             widgets: vec![ChatWidgetDto::QueueReceipt(ChatReceiptDto {
                 receipt_key: "rk-1".to_string(),
+                supersedes_key: None,
                 project_id: "hazy-trade".to_string(),
                 project_name: "hazy-trade".to_string(),
                 goal: "Fix order precision".to_string(),
@@ -38,6 +40,11 @@ fn cursor_ordering_and_topic_filtering() {
                 work_item_ids: vec!["wi-1".to_string()],
                 active_work_item_id: None,
                 next_step: Some("Run cargo test".to_string()),
+                stack_revision: 1,
+                items: vec![ChatReceiptItemDto {
+                    title: "Fix order precision".to_string(),
+                    status: "queued".to_string(),
+                }],
             })],
             items: Vec::new(),
             requires_reply: false,

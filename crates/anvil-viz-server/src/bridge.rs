@@ -14,7 +14,7 @@ use anvil_categorizer::{
 };
 use anvil_iso::{
     BurstFlushReason, ChatWidgetViz, FsTreeEntryViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
-    ProjectQueueReceiptViz, VizEvent, WorktreeViz,
+    ProjectQueueReceiptViz, QueueReceiptItemViz, VizEvent, WorktreeViz,
 };
 use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
@@ -6858,6 +6858,14 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
                             understood: r.understood,
                             next_step: r.next_step,
                             stack_revision: r.stack_revision,
+                            items: r
+                                .items
+                                .into_iter()
+                                .map(|it| QueueReceiptItemViz {
+                                    title: it.title,
+                                    status: it.status.as_str().to_string(),
+                                })
+                                .collect(),
                         })
                     }
                 })

@@ -11,7 +11,8 @@ use std::time::Duration;
 use anvil_agentd::DaemonClient;
 use anvil_categorizer::{CategorizerEvent, OutboundBusEvent};
 use anvil_iso::{
-    BurstFlushReason, ChatWidgetViz, OutboundItemViz, ProjectQueueReceiptViz, VizEvent,
+    BurstFlushReason, ChatWidgetViz, OutboundItemViz, ProjectQueueReceiptViz, QueueReceiptItemViz,
+    VizEvent,
 };
 use anvil_projects::GlobalProjectContext;
 use anvil_protocol::{
@@ -181,14 +182,22 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                         ChatWidgetViz::ProjectQueueReceipt(ProjectQueueReceiptViz {
                             version: 1,
                             receipt_key: r.receipt_key.clone(),
-                            supersedes_key: None,
+                            supersedes_key: r.supersedes_key.clone(),
                             project_id: r.project_id.clone(),
                             project_name: r.project_name.clone(),
                             status: r.status.clone(),
                             goal: r.goal.clone(),
                             understood: r.understood.clone(),
                             next_step: r.next_step.clone().unwrap_or_default(),
-                            stack_revision: 0,
+                            stack_revision: r.stack_revision,
+                            items: r
+                                .items
+                                .iter()
+                                .map(|it| QueueReceiptItemViz {
+                                    title: it.title.clone(),
+                                    status: it.status.clone(),
+                                })
+                                .collect(),
                         })
                     }
                 })

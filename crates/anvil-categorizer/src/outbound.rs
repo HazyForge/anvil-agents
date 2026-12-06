@@ -28,7 +28,7 @@ Your job is fast, faithful, natural relay into local Chat from structured agent 
 
 Strict rules:
 1. ALWAYS produce a standalone readable `text` field (plain text / light Markdown, no raw tables) so plain-text surfaces, text fallback mode, and chat history remain completely clear.
-2. NEVER surface internal work item IDs (`wi-1`, `wi-2`), lease IDs (`lease-...`), `stack_rev`, raw file/line tracebacks, or coding harness/worker names (`codex`, `pi`, `claude`) unless the user explicitly asked for them.
+2. ZERO INTERNAL JARGON: The user in Chat does NOT know Anvil's internal architecture. NEVER surface internal work item IDs (`wi-1`, `wi-2`), lease IDs (`lease-...`), internal terms (`lease`, `settled lease`, `stack_rev`, `worktree`, `builder`, `harness`, `project floor`, `internal signal`, `specialist`), raw file/line tracebacks, or worker/tool names (`codex`, `pi`, `claude`, `agy`) unless the user explicitly asked for them. Translate internal outcomes into plain human product language (e.g. say "the backend work is complete" instead of "wi-1 is complete and the Pi lease is settled").
 3. SOURCE ATTRIBUTION & COMPLETION HONESTY:
    - Preserve each distinct source/project and its facts clearly.
    - NEVER imply another agent's or another project's work is complete when only one source reported progress or completion.
@@ -39,6 +39,7 @@ Strict rules:
    - You may ONLY emit a receipt referencing an `anchor_id` explicitly listed under `App-Verified Receipt Anchors` below.
    - If NO anchors are provided (e.g., independent worker progress/blockers, Q&A, or clarifications), ALWAYS return `"receipts": []`.
    - When an anchor confirms a newly queued / active / waiting goal, emit ONE crisp receipt for that `anchor_id` (short `goal` <= 72 chars + 1-sentence `understood` <= 160 chars) and keep `text` concise so it complements rather than repeats the card.
+   - When an anchor lists multiple parallel or queued `tasks`, make sure `goal` and `understood` reflect ALL of those tasks together (not just one of them).
    - For minor steering/amendment updates (`is_update=true`) where a card would add noise, prefer concise plain text with `"receipts": []` unless scope materially changed.
    - Never contradict an anchor's verified status or next step."#;
 
@@ -276,10 +277,18 @@ impl QueueReceiptStatus {
     }
 }
 
+/// One app-verified task entry rendered on an inline Chat to-do receipt card.
+/// Strictly sourced from `ProjectRegistry`'s live `ProjectStack` (never exposes `wi-N` IDs or harness names).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueReceiptItem {
+    pub title: String,
+    pub status: QueueReceiptStatus,
+}
+
 /// Validated, inert, read-only inline queue receipt rendered by Chat.
 ///
-/// Project identity, status, next step, and stack revision are strictly app-supplied from
-/// `ProjectRegistry`; only `goal` and `understood` are model-worded (and sanitized by Rust).
+/// Project identity, status, task board items, next step, and stack revision are strictly
+/// app-supplied from `ProjectRegistry`; only `goal` and `understood` are model-worded (and sanitized by Rust).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectQueueReceiptWidget {
     pub version: u8,
@@ -293,6 +302,8 @@ pub struct ProjectQueueReceiptWidget {
     pub understood: String,
     pub next_step: String,
     pub stack_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<QueueReceiptItem>,
 }
 
 /// Strictly typed outbound Chat widget union (pure inert data—zero executable UI).
@@ -347,6 +358,7 @@ pub struct VerifiedReceiptAnchor {
     pub next_step: String,
     pub stack_revision: u64,
     pub verified_work_ids: Vec<String>,
+    pub verified_items: Vec<QueueReceiptItem>,
 }
 
 /// Scoped context for a single Output Bus Composer call—strictly bounded to the same destination
@@ -378,6 +390,7 @@ pub struct VerifiedProjectStackInfo {
     pub project_name: String,
     pub stack_revision: u64,
     pub verified_open_work_ids: Vec<String>,
+    pub verified_items: Vec<QueueReceiptItem>,
     pub status: QueueReceiptStatus,
     pub next_step: String,
     pub active_goal_hint: Option<String>,
@@ -403,10 +416,11 @@ impl StackReceiptVerifier for ProjectRegistry {
     ) -> Option<VerifiedProjectStackInfo> {
         let pid = ProjectId::new(hint.project_id.trim());
         let snap = self.project_snapshot(&pid).await.ok().flatten()?;
-        let lease = self.get_active_lease(&pid).await.ok().flatten();
+        let leases = self.list_active_leases(&pid).await.unwrap_or_default();
 
+        let active_items = snap.stack.all_active();
         let mut open_set: BTreeSet<String> = BTreeSet::new();
-        if let Some(active) = &snap.stack.active {
+        for active in &active_items {
             open_set.insert(active.id.to_string());
         }
         for q in &snap.stack.queued {
@@ -427,39 +441,114 @@ impl StackReceiptVerifier for ProjectRegistry {
             return None;
         }
 
-        let any_active = snap
-            .stack
-            .active
-            .as_ref()
-            .is_some_and(|a| verified_open.iter().any(|id| id == a.id.as_str()));
-        let lease_waiting = lease
-            .as_ref()
-            .is_some_and(|l| l.state == LeaseState::WaitingForUser);
+        let mut waiting_work_ids: BTreeSet<String> = BTreeSet::new();
+        for lease in &leases {
+            if lease.state == LeaseState::WaitingForUser {
+                for wid in &lease.claimed_work_ids {
+                    waiting_work_ids.insert(wid.to_string());
+                }
+            }
+        }
+        let lease_waiting = leases
+            .iter()
+            .any(|l| l.state == LeaseState::WaitingForUser);
+
+        let active_hinted: Vec<_> = active_items
+            .iter()
+            .filter(|a| verified_open.iter().any(|id| id == a.id.as_str()))
+            .collect();
+        let any_active = !active_hinted.is_empty();
+        let all_active_hinted_waiting = any_active
+            && lease_waiting
+            && active_hinted.iter().all(|a| {
+                waiting_work_ids.is_empty() || waiting_work_ids.contains(a.id.as_str())
+            });
         let git_missing = snap.project.properties.git_repo.is_missing();
         let paused = snap.project.properties.builder_paused;
+        let total_active = active_items.len();
+        let total_queued = snap.stack.queued.len();
+
+        // Build app-verified task board items across ALL currently open stack items (active first, then queued)
+        // so parallel multi-item work is truthfully reflected in Chat without exposing internal IDs or harnesses.
+        let mut verified_items: Vec<QueueReceiptItem> =
+            Vec::with_capacity(total_active + total_queued);
+        for active in &active_items {
+            let title = sanitize_plain_text(&active.title, 84);
+            if title.is_empty() {
+                continue;
+            }
+            let item_status = if waiting_work_ids.contains(active.id.as_str())
+                || (lease_waiting && waiting_work_ids.is_empty())
+            {
+                QueueReceiptStatus::WaitingToStart
+            } else if hint.action == ReceiptActionKind::Updated
+                && verified_open.iter().any(|id| id == active.id.as_str())
+            {
+                QueueReceiptStatus::Updated
+            } else {
+                QueueReceiptStatus::InProgress
+            };
+            verified_items.push(QueueReceiptItem {
+                title,
+                status: item_status,
+            });
+        }
+        for queued in &snap.stack.queued {
+            let title = sanitize_plain_text(&queued.title, 84);
+            if title.is_empty() {
+                continue;
+            }
+            let item_status = if git_missing || paused {
+                QueueReceiptStatus::WaitingToStart
+            } else if hint.action == ReceiptActionKind::Updated
+                && verified_open.iter().any(|id| id == queued.id.as_str())
+            {
+                QueueReceiptStatus::Updated
+            } else {
+                QueueReceiptStatus::Queued
+            };
+            verified_items.push(QueueReceiptItem {
+                title,
+                status: item_status,
+            });
+        }
 
         let (status, next_step) = if hint.action == ReceiptActionKind::Updated {
             let step = if any_active {
-                "Applied to the work currently running"
+                if total_active >= 2 {
+                    format!("Applied across {total_active} active tasks")
+                } else {
+                    "Applied to the work currently running".to_string()
+                }
             } else if paused {
-                "Updated on the stack (project paused)"
+                "Updated on the stack (project paused)".to_string()
             } else if git_missing {
                 "Updated on the stack — needs a repo folder or scratch workspace to start"
+                    .to_string()
             } else {
-                "Updated on the stack for when it runs next"
+                "Updated on the stack for when it runs next".to_string()
             };
-            (QueueReceiptStatus::Updated, step.to_string())
+            (QueueReceiptStatus::Updated, step)
         } else if any_active {
-            if lease_waiting {
+            if all_active_hinted_waiting {
                 (
                     QueueReceiptStatus::WaitingToStart,
                     "Paused — waiting for your confirmation".to_string(),
                 )
+            } else if total_active >= 2 {
+                let step = if total_queued > 0 {
+                    format!("Working on {total_active} tasks in parallel ({total_queued} queued)")
+                } else {
+                    format!("Working on {total_active} tasks in parallel")
+                };
+                (QueueReceiptStatus::InProgress, step)
             } else {
-                (
-                    QueueReceiptStatus::InProgress,
-                    "Working on it now".to_string(),
-                )
+                let step = if total_queued > 0 {
+                    format!("Working on it now ({total_queued} more queued)")
+                } else {
+                    "Working on it now".to_string()
+                };
+                (QueueReceiptStatus::InProgress, step)
             }
         } else if git_missing {
             (
@@ -483,7 +572,7 @@ impl StackReceiptVerifier for ProjectRegistry {
                 .iter()
                 .position(|w| verified_open.iter().any(|id| id == w.id.as_str()))
                 .unwrap_or(0);
-            let step = match (snap.stack.active.is_some(), earliest_idx) {
+            let step = match (!active_items.is_empty(), earliest_idx) {
                 (true, 0) => "Up next once current work finishes",
                 (true, _) => "Queued behind current work",
                 (false, 0) => "Up next on the stack",
@@ -492,17 +581,27 @@ impl StackReceiptVerifier for ProjectRegistry {
             (QueueReceiptStatus::Queued, step.to_string())
         };
 
-        let active_goal_hint = snap
-            .stack
-            .active
-            .as_ref()
-            .map(|w| sanitize_plain_text(&w.title, 96));
+        let active_goal_hint = if active_items.len() >= 2 {
+            Some(
+                active_items
+                    .iter()
+                    .map(|w| sanitize_plain_text(&w.title, 48))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+            )
+        } else {
+            active_items
+                .first()
+                .map(|w| sanitize_plain_text(&w.title, 96))
+        };
 
         Some(VerifiedProjectStackInfo {
             project_id: snap.project.id.to_string(),
             project_name: snap.project.name,
             stack_revision: snap.project.stack_revision,
             verified_open_work_ids: verified_open,
+            verified_items,
             status,
             next_step,
             active_goal_hint,
@@ -1177,6 +1276,14 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
             ));
             if let Some(prev) = &anchor.prior_goal {
                 prompt.push_str(&format!(" | prior_goal=\"{prev}\""));
+            }
+            if !anchor.verified_items.is_empty() {
+                let tasks: Vec<String> = anchor
+                    .verified_items
+                    .iter()
+                    .map(|it| format!("(\"{}\", {})", it.title, it.status.as_str()))
+                    .collect();
+                prompt.push_str(&format!(" | tasks=[{}]", tasks.join(", ")));
             }
             prompt.push('\n');
         }
@@ -2030,6 +2137,7 @@ async fn build_verified_anchors(
             next_step: verified.next_step,
             stack_revision: verified.stack_revision,
             verified_work_ids: verified.verified_open_work_ids,
+            verified_items: verified.verified_items,
         });
     }
 
@@ -2134,6 +2242,7 @@ fn validate_and_assemble_widgets(
             understood,
             next_step: anchor.next_step.clone(),
             stack_revision: anchor.stack_revision,
+            items: anchor.verified_items.clone(),
         }));
     }
 
