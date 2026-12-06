@@ -14,6 +14,7 @@ import type {
   SavedRecordingMeta,
   ServerWireMsg,
   SimulationStatus,
+  AgentProfileSnapshot,
   StackLeaseSnapshot,
   TrackedThreadSnapshot,
   WorkspaceBindingSnapshot,
@@ -303,6 +304,17 @@ export const bridgeApi = {
       active_leases?: StackLeaseSnapshot[];
       leases: StackLeaseSnapshot[];
     }>(`/api/projects/lease?project_id=${encodeURIComponent(project_id)}&limit=${limit}`),
+  listProjectAgents: (project_id: string) =>
+    getJson<{ ok: boolean; profiles: AgentProfileSnapshot[] }>(
+      `/api/projects/agents?project_id=${encodeURIComponent(project_id)}`,
+    ),
+  upsertProjectAgent: (profile: Partial<AgentProfileSnapshot> & { project_id: string; id: string; name: string; job_instructions: string }) =>
+    postJson<{ ok: boolean; profile: AgentProfileSnapshot }>("/api/projects/agents/upsert", profile),
+  deleteProjectAgent: (project_id: string, profile_id: string) =>
+    postJson<{ ok: boolean; deleted: boolean }>("/api/projects/agents/delete", {
+      project_id,
+      profile_id,
+    }),
   publishOutbound: (req: {
     source_component: string;
     kind: "progress_report" | "blocker" | "question" | "result";

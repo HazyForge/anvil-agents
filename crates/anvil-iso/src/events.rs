@@ -66,6 +66,7 @@ pub enum VizEventKind {
     FeederDispatched,
     BuilderCheckpointReceived,
     LeaseUpdated,
+    SpecialistAgentUpdated,
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
@@ -112,6 +113,7 @@ impl VizEventKind {
             Self::FeederDispatched => "feeder_dispatched",
             Self::BuilderCheckpointReceived => "builder_checkpoint_received",
             Self::LeaseUpdated => "lease_updated",
+            Self::SpecialistAgentUpdated => "specialist_agent_updated",
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
@@ -657,6 +659,29 @@ pub enum VizEvent {
         owned_paths: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_path: Option<String>,
+        #[serde(default)]
+        access: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+        #[serde(default)]
+        context_policy: String,
+    },
+    /// Floor / Specialist Agent (`harness-core`) started, passed, reported findings, or errored (hub-and-spoke to PM).
+    SpecialistAgentUpdated {
+        project_id: String,
+        profile_id: String,
+        profile_name: String,
+        trigger: String,
+        #[serde(default)]
+        access: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        findings: Vec<String>,
     },
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {
@@ -735,6 +760,7 @@ impl VizEvent {
             Self::FeederDispatched { .. } => VizEventKind::FeederDispatched,
             Self::BuilderCheckpointReceived { .. } => VizEventKind::BuilderCheckpointReceived,
             Self::LeaseUpdated { .. } => VizEventKind::LeaseUpdated,
+            Self::SpecialistAgentUpdated { .. } => VizEventKind::SpecialistAgentUpdated,
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,

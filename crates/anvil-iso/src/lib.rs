@@ -55,7 +55,7 @@ pub use render_ir::{
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};
 pub use scene::{
     BuilderSlotViz, DaemonPeerViz, DaemonTopologyViz, IsoSceneEngine, SceneMode, SceneTelemetry,
-    WORLD_ORIGIN, default_node_anchors,
+    SpecialistAgentViz, WORLD_ORIGIN, default_node_anchors,
 };
 pub use sop::{IsoPalette, IsoSopBuilder, NodeTag};
 #[cfg(feature = "wasm")]

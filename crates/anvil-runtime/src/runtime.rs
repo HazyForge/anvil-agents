@@ -27,10 +27,10 @@ use anvil_messages::{
 };
 use anvil_project_manager::HarnessProjectOrganizer;
 use anvil_projects::{
-    HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase, LocalGitLogReader,
-    MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
-    ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
-    WorkItemId, WorkerId, WorkspaceBinding,
+    AgentProfile, HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase,
+    LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
+    ProjectRegistry, ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
+    WorkItem, WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
 };
 use anvil_protocol::{
     ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatWidgetDto, ClientRequest,
@@ -1435,6 +1435,81 @@ impl AnvilRuntime {
                     },
                 )
             }
+            ClientRequest::ListAgentProfiles { project_id } => {
+                let pid = ProjectId::new(project_id);
+                match self.registry().list_agent_profiles(&pid).await {
+                    Ok(profiles) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "profiles": profiles })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::UpsertAgentProfile { profile } => {
+                let mut parsed: AgentProfile = match serde_json::from_value(profile) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!("invalid agent profile JSON: {err}"),
+                            ),
+                        );
+                    }
+                };
+                parsed.id = sanitize_profile_id(&parsed.id);
+                parsed.name = parsed.name.trim().to_string();
+                parsed.description = parsed.description.trim().to_string();
+                parsed.job_instructions = parsed.job_instructions.trim().to_string();
+                if parsed.name.is_empty() || parsed.job_instructions.is_empty() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "agent profile requires non-empty `name` and `job_instructions`",
+                        ),
+                    );
+                }
+                parsed.updated_at = Utc::now();
+                match self.registry().upsert_agent_profile(parsed).await {
+                    Ok(saved) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "profile": saved })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::DeleteAgentProfile {
+                project_id,
+                profile_id,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match self
+                    .registry()
+                    .delete_agent_profile(&pid, &profile_id)
+                    .await
+                {
+                    Ok(deleted) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "deleted": deleted,
+                            "project_id": pid.as_str(),
+                            "profile_id": profile_id,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::CreatePairingCode {
                 label,
                 surface,
@@ -2529,6 +2604,41 @@ impl AnvilRuntime {
                     },
                 });
             }
+            CategorizerEvent::SpecialistAgentUpdated {
+                project_id,
+                profile_id,
+                profile_name,
+                trigger,
+                access,
+                status,
+                target_harness,
+                skills,
+                summary,
+                findings,
+            } => {
+                if status == "running" {
+                    let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                        destination: "local_chat".to_string(),
+                        project_id: Some(project_id.clone()),
+                        activity: ChatActivityState::Thinking {
+                            summary: format!("Running specialist `{profile_name}` on {project_id}"),
+                        },
+                    });
+                }
+                let _ = self.emit_event(DaemonEvent::SpecialistAgentUpdated {
+                    project_id: project_id.clone(),
+                    profile_id: profile_id.clone(),
+                    profile_name: profile_name.clone(),
+                    trigger: trigger.clone(),
+                    access: access.clone(),
+                    status: status.clone(),
+                    target_harness: target_harness.clone(),
+                    skills: skills.clone(),
+                    summary: summary.clone(),
+                    findings: findings.clone(),
+                });
+                return;
+            }
             _ => {}
         }
         if let Ok(payload) = serde_json::to_value(&ev) {
@@ -2701,6 +2811,9 @@ impl AnvilRuntime {
                     role: lease.role,
                     owned_paths: lease.owned_paths,
                     worktree_path: lease.worktree_path,
+                    access: lease.access.as_str().to_string(),
+                    skills: lease.skills,
+                    context_policy: lease.context_policy.as_str().to_string(),
                 });
             }
             ProjectEvent::ThreadUpdated { thread } => {
@@ -3077,6 +3190,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::SetHarnessPersistSessions { .. }
             | ClientRequest::AbortBuilder { .. }
             | ClientRequest::TriggerFeeder { .. }
+            | ClientRequest::UpsertAgentProfile { .. }
+            | ClientRequest::DeleteAgentProfile { .. }
     )
 }
 

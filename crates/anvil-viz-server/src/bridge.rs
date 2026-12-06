@@ -22,11 +22,11 @@ use anvil_messages::{
 };
 use anvil_project_manager::HarnessProjectOrganizer;
 use anvil_projects::{
-    GlobalProjectContext, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
+    AgentProfile, GlobalProjectContext, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
     InMemoryProjectStore, KnowledgeBase, LeaseState, LocalGitLogReader, MarkdownKb,
     NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectProperties,
     ProjectRegistry, ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
-    WorkItemId, WorkerId, WorkspaceBinding,
+    WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
 };
 use anvil_workers::{
     CanonicalThreadEvent, HarnessCapabilities, ThreadSnapshot, WorkerRegistry, WorkspaceEvidence,
@@ -4224,6 +4224,103 @@ impl LiveBridge {
         Ok((active, history, stack_revision))
     }
 
+    /// List configured Floor / Specialist [`AgentProfile`]s for a project.
+    pub async fn list_agent_profiles(&self, project_id: String) -> Result<Vec<AgentProfile>, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::ListAgentProfiles { project_id },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let profiles = serde_json::from_value(val["profiles"].clone())
+                    .map_err(|e| format!("failed to parse agent profiles: {e}"))?;
+                return Ok(profiles);
+            }
+            return Ok(Vec::new());
+        }
+        let reg = self.registry().await;
+        reg.list_agent_profiles(&ProjectId::new(project_id))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Create or update a Floor / Specialist [`AgentProfile`] on a project.
+    pub async fn upsert_agent_profile(
+        &self,
+        profile_json: serde_json::Value,
+    ) -> Result<AgentProfile, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::UpsertAgentProfile {
+                        profile: profile_json,
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let saved: AgentProfile = serde_json::from_value(val["profile"].clone())
+                    .map_err(|e| format!("failed to parse saved agent profile: {e}"))?;
+                return Ok(saved);
+            }
+            return Err("unexpected response payload from UpsertAgentProfile".into());
+        }
+        let mut parsed: AgentProfile = serde_json::from_value(profile_json)
+            .map_err(|e| format!("invalid agent profile JSON: {e}"))?;
+        parsed.id = sanitize_profile_id(&parsed.id);
+        parsed.name = parsed.name.trim().to_string();
+        parsed.description = parsed.description.trim().to_string();
+        parsed.job_instructions = parsed.job_instructions.trim().to_string();
+        if parsed.name.is_empty() || parsed.job_instructions.is_empty() {
+            return Err("agent profile requires non-empty `name` and `job_instructions`".into());
+        }
+        let reg = self.registry().await;
+        reg.upsert_agent_profile(parsed)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Delete a Floor / Specialist [`AgentProfile`] by ID.
+    pub async fn delete_agent_profile(
+        &self,
+        project_id: String,
+        profile_id: String,
+    ) -> Result<bool, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::DeleteAgentProfile {
+                        project_id,
+                        profile_id,
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                return Ok(val["deleted"].as_bool().unwrap_or(false));
+            }
+            return Ok(false);
+        }
+        let reg = self.registry().await;
+        reg.delete_agent_profile(&ProjectId::new(project_id), &profile_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Rescan a project's bound workspace (or an explicitly requested sibling git worktree),
     /// emit `WorkspaceTreeSnapshot` + `WorkspaceWorktreesSnapshot`, and return
     /// `(resolved_workspace_path, entries, worktrees)`.
@@ -6374,6 +6471,29 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             model,
             error,
         },
+        CategorizerEvent::SpecialistAgentUpdated {
+            project_id,
+            profile_id,
+            profile_name,
+            trigger,
+            access,
+            status,
+            target_harness,
+            skills,
+            summary,
+            findings,
+        } => VizEvent::SpecialistAgentUpdated {
+            project_id,
+            profile_id,
+            profile_name,
+            trigger,
+            access,
+            status,
+            target_harness,
+            skills,
+            summary,
+            findings,
+        },
     }
 }
 
@@ -6524,6 +6644,9 @@ fn map_project_event(ev: ProjectEvent) -> VizEvent {
             role: lease.role,
             owned_paths: lease.owned_paths,
             worktree_path: lease.worktree_path,
+            access: lease.access.as_str().to_string(),
+            skills: lease.skills,
+            context_policy: lease.context_policy.as_str().to_string(),
             note: lease.note,
         },
     }

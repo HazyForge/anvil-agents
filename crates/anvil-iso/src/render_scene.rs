@@ -203,14 +203,14 @@ fn intent_sub_glyph(intent: &str) -> Option<&'static str> {
 fn project_tool_slot_origin(pcell: IsoCoord, row: usize, col: usize) -> (f64, f64) {
     (
         pcell.x + 0.85 + (col as f64) * 2.38,
-        pcell.y + 11.0 + (row as f64) * 1.92,
+        pcell.y + 10.85 + (row as f64) * 1.56,
     )
 }
 
 fn project_tool_center(pcell: IsoCoord, tool_name: &str) -> IsoCoord {
     if let Some(tool) = ProjectManagerTool::from_name(tool_name) {
         let (x, y) = project_tool_slot_origin(pcell, tool.row(), tool.col());
-        IsoCoord::new(x + 1.01, y + 0.78, 1.55)
+        IsoCoord::new(x + 1.01, y + 0.66, 1.55)
     } else {
         pcell.add(2.95, 6.1, 4.0)
     }
@@ -2644,6 +2644,121 @@ impl IsoSceneEngine {
             }
 
             // -----------------------------------------------------------------
+            // FLOOR SPECIALIST AGENT DOCK (Hub-and-Spoke pods between Socket & Tool Deck)
+            // -----------------------------------------------------------------
+            for (sidx, spec) in proj.specialist_agents.values().take(4).enumerate() {
+                let sx = pcell.x + 3.6 + (sidx as f64) * 3.0;
+                let sy = pcell.y + 8.9;
+                let is_running = spec.status == "running";
+                let is_findings = matches!(spec.status.as_str(), "findings" | "escalate");
+                let is_err = spec.status == "error";
+                let (spec_pal, spec_h, spec_anim, spec_badge, spec_accent, spec_prefix) =
+                    if is_running {
+                        (
+                            IsoPalette::Orange,
+                            1.35,
+                            AnimHint::PulseActive,
+                            "RUNNING…".to_string(),
+                            "#ea580c",
+                            "●",
+                        )
+                    } else if is_err {
+                        (
+                            IsoPalette::Red,
+                            0.95,
+                            AnimHint::Static,
+                            "ERROR".to_string(),
+                            "#dc2626",
+                            "×",
+                        )
+                    } else if is_findings {
+                        (
+                            IsoPalette::Yellow,
+                            1.18,
+                            AnimHint::PulseActive,
+                            format!("FINDINGS ({})", spec.findings.len().max(1)),
+                            "#d97706",
+                            "!",
+                        )
+                    } else {
+                        (
+                            IsoPalette::Green,
+                            0.96,
+                            AnimHint::DropIn,
+                            "PASS ✓".to_string(),
+                            "#15803d",
+                            "✓",
+                        )
+                    };
+                let short_slug = shorten_wt_label(&spec.profile_id, 9);
+                let mut spec_fields = vec![
+                    ("Profile ID".into(), spec.profile_id.clone()),
+                    ("Access".into(), spec.access.clone()),
+                    ("Trigger".into(), spec.trigger.clone()),
+                    ("Runs".into(), spec.run_count.to_string()),
+                ];
+                if let Some(ref th) = spec.target_harness {
+                    spec_fields.push(("Target Harness".into(), th.clone()));
+                }
+                if !spec.skills.is_empty() {
+                    spec_fields.push(("Skills".into(), spec.skills.join(", ")));
+                }
+                for (fidx, finding) in spec.findings.iter().take(6).enumerate() {
+                    spec_fields.push((format!("Finding #{}", fidx + 1), finding.clone()));
+                }
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pspec_{}_{}", proj.id, spec.profile_id),
+                    node_id: node_key.clone(),
+                    x: sx,
+                    y: sy,
+                    z: 0.65,
+                    w: 2.6,
+                    d: 1.45,
+                    h: spec_h,
+                    palette: spec_pal,
+                    opacity: 0.98,
+                    dashed: spec.access == "read_only" && !is_running,
+                    struck: is_err,
+                    face_label: Some(format!("{spec_prefix} {short_slug}")),
+                    anim: spec_anim,
+                    inspect: Some(InspectInfo {
+                        title: format!("Specialist Agent: {}", spec.profile_name),
+                        badge: spec_badge,
+                        accent: spec_accent.into(),
+                        subtitle: Some(format!(
+                            "Hub-and-spoke to PM · {} · {}",
+                            spec.access, spec.trigger
+                        )),
+                        body: Some(if spec.summary.trim().is_empty() {
+                            "Isolated low-pollution specialist floor agent.".into()
+                        } else {
+                            spec.summary.clone()
+                        }),
+                        fields: spec_fields,
+                    }),
+                });
+                let pod_top = IsoCoord::new(sx + 1.3, sy + 0.72, 0.65 + spec_h);
+                let pm_hub = pcell.add(3.6, 6.4, 3.6);
+                let (conn_from, conn_to, conn_color, conn_dashed, conn_anim) = if is_running {
+                    (pm_hub, pod_top, "#ea580c", false, true)
+                } else if is_findings {
+                    (pod_top, pm_hub, "#d97706", true, true)
+                } else if is_err {
+                    (pod_top, pm_hub, "#dc2626", true, false)
+                } else {
+                    (pod_top, pm_hub, "#15803d", false, false)
+                };
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_spec_{}_{}", proj.id, spec.profile_id),
+                    from: conn_from,
+                    to: conn_to,
+                    color: conn_color.into(),
+                    dashed: conn_dashed,
+                    animated: conn_anim,
+                });
+            }
+
+            // -----------------------------------------------------------------
             // EXPANDED AI FACTORY TOOL DECK: All Registered Project Manager Tools!
             // Driven directly from `anvil_tools::ProjectManagerTool::CATALOG` (zero drift!).
             // Dormant tools sit as low muted grey slabs; called tools light up in their
@@ -2802,7 +2917,7 @@ impl IsoSceneEngine {
                     y: ty,
                     z: 0.52,
                     w: 2.02,
-                    d: 1.55,
+                    d: 1.32,
                     h: t_h,
                     palette: t_pal,
                     opacity: t_opacity,
@@ -2828,7 +2943,7 @@ impl IsoSceneEngine {
                     primitives.push(RenderPrimitive::Connector {
                         id: format!("conn_llm_to_tool_{}_{}", proj.id, def.name),
                         from: pcell.add(2.95, 6.1, 3.85),
-                        to: IsoCoord::new(tx + 1.01, ty + 0.78, 0.52 + t_h),
+                        to: IsoCoord::new(tx + 1.01, ty + 0.66, 0.52 + t_h),
                         color: "#ea580c".into(),
                         dashed: false,
                         animated: true,
@@ -3161,6 +3276,16 @@ impl IsoSceneEngine {
                         }),
                         fields: vec![
                             ("Harness".into(), slot.harness.clone()),
+                            ("Access".into(), slot.access.clone()),
+                            ("Context Policy".into(), slot.context_policy.clone()),
+                            (
+                                "Composed Skills".into(),
+                                if slot.skills.is_empty() {
+                                    "(none)".into()
+                                } else {
+                                    slot.skills.join(", ")
+                                },
+                            ),
                             (
                                 "Role".into(),
                                 slot.role.clone().unwrap_or_else(|| "(general)".into()),
@@ -3235,6 +3360,16 @@ impl IsoSceneEngine {
                         ),
                         fields: vec![
                             ("Harness".into(), slot.harness.clone()),
+                            ("Access".into(), slot.access.clone()),
+                            ("Context Policy".into(), slot.context_policy.clone()),
+                            (
+                                "Composed Skills".into(),
+                                if slot.skills.is_empty() {
+                                    "(none)".into()
+                                } else {
+                                    slot.skills.join(", ")
+                                },
+                            ),
                             ("Owned Paths".into(), owned_list),
                             ("Queued Context".into(), format!("{} item(s)", proj.queued.len())),
                         ],
@@ -3244,8 +3379,9 @@ impl IsoSceneEngine {
                 // Scope Isolation Seam Barrier between adjacent bays when 2+ builders exist
                 if multi_bay && idx + 1 < slot_count {
                     let next_slot = &builder_slots[idx + 1];
-                    let both_scoped = (!slot.owned_paths.is_empty()
-                        && !next_slot.owned_paths.is_empty())
+                    let both_scoped = slot.access == "read_only"
+                        || next_slot.access == "read_only"
+                        || (!slot.owned_paths.is_empty() && !next_slot.owned_paths.is_empty())
                         || (slot.worktree_path.is_some()
                             && next_slot.worktree_path.is_some()
                             && slot.worktree_path != next_slot.worktree_path);
@@ -3555,10 +3691,13 @@ impl IsoSceneEngine {
                 } else {
                     IsoPalette::Grey
                 };
+                let slot_is_ro = slot.access == "read_only";
                 let bay_badge = if slot_offline {
                     "OFFLINE".to_string()
                 } else if proj.builder_paused {
                     "PAUSED".to_string()
+                } else if slot_is_ro {
+                    format!("RO · {}", slot.status.to_uppercase())
                 } else {
                     slot.status.to_uppercase()
                 };
@@ -3595,8 +3734,9 @@ impl IsoSceneEngine {
                     anim: AnimHint::Static,
                     inspect: Some(InspectInfo {
                         title: format!(
-                            "Builder Bay · {}{} — {}",
+                            "Builder Bay · {}{}{} — {}",
                             slot.harness.to_ascii_uppercase(),
+                            if slot_is_ro { " [RO]" } else { "" },
                             role_label
                                 .as_deref()
                                 .map(|r| format!(" [{r}]"))
@@ -3625,6 +3765,16 @@ impl IsoSceneEngine {
                         fields: vec![
                             ("Harness".into(), slot.harness.clone()),
                             ("Model".into(), slot.model.clone()),
+                            ("Access".into(), slot.access.clone()),
+                            ("Context Policy".into(), slot.context_policy.clone()),
+                            (
+                                "Composed Skills".into(),
+                                if slot.skills.is_empty() {
+                                    "(none)".into()
+                                } else {
+                                    slot.skills.join(", ")
+                                },
+                            ),
                             (
                                 "Role".into(),
                                 role_label.clone().unwrap_or_else(|| "(general)".into()),
@@ -3661,6 +3811,8 @@ impl IsoSceneEngine {
                     IsoPalette::Red
                 } else if slot_busy {
                     IsoPalette::Orange
+                } else if slot_is_ro {
+                    IsoPalette::Cyan
                 } else if slot_settled {
                     IsoPalette::Green
                 } else if proj.builder_paused {
@@ -3681,7 +3833,7 @@ impl IsoSceneEngine {
                     h: 0.62,
                     palette: bezel_pal,
                     opacity: if builder_bound || slot_busy { 0.98 } else { 0.55 },
-                    dashed: slot_offline,
+                    dashed: slot_offline || slot_is_ro,
                     struck: false,
                     face_label: None,
                     anim: if slot_busy {
@@ -3864,6 +4016,16 @@ impl IsoSceneEngine {
                         ),
                         fields: vec![
                             ("Harness".into(), slot.harness.clone()),
+                            ("Access".into(), slot.access.clone()),
+                            ("Context Policy".into(), slot.context_policy.clone()),
+                            (
+                                "Composed Skills".into(),
+                                if slot.skills.is_empty() {
+                                    "(none)".into()
+                                } else {
+                                    slot.skills.join(", ")
+                                },
+                            ),
                             ("Owned Paths".into(), owned_summary),
                             (
                                 "Worktree".into(),
@@ -3874,6 +4036,39 @@ impl IsoSceneEngine {
                         ],
                     }),
                 });
+
+                // D1b. Composed Skills Cartridge stacked cleanly atop Scope Module when explicit skills are mounted
+                if !slot.skills.is_empty() {
+                    let skill_z = if has_explicit_scope { 1.48 } else { 1.14 };
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("pbuilder_skills_{}_{}", proj.id, slot.harness),
+                        node_id: node_key.clone(),
+                        x: scope_x + 0.35,
+                        y: scope_y + 0.22,
+                        z: skill_z,
+                        w: (scope_w - 0.7).max(1.8),
+                        d: (scope_d - 0.44).max(1.0),
+                        h: 0.44,
+                        palette: IsoPalette::Cyan,
+                        opacity: 0.98,
+                        dashed: false,
+                        struck: false,
+                        face_label: Some(format!("{}sk", slot.skills.len())),
+                        anim: AnimHint::DropIn,
+                        inspect: Some(InspectInfo {
+                            title: format!("Composed Skills — {}", slot.harness),
+                            badge: format!("{} SKILL(S)", slot.skills.len()),
+                            accent: "#0e7490".into(),
+                            subtitle: Some(format!("Context policy: {}", slot.context_policy)),
+                            body: Some(slot.skills.iter().map(|s| format!("• {s}")).collect::<Vec<_>>().join("\n")),
+                            fields: vec![
+                                ("Harness".into(), slot.harness.clone()),
+                                ("Access".into(), slot.access.clone()),
+                                ("Context Policy".into(), slot.context_policy.clone()),
+                            ],
+                        }),
+                    });
+                }
 
                 // D2. Git Workspace / Worktree Dock Module
                 let (ws_x, ws_y, ws_w, ws_d) = if multi_bay {
@@ -5791,6 +5986,10 @@ impl IsoSceneEngine {
                 ToolTarget::OutboundBus => (
                     outbound_bus_cell.add(2.7, 4.0, 1.55),
                     "Outbound Chat Bus (in)".to_string(),
+                ),
+                ToolTarget::SpecialistAgent => (
+                    pcell.add(5.6, 9.6, 1.55),
+                    format!("{} Specialist Agent Dock", proj.id),
                 ),
                 ToolTarget::StackUnchanged
                 | ToolTarget::ModelTurn

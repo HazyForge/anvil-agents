@@ -129,6 +129,12 @@ pub struct BuilderSlotViz {
     pub owned_paths: Vec<String>,
     #[serde(default)]
     pub worktree_path: Option<String>,
+    #[serde(default = "default_read_write_access")]
+    pub access: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default = "default_project_only_context")]
+    pub context_policy: String,
     #[serde(default)]
     pub lease_id: Option<String>,
     #[serde(default)]
@@ -143,6 +149,29 @@ pub struct BuilderSlotViz {
     pub stack_revision: u64,
     #[serde(default)]
     pub last_active_tick: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecialistAgentViz {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub trigger: String,
+    #[serde(default = "default_read_only_access")]
+    pub access: String,
+    /// `"running"`, `"pass"`, `"findings"`, `"escalate"`, or `"error"`.
+    pub status: String,
+    #[serde(default)]
+    pub target_harness: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<String>,
+    #[serde(default)]
+    pub run_count: usize,
+    #[serde(default)]
+    pub last_updated_tick: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +229,9 @@ pub struct ProjectVizState {
     /// Per-harness concurrent Builder Bays (e.g. `codex` backend + `claude` UI side-by-side).
     #[serde(default)]
     pub builder_slots: BTreeMap<String, BuilderSlotViz>,
+    /// Active/recent Floor Specialist Agents docked beside this project's PM hub (Option 1 hub-and-spoke).
+    #[serde(default)]
+    pub specialist_agents: BTreeMap<String, SpecialistAgentViz>,
     // Live Isometric Filesystem Tree state (populated when git_repo / folder workspace is acquired)
     #[serde(default)]
     pub fs_entries: Vec<FsTreeEntryViz>,
@@ -244,6 +276,15 @@ fn default_pi_model() -> String {
 }
 fn default_unbound_status() -> String {
     "unbound".to_string()
+}
+fn default_read_write_access() -> String {
+    "read_write".to_string()
+}
+fn default_read_only_access() -> String {
+    "read_only".to_string()
+}
+fn default_project_only_context() -> String {
+    "project_only".to_string()
 }
 
 /// Recent feeder dispatch or builder checkpoint arc between Project AI and Builder Station.
@@ -1877,6 +1918,7 @@ impl IsoSceneEngine {
                         active_lease_round: 0,
                         active_lease_note: None,
                         builder_slots: BTreeMap::new(),
+                        specialist_agents: BTreeMap::new(),
                         fs_entries: Vec::new(),
                         fs_file_edit_seq: BTreeMap::new(),
                         fs_diff_previews: BTreeMap::new(),
@@ -2476,6 +2518,9 @@ impl IsoSceneEngine {
                 role,
                 owned_paths,
                 worktree_path,
+                access,
+                skills,
+                context_policy,
                 note,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
@@ -2517,6 +2562,15 @@ impl IsoSceneEngine {
                     {
                         slot.worktree_path = worktree_path;
                     }
+                    if !access.trim().is_empty() {
+                        slot.access = access.trim().to_ascii_lowercase();
+                    }
+                    if !skills.is_empty() {
+                        slot.skills = skills;
+                    }
+                    if !context_policy.trim().is_empty() {
+                        slot.context_policy = context_policy.trim().to_ascii_lowercase();
+                    }
                     slot.lease_id = Some(lease_id.clone());
                     slot.lease_state = Some(state.clone());
                     slot.claimed_work_ids = claimed_work_ids.clone();
@@ -2545,6 +2599,52 @@ impl IsoSceneEngine {
                 proj.last_event_note = Some(format!(
                     "{slot_h} lease {state} [{claimed_txt}] r{stack_revision}"
                 ));
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::SpecialistAgentUpdated {
+                project_id,
+                profile_id,
+                profile_name,
+                trigger,
+                access,
+                status,
+                target_harness,
+                skills,
+                summary,
+                findings,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let prev_count = proj
+                    .specialist_agents
+                    .get(&profile_id)
+                    .map(|s| s.run_count)
+                    .unwrap_or(0);
+                let run_count = if status == "running" {
+                    prev_count + 1
+                } else {
+                    prev_count.max(1)
+                };
+                proj.specialist_agents.insert(
+                    profile_id.clone(),
+                    SpecialistAgentViz {
+                        profile_id: profile_id.clone(),
+                        profile_name: profile_name.clone(),
+                        trigger: trigger.clone(),
+                        access: if access.trim().is_empty() {
+                            default_read_only_access()
+                        } else {
+                            access
+                        },
+                        status: status.clone(),
+                        target_harness,
+                        skills,
+                        summary: summary.clone(),
+                        findings,
+                        run_count,
+                        last_updated_tick: tick,
+                    },
+                );
+                proj.last_event_note = Some(format!("agent {profile_id}: {status}"));
                 proj.last_touched_tick = tick;
             }
             VizEvent::WorkspaceTreeSnapshot {
@@ -4154,6 +4254,7 @@ impl IsoSceneEngine {
                 active_lease_round: 0,
                 active_lease_note: None,
                 builder_slots: BTreeMap::new(),
+                specialist_agents: BTreeMap::new(),
                 fs_entries: Vec::new(),
                 fs_file_edit_seq: BTreeMap::new(),
                 fs_diff_previews: BTreeMap::new(),
@@ -4225,6 +4326,9 @@ fn ensure_builder_slot<'a>(
             role: None,
             owned_paths: Vec::new(),
             worktree_path: None,
+            access: default_read_write_access(),
+            skills: Vec::new(),
+            context_policy: default_project_only_context(),
             lease_id: None,
             lease_state: None,
             claimed_work_ids: Vec::new(),
@@ -4275,6 +4379,9 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
             role: None,
             owned_paths: Vec::new(),
             worktree_path: None,
+            access: default_read_write_access(),
+            skills: Vec::new(),
+            context_policy: default_project_only_context(),
             lease_id: proj.active_lease_id.clone(),
             lease_state: proj.active_lease_state.clone(),
             claimed_work_ids: proj.active_lease_claimed.clone(),

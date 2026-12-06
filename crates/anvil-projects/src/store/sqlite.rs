@@ -9,10 +9,10 @@ use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
 use crate::store::memory::build_stack;
 use crate::types::{
-    GlobalProjectContext, HarnessEventRecord, HarnessKind, LeaseState, NewHarnessEvent,
-    NewWorkItem, Project, ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack,
-    PropertyState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
-    WorkItemStatus, WorkerId, WorkspaceBinding,
+    AgentProfile, ContextPolicy, GlobalProjectContext, HarnessEventRecord, HarnessKind,
+    LeaseAccess, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectId, ProjectProperties,
+    ProjectSnapshot, ProjectStack, PropertyState, StackLease, ThreadOwnership, ThreadStatus,
+    TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -45,9 +45,20 @@ CREATE TABLE IF NOT EXISTS project_leases (
     role TEXT,
     owned_paths_json TEXT NOT NULL DEFAULT '[]',
     worktree_path TEXT,
+    access TEXT NOT NULL DEFAULT 'read_write',
+    skills_json TEXT NOT NULL DEFAULT '[]',
+    context_policy TEXT NOT NULL DEFAULT 'project_only',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, lease_id)
+);
+
+CREATE TABLE IF NOT EXISTS project_agent_profiles (
+    project_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    profile_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, profile_id)
 );
 
 CREATE TABLE IF NOT EXISTS harness_events (
@@ -159,6 +170,18 @@ impl SqliteProjectStore {
         );
         let _ = conn.execute(
             "ALTER TABLE project_leases ADD COLUMN worktree_path TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE project_leases ADD COLUMN access TEXT NOT NULL DEFAULT 'read_write'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE project_leases ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE project_leases ADD COLUMN context_policy TEXT NOT NULL DEFAULT 'project_only'",
             [],
         );
         Ok(Self {
@@ -420,13 +443,14 @@ impl ProjectStore for SqliteProjectStore {
             }
             let claimed_json = serde_json::to_string(&lease.claimed_work_ids)?;
             let owned_paths_json = serde_json::to_string(&lease.owned_paths)?;
+            let skills_json = serde_json::to_string(&lease.skills)?;
             tx.execute(
                 "INSERT INTO project_leases (
                     project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
                     claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
-                    role, owned_paths_json, worktree_path,
+                    role, owned_paths_json, worktree_path, access, skills_json, context_policy,
                     created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(project_id, lease_id) DO UPDATE SET
                    thread_id = excluded.thread_id,
                    worker_id = excluded.worker_id,
@@ -440,6 +464,9 @@ impl ProjectStore for SqliteProjectStore {
                    role = excluded.role,
                    owned_paths_json = excluded.owned_paths_json,
                    worktree_path = excluded.worktree_path,
+                   access = excluded.access,
+                   skills_json = excluded.skills_json,
+                   context_policy = excluded.context_policy,
                    updated_at = excluded.updated_at",
                 params![
                     lease.project_id.as_str(),
@@ -456,6 +483,9 @@ impl ProjectStore for SqliteProjectStore {
                     &lease.role,
                     owned_paths_json,
                     &lease.worktree_path,
+                    lease.access.as_str(),
+                    skills_json,
+                    lease.context_policy.as_str(),
                     format_ts(&lease.created_at),
                     format_ts(&lease.updated_at),
                 ],
@@ -479,7 +509,7 @@ impl ProjectStore for SqliteProjectStore {
                 .prepare(
                     "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
                             claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
-                            role, owned_paths_json, worktree_path,
+                            role, owned_paths_json, worktree_path, access, skills_json, context_policy,
                             created_at, updated_at
                      FROM project_leases
                      WHERE project_id = ?1 AND state IN ('active', 'negotiating', 'waiting_for_user')
@@ -506,7 +536,7 @@ impl ProjectStore for SqliteProjectStore {
                 .prepare(
                     "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
                             claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
-                            role, owned_paths_json, worktree_path,
+                            role, owned_paths_json, worktree_path, access, skills_json, context_policy,
                             created_at, updated_at
                      FROM project_leases
                      WHERE project_id = ?1
@@ -522,6 +552,104 @@ impl ProjectStore for SqliteProjectStore {
                 out.push(row.map_err(sqlite_err)??);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn upsert_agent_profile(&self, profile: &AgentProfile) -> Result<()> {
+        let profile = profile.clone();
+        self.with_conn(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    params![profile.project_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(profile.project_id.to_string()));
+            }
+            let profile_json = serde_json::to_string(&profile)?;
+            conn.execute(
+                "INSERT INTO project_agent_profiles (project_id, profile_id, profile_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(project_id, profile_id) DO UPDATE SET
+                   profile_json = excluded.profile_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    profile.project_id.as_str(),
+                    &profile.id,
+                    profile_json,
+                    format_ts(&profile.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<Option<AgentProfile>> {
+        let pid = project_id.as_str().to_string();
+        let prof_id = profile_id.to_string();
+        self.with_conn(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT profile_json FROM project_agent_profiles WHERE project_id = ?1 AND profile_id = ?2",
+                    params![&pid, &prof_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match raw {
+                Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn list_agent_profiles(&self, project_id: &ProjectId) -> Result<Vec<AgentProfile>> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT profile_json FROM project_agent_profiles WHERE project_id = ?1 ORDER BY profile_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&pid], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row.map_err(sqlite_err)?;
+                out.push(serde_json::from_str(&json)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn delete_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<bool> {
+        let pid = project_id.as_str().to_string();
+        let prof_id = profile_id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM project_agent_profiles WHERE project_id = ?1 AND profile_id = ?2",
+                    params![&pid, &prof_id],
+                )
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
         })
         .await
     }
@@ -1105,8 +1233,11 @@ fn map_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StackLease>
     let role: Option<String> = row.get(11)?;
     let owned_paths_json: String = row.get(12)?;
     let worktree_path: Option<String> = row.get(13)?;
-    let created_at: String = row.get(14)?;
-    let updated_at: String = row.get(15)?;
+    let access: String = row.get(14)?;
+    let skills_json: String = row.get(15)?;
+    let context_policy: String = row.get(16)?;
+    let created_at: String = row.get(17)?;
+    let updated_at: String = row.get(18)?;
 
     Ok((|| -> Result<StackLease> {
         Ok(StackLease {
@@ -1124,6 +1255,9 @@ fn map_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StackLease>
             role,
             owned_paths: serde_json::from_str(&owned_paths_json).unwrap_or_default(),
             worktree_path,
+            access: LeaseAccess::parse_loose(&access).unwrap_or_default(),
+            skills: serde_json::from_str(&skills_json).unwrap_or_default(),
+            context_policy: ContextPolicy::parse_loose(&context_policy).unwrap_or_default(),
             created_at: parse_ts(&created_at)?,
             updated_at: parse_ts(&updated_at)?,
         })

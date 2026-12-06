@@ -10,9 +10,10 @@ use anvil_project_manager::{
     build_stack_contract_markdown_for_harness,
 };
 use anvil_projects::{
-    HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, LeaseState, LocalGitLogReader,
-    NewHarnessEvent, NewWorkItem, Project, ProjectId, ProjectRegistry, StackLease, WorkItemId,
-    WorkItemStatus, WorkerId, WorkspaceBinding,
+    AgentProfile, AgentTrigger, ContextPolicy, HarnessKind, InMemoryKnowledgeBase,
+    InMemoryProjectStore, LeaseAccess, LeaseState, LocalGitLogReader, NewHarnessEvent, NewWorkItem,
+    Project, ProjectId, ProjectRegistry, StackLease, WorkItemId, WorkItemStatus, WorkerId,
+    WorkspaceBinding,
 };
 use anvil_workers::WorkerRegistry;
 use harness::adapters::MockModel;
@@ -1265,4 +1266,293 @@ async fn multi_builder_concurrent_leases_enforce_disjoint_scopes_and_render_peer
         "unexpected outbound content: {}",
         deliveries[0].content
     );
+}
+
+#[tokio::test]
+async fn specialist_agent_hub_and_spoke_readonly_lease_and_composed_skills() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-pm-specialist-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let skill_dir = tmp.join(".anvil/skills/rust-api-rules");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "# Rust API Rules\nAlways keep docs/API_CONTRACT.md in sync with routes.\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.join("README.md"), "# Demo\n").unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("spec-demo");
+    registry
+        .register_project(
+            Project::new("spec-demo", "Spec Demo")
+                .with_summary("Demo for ReadOnly leases, composed skills, and specialist agents")
+                .with_workspace(
+                    WorkspaceBinding::local(tmp.to_string_lossy().to_string())
+                        .with_git_verified(true),
+                ),
+        )
+        .await
+        .unwrap();
+
+    let wi1 = registry
+        .enqueue(&pid, NewWorkItem::new("Add stats endpoint", "Implement /stats"))
+        .await
+        .unwrap();
+
+    // Register a ReadOnly Specialist Agent profile with Manual + OnAgentSettled triggers.
+    let profile = AgentProfile::new(
+        pid.clone(),
+        "spec-auditor",
+        "Spec & Rules Auditor",
+        "Verifies API contract alignment and runs deterministic checks after builder settles.",
+        "Run the check command, verify API contract alignment, and submit_report back to the PM.",
+    )
+    .with_access(LeaseAccess::ReadOnly)
+    .with_context_policy(ContextPolicy::Strict)
+    .with_skills(["rust-api-rules"])
+    .with_allowed_tools(["read_file", "run_check_command"])
+    .with_allowed_commands(["echo"])
+    .with_triggers(vec![
+        AgentTrigger::Manual,
+        AgentTrigger::OnAgentSettled {
+            harnesses: vec!["codex".into()],
+            path_globs: vec!["backend/**".into()],
+        },
+    ]);
+    registry.upsert_agent_profile(profile).await.unwrap();
+
+    // Part 1: Broker a ReadWrite Codex lease AND a concurrent ReadOnly Claude lease on the SAME work item
+    // with explicit composed skill `rust-api-rules`, then invoke `spec-auditor` via `invoke_agent`.
+    let mock1 = MockModel::new();
+    // PM Turn 1: Broker Codex RW lease + Claude RO lease (same work_id + whole workspace MUST coexist!)
+    mock1
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![
+                ToolCall::new(
+                    "sp-1",
+                    "broker_lease",
+                    json!({
+                        "claimed_work_ids": [wi1.id.as_str()],
+                        "state": "active",
+                        "harness": "codex",
+                        "role": "backend",
+                        "access": "read_write",
+                        "owned_paths": ["backend/**"],
+                        "skills": ["rust-api-rules"],
+                        "context_policy": "project_only"
+                    }),
+                ),
+                ToolCall::new(
+                    "sp-2",
+                    "broker_lease",
+                    json!({
+                        "claimed_work_ids": [wi1.id.as_str()],
+                        "state": "active",
+                        "harness": "claude",
+                        "role": "reviewer",
+                        "access": "read_only",
+                        "skills": ["rust-api-rules"],
+                        "context_policy": "strict"
+                    }),
+                ),
+            ],
+        ))
+        // PM Turn 2: Call `invoke_agent` -> triggers inner specialist harness (consumes next 3 responses!)
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "sp-3",
+                "invoke_agent",
+                json!({
+                    "profile_id": "spec-auditor",
+                    "task": "Verify API contract alignment for wi-1",
+                    "target_harness": "codex"
+                }),
+            )],
+        ))
+        // Specialist Turn 1 (inside `invoke_agent`): run allowlisted check command
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "spec-cmd-1",
+                "run_check_command",
+                json!({ "command": "echo contract-check-ok" }),
+            )],
+        ))
+        // Specialist Turn 2: submit structured findings back to PM
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "spec-sub-1",
+                "submit_report",
+                json!({
+                    "outcome": "findings",
+                    "summary": "Missing docs/API_CONTRACT.md entry for /stats.",
+                    "findings": ["docs/API_CONTRACT.md does not document GET /stats"],
+                    "suggested_next_step": "Follow up with codex to document GET /stats before settling."
+                }),
+            )],
+        ))
+        // Specialist Turn 3: final text
+        .push_response(ModelResponse::text("Submitted findings to PM."))
+        // PM Turn 3: final PM text acknowledging hub-and-spoke report
+        .push_response(ModelResponse::text(
+            "Brokered RW codex + RO claude leases and received findings from spec-auditor.",
+        ));
+
+    let organizer1 = HarnessProjectOrganizer::new(mock1);
+    let (ev_tx1, mut ev_rx1) = broadcast::channel(64);
+    let global_context = registry.global_context().await.unwrap();
+    let out1 = organizer1
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-spec-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Broker RW+RO leases and run specialist".into(),
+                directive: "Run codex RW + claude RO and invoke spec-auditor.".into(),
+                priority: 5,
+                source_message_ids: vec!["m-spec-1".into()],
+                target_work_id: None,
+                history_tail: Vec::new(),
+                global_context,
+                project_context: String::new(),
+            },
+            &registry,
+            &ev_tx1,
+        )
+        .await
+        .expect("organize with specialist ok");
+    assert_eq!(out1.tool_calls_executed, 3);
+
+    // Confirm BOTH RW and RO leases persisted concurrently with skills + context_policy.
+    let active_leases = registry.list_active_leases(&pid).await.unwrap();
+    assert_eq!(active_leases.len(), 2, "RO lease must coexist with RW lease");
+    let claude_lease = active_leases
+        .iter()
+        .find(|l| l.harness_kind == HarnessKind::Claude)
+        .expect("claude RO lease");
+    assert_eq!(claude_lease.access, LeaseAccess::ReadOnly);
+    assert_eq!(claude_lease.context_policy, ContextPolicy::Strict);
+    assert_eq!(claude_lease.skills, vec!["rust-api-rules".to_string()]);
+
+    // Confirm composed skill & READ-ONLY banner render inside Claude's stack-contract.md!
+    let claude_md =
+        build_stack_contract_markdown_for_harness(&registry, &pid, HarnessKind::Claude).await;
+    assert!(claude_md.contains("access: `read_only`"));
+    assert!(claude_md.contains("READ-ONLY LEASE"));
+    assert!(claude_md.contains("## COMPOSED SKILLS"));
+    assert!(claude_md.contains("Always keep docs/API_CONTRACT.md in sync with routes."));
+
+    // Confirm SpecialistAgentUpdated lifecycle events + PM receiving rendered findings via invoke_agent!
+    let mut spec_statuses = Vec::new();
+    let mut invoke_tool_result = String::new();
+    while let Ok(ev) = ev_rx1.try_recv() {
+        match ev {
+            CategorizerEvent::SpecialistAgentUpdated {
+                profile_id,
+                status,
+                findings,
+                skills,
+                ..
+            } => {
+                assert_eq!(profile_id, "spec-auditor");
+                assert_eq!(skills, vec!["rust-api-rules".to_string()]);
+                if status == "findings" {
+                    assert_eq!(findings.len(), 1);
+                }
+                spec_statuses.push(status);
+            }
+            CategorizerEvent::ProjectToolCallCompleted {
+                tool_name,
+                success,
+                result_summary,
+                ..
+            } if tool_name == "invoke_agent" => {
+                assert!(success);
+                invoke_tool_result = result_summary;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(spec_statuses, vec!["running", "findings"]);
+    assert!(
+        invoke_tool_result.contains("spec-auditor") && invoke_tool_result.contains("findings"),
+        "expected invoke_agent to return specialist report to PM, got: {invoke_tool_result}"
+    );
+
+    // Part 2: Automatic `OnAgentSettled` trigger on `agent_settled:codex` runs `spec-auditor` BEFORE PM turns!
+    let mock2 = MockModel::new();
+    // Specialist auto-triggered turn 1: submit_report(pass)
+    mock2
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "auto-sub-1",
+                "submit_report",
+                json!({
+                    "outcome": "pass",
+                    "summary": "API contract and tests verified after codex fix.",
+                    "findings": [],
+                    "suggested_next_step": "Safe to settle codex lease."
+                }),
+            )],
+        ))
+        // Specialist auto-triggered turn 2: done
+        .push_response(ModelResponse::text("Auto audit passed."))
+        // PM checkpoint turn 1: keep_stack_unchanged
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "pm-chk-1",
+                "keep_stack_unchanged",
+                json!({ "reason": "Specialist passed; acknowledged" }),
+            )],
+        ))
+        // PM checkpoint turn 2: final text
+        .push_response(ModelResponse::text("Auto specialist passed; ready to settle."));
+
+    let organizer2 = HarnessProjectOrganizer::new(mock2);
+    let (ev_tx2, mut ev_rx2) = broadcast::channel(64);
+    let chk = organizer2
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled:codex".into(),
+                delta_text: "codex updated backend/src/routes.rs and docs/API_CONTRACT.md".into(),
+            },
+            &registry,
+            &ev_tx2,
+        )
+        .await
+        .expect("auto specialist checkpoint ok")
+        .expect("checkpoint output");
+    assert_eq!(chk.tool_calls_executed, 1);
+
+    let mut auto_statuses = Vec::new();
+    while let Ok(ev) = ev_rx2.try_recv() {
+        if let CategorizerEvent::SpecialistAgentUpdated {
+            profile_id,
+            trigger,
+            status,
+            ..
+        } = ev
+        {
+            assert_eq!(profile_id, "spec-auditor");
+            assert_eq!(trigger, "agent_settled:codex");
+            auto_statuses.push(status);
+        }
+    }
+    assert_eq!(auto_statuses, vec!["running", "pass"]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

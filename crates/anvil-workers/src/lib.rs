@@ -17,6 +17,7 @@ pub mod pi_sessions;
 pub mod ports;
 pub mod registry;
 pub mod runtime;
+pub mod skills;
 pub mod types;
 pub mod workspace;
 
@@ -53,6 +54,10 @@ pub use pi_sessions::{
 pub use ports::WorkerHarnessAdapter;
 pub use registry::WorkerRegistry;
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState};
+pub use skills::{
+    BuilderLaunchScope, ResolvedSkill, render_composed_skills_markdown, resolve_skill_sources,
+    stage_codex_isolated_home,
+};
 pub use types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,
     RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,

@@ -586,29 +586,70 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
       const state = s("state") || "active";
       const harness = s("harness");
       const role = s("role");
+      const access = s("access");
       const claimed = Array.isArray(ev.claimed_work_ids)
         ? (ev.claimed_work_ids as string[]).join(", ")
         : "";
       const owned = Array.isArray(ev.owned_paths)
         ? (ev.owned_paths as string[]).join(", ")
         : "";
+      const skills = Array.isArray(ev.skills)
+        ? (ev.skills as string[]).join(", ")
+        : "";
       const note = s("note");
       const leaseColor =
-        state === "active"
-          ? "#0e7490"
-          : state === "negotiating"
-            ? "#ea580c"
-            : state === "waiting_for_user"
-              ? "#d97706"
-              : state === "settled"
-                ? "#15803d"
-                : "#64748b";
-      const targetPrefix = harness ? ` ${harness}${role ? `[${role}]` : ""}` : "";
+        access === "read_only" && state === "active"
+          ? "#0284c7"
+          : state === "active"
+            ? "#0e7490"
+            : state === "negotiating"
+              ? "#ea580c"
+              : state === "waiting_for_user"
+                ? "#d97706"
+                : state === "settled"
+                  ? "#15803d"
+                  : "#64748b";
+      const roTag = access === "read_only" ? " [RO]" : "";
+      const targetPrefix = harness ? ` ${harness}${role ? `[${role}]` : ""}${roTag}` : roTag;
       const scopePart = owned ? ` · scope=${owned}` : "";
+      const skillsPart = skills ? ` · skills=[${skills}]` : "";
       return {
         badge: `LEASE ${state.toUpperCase()}`,
-        detail: `${s("project_id")}${targetPrefix} r${n("stack_revision")} [${claimed || "none"}]${scopePart}${note ? ` · ${note.slice(0, 64)}` : ""}`,
+        detail: `${s("project_id")}${targetPrefix} r${n("stack_revision")} [${claimed || "none"}]${scopePart}${skillsPart}${note ? ` · ${note.slice(0, 64)}` : ""}`,
         color: leaseColor,
+      };
+    }
+    case "specialist_agent_updated": {
+      const status = (s("status") || "running").toLowerCase();
+      const pid = s("project_id");
+      const name = s("profile_name") || s("profile_id") || "agent";
+      const targetH = s("target_harness");
+      const summary = s("summary");
+      const findings = Array.isArray(ev.findings) ? (ev.findings as string[]) : [];
+      const badge =
+        status === "running"
+          ? "AGENT RUNNING"
+          : status === "pass"
+            ? "AGENT PASS"
+            : status === "findings"
+              ? `AGENT FINDINGS (${findings.length || 1})`
+              : status === "escalate"
+                ? "AGENT ESCALATE"
+                : "AGENT ERROR";
+      const color =
+        status === "running"
+          ? "#ea580c"
+          : status === "pass"
+            ? "#15803d"
+            : status === "findings" || status === "escalate"
+              ? "#d97706"
+              : "#dc2626";
+      const detailTail =
+        findings.length > 0 ? findings[0] : summary || s("trigger");
+      return {
+        badge,
+        detail: `${pid} · ${name}${targetH ? ` (${targetH})` : ""} → PM${detailTail ? ` · ${detailTail.slice(0, 96)}` : ""}`,
+        color,
       };
     }
     case "workspace_tree_snapshot": {
@@ -1654,6 +1695,7 @@ export default function App() {
       if (
         ev.type === "builder_checkpoint_received" ||
         ev.type === "lease_updated" ||
+        ev.type === "specialist_agent_updated" ||
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
@@ -2882,7 +2924,8 @@ export default function App() {
         t === "builder_tool_activity" ||
         t === "builder_checkpoint_received" ||
         t === "project_properties_updated" ||
-        t === "lease_updated"
+        t === "lease_updated" ||
+        t === "specialist_agent_updated"
       ) {
         count++;
       }
@@ -5068,6 +5111,7 @@ export default function App() {
                     "builder_tool_activity",
                     "builder_checkpoint_received",
                     "lease_updated",
+                    "specialist_agent_updated",
                     "work_activated",
                     "work_completed",
                   ]);
@@ -5081,9 +5125,23 @@ export default function App() {
                     role?: string;
                     ownedPaths?: string[];
                     worktreePath?: string;
+                    access?: string;
+                    skills?: string[];
+                    contextPolicy?: string;
                     leaseState?: string;
                     claimed?: string[];
                     leaseNote?: string;
+                  };
+                  type SpecialistTimeState = {
+                    profileId: string;
+                    profileName: string;
+                    trigger: string;
+                    access: string;
+                    status: string;
+                    targetHarness?: string;
+                    skills?: string[];
+                    summary: string;
+                    findings: string[];
                   };
                   const timeStateByProject = new Map<
                     string,
@@ -5106,6 +5164,7 @@ export default function App() {
                       desiredWorktreeLimit?: number;
                       worktreeCount?: number;
                       bays: Record<string, BayTimeState>;
+                      specialists: Record<string, SpecialistTimeState>;
                     }
                   >();
                   for (const ev of pastEvents) {
@@ -5119,6 +5178,7 @@ export default function App() {
                       status: "unbound",
                       paused: false,
                       bays: {},
+                      specialists: {},
                     };
                     const ensureBay = (hRaw?: unknown): BayTimeState => {
                       const h = (typeof hRaw === "string" && hRaw.trim() ? hRaw : curr.harness)
@@ -5221,6 +5281,15 @@ export default function App() {
                       if (typeof ev.worktree_path === "string" && ev.worktree_path.trim()) {
                         bay.worktreePath = ev.worktree_path.trim();
                       }
+                      if (typeof ev.access === "string" && ev.access.trim()) {
+                        bay.access = ev.access.trim().toLowerCase();
+                      }
+                      if (Array.isArray(ev.skills) && ev.skills.length > 0) {
+                        bay.skills = ev.skills as string[];
+                      }
+                      if (typeof ev.context_policy === "string" && ev.context_policy.trim()) {
+                        bay.contextPolicy = ev.context_policy.trim().toLowerCase();
+                      }
                       bay.leaseNote = typeof ev.note === "string" ? ev.note : undefined;
                       if (bay.leaseState === "settled" || bay.leaseState === "released") {
                         bay.status = "idle";
@@ -5236,6 +5305,23 @@ export default function App() {
                       curr.leaseRev = Number(ev.stack_revision ?? 0);
                       curr.leaseRound = Number(ev.negotiation_round ?? 0);
                       curr.leaseNote = bay.leaseNote;
+                    } else if (ev.type === "specialist_agent_updated") {
+                      const spId = String(ev.profile_id ?? "agent");
+                      const spStatus = String(ev.status ?? "running");
+                      const spName = String(ev.profile_name ?? spId);
+                      curr.specialists[spId] = {
+                        profileId: spId,
+                        profileName: spName,
+                        trigger: String(ev.trigger ?? ""),
+                        access: String(ev.access ?? "read_only"),
+                        status: spStatus,
+                        targetHarness:
+                          typeof ev.target_harness === "string" ? ev.target_harness : undefined,
+                        skills: Array.isArray(ev.skills) ? (ev.skills as string[]) : undefined,
+                        summary: String(ev.summary ?? ""),
+                        findings: Array.isArray(ev.findings) ? (ev.findings as string[]) : [],
+                      };
+                      curr.lastNote = `Specialist ${spName}: ${spStatus} → PM`;
                     }
                     timeStateByProject.set(pid, curr);
                   }
@@ -5383,6 +5469,7 @@ export default function App() {
                                               >
                                                 {bay.harness.toUpperCase()}
                                                 {bay.role ? ` · ${bay.role.toUpperCase()}` : ""}
+                                                {bay.access === "read_only" ? " · RO" : ""}
                                               </span>
                                               <span style={{ color: "#334155", fontWeight: 600 }}>
                                                 {bay.activeTool ? `BUSY · ${bay.activeTool}` : bay.status}
@@ -5393,6 +5480,20 @@ export default function App() {
                                                   {bay.claimed && bay.claimed.length > 0
                                                     ? `[${bay.claimed.join(",")}]`
                                                     : ""}
+                                                </span>
+                                              )}
+                                              {bay.skills && bay.skills.length > 0 && (
+                                                <span
+                                                  style={{
+                                                    padding: "1px 5px",
+                                                    borderRadius: 4,
+                                                    background: "#ecfeff",
+                                                    color: "#0e7490",
+                                                    fontFamily: "monospace",
+                                                    fontSize: 10,
+                                                  }}
+                                                >
+                                                  skills:{bay.skills.join(",")}
                                                 </span>
                                               )}
                                               {bay.ownedPaths && bay.ownedPaths.length > 0 && (
@@ -5461,6 +5562,72 @@ export default function App() {
                                     )
                                   );
                                 })()}
+                                {Object.values(ts?.specialists ?? {}).length > 0 && (
+                                  <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                                    {Object.values(ts?.specialists ?? {}).map((sp) => {
+                                      const spBg =
+                                        sp.status === "running"
+                                          ? "#fff7ed"
+                                          : sp.status === "pass"
+                                            ? "#f0fdf4"
+                                            : sp.status === "findings" || sp.status === "escalate"
+                                              ? "#fefce8"
+                                              : "#fef2f2";
+                                      const spBorder =
+                                        sp.status === "running"
+                                          ? "#fdba74"
+                                          : sp.status === "pass"
+                                            ? "#86efac"
+                                            : sp.status === "findings" || sp.status === "escalate"
+                                              ? "#fde047"
+                                              : "#fca5a5";
+                                      const spFg =
+                                        sp.status === "running"
+                                          ? "#c2410c"
+                                          : sp.status === "pass"
+                                            ? "#15803d"
+                                            : sp.status === "findings" || sp.status === "escalate"
+                                              ? "#a16207"
+                                              : "#b91c1c";
+                                      return (
+                                        <div
+                                          key={`${project.id}-spec-${sp.profileId}`}
+                                          style={{
+                                            padding: "4px 6px",
+                                            borderRadius: 6,
+                                            background: spBg,
+                                            border: `1px solid ${spBorder}`,
+                                            fontSize: 10.5,
+                                          }}
+                                        >
+                                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                            <strong style={{ color: spFg }}>
+                                              AGENT · {sp.profileName}
+                                            </strong>
+                                            <span style={{ color: spFg, fontWeight: 700, fontSize: 10 }}>
+                                              {sp.status.toUpperCase()}
+                                            </span>
+                                            <span style={{ color: "#64748b", fontFamily: "monospace", fontSize: 10 }}>
+                                              {sp.access === "read_only" ? "RO" : "RW"} · {sp.trigger}
+                                            </span>
+                                          </div>
+                                          {sp.summary && (
+                                            <div style={{ color: "#334155", marginTop: 2 }}>
+                                              {sp.summary.slice(0, 140)}
+                                            </div>
+                                          )}
+                                          {sp.findings.length > 0 && (
+                                            <div style={{ color: "#92400e", marginTop: 2, fontSize: 10 }}>
+                                              {sp.findings.slice(0, 2).map((f, i) => (
+                                                <div key={i}>• {f}</div>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                                 {ts?.workspacePath && (
                                   <div className="stack-project-summary" style={{ fontFamily: "monospace", fontSize: 10 }}>
                                     {ts.workerId}:{ts.workspacePath}

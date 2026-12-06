@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    DEFAULT_BUILDER_MODEL, HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId,
-    WorkspaceBinding,
+    ContextPolicy, DEFAULT_BUILDER_MODEL, HarnessKind, ProjectId, ThreadStatus, TrackedThread,
+    WorkerId, WorkspaceBinding,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -23,6 +23,7 @@ use crate::pi_sessions::{
 };
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::skills::{BuilderLaunchScope, resolve_skill_sources};
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -63,6 +64,7 @@ struct ManagedPiProcess {
     stdin: Mutex<ChildStdin>,
     pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    launch_scope: BuilderLaunchScope,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     req_seq: AtomicU64,
@@ -152,6 +154,7 @@ pub struct PiLocalAdapter {
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedPiProcess>>>,
+    launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
 }
 
 impl PiLocalAdapter {
@@ -166,6 +169,7 @@ impl PiLocalAdapter {
             events_tx,
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
+            launch_scopes: RwLock::new(HashMap::new()),
         }
     }
 
@@ -259,6 +263,18 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         let tmp_path = session_dir.join(format!("stack-contract.{}.tmp", uuid::Uuid::new_v4()));
         tokio::fs::write(&tmp_path, contract_markdown).await?;
         tokio::fs::rename(&tmp_path, &contract_path).await?;
+        Ok(())
+    }
+
+    async fn configure_launch_scope(
+        &self,
+        project_id: &ProjectId,
+        scope: BuilderLaunchScope,
+    ) -> Result<()> {
+        self.launch_scopes
+            .write()
+            .await
+            .insert(project_id.clone(), scope);
         Ok(())
     }
 
@@ -386,10 +402,21 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             model.trim()
         };
 
-        // Reuse existing live subprocess if pointing at the same workspace path.
+        let desired_scope = self
+            .launch_scopes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
+
+        // Reuse existing live subprocess if pointing at the same workspace path & compatible scope.
         if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
             let same_ws = existing.state.read().await.workspace_path == binding.path;
-            if same_ws && existing.is_alive().await {
+            let scope_compatible = !existing
+                .launch_scope
+                .requires_respawn_compared_to(&desired_scope);
+            if same_ws && scope_compatible && existing.is_alive().await {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -432,6 +459,32 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .arg(&ext_path)
             .arg("--name")
             .arg(format!("anvil-{project_id}"));
+        match desired_scope.context_policy {
+            ContextPolicy::Strict => {
+                cmd.arg("--no-context-files")
+                    .arg("--no-skills")
+                    .arg("--no-mcp")
+                    .arg("--no-extensions");
+            }
+            ContextPolicy::ProjectOnly => {
+                cmd.arg("--no-skills")
+                    .arg("--no-mcp")
+                    .arg("--no-extensions");
+            }
+            ContextPolicy::HostDefault => {}
+        }
+        for skill in resolve_skill_sources(Some(&ws_path), &desired_scope.skills) {
+            cmd.arg("--skill").arg(skill.path);
+        }
+        if desired_scope.access.is_read_only() {
+            cmd.arg("--tools").arg("read,grep,find");
+        } else if !desired_scope.allowed_tools.is_empty() {
+            cmd.arg("--tools").arg(desired_scope.allowed_tools.join(","));
+        }
+        if !desired_scope.disallowed_tools.is_empty() {
+            cmd.arg("--exclude-tools")
+                .arg(desired_scope.disallowed_tools.join(","));
+        }
         if let Some(provider) = provider_opt {
             cmd.arg("--provider").arg(provider);
         }
@@ -505,6 +558,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             stdin: Mutex::new(stdin),
             pending_rpc,
             state: Arc::clone(&state),
+            launch_scope: desired_scope,
             reader_task,
             stderr_task,
             req_seq: AtomicU64::new(0),

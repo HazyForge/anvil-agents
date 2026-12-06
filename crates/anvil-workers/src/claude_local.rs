@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    ContextPolicy, HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::skills::BuilderLaunchScope;
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -36,6 +37,7 @@ struct ManagedClaudeProcess {
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -110,6 +112,7 @@ pub struct ClaudeLocalAdapter {
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>,
+    launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
 }
 
@@ -131,6 +134,7 @@ impl ClaudeLocalAdapter {
             events_tx,
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
+            launch_scopes: RwLock::new(HashMap::new()),
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -233,6 +237,18 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         Ok(())
     }
 
+    async fn configure_launch_scope(
+        &self,
+        project_id: &ProjectId,
+        scope: BuilderLaunchScope,
+    ) -> Result<()> {
+        self.launch_scopes
+            .write()
+            .await
+            .insert(project_id.clone(), scope);
+        Ok(())
+    }
+
     async fn consult_side_thread(
         &self,
         binding: &WorkspaceBinding,
@@ -317,9 +333,20 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
     ) -> Result<TrackedThread> {
         let claude_model = normalize_claude_model(model);
 
+        let desired_scope = self
+            .launch_scopes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
+
         if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
             let same_ws = existing.state.read().await.workspace_path == binding.path;
-            if same_ws && existing.is_alive().await {
+            let scope_compatible = !existing
+                .launch_scope
+                .requires_respawn_compared_to(&desired_scope);
+            if same_ws && scope_compatible && existing.is_alive().await {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -369,6 +396,37 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .arg(&self.permission_mode);
         if self.permission_mode == "bypassPermissions" {
             cmd.arg("--allow-dangerously-skip-permissions");
+        }
+        // Apply low-pollution ContextPolicy: block global user skills, global MCP servers (e.g. BrowserOS),
+        // and user/ancestor CLAUDE.md leakage unless explicitly set to HostDefault.
+        match desired_scope.context_policy {
+            ContextPolicy::Strict => {
+                cmd.arg("--setting-sources")
+                    .arg("")
+                    .arg("--strict-mcp-config")
+                    .arg("--mcp-config")
+                    .arg(r#"{"mcpServers":{}}"#)
+                    .arg("--disable-slash-commands");
+            }
+            ContextPolicy::ProjectOnly => {
+                cmd.arg("--setting-sources")
+                    .arg("project,local")
+                    .arg("--strict-mcp-config")
+                    .arg("--mcp-config")
+                    .arg(r#"{"mcpServers":{}}"#)
+                    .arg("--disable-slash-commands");
+            }
+            ContextPolicy::HostDefault => {}
+        }
+        if desired_scope.access.is_read_only() {
+            cmd.arg("--tools").arg("Read,Grep,Glob");
+        } else if !desired_scope.allowed_tools.is_empty() {
+            cmd.arg("--allowedTools")
+                .arg(desired_scope.allowed_tools.join(","));
+        }
+        if !desired_scope.disallowed_tools.is_empty() {
+            cmd.arg("--disallowedTools")
+                .arg(desired_scope.disallowed_tools.join(","));
         }
         if let Some(ref contract) = initial_contract {
             cmd.arg("--append-system-prompt").arg(contract);
@@ -457,6 +515,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             child: Mutex::new(child),
             stdin: stdin_arc,
             state: Arc::clone(&state),
+            launch_scope: desired_scope,
             aborted_flag,
             reader_task,
             stderr_task,

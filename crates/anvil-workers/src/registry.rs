@@ -14,6 +14,7 @@ use crate::error::{Result, WorkerError};
 use crate::pi_local::PiLocalAdapter;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::HarnessCapabilities;
+use crate::skills::BuilderLaunchScope;
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,
     RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
@@ -364,6 +365,19 @@ impl WorkerRegistry {
         self.adapter_for(worker_id, harness)
             .await?
             .sync_stack_contract(project_id, contract_markdown)
+            .await
+    }
+
+    pub async fn configure_launch_scope(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        scope: BuilderLaunchScope,
+    ) -> Result<()> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .configure_launch_scope(project_id, scope)
             .await
     }
 

@@ -160,6 +160,7 @@ pub enum ToolTarget {
     StackLease,
     BuilderThread,
     BuilderWorkspace,
+    SpecialistAgent,
     OutboundBus,
     StackUnchanged,
     ModelTurn,
@@ -459,6 +460,17 @@ pub enum ProjectManagerTool {
         desc = "Inspect or coordinate git worktrees against the project's soft `desired_worktree_limit`: list live worktrees with ahead/behind & touched app sections, update the soft limit, create/checkout a linked worktree when justified, or decisively remove a merged worktree & branch."
     )]
     CoordinateWorktrees,
+    #[tool(
+        name = "invoke_agent",
+        label = "agent",
+        group = Control,
+        target = SpecialistAgent,
+        row = 4,
+        col = 0,
+        mutates_stack = false,
+        desc = "Invoke a configured project Floor/Specialist Agent profile by `profile_id` (e.g. Lean verifier, spec enforcer, syntax/rules auditor, or custom job agent). Runs isolated with its own scoped skills/tools and returns structured findings directly to the Project Manager."
+    )]
+    InvokeAgent,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -616,7 +628,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 24);
+        assert_eq!(ProjectManagerTool::ALL.len(), 25);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

@@ -934,6 +934,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::ProjectUpserted { .. } => "project_upserted",
         DaemonEvent::WorkItemChanged { .. } => "work_item_changed",
         DaemonEvent::LeaseChanged { .. } => "lease_changed",
+        DaemonEvent::SpecialistAgentUpdated { .. } => "specialist_agent_updated",
         DaemonEvent::WorkspaceHostStatusChanged { .. } => "workspace_host_status_changed",
         DaemonEvent::KbDocWritten { .. } => "kb_doc_written",
         DaemonEvent::BuilderThreadChanged { .. } => "builder_thread_changed",

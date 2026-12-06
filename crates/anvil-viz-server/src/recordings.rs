@@ -441,6 +441,9 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             role: Some("telemetry".into()),
             owned_paths: vec!["src/metrics.rs".into()],
             worktree_path: None,
+            access: "read_write".into(),
+            skills: Vec::new(),
+            context_policy: "project_only".into(),
             note: Some("Leader (ubuntu-wsl) brokered StackLease for remote builder on archlinux-wsl".into()),
         },
     );
@@ -735,6 +738,9 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             role: Some("telemetry".into()),
             owned_paths: vec!["src/metrics.rs".into()],
             worktree_path: None,
+            access: "read_write".into(),
+            skills: Vec::new(),
+            context_policy: "project_only".into(),
             note: Some("Verified remote workspace diff and closed StackLease".into()),
         },
     );

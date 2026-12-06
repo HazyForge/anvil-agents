@@ -126,6 +126,23 @@ pub enum CategorizerEvent {
         round: u32,
         message_preview: String,
     },
+    /// A configured Floor / Specialist Agent profile ran (triggered on `agent_settled` or via PM `invoke_agent`)
+    /// and returned structured findings to the Project Manager.
+    SpecialistAgentUpdated {
+        project_id: String,
+        profile_id: String,
+        profile_name: String,
+        trigger: String,
+        access: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        findings: Vec<String>,
+    },
     /// System / assistant emitted an outbound reply persisted to `HistoryStore` for the Chat Window.
     AssistantReplied {
         burst_id: BurstId,

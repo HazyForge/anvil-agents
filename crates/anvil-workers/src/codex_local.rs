@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    ContextPolicy, HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -21,6 +21,7 @@ use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::skills::{BuilderLaunchScope, stage_codex_isolated_home};
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -37,6 +38,7 @@ struct ManagedCodexProcess {
     stdin: Arc<Mutex<ChildStdin>>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    launch_scope: BuilderLaunchScope,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     req_seq: Arc<AtomicU64>,
@@ -171,6 +173,7 @@ pub struct CodexLocalAdapter {
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedCodexProcess>>>,
+    launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
 }
 
 impl CodexLocalAdapter {
@@ -199,6 +202,7 @@ impl CodexLocalAdapter {
             events_tx,
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
+            launch_scopes: RwLock::new(HashMap::new()),
         }
     }
 
@@ -392,6 +396,18 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         Ok(())
     }
 
+    async fn configure_launch_scope(
+        &self,
+        project_id: &ProjectId,
+        scope: BuilderLaunchScope,
+    ) -> Result<()> {
+        self.launch_scopes
+            .write()
+            .await
+            .insert(project_id.clone(), scope);
+        Ok(())
+    }
+
     async fn consult_side_thread(
         &self,
         binding: &WorkspaceBinding,
@@ -470,9 +486,20 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
     ) -> Result<TrackedThread> {
         let codex_model = normalize_codex_model(model);
 
+        let desired_scope = self
+            .launch_scopes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
+
         if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
             let same_ws = existing.state.read().await.workspace_path == binding.path;
-            if same_ws && existing.is_alive().await {
+            let scope_compatible = !existing
+                .launch_scope
+                .requires_respawn_compared_to(&desired_scope);
+            if same_ws && scope_compatible && existing.is_alive().await {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -509,6 +536,16 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if desired_scope.context_policy != ContextPolicy::HostDefault
+            && let Ok(staged_home) = stage_codex_isolated_home(
+                &self.managed_contracts_root,
+                project_id,
+                &desired_scope,
+                &ws_path,
+            )
+        {
+            cmd.env("CODEX_HOME", staged_home);
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(
@@ -577,6 +614,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             stdin: stdin_arc,
             pending_rpc,
             state: Arc::clone(&state),
+            launch_scope: desired_scope.clone(),
             reader_task,
             stderr_task,
             req_seq,
@@ -605,11 +643,16 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         }
 
         // 2. Start dedicated managed Codex thread with initial `developerInstructions` stack contract.
+        let sandbox_mode = if desired_scope.access.is_read_only() {
+            "read-only"
+        } else {
+            "workspace-write"
+        };
         let mut start_params = json!({
             "cwd": binding.path,
             "model": codex_model,
             "approvalPolicy": "never",
-            "sandbox": "workspace-write",
+            "sandbox": sandbox_mode,
             "ephemeral": !self.persist_sessions(),
         });
         if let Some(ref contract) = initial_contract

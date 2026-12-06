@@ -318,6 +318,9 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             role,
             owned_paths,
             worktree_path,
+            access,
+            skills,
+            context_policy,
             summary,
         } => vec![VizEvent::LeaseUpdated {
             project_id: project_id.clone(),
@@ -332,11 +335,37 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             role: role.clone(),
             owned_paths: owned_paths.clone(),
             worktree_path: worktree_path.clone(),
+            access: access.clone(),
+            skills: skills.clone(),
+            context_policy: context_policy.clone(),
             note: if summary.is_empty() {
                 None
             } else {
                 Some(summary.clone())
             },
+        }],
+        DaemonEvent::SpecialistAgentUpdated {
+            project_id,
+            profile_id,
+            profile_name,
+            trigger,
+            access,
+            status,
+            target_harness,
+            skills,
+            summary,
+            findings,
+        } => vec![VizEvent::SpecialistAgentUpdated {
+            project_id: project_id.clone(),
+            profile_id: profile_id.clone(),
+            profile_name: profile_name.clone(),
+            trigger: trigger.clone(),
+            access: access.clone(),
+            status: status.clone(),
+            target_harness: target_harness.clone(),
+            skills: skills.clone(),
+            summary: summary.clone(),
+            findings: findings.clone(),
         }],
         DaemonEvent::KbDocWritten {
             project_id,

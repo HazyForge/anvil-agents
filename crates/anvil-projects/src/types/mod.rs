@@ -1,3 +1,4 @@
+pub mod agent_profile;
 pub mod context;
 pub mod event;
 pub mod id;
@@ -7,6 +8,10 @@ pub mod stack;
 pub mod work_item;
 pub mod worker;
 
+pub use agent_profile::{
+    AgentProfile, AgentTrigger, SpecialistAgentReport, SpecialistCommandOutcome,
+    sanitize_profile_id,
+};
 pub use context::{GlobalProjectContext, ProjectSnapshot};
 pub use event::ProjectEvent;
 pub use id::{ProjectId, WorkItemId};
@@ -15,8 +20,8 @@ pub use project::{Project, default_agent_name};
 pub use stack::ProjectStack;
 pub use work_item::{NewWorkItem, SteeringNote, WorkItem, WorkItemStatus};
 pub use worker::{
-    DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, HarnessEventRecord, HarnessKind,
-    LOCAL_WORKER_ID, LeaseConflict, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState,
-    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
-    lease_scope_paths_overlap, normalize_lease_scope_path,
+    ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, HarnessEventRecord,
+    HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict, LeaseState, NewHarnessEvent,
+    ProjectProperties, PropertyState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread,
+    WorkerId, WorkspaceBinding, lease_scope_paths_overlap, normalize_lease_scope_path,
 };

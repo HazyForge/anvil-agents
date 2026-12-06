@@ -336,3 +336,113 @@ async fn concurrent_multi_harness_leases_coexist_and_detect_scope_conflicts() {
         );
     }
 }
+
+#[tokio::test]
+async fn readonly_leases_coexist_with_readwrite_and_agent_profiles_persist() {
+    use anvil_projects::{AgentProfile, AgentTrigger, ContextPolicy, LeaseAccess, ProjectStore};
+
+    let stores: Vec<Arc<dyn ProjectStore>> = vec![
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(SqliteProjectStore::in_memory().expect("sqlite in_memory")),
+    ];
+
+    for store in stores {
+        let reg = ProjectRegistry::new(
+            store,
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let pid = ProjectId::new("pulse-flags");
+        reg.register_project(Project::new("pulse-flags", "Pulse Flags"))
+            .await
+            .unwrap();
+
+        // ReadWrite Codex lease with composed skills and ProjectOnly isolation
+        let rw_codex = StackLease::new(
+            "lease-codex-rw",
+            pid.clone(),
+            "codex-pulse-flags",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![anvil_projects::WorkItemId::new("wi-1")],
+        )
+        .with_role("backend")
+        .with_access(LeaseAccess::ReadWrite)
+        .with_skills(["rust-conventions", "lean4-spec"])
+        .with_context_policy(ContextPolicy::ProjectOnly);
+        reg.upsert_lease(rw_codex.clone()).await.unwrap();
+
+        // ReadOnly Claude observer/auditor lease on the SAME worktree + same work item NEVER conflicts!
+        let ro_claude = StackLease::new(
+            "lease-claude-ro",
+            pid.clone(),
+            "claude-pulse-flags",
+            WorkerId::local(),
+            HarnessKind::Claude,
+            1,
+            vec![anvil_projects::WorkItemId::new("wi-1")],
+        )
+        .with_role("spec-audit")
+        .with_access(LeaseAccess::ReadOnly)
+        .with_context_policy(ContextPolicy::Strict);
+        assert!(
+            ro_claude
+                .conflicts_with(&rw_codex, Some("/repo/pulse-flags"))
+                .is_none(),
+            "ReadOnly lease must never conflict with ReadWrite lease even on shared worktree/item"
+        );
+        reg.upsert_lease(ro_claude.clone()).await.unwrap();
+
+        let fetched = reg
+            .get_active_lease_for_harness(&pid, HarnessKind::Codex)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.access, LeaseAccess::ReadWrite);
+        assert_eq!(fetched.skills, vec!["rust-conventions", "lean4-spec"]);
+        assert_eq!(fetched.context_policy, ContextPolicy::ProjectOnly);
+
+        let fetched_ro = reg
+            .get_active_lease_for_harness(&pid, HarnessKind::Claude)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched_ro.access, LeaseAccess::ReadOnly);
+        assert_eq!(fetched_ro.context_policy, ContextPolicy::Strict);
+
+        // AgentProfile CRUD + OnAgentSettled matching
+        let profile = AgentProfile::new(
+            pid.clone(),
+            "lean-verifier",
+            "Lean 4 Spec Verifier",
+            "Checks Lean 4 proofs and spec conformance after backend changes settle.",
+            "Run `lake build`, reject any `sorry`, and report missing theorem coverage to the PM.",
+        )
+        .with_access(LeaseAccess::ReadOnly)
+        .with_context_policy(ContextPolicy::Strict)
+        .with_skills(["lean4-spec"])
+        .with_allowed_tools(["git_diff", "read_file", "run_check_command"])
+        .with_allowed_commands(["lake build", "cargo test"])
+        .with_triggers(vec![
+            AgentTrigger::Manual,
+            AgentTrigger::OnAgentSettled {
+                harnesses: vec!["codex".into()],
+                path_globs: vec!["backend/**".into(), "specs/**".into()],
+            },
+        ]);
+
+        assert!(profile.matches_agent_settled("codex", &["backend/src/flags.rs".into()], &[]));
+        assert!(!profile.matches_agent_settled("claude", &["frontend/src/main.ts".into()], &[]));
+        assert!(!profile.matches_agent_settled("codex", &["frontend/src/main.ts".into()], &[]));
+
+        reg.upsert_agent_profile(profile.clone()).await.unwrap();
+        let listed = reg.list_agent_profiles(&pid).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "lean-verifier");
+        assert_eq!(listed[0].allowed_commands, vec!["lake build", "cargo test"]);
+
+        assert!(reg.delete_agent_profile(&pid, "lean-verifier").await.unwrap());
+        assert!(reg.list_agent_profiles(&pid).await.unwrap().is_empty());
+    }
+}

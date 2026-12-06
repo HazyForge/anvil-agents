@@ -610,10 +610,34 @@ export interface StackLeaseSnapshot {
   role?: string | null;
   owned_paths?: string[];
   worktree_path?: string | null;
+  access?: "read_write" | "read_only" | string;
+  skills?: string[];
+  context_policy?: "project_only" | "strict" | "host_default" | string;
   baseline_git_head?: string | null;
   note?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface AgentProfileSnapshot {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  job_instructions: string;
+  access: "read_write" | "read_only" | string;
+  context_policy: "project_only" | "strict" | "host_default" | string;
+  skills?: string[];
+  allowed_tools?: string[];
+  allowed_commands?: string[];
+  triggers?: Array<
+    | { kind: "manual" }
+    | { kind: "on_agent_settled"; harnesses?: string[]; path_globs?: string[] }
+  >;
+  model?: string | null;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface HarnessEventRecordSnapshot {

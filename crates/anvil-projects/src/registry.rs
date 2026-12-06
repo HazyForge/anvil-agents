@@ -6,10 +6,10 @@ use tokio::sync::broadcast;
 use crate::error::{ProjectError, Result};
 use crate::ports::{GitLogReader, KnowledgeBase, ProjectStore};
 use crate::types::{
-    GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc, NewHarnessEvent,
-    NewWorkItem, Project, ProjectEvent, ProjectId, ProjectPlinthContext, ProjectProperties,
-    ProjectSnapshot, ProjectStack, PropertyState, StackLease, SteeringNote, TrackedThread,
-    WorkItem, WorkItemId, WorkItemStatus, WorkspaceBinding,
+    AgentProfile, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc,
+    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectPlinthContext,
+    ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, StackLease, SteeringNote,
+    TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkspaceBinding,
 };
 
 /// Globally accessible project & job-stack registry.
@@ -349,6 +349,37 @@ impl ProjectRegistry {
         limit: usize,
     ) -> Result<Vec<StackLease>> {
         self.store.list_leases(project_id, limit).await
+    }
+
+    /// Upsert a per-project Floor / Specialist [`AgentProfile`] (hub-and-spoke via Project Manager).
+    pub async fn upsert_agent_profile(&self, profile: AgentProfile) -> Result<AgentProfile> {
+        self.store.upsert_agent_profile(&profile).await?;
+        Ok(profile)
+    }
+
+    /// Fetch a single [`AgentProfile`] by ID on `project_id`.
+    pub async fn get_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<Option<AgentProfile>> {
+        self.store.get_agent_profile(project_id, profile_id).await
+    }
+
+    /// List all [`AgentProfile`]s registered on `project_id`.
+    pub async fn list_agent_profiles(&self, project_id: &ProjectId) -> Result<Vec<AgentProfile>> {
+        self.store.list_agent_profiles(project_id).await
+    }
+
+    /// Delete an [`AgentProfile`] from `project_id`.
+    pub async fn delete_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<bool> {
+        self.store
+            .delete_agent_profile(project_id, profile_id)
+            .await
     }
 
     /// Durably append one verbatim record emitted by a builder harness (`pi`, `codex`, `claude`, `opencode`).

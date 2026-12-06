@@ -10,9 +10,9 @@ use tokio::sync::RwLock;
 use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
 use crate::types::{
-    GlobalProjectContext, HarnessEventRecord, NewHarnessEvent, NewWorkItem, Project, ProjectId,
-    ProjectProperties, ProjectSnapshot, ProjectStack, StackLease, ThreadOwnership, TrackedThread,
-    WorkItem, WorkItemId, WorkItemStatus,
+    AgentProfile, GlobalProjectContext, HarnessEventRecord, NewHarnessEvent, NewWorkItem, Project,
+    ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack, StackLease, ThreadOwnership,
+    TrackedThread, WorkItem, WorkItemId, WorkItemStatus,
 };
 
 #[derive(Default)]
@@ -22,6 +22,7 @@ struct Inner {
     items: HashMap<ProjectId, Vec<WorkItem>>,
     threads: HashMap<ProjectId, Vec<TrackedThread>>,
     leases: HashMap<ProjectId, Vec<StackLease>>,
+    agent_profiles: HashMap<ProjectId, Vec<AgentProfile>>,
     harness_events: HashMap<ProjectId, Vec<HarnessEventRecord>>,
     harness_event_seq: HashMap<ProjectId, u64>,
 }
@@ -184,6 +185,60 @@ impl ProjectStore for InMemoryProjectStore {
         list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         list.truncate(limit.max(1));
         Ok(list)
+    }
+
+    async fn upsert_agent_profile(&self, profile: &AgentProfile) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(&profile.project_id) {
+            return Err(ProjectError::ProjectNotFound(profile.project_id.to_string()));
+        }
+        let entry = guard
+            .agent_profiles
+            .entry(profile.project_id.clone())
+            .or_default();
+        if let Some(existing) = entry.iter_mut().find(|p| p.id == profile.id) {
+            *existing = profile.clone();
+        } else {
+            entry.push(profile.clone());
+        }
+        Ok(())
+    }
+
+    async fn get_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<Option<AgentProfile>> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .agent_profiles
+            .get(project_id)
+            .and_then(|list| list.iter().find(|p| p.id == profile_id).cloned()))
+    }
+
+    async fn list_agent_profiles(&self, project_id: &ProjectId) -> Result<Vec<AgentProfile>> {
+        let guard = self.inner.read().await;
+        let mut list = guard
+            .agent_profiles
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(list)
+    }
+
+    async fn delete_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<bool> {
+        let mut guard = self.inner.write().await;
+        if let Some(list) = guard.agent_profiles.get_mut(project_id) {
+            let before = list.len();
+            list.retain(|p| p.id != profile_id);
+            return Ok(list.len() != before);
+        }
+        Ok(false)
     }
 
     async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord> {

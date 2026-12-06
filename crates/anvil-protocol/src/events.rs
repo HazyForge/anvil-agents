@@ -172,6 +172,28 @@ pub enum DaemonEvent {
         owned_paths: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_path: Option<String>,
+        #[serde(default)]
+        access: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+        #[serde(default)]
+        context_policy: String,
+    },
+    SpecialistAgentUpdated {
+        project_id: String,
+        profile_id: String,
+        profile_name: String,
+        trigger: String,
+        #[serde(default)]
+        access: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        findings: Vec<String>,
     },
     WorkspaceHostStatusChanged {
         project_id: String,
@@ -255,6 +277,7 @@ impl DaemonEvent {
             Self::ProjectUpserted { .. }
             | Self::WorkItemChanged { .. }
             | Self::LeaseChanged { .. }
+            | Self::SpecialistAgentUpdated { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
 

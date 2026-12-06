@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -8,17 +9,22 @@ use anvil_categorizer::{
 };
 use anvil_messages::BurstId;
 use anvil_projects::{
-    HarnessKind, LOCAL_WORKER_ID, LeaseState, NewWorkItem, ProjectId, ProjectRegistry,
-    PropertyState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId,
-    WorkItemStatus, WorkerId, WorkspaceBinding,
+    AgentTrigger, ContextPolicy, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
+    NewWorkItem, ProjectId, ProjectRegistry, PropertyState, StackLease, ThreadOwnership,
+    ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
 };
 use anvil_tools::ProjectManagerTool;
-use anvil_workers::{DispatchMode, WorkerRegistry, WorktreeInfo, inspect_local_worktrees};
+use anvil_workers::{
+    BuilderLaunchScope, DispatchMode, WorkerRegistry, WorktreeInfo, inspect_local_worktrees,
+    render_composed_skills_markdown, resolve_skill_sources,
+};
 use async_trait::async_trait;
 use harness::openai::response_model;
 use harness::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
+
+use crate::specialist::run_specialist_agent;
 
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
@@ -36,11 +42,13 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
 
 1. Outside Stack & Scoped Multi-Builder `StackLease` Protocol:
    - Multiple distinct builder harnesses (`codex`, `claude`, `agy`, `pi`) MAY hold concurrent open `StackLease`s (`Active | Negotiating | WaitingForUser | Settled | Released`) on the same project — at most 1 open lease per harness — **strictly guarded against conflicts**:
-     (a) Every concurrent lease MUST claim distinct `claimed_work_ids`.
-     (b) On the same worktree, concurrent leases MUST declare disjoint `owned_paths` (e.g. `codex` with `role="backend"`, `owned_paths=["backend/**", "docs/API_CONTRACT.md"]` and `claude` with `role="ui"`, `owned_paths=["frontend/**"]`). An empty `owned_paths` acquires an exclusive whole-workspace lock on that worktree.
-     (c) If two harnesses need to touch overlapping files simultaneously, create a separate linked worktree via `coordinate_worktrees(action="create")` and pass its `worktree_path` to `broker_lease` / `feed_builder`.
-   - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update leases (`broker_lease`), Anvil automatically syncs EACH builder's tailored `stack-contract.md` showing `YOUR ACTIVE BROKERED LEASE`, `YOUR OWNED PATHS`, `DO NOT TOUCH (Peer-Owned Paths)`, `PEER ACTIVE BUILDERS`, and the complete Outside Stack (zero extra builder tools, KV-cache preserved).
-   - When new non-conflicting work arrives for a DIFFERENT harness with disjoint `owned_paths` (or a separate worktree), you CAN broker a second lease and dispatch that second builder in parallel while leaving the first builder undisturbed! When new work conflicts or belongs to the already-busy harness, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
+     (a) Every concurrent `read_write` lease MUST claim distinct `claimed_work_ids`.
+     (b) On the same worktree, concurrent `read_write` leases MUST declare disjoint `owned_paths` (e.g. `codex` with `role="backend"`, `owned_paths=["backend/**", "docs/API_CONTRACT.md"]` and `claude` with `role="ui"`, `owned_paths=["frontend/**"]`). An empty `owned_paths` on a `read_write` lease acquires an exclusive whole-workspace lock on that worktree.
+     (c) `access="read_only"` leases NEVER conflict with concurrent `read_write` or `read_only` leases on the same worktree/work items and automatically restrict the builder harness to native read-only inspection tools (`claude --tools Read,Grep,Glob`, `codex sandbox="read-only"`, `pi --tools read,grep,find`).
+     (d) If two `read_write` harnesses need to touch overlapping files simultaneously, create a separate linked worktree via `coordinate_worktrees(action="create")` and pass its `worktree_path` to `broker_lease` / `feed_builder`.
+   - **Skill Composition & Low-Pollution Host Isolation (`skills` + `context_policy`):** Coding builders stay lean by default (`context_policy="project_only"` — suppressing noisy user-home global skills and unrelated MCPs unless explicitly composed; `"strict"` suppresses even repo `AGENTS.md`/`CLAUDE.md`; `"host_default"` restores host settings). Compose ONLY task-relevant skills onto a builder lease via `skills=["..."]` in `broker_lease` / `feed_builder`.
+   - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update leases (`broker_lease`), Anvil automatically syncs EACH builder's tailored `stack-contract.md` showing `YOUR ACTIVE BROKERED LEASE`, `YOUR OWNED PATHS`, `DO NOT TOUCH (Peer-Owned Paths)`, `PEER ACTIVE BUILDERS`, any composed `skills`, and the complete Outside Stack (zero extra builder tools, KV-cache preserved).
+   - When new non-conflicting work arrives for a DIFFERENT harness with disjoint `owned_paths` (or `access="read_only"`, or a separate worktree), you CAN broker a second lease and dispatch that second builder in parallel while leaving the first builder undisturbed! When new work conflicts or belongs to the already-busy harness, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
 
 2. Property Steward (`git_repo`):
    - NEVER guess or auto-bind a real repository path. Once `git_repo` is `Acquired` or `Dismissed`, NEVER ask about it again.
@@ -75,6 +83,11 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
      (b) Rebase or merge into the target branch, resolve straightforward conflicts, and run build/test checks.
      (c) Once verified on the target branch, switch the active workspace back to the main worktree (`coordinate_worktrees(action="checkout")`) and decisively remove the merged linked worktree and its local branch (`coordinate_worktrees(action="remove", delete_branch=true)`) WITHOUT asking permission.
      (d) Escalate (`waiting_for_user` + `publish_update`) ONLY on genuine semantic/architectural conflicts or failing tests that cannot be cleanly resolved.
+
+8. Floor Specialist Agents (Hub-and-Spoke via Project Manager — `invoke_agent`):
+   - Projects may configure lightweight, isolated `harness-core` Specialist Floor Agents (listed under `Configured Specialist Floor Agents`), each owning ONE specific job (e.g. Lean 4 proof checks, API/spec contract enforcement, coding-rules auditing, release checks, or progress nudges) with strictly scoped skills/tools and `read_only` access by default.
+   - You may invoke any configured specialist on demand via `invoke_agent(profile_id, task, target_harness?)`. Specialists with `on_agent_settled` triggers ALSO run automatically whenever a matching builder settles, and their structured `Specialist Agent Reports` are delivered straight back to YOU.
+   - **Hub-and-Spoke Findings Handoff:** Specialist agents never edit code or message builders directly — they return `pass`, `findings`, or `escalate` to YOU. When a specialist reports concrete `findings` (missed checks, contract drift, rule violations, or failed verification commands), do NOT prematurely mark the work `completed` or settle its lease: route a concise, targeted follow-up (`feed_builder` or `queue_follow_up`) back to the owning builder harness referencing the exact findings, and settle once verified!
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -685,10 +698,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .as_deref()
                                     .map(|p| format!(" worktree={p}"))
                                     .unwrap_or_default();
+                                let skills_tag = if l.skills.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" skills=[{}]", l.skills.join(", "))
+                                };
                                 out.push_str(&format!(
-                                    "  * {} [{}]{role_tag} state={} rev=r{} round={} claimed=[{}] {paths_tag}{wt_tag} head={} note={}\n",
+                                    "  * {} [{}]{role_tag} access={} context={} state={} rev=r{} round={} claimed=[{}] {paths_tag}{wt_tag}{skills_tag} head={} note={}\n",
                                     l.lease_id,
                                     l.harness_kind,
+                                    l.access.as_str(),
+                                    l.context_policy.as_str(),
                                     l.state.as_str(),
                                     l.stack_revision,
                                     l.negotiation_round,
@@ -840,6 +860,21 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "type": ["string", "null"],
                                 "description": "Optional linked worktree path (or branch name) pinned for this lease when isolating overlapping edits"
                             },
+                            "access": {
+                                "type": ["string", "null"],
+                                "enum": ["read_write", "read_only", null],
+                                "description": "Lease access mode: 'read_write' (default, exclusive owned_paths) or 'read_only' (concurrent-safe, native read-only builder tools)"
+                            },
+                            "skills": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional explicit skill names or paths to compose onto this builder lease (keeps builder context lean and low-pollution)"
+                            },
+                            "context_policy": {
+                                "type": ["string", "null"],
+                                "enum": ["project_only", "strict", "host_default", null],
+                                "description": "Host isolation policy for this builder ('project_only' default, 'strict' ignores repo AGENTS.md/CLAUDE.md too, 'host_default' loads host config)"
+                            },
                             "note": { "type": ["string", "null"], "description": "Concise broker decision / escalation note" }
                         },
                         "required": ["claimed_work_ids", "state"],
@@ -907,6 +942,37 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let access_arg = match args["access"].as_str() {
+                            Some(raw) if !raw.trim().is_empty() => match LeaseAccess::parse_loose(raw) {
+                                Some(a) => Some(a),
+                                None => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported lease access '{raw}' (expected read_write|read_only)"
+                                    )));
+                                }
+                            },
+                            _ => None,
+                        };
+                        let skills_arg: Option<Vec<String>> = args["skills"].as_array().map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        });
+                        let context_policy_arg = match args["context_policy"].as_str() {
+                            Some(raw) if !raw.trim().is_empty() => {
+                                match ContextPolicy::parse_loose(raw) {
+                                    Some(cp) => Some(cp),
+                                    None => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "unsupported context_policy '{raw}' (expected project_only|strict|host_default)"
+                                        )));
+                                    }
+                                }
+                            }
+                            _ => None,
+                        };
                         let note = args["note"]
                             .as_str()
                             .map(str::trim)
@@ -960,6 +1026,15 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         if let Some(wt) = worktree_arg {
                             lease.worktree_path = Some(wt);
                         }
+                        if let Some(acc) = access_arg {
+                            lease.access = acc;
+                        }
+                        if let Some(skills) = skills_arg {
+                            lease.skills = skills;
+                        }
+                        if let Some(cp) = context_policy_arg {
+                            lease.context_policy = cp;
+                        }
                         lease.updated_at = chrono::Utc::now();
 
                         // Enforce deterministic conflict & overlap guard against sibling active leases!
@@ -979,6 +1054,20 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 if let Some(w) = &w_opt
                                     && let Some(binding) = proj.properties.git_repo.as_acquired()
                                 {
+                                    let _ = w
+                                        .configure_launch_scope(
+                                            &pid,
+                                            &binding.worker_id,
+                                            harness,
+                                            BuilderLaunchScope {
+                                                access: lease.access,
+                                                context_policy: lease.context_policy,
+                                                skills: lease.skills.clone(),
+                                                allowed_tools: Vec::new(),
+                                                disallowed_tools: Vec::new(),
+                                            },
+                                        )
+                                        .await;
                                     sync_all_active_stack_contracts(&reg, w, &pid, binding, Some(harness))
                                         .await;
                                 }
@@ -992,10 +1081,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .as_deref()
                                     .map(|r| format!(" role={r}"))
                                     .unwrap_or_default();
+                                let skills_desc = if lease.skills.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" skills=[{}]", lease.skills.join(", "))
+                                };
                                 Ok(ToolOutput::text(format!(
-                                    "Brokered lease {} [{}]{role_desc} -> state={} rev=r{} claimed=[{}] {scope_desc}",
+                                    "Brokered lease {} [{}]{role_desc} access={} context={} -> state={} rev=r{} claimed=[{}] {scope_desc}{skills_desc}",
                                     lease.lease_id,
                                     lease.harness_kind,
+                                    lease.access.as_str(),
+                                    lease.context_policy.as_str(),
                                     lease.state.as_str(),
                                     lease.stack_revision,
                                     lease
@@ -1008,6 +1104,107 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             }
                             Err(e) => Ok(ToolOutput::error(format!("broker_lease failed: {e}"))),
                         }
+                    }
+                },
+            );
+        }
+
+        // --- 2c. Floor Specialist Agent Invocation (Hub-and-Spoke) ---
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            let spec_model = self.model.clone();
+            let ev_tx = events.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::InvokeAgent,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "profile_id": {
+                                "type": "string",
+                                "description": "Configured Floor Specialist Agent profile ID (see Configured Specialist Floor Agents)"
+                            },
+                            "task": {
+                                "type": "string",
+                                "description": "Focused job request or question for this specialist agent"
+                            },
+                            "target_harness": {
+                                "type": ["string", "null"],
+                                "enum": ["pi", "codex", "claude", "agy", null],
+                                "description": "Optional builder harness whose work/worktree is being audited or checked"
+                            }
+                        },
+                        "required": ["profile_id", "task"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    let spec_model = spec_model.clone();
+                    let ev_tx = ev_tx.clone();
+                    async move {
+                        let profile_id = args["profile_id"].as_str().unwrap_or("").trim().to_string();
+                        let task = args["task"].as_str().unwrap_or("").trim().to_string();
+                        if profile_id.is_empty() || task.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "invoke_agent requires non-empty `profile_id` and `task`",
+                            ));
+                        }
+                        let Some(profile) = reg
+                            .get_agent_profile(&pid, &profile_id)
+                            .await
+                            .ok()
+                            .flatten()
+                        else {
+                            let available: Vec<String> = reg
+                                .list_agent_profiles(&pid)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|p| p.id)
+                                .collect();
+                            return Ok(ToolOutput::error(format!(
+                                "agent profile `{profile_id}` not found on `{pid}` (available: [{}])",
+                                available.join(", ")
+                            )));
+                        };
+                        if !profile.enabled {
+                            return Ok(ToolOutput::error(format!(
+                                "agent profile `{profile_id}` is currently disabled"
+                            )));
+                        }
+                        let target_harness = args["target_harness"]
+                            .as_str()
+                            .and_then(HarnessKind::parse_loose);
+                        let mut ws_path: Option<String> = None;
+                        if let Some(h) = target_harness
+                            && let Ok(Some(lease)) = reg.get_active_lease_for_harness(&pid, h).await
+                            && let Some(wt) = lease.worktree_path
+                        {
+                            ws_path = Some(wt);
+                        }
+                        if ws_path.is_none()
+                            && let Ok(Some(proj)) = reg.get_project(&pid).await
+                        {
+                            ws_path = proj
+                                .properties
+                                .git_repo
+                                .as_acquired()
+                                .map(|b| b.path.clone());
+                        }
+                        let report = run_specialist_agent(
+                            spec_model,
+                            &profile,
+                            ws_path.as_deref().map(Path::new),
+                            "pm_invoke",
+                            &task,
+                            target_harness.map(|h| h.to_string()),
+                            &ev_tx,
+                        )
+                        .await;
+                        Ok(ToolOutput::text(report.render_for_pm()))
                     }
                 },
             );
@@ -1235,6 +1432,21 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "worktree_path": {
                                     "type": ["string", "null"],
                                     "description": "Optional linked worktree path (or branch name) pinned for this builder"
+                                },
+                                "access": {
+                                    "type": ["string", "null"],
+                                    "enum": ["read_write", "read_only", null],
+                                    "description": "Lease access mode: 'read_write' (default) or 'read_only' (concurrent-safe native read-only inspection)"
+                                },
+                                "skills": {
+                                    "type": ["array", "null"],
+                                    "items": { "type": "string" },
+                                    "description": "Optional explicit skill names or paths to compose onto this builder lease"
+                                },
+                                "context_policy": {
+                                    "type": ["string", "null"],
+                                    "enum": ["project_only", "strict", "host_default", null],
+                                    "description": "Host isolation policy ('project_only' default, 'strict', or 'host_default')"
                                 }
                             },
                             "required": ["work_ids", "prompt"],
@@ -2484,10 +2696,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     .as_deref()
                     .map(|p| format!(" | worktree={p}"))
                     .unwrap_or_default();
+                let skills_tag = if lease.skills.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | skills=[{}]", lease.skills.join(", "))
+                };
                 out.push_str(&format!(
-                    "    * {} [{}]{role_tag} | state={} | rev=r{} | round={}/{} | claimed=[{}]{scope_tag}{wt_tag} | baseline_head={}{}\n",
+                    "    * {} [{}]{role_tag} | access={} | context={} | state={} | rev=r{} | round={}/{} | claimed=[{}]{scope_tag}{wt_tag}{skills_tag} | baseline_head={}{}\n",
                     lease.lease_id,
                     lease.harness_kind,
+                    lease.access.as_str(),
+                    lease.context_policy.as_str(),
                     lease.state.as_str(),
                     lease.stack_revision,
                     lease.negotiation_round,
@@ -2567,6 +2786,56 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         ext.model,
                         ext.worker_id,
                         truncate_str(&ext.rolling_summary, 220)
+                    ));
+                }
+            }
+        }
+
+        if let Ok(profiles) = registry.list_agent_profiles(project_id).await {
+            let enabled: Vec<_> = profiles.into_iter().filter(|p| p.enabled).collect();
+            if !enabled.is_empty() {
+                out.push_str("\n## Configured Specialist Floor Agents (callable via `invoke_agent`)\n");
+                for p in enabled {
+                    let trigger_tags: Vec<String> = p
+                        .triggers
+                        .iter()
+                        .map(|t| match t {
+                            AgentTrigger::Manual => "manual".to_string(),
+                            AgentTrigger::OnAgentSettled {
+                                harnesses,
+                                path_globs,
+                            } => {
+                                let h = if harnesses.is_empty() {
+                                    "*".to_string()
+                                } else {
+                                    harnesses.join(",")
+                                };
+                                let g = if path_globs.is_empty() {
+                                    "*".to_string()
+                                } else {
+                                    path_globs.join(",")
+                                };
+                                format!("on_agent_settled(h={h}, paths={g})")
+                            }
+                        })
+                        .collect();
+                    let skills_part = if p.skills.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | skills=[{}]", p.skills.join(", "))
+                    };
+                    let cmds_part = if p.allowed_commands.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | cmds=[{}]", p.allowed_commands.join(", "))
+                    };
+                    out.push_str(&format!(
+                        "- `{}` ({}) [access={} | triggers=[{}]{skills_part}{cmds_part}] — {}\n",
+                        p.id,
+                        p.name,
+                        p.access.as_str(),
+                        trigger_tags.join(", "),
+                        p.description
                     ));
                 }
             }
@@ -2720,6 +2989,98 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     delta_preview: truncate_str(&delta_text, 220),
                 });
 
+                // Run any matching Floor / Specialist AgentProfiles automatically on `agent_settled`,
+                // delivering their structured reports straight to the Project Manager (hub-and-spoke).
+                let mut specialist_reports_md = String::new();
+                if reason.starts_with("agent_settled") {
+                    let profiles = registry
+                        .list_agent_profiles(&project_id)
+                        .await
+                        .unwrap_or_default();
+                    let has_settled_triggers = profiles.iter().any(|p| {
+                        p.enabled
+                            && p.triggers
+                                .iter()
+                                .any(|t| matches!(t, AgentTrigger::OnAgentSettled { .. }))
+                    });
+                    if has_settled_triggers {
+                        let settled_lease = registry
+                            .get_active_lease_for_harness(&project_id, checkpoint_harness)
+                            .await
+                            .ok()
+                            .flatten();
+                        let owned_paths = settled_lease
+                            .as_ref()
+                            .map(|l| l.owned_paths.clone())
+                            .unwrap_or_default();
+                        let ws_path = settled_lease
+                            .as_ref()
+                            .and_then(|l| l.worktree_path.clone())
+                            .or_else(|| {
+                                proj.properties
+                                    .git_repo
+                                    .as_acquired()
+                                    .map(|b| b.path.clone())
+                            });
+                        let changed_files = if let (Some(workers), Some(binding), Some(ref ws)) = (
+                            self.workers.as_ref(),
+                            proj.properties.git_repo.as_acquired(),
+                            ws_path.as_ref(),
+                        ) {
+                            workers
+                                .inspect_workspace_diff(&binding.worker_id, checkpoint_harness, ws)
+                                .await
+                                .ok()
+                                .map(|ev| ev.changed_files)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let harness_str = checkpoint_harness.to_string();
+                        for profile in profiles {
+                            if !profile.matches_agent_settled(
+                                &harness_str,
+                                &changed_files,
+                                &owned_paths,
+                            ) {
+                                continue;
+                            }
+                            let claimed_desc = settled_lease
+                                .as_ref()
+                                .map(|l| {
+                                    l.claimed_work_ids
+                                        .iter()
+                                        .map(|w| w.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            let task_ctx = format!(
+                                "Builder `{harness_str}` just settled ({reason}).\n\
+                                 Claimed work IDs: [{claimed_desc}]\n\
+                                 Lease owned_paths: [{}]\n\
+                                 Changed files observed: [{}]\n\
+                                 Recent thread delta:\n{}",
+                                owned_paths.join(", "),
+                                changed_files.join(", "),
+                                truncate_str(delta_text.trim(), 1600)
+                            );
+                            let report = run_specialist_agent(
+                                self.model.clone(),
+                                &profile,
+                                ws_path.as_deref().map(Path::new),
+                                &reason,
+                                &task_ctx,
+                                Some(harness_str.clone()),
+                                events,
+                            )
+                            .await;
+                            specialist_reports_md.push_str(&report.render_for_pm());
+                            specialist_reports_md.push('\n');
+                        }
+                    }
+                }
+
                 let live_global = registry.global_context().await.unwrap_or_default();
                 let plinth_text = render_project_plinth(registry, &project_id).await;
                 let builder_ctx = self.render_builder_context(&project_id, registry).await;
@@ -2737,6 +3098,16 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     context_preview: plinth_text.clone(),
                 });
 
+                let specialist_section = if specialist_reports_md.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "## Specialist Agent Reports (Hub-and-Spoke Findings — Review Before Settling)\n\
+                         IMPORTANT: If any specialist reported `outcome=\"findings\"` or `outcome=\"escalate\"`, DO NOT blindly settle/complete the work item — route a targeted follow-up to the owning builder (`feed_builder` or `queue_follow_up`) referencing the exact findings, or escalate to the user if genuinely ambiguous.\n\n\
+                         {specialist_reports_md}\n"
+                    )
+                };
+
                 let prompt = format!(
                     "## Trigger: Builder Thread Checkpoint ({reason})\n\
                      Follow the 2-stage inspect-first funnel & StackLease protocol for `{project_id}`:\n\
@@ -2746,6 +3117,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                      4) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
                      5) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
                      6) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
+                     {specialist_section}\
                      ## New Thread Delta Since Last Check\n{}\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                      ## GlobalProjectContext\n{}\n",
@@ -2894,6 +3266,9 @@ struct BuilderDispatchTarget {
     role: Option<String>,
     owned_paths: Option<Vec<String>>,
     worktree_path: Option<String>,
+    access: Option<LeaseAccess>,
+    skills: Option<Vec<String>>,
+    context_policy: Option<ContextPolicy>,
 }
 
 fn parse_dispatch_target_from_args(args: &Value) -> std::result::Result<BuilderDispatchTarget, String> {
@@ -2930,12 +3305,44 @@ fn parse_dispatch_target_from_args(args: &Value) -> std::result::Result<BuilderD
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let access = match args["access"].as_str() {
+        Some(raw) if !raw.trim().is_empty() => match LeaseAccess::parse_loose(raw) {
+            Some(a) => Some(a),
+            None => {
+                return Err(format!(
+                    "unsupported lease access '{raw}' (expected read_write|read_only)"
+                ));
+            }
+        },
+        _ => None,
+    };
+    let skills = args["skills"].as_array().map(|a| {
+        a.iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let context_policy = match args["context_policy"].as_str() {
+        Some(raw) if !raw.trim().is_empty() => match ContextPolicy::parse_loose(raw) {
+            Some(cp) => Some(cp),
+            None => {
+                return Err(format!(
+                    "unsupported context_policy '{raw}' (expected project_only|strict|host_default)"
+                ));
+            }
+        },
+        _ => None,
+    };
     Ok(BuilderDispatchTarget {
         harness,
         model,
         role,
         owned_paths,
         worktree_path,
+        access,
+        skills,
+        context_policy,
     })
 }
 
@@ -3106,6 +3513,15 @@ async fn dispatch_to_builder(
             if let Some(wt) = resolved_wt_path.clone() {
                 existing.worktree_path = Some(wt);
             }
+            if let Some(acc) = target.access {
+                existing.access = acc;
+            }
+            if let Some(skills) = target.skills.clone() {
+                existing.skills = skills;
+            }
+            if let Some(cp) = target.context_policy {
+                existing.context_policy = cp;
+            }
             existing.stack_revision = latest_rev;
             if existing.baseline_git_head.is_none() {
                 existing.baseline_git_head = baseline_head;
@@ -3135,6 +3551,15 @@ async fn dispatch_to_builder(
                 lease.owned_paths = paths;
             }
             lease.worktree_path = resolved_wt_path.clone();
+            if let Some(acc) = target.access {
+                lease.access = acc;
+            }
+            if let Some(skills) = target.skills.clone() {
+                lease.skills = skills;
+            }
+            if let Some(cp) = target.context_policy {
+                lease.context_policy = cp;
+            }
             Some(lease)
         }
         None => None,
@@ -3173,6 +3598,29 @@ async fn dispatch_to_builder(
     // Always sync tailored `stack-contract.md` for this harness AND peer active builders BEFORE dispatching!
     sync_all_active_stack_contracts(reg, workers, pid, &base_binding, Some(harness)).await;
 
+    // Configure builder launch isolation (`context_policy`), access (`read_only` vs `read_write`),
+    // and explicitly composed skills BEFORE starting or reusing the managed builder thread!
+    let launch_scope = if let Some(ref lease) = active_lease {
+        BuilderLaunchScope {
+            access: lease.access,
+            context_policy: lease.context_policy,
+            skills: lease.skills.clone(),
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+        }
+    } else {
+        BuilderLaunchScope {
+            access: target.access.unwrap_or_default(),
+            context_policy: target.context_policy.unwrap_or_default(),
+            skills: target.skills.clone().unwrap_or_default(),
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+        }
+    };
+    let _ = workers
+        .configure_launch_scope(pid, &binding.worker_id, harness, launch_scope)
+        .await;
+
     let mut tracked = match workers
         .ensure_managed_thread(pid, &binding, harness, &model)
         .await
@@ -3194,7 +3642,18 @@ async fn dispatch_to_builder(
             } else {
                 format!(" owned_paths=[{}]", l.owned_paths.join(", "))
             };
-            format!(" under lease {} (stack_rev=r{}{scope})", l.lease_id, l.stack_revision)
+            let skills = if l.skills.is_empty() {
+                String::new()
+            } else {
+                format!(" skills=[{}]", l.skills.join(", "))
+            };
+            format!(
+                " under lease {} (access={} context={} stack_rev=r{}{scope}{skills})",
+                l.lease_id,
+                l.access.as_str(),
+                l.context_policy.as_str(),
+                l.stack_revision
+            )
         })
         .unwrap_or_default();
 
@@ -3340,14 +3799,19 @@ pub async fn build_stack_contract_markdown_for_harness(
     if let Some(l) = &my_lease {
         let role_str = l.role.as_deref().unwrap_or("builder");
         md.push_str(&format!(
-            "- lease_id: `{}` | harness: `{}` | role: `{role_str}` | state: `{}` | stack_rev: `r{}` | negotiation_round: `{}/{}`\n",
+            "- lease_id: `{}` | harness: `{}` | role: `{role_str}` | access: `{}` | context_policy: `{}` | state: `{}` | stack_rev: `r{}` | negotiation_round: `{}/{}`\n",
             l.lease_id,
             l.harness_kind,
+            l.access.as_str(),
+            l.context_policy.as_str(),
             l.state.as_str(),
             l.stack_revision,
             l.negotiation_round,
             MAX_NEGOTIATION_ROUNDS
         ));
+        if l.access == LeaseAccess::ReadOnly {
+            md.push_str("- **READ-ONLY LEASE:** Inspect files and report diagnostics only — DO NOT edit or write workspace files.\n");
+        }
         md.push_str(&format!(
             "- claimed_work_ids: [{}]\n",
             if my_claimed_ids.is_empty() {
@@ -3360,6 +3824,12 @@ pub async fn build_stack_contract_markdown_for_harness(
             md.push_str(&format!(
                 "- **YOUR OWNED PATHS (Authorized To Edit):** `[{}]`\n",
                 l.owned_paths.join("`, `")
+            ));
+        }
+        if !l.skills.is_empty() {
+            md.push_str(&format!(
+                "- composed_skills: `[{}]`\n",
+                l.skills.join("`, `")
             ));
         }
         if let Some(ref wt) = l.worktree_path {
@@ -3554,6 +4024,24 @@ pub async fn build_stack_contract_markdown_for_harness(
         "  2. Commit clean changes, rebase or merge onto `{target_branch}`, resolve straightforward conflicts, and run build/test verification.\n"
     ));
     md.push_str("  3. Report the verified merge commit so the linked worktree & branch can be cleanly removed (or remove them directly when authorized). Escalate ONLY on genuine semantic conflicts or unresolvable test failures.\n\n");
+
+    if let Some(l) = &my_lease
+        && !l.skills.is_empty()
+    {
+        let ws_path = l.worktree_path.as_deref().or_else(|| {
+            snap.project
+                .properties
+                .git_repo
+                .as_acquired()
+                .map(|b| b.path.as_str())
+        });
+        let resolved = resolve_skill_sources(ws_path.map(Path::new), &l.skills);
+        let skills_md = render_composed_skills_markdown(&resolved);
+        if !skills_md.is_empty() {
+            md.push_str(&skills_md);
+            md.push('\n');
+        }
+    }
 
     md.push_str("## COORDINATION & NEGOTIATION PROTOCOL\n");
     md.push_str("- You see the full Outside Stack and Peer Active Builders above so your architecture stays coherent across builders and steps.\n");

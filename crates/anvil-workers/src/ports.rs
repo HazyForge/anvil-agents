@@ -4,6 +4,7 @@ use tokio::sync::broadcast;
 
 use crate::error::Result;
 use crate::runtime::HarnessCapabilities;
+use crate::skills::BuilderLaunchScope;
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -51,6 +52,16 @@ pub trait WorkerHarnessAdapter: Send + Sync {
         project_id: &ProjectId,
         contract_markdown: &str,
     ) -> Result<()>;
+
+    /// Configure the low-pollution launch isolation & skill-composition scope (`LeaseAccess`,
+    /// `ContextPolicy`, composed `skills`, tool allow/deny lists) for `project_id`'s managed thread.
+    async fn configure_launch_scope(
+        &self,
+        _project_id: &ProjectId,
+        _scope: BuilderLaunchScope,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Run a read-only, ephemeral side-thread consultation inside `binding` without disturbing the
     /// active managed builder thread.

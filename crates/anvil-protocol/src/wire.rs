@@ -253,6 +253,16 @@ pub enum ClientRequest {
     TriggerFeeder {
         project_id: String,
     },
+    ListAgentProfiles {
+        project_id: String,
+    },
+    UpsertAgentProfile {
+        profile: Value,
+    },
+    DeleteAgentProfile {
+        project_id: String,
+        profile_id: String,
+    },
 
     // --- Device Pairing & Notification Hooks ---
     CreatePairingCode {

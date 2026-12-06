@@ -66,6 +66,9 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/projects/harness-events", get(project_harness_events))
         .route("/api/projects/evidence", get(project_evidence))
         .route("/api/projects/lease", get(project_lease))
+        .route("/api/projects/agents", get(list_project_agents))
+        .route("/api/projects/agents/upsert", post(upsert_project_agent))
+        .route("/api/projects/agents/delete", post(delete_project_agent))
         .route("/api/projects/fs-tree", get(project_fs_tree))
         .route("/api/projects/file-diff", get(project_file_diff))
         .route("/api/projects/open-in-editor", post(project_open_in_editor))
@@ -822,6 +825,59 @@ async fn project_lease(
                 })),
             )
         }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectAgentsQuery {
+    project_id: String,
+}
+
+async fn list_project_agents(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ProjectAgentsQuery>,
+) -> impl IntoResponse {
+    match bridge.list_agent_profiles(q.project_id).await {
+        Ok(profiles) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "profiles": profiles })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn upsert_project_agent(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    match bridge.upsert_agent_profile(body).await {
+        Ok(profile) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "profile": profile })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteProjectAgentReq {
+    project_id: String,
+    profile_id: String,
+}
+
+async fn delete_project_agent(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<DeleteProjectAgentReq>,
+) -> impl IntoResponse {
+    match bridge
+        .delete_agent_profile(req.project_id, req.profile_id)
+        .await
+    {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": deleted })),
+        ),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

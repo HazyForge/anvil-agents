@@ -441,12 +441,87 @@ impl LeaseState {
     }
 }
 
+/// Whether a brokered `StackLease` (or specialist agent) has read-write or read-only workspace access.
+///
+/// `ReadOnly` leases never collide with concurrent `ReadWrite` or `ReadOnly` leases on the same
+/// worktree, and automatically map to native read-only harness restrictions (`codex` `read-only`
+/// sandbox, `claude` read-only tool allowlist, `pi` read-only tools).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseAccess {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+impl LeaseAccess {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read_write",
+            Self::ReadOnly => "read_only",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read_write" | "rw" | "write" | "readwrite" => Some(Self::ReadWrite),
+            "read_only" | "ro" | "readonly" | "read" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+
+    pub const fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+
+    pub const fn is_read_write(&self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+/// Controls how much host/repo ambient context (`AGENTS.md`, `CLAUDE.md`, global skills, global MCPs)
+/// a spawned builder harness or specialist agent is allowed to auto-discover.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPolicy {
+    /// Block global user skills/MCPs/dotfiles and ancestor `AGENTS.md` above the repo,
+    /// allowing only the bound project's own root docs plus explicitly composed Anvil skills.
+    #[default]
+    ProjectOnly,
+    /// Maximum isolation: suppress ALL auto-discovered `AGENTS.md`/`CLAUDE.md`, global skills,
+    /// and global MCP servers; inject ONLY Anvil's `stack-contract.md` + explicitly composed skills.
+    Strict,
+    /// Inherit the machine's default global skills, MCPs, and agent files unchanged.
+    HostDefault,
+}
+
+impl ContextPolicy {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ProjectOnly => "project_only",
+            Self::Strict => "strict",
+            Self::HostDefault => "host_default",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "project_only" | "project" => Some(Self::ProjectOnly),
+            "strict" | "isolated" | "minimal" => Some(Self::Strict),
+            "host_default" | "host" | "default" | "inherit" => Some(Self::HostDefault),
+            _ => None,
+        }
+    }
+}
+
 /// Explicit brokered ownership contract over 1..N Outside Stack items for a single builder thread.
 ///
 /// Multiple distinct harnesses (e.g. `codex` on backend + `claude` on UI) may hold concurrent open
-/// `StackLease`s on the same project as long as they claim distinct work items AND either disjoint
-/// `owned_paths` on the same worktree OR isolated `worktree_path` checkouts. Within the same
-/// `(worker_id, harness_kind)`, at most one open lease exists at a time.
+/// `StackLease`s on the same project as long as:
+/// - Any `ReadOnly` lease may always run concurrently without path conflicts, OR
+/// - Concurrent `ReadWrite` leases claim distinct work items AND either disjoint `owned_paths`
+///   on the same worktree OR isolated `worktree_path` checkouts.
+/// Within the same `(worker_id, harness_kind)`, at most one open lease exists at a time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackLease {
     pub lease_id: String,
@@ -471,12 +546,21 @@ pub struct StackLease {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// Disjoint path prefixes/globs owned exclusively by this leased builder (e.g. `["backend/**", "docs/API_CONTRACT.md"]`).
-    /// Empty means whole-workspace exclusive ownership on this worktree.
+    /// Empty means whole-workspace exclusive ownership on this worktree (when `access == ReadWrite`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owned_paths: Vec<String>,
     /// Optional git worktree path pinned for this lease (`None` uses the project's default bound workspace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// Read-write (`default`) vs read-only lease access.
+    #[serde(default)]
+    pub access: LeaseAccess,
+    /// Explicitly composed skills attached to this builder lease (keeps context pollution minimal).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Ambient host/repo context isolation policy for this leased builder session.
+    #[serde(default)]
+    pub context_policy: ContextPolicy,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -556,9 +640,35 @@ impl StackLease {
             role: None,
             owned_paths: Vec::new(),
             worktree_path: None,
+            access: LeaseAccess::ReadWrite,
+            skills: Vec::new(),
+            context_policy: ContextPolicy::ProjectOnly,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn with_access(mut self, access: LeaseAccess) -> Self {
+        self.access = access;
+        self
+    }
+
+    pub fn with_skills<I, S>(mut self, skills: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.skills = skills
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_context_policy(mut self, policy: ContextPolicy) -> Self {
+        self.context_policy = policy;
+        self
     }
 
     pub fn with_role(mut self, role: impl Into<String>) -> Self {
@@ -598,16 +708,22 @@ impl StackLease {
 
     /// Check whether this candidate open lease conflicts with another open lease on the same project.
     ///
-    /// Two leases on different `(worker_id, harness_kind)` conflict if:
-    /// 1. They claim any overlapping `WorkItemId`, OR
-    /// 2. They share the same effective workspace/worktree path (resolved against `default_workspace_path`)
-    ///    AND either lease holds a whole-repo lock (`owned_paths.is_empty()`) or any owned path overlaps.
+    /// Rules:
+    /// - If either lease is `ReadOnly`, they NEVER conflict (read-only observers/auditors coexist
+    ///   freely with active read-write builders on the same worktree and work items).
+    /// - Two open `ReadWrite` leases on different `(worker_id, harness_kind)` conflict if:
+    ///   1. They claim any overlapping `WorkItemId`, OR
+    ///   2. They share the same effective workspace/worktree path (resolved against `default_workspace_path`)
+    ///      AND either lease holds a whole-repo lock (`owned_paths.is_empty()`) or any owned path overlaps.
     pub fn conflicts_with(
         &self,
         other: &StackLease,
         default_workspace_path: Option<&str>,
     ) -> Option<LeaseConflict> {
         if !self.state.is_open() || !other.state.is_open() {
+            return None;
+        }
+        if self.access.is_read_only() || other.access.is_read_only() {
             return None;
         }
         if self.lease_id == other.lease_id

@@ -711,6 +711,9 @@ fn builder_station_property_steward_and_unsure_ask_factory_render_cleanly() {
             role: None,
             owned_paths: Vec::new(),
             worktree_path: None,
+            access: "read_write".into(),
+            skills: Vec::new(),
+            context_policy: "project_only".into(),
             note: Some("Dispatched via prompt".into()),
         }
     );
@@ -2559,6 +2562,9 @@ fn multi_builder_concurrent_bays_render_distinct_scoped_leases_and_clean_host_la
         role: Some("backend".into()),
         owned_paths: vec!["backend/**".into(), "docs/API_CONTRACT.md".into()],
         worktree_path: None,
+        access: "read_write".into(),
+        skills: Vec::new(),
+        context_policy: "project_only".into(),
         note: Some("Codex owns Rust backend".into()),
     });
     engine.apply(anvil_iso::VizEvent::LeaseUpdated {
@@ -2574,6 +2580,9 @@ fn multi_builder_concurrent_bays_render_distinct_scoped_leases_and_clean_host_la
         role: Some("ui".into()),
         owned_paths: vec!["frontend/**".into()],
         worktree_path: None,
+        access: "read_write".into(),
+        skills: Vec::new(),
+        context_policy: "project_only".into(),
         note: Some("Claude owns Vite UI".into()),
     });
     engine.apply(anvil_iso::VizEvent::FeederDispatched {
@@ -2678,6 +2687,108 @@ fn multi_builder_concurrent_bays_render_distinct_scoped_leases_and_clean_host_la
         l_detail.as_deref().unwrap_or("").contains("ubuntu-wsl")
             && l_detail.as_deref().unwrap_or("").contains("[UI]"),
         "expected [UI] + ubuntu-wsl on Claude ModelTag, got {l_detail:?}"
+    );
+}
+
+#[test]
+fn specialist_agent_pods_readonly_bay_and_composed_skills_render_cleanly() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "pulse-flags".into(),
+        name: "Pulse Flags".into(),
+        summary: "Test specialist pods + RO bay + composed skills".into(),
+        default_agent: "codex".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::LeaseUpdated {
+        project_id: "pulse-flags".into(),
+        lease_id: "lease-ro-1".into(),
+        harness: "claude".into(),
+        worker_id: "local".into(),
+        thread_id: "claude-pulse-flags".into(),
+        stack_revision: 2,
+        claimed_work_ids: vec!["wi-1".into()],
+        state: "active".into(),
+        negotiation_round: 0,
+        role: Some("auditor".into()),
+        owned_paths: Vec::new(),
+        worktree_path: None,
+        access: "read_only".into(),
+        skills: vec!["rust-api-rules".into(), "lean-proofs".into()],
+        context_policy: "strict".into(),
+        note: Some("Read-only contract review".into()),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectToolCallStarted {
+        call_id: "pm-1".into(),
+        tool_call_id: "tc-invoke-1".into(),
+        burst_id: "b-1".into(),
+        project_id: "pulse-flags".into(),
+        tool_name: "invoke_agent".into(),
+        arguments_summary: "profile_id=\"spec-auditor\"".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::SpecialistAgentUpdated {
+        project_id: "pulse-flags".into(),
+        profile_id: "spec-auditor".into(),
+        profile_name: "Spec & Rules Auditor".into(),
+        trigger: "agent_settled:codex".into(),
+        access: "read_only".into(),
+        status: "findings".into(),
+        target_harness: Some("codex".into()),
+        skills: vec!["rust-api-rules".into()],
+        summary: "Found API contract drift on /api/flags/stats.".into(),
+        findings: vec!["docs/API_CONTRACT.md missing response schema".into()],
+    });
+
+    let scene = engine.render_scene();
+
+    // 1. Specialist Agent Pod rendered on Floor Dock with findings badge + return connector to PM!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, inspect: Some(info), .. }
+            if id == "pspec_pulse-flags_spec-auditor" && info.badge.contains("FINDINGS")
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, .. }
+            if id == "conn_spec_pulse-flags_spec-auditor"
+    )));
+
+    // 2. Composed Skills cartridge (`2sk`) and `[RO]` bay badge rendered cleanly!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pbuilder_skills_pulse-flags_claude" && lbl == "2sk"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, inspect: Some(info), .. }
+            if id == "pbuilder_pad_pulse-flags" && info.title.contains("[RO]")
+    )));
+
+    // 3. `invoke_agent` tool slab on row 4 fits strictly inside `ptool_deck` (`10.6..19.0`)!
+    let invoke_box = scene.primitives.iter().find_map(|p| match p {
+        anvil_iso::RenderPrimitive::Box { id, y, d, .. }
+            if id == "ptool_pulse-flags_invoke_agent" =>
+        {
+            Some((y, d))
+        }
+        _ => None,
+    });
+    let deck_box = scene.primitives.iter().find_map(|p| match p {
+        anvil_iso::RenderPrimitive::Box { id, y, d, .. }
+            if id == "ptool_deck_pulse-flags" =>
+        {
+            Some((y, d))
+        }
+        _ => None,
+    });
+    let (iy, id) = invoke_box.expect("invoke_agent tool box present");
+    let (dy, dd) = deck_box.expect("ptool_deck present");
+    assert!(
+        iy >= dy && iy + id <= dy + dd,
+        "invoke_agent ({iy}..{}) must fit inside ptool_deck ({dy}..{})",
+        iy + id,
+        dy + dd
     );
 }
 

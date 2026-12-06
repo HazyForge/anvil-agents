@@ -4,9 +4,9 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 use crate::types::{
-    GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, KbDoc, NewHarnessEvent, NewWorkItem,
-    Project, ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack, StackLease,
-    TrackedThread, WorkItem, WorkItemId,
+    AgentProfile, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, KbDoc,
+    NewHarnessEvent, NewWorkItem, Project, ProjectId, ProjectProperties, ProjectSnapshot,
+    ProjectStack, StackLease, TrackedThread, WorkItem, WorkItemId,
 };
 
 /// Swappable database adapter for projects and per-project job stacks.
@@ -52,6 +52,26 @@ pub trait ProjectStore: Send + Sync {
 
     /// List `StackLease` history for a project (newest first).
     async fn list_leases(&self, project_id: &ProjectId, limit: usize) -> Result<Vec<StackLease>>;
+
+    /// Insert or replace a per-project Floor / Specialist [`AgentProfile`].
+    async fn upsert_agent_profile(&self, profile: &AgentProfile) -> Result<()>;
+
+    /// Fetch one [`AgentProfile`] by `(project_id, profile_id)`.
+    async fn get_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<Option<AgentProfile>>;
+
+    /// List all [`AgentProfile`]s registered on a project (ordered by `id ASC`).
+    async fn list_agent_profiles(&self, project_id: &ProjectId) -> Result<Vec<AgentProfile>>;
+
+    /// Remove an [`AgentProfile`] from a project (returns `true` if one existed).
+    async fn delete_agent_profile(
+        &self,
+        project_id: &ProjectId,
+        profile_id: &str,
+    ) -> Result<bool>;
 
     /// Durably append one verbatim event record emitted by a builder harness.
     async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord>;
