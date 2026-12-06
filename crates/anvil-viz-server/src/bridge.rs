@@ -494,7 +494,10 @@ impl LiveBridge {
                                 is_error,
                                 summary,
                                 ..
-                            } if matches!(phase.as_str(), "completed" | "finished") && !*is_error => {
+                            } if matches!(phase.as_str(), "completed" | "finished")
+                                && !*is_error
+                                && crate::fs_tree::should_check_workspace_after_tool(tool_name) =>
+                            {
                                 let ws = ws_map.lock().await.get(project_id).cloned();
                                 let harness = th_map
                                     .lock()
@@ -512,15 +515,7 @@ impl LiveBridge {
                                         }
                                         "builder".to_string()
                                     });
-                                let lower_tool = tool_name.to_ascii_lowercase();
-                                let explicit_edit = lower_tool.contains("edit")
-                                    || lower_tool.contains("write")
-                                    || lower_tool.contains("file_change")
-                                    || lower_tool.contains("patch")
-                                    || lower_tool.contains("replace")
-                                    || lower_tool.contains("bash")
-                                    || lower_tool.contains("exec")
-                                    || lower_tool.contains("shell");
+                                let explicit_edit = crate::fs_tree::is_file_edit_tool(tool_name);
                                 ws.map(|w| {
                                     (
                                         project_id.clone(),
