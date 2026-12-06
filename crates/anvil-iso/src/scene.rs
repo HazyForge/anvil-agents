@@ -2241,33 +2241,24 @@ impl IsoSceneEngine {
                             slot.active_tool = None;
                         }
                     }
-                } else if git_repo_state == "acquired"
-                    && matches!(proj.builder_status.as_str(), "unbound" | "host_offline")
-                {
-                    proj.builder_status = "idle".to_string();
-                } else if git_repo_state != "acquired" && proj.builder_status == "idle" {
-                    proj.builder_status = "unbound".to_string();
-                }
-                let pref_h = normalize_harness_key(&proj.builder_harness);
-                let pref_worker = proj.worker_id.clone();
-                let pref_model = proj.builder_model.clone();
-                let target_status = if git_repo_state == "host_offline" {
-                    "host_offline".to_string()
                 } else if git_repo_state == "acquired" {
-                    "idle".to_string()
-                } else {
-                    "unbound".to_string()
-                };
-                let slot = ensure_builder_slot(proj, &pref_h, tick);
-                slot.worker_id = pref_worker;
-                if !pref_model.trim().is_empty() {
-                    slot.model = pref_model;
-                }
-                if matches!(slot.status.as_str(), "unbound" | "host_offline")
-                    || target_status == "host_offline"
-                    || (target_status == "unbound" && slot.status == "idle")
-                {
-                    slot.status = target_status;
+                    if matches!(proj.builder_status.as_str(), "unbound" | "host_offline") {
+                        proj.builder_status = "idle".to_string();
+                    }
+                    for slot in proj.builder_slots.values_mut() {
+                        if matches!(slot.status.as_str(), "unbound" | "host_offline") {
+                            slot.status = "idle".to_string();
+                        }
+                    }
+                } else if git_repo_state != "acquired" {
+                    if proj.builder_status == "idle" {
+                        proj.builder_status = "unbound".to_string();
+                    }
+                    for slot in proj.builder_slots.values_mut() {
+                        if slot.status == "idle" {
+                            slot.status = "unbound".to_string();
+                        }
+                    }
                 }
                 proj.last_event_note = Some(if builder_paused {
                     "builder paused".to_string()
@@ -4392,22 +4383,6 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
         }];
     }
     let mut slots: Vec<BuilderSlotViz> = proj.builder_slots.values().cloned().collect();
-    if slots.len() > 1 {
-        let has_real_non_pi = slots.iter().any(|s| s.harness != "pi");
-        if has_real_non_pi {
-            slots.retain(|s| {
-                if s.harness != "pi" {
-                    return true;
-                }
-                let untouched_placeholder = s.thread_id.is_none()
-                    && s.lease_id.is_none()
-                    && s.rolling_summary.trim().is_empty()
-                    && matches!(s.status.as_str(), "unbound" | "idle")
-                    && !proj.builder_harness.eq_ignore_ascii_case("pi");
-                !untouched_placeholder
-            });
-        }
-    }
     slots.sort_by(|a, b| {
         harness_sort_rank(&a.harness)
             .cmp(&harness_sort_rank(&b.harness))

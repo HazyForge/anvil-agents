@@ -2792,6 +2792,107 @@ fn specialist_agent_pods_readonly_bay_and_composed_skills_render_cleanly() {
     );
 }
 
+#[test]
+fn default_pi_property_never_fabricates_phantom_second_bay_when_codex_leases_first() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    let count_bays = |scene: &anvil_iso::RenderScene| -> usize {
+        scene
+            .primitives
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    anvil_iso::RenderPrimitive::Box { id, .. }
+                        if id == "pbuilder_pad_pulse-flags"
+                            || (id.starts_with("pbuilder_bay_pulse-flags_") && id.ends_with("_pad"))
+                )
+            })
+            .count()
+    };
+
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "pulse-flags".into(),
+        name: "Pulse Flags".into(),
+        summary: "Test bay transition truthfulness".into(),
+        default_agent: "pi".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
+        project_id: "pulse-flags".into(),
+        git_repo_state: "acquired".into(),
+        worker_id: "local".into(),
+        workspace_path: Some("/tmp/pulse-flags".into()),
+        verified_git: true,
+        preferred_harness: "pi".into(),
+        preferred_model: "openai-codex/gpt-6.2-sol".into(),
+        builder_paused: false,
+        desired_worktree_limit: 3,
+    });
+    assert_eq!(count_bays(&engine.render_scene()), 1, "standby bay before any builder starts");
+
+    // Step 30: Codex lease created inside feed_builder (before BuilderThreadUpdated!)
+    // MUST stay 1 bay (codex only), NEVER split into 2 bays (codex + phantom pi)!
+    engine.apply(anvil_iso::VizEvent::LeaseUpdated {
+        project_id: "pulse-flags".into(),
+        lease_id: "lease-codex-1".into(),
+        harness: "codex".into(),
+        worker_id: "local".into(),
+        thread_id: "codex-pulse-flags".into(),
+        stack_revision: 2,
+        claimed_work_ids: vec!["wi-1".into()],
+        state: "active".into(),
+        negotiation_round: 0,
+        role: Some("backend".into()),
+        owned_paths: vec!["backend/**".into()],
+        worktree_path: None,
+        access: "read_write".into(),
+        skills: vec!["pulse-api-rules".into()],
+        context_policy: "project_only".into(),
+        note: Some("Dispatched via prompt".into()),
+    });
+    let after_codex_lease = engine.render_scene();
+    assert_eq!(
+        count_bays(&after_codex_lease),
+        1,
+        "leasing codex on a default-pi project must transition cleanly to 1 codex bay without phantom pi"
+    );
+
+    // Step 32: Codex thread updates -> still 1 bay
+    engine.apply(anvil_iso::VizEvent::BuilderThreadUpdated {
+        project_id: "pulse-flags".into(),
+        thread_id: "01a249e8-9cf8".into(),
+        worker_id: "local".into(),
+        harness: "codex".into(),
+        model: "gpt-6.2-sol".into(),
+        ownership: "managed".into(),
+        status: "busy".into(),
+        active_tool: None,
+        rolling_summary: String::new(),
+    });
+    assert_eq!(count_bays(&engine.render_scene()), 1);
+
+    // Step 43: Claude lease opens concurrently -> cleanly expands 1 -> 2 real bays!
+    engine.apply(anvil_iso::VizEvent::LeaseUpdated {
+        project_id: "pulse-flags".into(),
+        lease_id: "lease-claude-1".into(),
+        harness: "claude".into(),
+        worker_id: "local".into(),
+        thread_id: "claude-pulse-flags".into(),
+        stack_revision: 3,
+        claimed_work_ids: vec!["wi-2".into()],
+        state: "active".into(),
+        negotiation_round: 0,
+        role: Some("ui".into()),
+        owned_paths: vec!["frontend/**".into()],
+        worktree_path: None,
+        access: "read_write".into(),
+        skills: Vec::new(),
+        context_policy: "project_only".into(),
+        note: Some("Dispatched via prompt".into()),
+    });
+    assert_eq!(count_bays(&engine.render_scene()), 2);
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

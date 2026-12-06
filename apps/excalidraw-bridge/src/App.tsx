@@ -611,11 +611,13 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
                   : "#64748b";
       const roTag = access === "read_only" ? " [RO]" : "";
       const targetPrefix = harness ? ` ${harness}${role ? `[${role}]` : ""}${roTag}` : roTag;
+      const tid = s("thread_id");
+      const tidPart = tid ? ` · tid=${tid.length > 14 ? tid.slice(0, 8) : tid}` : "";
       const scopePart = owned ? ` · scope=${owned}` : "";
       const skillsPart = skills ? ` · skills=[${skills}]` : "";
       return {
         badge: `LEASE ${state.toUpperCase()}`,
-        detail: `${s("project_id")}${targetPrefix} r${n("stack_revision")} [${claimed || "none"}]${scopePart}${skillsPart}${note ? ` · ${note.slice(0, 64)}` : ""}`,
+        detail: `${s("project_id")}${targetPrefix} r${n("stack_revision")} [${claimed || "none"}]${tidPart}${scopePart}${skillsPart}${note ? ` · ${note.slice(0, 64)}` : ""}`,
         color: leaseColor,
       };
     }
@@ -5206,10 +5208,10 @@ export default function App() {
                       if (curr.gitState === "acquired" && curr.status === "unbound") {
                         curr.status = "idle";
                       }
-                      const bay = ensureBay(curr.harness);
-                      bay.model = curr.model;
-                      if (curr.gitState === "acquired" && bay.status === "unbound") {
-                        bay.status = "idle";
+                      for (const bay of Object.values(curr.bays)) {
+                        if (curr.gitState === "acquired" && bay.status === "unbound") {
+                          bay.status = "idle";
+                        }
                       }
                     } else if (ev.type === "workspace_worktrees_snapshot") {
                       if (Array.isArray(ev.worktrees)) {
@@ -5420,13 +5422,7 @@ export default function App() {
                                   </span>
                                 </div>
                                 {(() => {
-                                  const bayList = Object.values(ts?.bays ?? {}).filter(
-                                    (b) =>
-                                      b.harness !== "pi" ||
-                                      b.leaseState ||
-                                      b.status === "busy" ||
-                                      Object.keys(ts?.bays ?? {}).length === 1,
-                                  );
+                                  const bayList = Object.values(ts?.bays ?? {});
                                   if (bayList.length >= 2) {
                                     return (
                                       <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>

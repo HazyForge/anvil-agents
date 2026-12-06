@@ -262,6 +262,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             title,
             status,
             priority,
+            prompt,
             agent_name,
             summary,
             ..
@@ -272,6 +273,13 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 agent_name.clone()
             };
             match status.as_str() {
+                "active" if prompt.is_none() && !summary.trim().is_empty() => {
+                    vec![VizEvent::WorkProgressUpdated {
+                        project_id: project_id.clone(),
+                        work_id: work_item_id.clone(),
+                        progress: summary.clone(),
+                    }]
+                }
                 "active" => vec![VizEvent::WorkActivated {
                     project_id: project_id.clone(),
                     work_id: work_item_id.clone(),
