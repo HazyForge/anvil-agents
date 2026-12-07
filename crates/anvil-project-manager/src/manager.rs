@@ -4103,6 +4103,50 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
 
         let completed_history_md =
             render_completed_work_history(registry, &req.project_id, 10).await;
+        let open_stack_md = {
+            let mut lines = Vec::new();
+            if let Ok(stack) = registry.project_stack(&req.project_id).await {
+                for item in stack.all_active() {
+                    lines.push(format!(
+                        "- Open work `{}` [active | agent={}] **{}**",
+                        item.id, item.agent_name, item.title
+                    ));
+                }
+                for item in &stack.queued {
+                    lines.push(format!(
+                        "- Open work `{}` [queued | agent={}] **{}**",
+                        item.id, item.agent_name, item.title
+                    ));
+                }
+            }
+            if let Ok(leases) = registry.list_active_leases(&req.project_id).await {
+                for lease in leases {
+                    let claimed = lease
+                        .claimed_work_ids
+                        .iter()
+                        .map(|w| w.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!(
+                        "- Active builder lease `{}` [harness={} | state={} | access={} | claimed=[{}]]",
+                        lease.lease_id,
+                        lease.harness_kind,
+                        lease.state.as_str(),
+                        lease.access.as_str(),
+                        claimed
+                    ));
+                }
+            }
+            if lines.is_empty() {
+                "## Live Project Stack & Active Builder Leases\n- (no open work items or active builder leases)\n"
+                    .to_string()
+            } else {
+                format!(
+                    "## Live Project Stack & Active Builder Leases\n{}\n",
+                    lines.join("\n")
+                )
+            }
+        };
         let ws_path = proj
             .properties
             .git_repo
@@ -4130,7 +4174,10 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
              {}\
              Completed work IDs in batch: [{}]\n\n\
              {}\n\
-             You are strictly READ-ONLY. Inspect any files you need, call `propose_work_item(...)` if follow-up builder work should be delivered to the Project Manager (preserving any required harness/model/skills references above), and ALWAYS finish with `submit_report` so your message is delivered to the Project Manager's Docking Pad.",
+             {}\n\
+             You are strictly READ-ONLY. Check `Live Project Stack & Active Builder Leases` above first:\n\
+             - If nothing actionable needs the Project Manager's attention right now (for example, prerequisite `read_write` work is STILL actively leased/running and not yet settled, or no changes require action), DO NOT call `propose_work_item` — finish directly with `submit_report(outcome=\"noop\", summary=..., findings=[])` so you stay quiet on the Shared Agent Hall without spamming the Project Manager.\n\
+             - Otherwise inspect any files you need, call `propose_work_item(...)` if follow-up builder work is actually ready for the Project Manager (preserving any required harness/model/skills references above), and ALWAYS finish with `submit_report` so your message is delivered to the Project Manager's Docking Pad.",
             req.source_id,
             req.source_kind,
             req.trigger_reason,
@@ -4143,6 +4190,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 format!("PM-Configured References:\n{refs_md}")
             },
             req.completed_work_ids.join(", "),
+            open_stack_md,
             if completed_history_md.is_empty() {
                 "## Completed Work Stack History\n- (no completed items yet)\n".to_string()
             } else {
@@ -4162,6 +4210,13 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             events,
         )
         .await;
+
+        // 3. Quiet No-Op Gate: if the read-only agent determined nothing actionable needs the
+        //    Project Manager's attention (`outcome == "noop"` with no proposed work items),
+        //    stay quiet on the Shared Agent Hall — do NOT dispatch a Courier Bot or wake the PM!
+        if report.outcome == "noop" && report.proposed_work_items.is_empty() {
+            return Ok(None);
+        }
 
         // 3. Build the Agent's outgoing message packet to deliver back to the Project Manager's Docking Pad!
         let trigger_reason = if report.proposed_work_items.is_empty() {

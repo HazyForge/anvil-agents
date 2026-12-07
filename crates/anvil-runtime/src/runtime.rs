@@ -7,7 +7,7 @@
 //! - `MeshNetworkAdapter` (NetBird / Tailscale / Static / Auto)
 //! - Host-aware workspace availability (`Online` vs `HostOffline`) so surviving peers keep running cleanly
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,6 +148,7 @@ pub struct AnvilRuntime {
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
+    in_flight_schedules: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AnvilRuntime {
@@ -301,6 +302,7 @@ impl AnvilRuntime {
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
         };
 
         runtime
@@ -503,6 +505,7 @@ impl AnvilRuntime {
         {
             self.stack_drained_watermarks.lock().await.clear();
             self.timer_last_fired.lock().await.clear();
+            self.in_flight_schedules.lock().await.clear();
         }
         self.spawn_background_loops(
             burst_rx,
@@ -2286,9 +2289,16 @@ impl AnvilRuntime {
                     let ev_tx = ev_tx.clone();
                     tokio::spawn(async move {
                         let pid = wake_req.project_id.clone();
-                        if let Ok(Some(agent_msg)) =
-                            org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await
-                        {
+                        let sched_in_flight_id = if wake_req.source_kind == "scheduler" {
+                            Some(wake_req.source_id.clone())
+                        } else {
+                            None
+                        };
+                        let outcome = org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await;
+                        if let Some(ref tid) = sched_in_flight_id {
+                            rt.in_flight_schedules.lock().await.remove(tid);
+                        }
+                        if let Ok(Some(agent_msg)) = outcome {
                             let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
                                 project_id: pid,
                                 signal: Box::new(agent_msg),
@@ -2379,10 +2389,22 @@ impl AnvilRuntime {
                     let org_clone = org.clone();
                     let reg_clone = rt.registry();
                     let ev_tx_clone = ev_tx.clone();
+                    let in_flight_clone = Arc::clone(&rt.in_flight_schedules);
+                    let sched_signal_id = match &trigger {
+                        ProjectFloorTrigger::InternalSignal { signal, .. }
+                            if signal.source_kind == ProjectSignalSourceKind::Scheduler =>
+                        {
+                            Some(signal.source_id.clone())
+                        }
+                        _ => None,
+                    };
                     tokio::spawn(async move {
                         let _ = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
+                        if let Some(tid) = sched_signal_id {
+                            in_flight_clone.lock().await.remove(&tid);
+                        }
                     });
                 }
             }));
@@ -2747,6 +2769,39 @@ impl AnvilRuntime {
                                 && proj.properties.builder_paused
                             {
                                 continue;
+                            }
+                            let is_interval = matches!(task.schedule, ScheduleKind::Interval { .. });
+                            if is_interval {
+                                // Gate 1 (Single-Flight): never overlap a second tick of the same
+                                // recurring task while its previous run is still in flight!
+                                if rt.in_flight_schedules.lock().await.contains(&task.id) {
+                                    task.advance_after_skip(now_utc);
+                                    let _ = rt
+                                        .registry()
+                                        .upsert_scheduled_task_with_action(task, "skipped_in_flight")
+                                        .await;
+                                    continue;
+                                }
+                                // Gate 2 (0-LLM State Change Fingerprint): skip redundant recurring
+                                // ticks cleanly when nothing on the target project changed since
+                                // the last actual fire (zero agent LLM wake, zero PM spam!).
+                                if task.skip_if_unchanged {
+                                    let fp = rt
+                                        .compute_project_schedule_fingerprint(&task.project_id)
+                                        .await;
+                                    if task.last_state_fingerprint.as_deref() == Some(fp.as_str()) {
+                                        task.advance_after_skip(now_utc);
+                                        let _ = rt
+                                            .registry()
+                                            .upsert_scheduled_task_with_action(
+                                                task,
+                                                "skipped_unchanged",
+                                            )
+                                            .await;
+                                        continue;
+                                    }
+                                    task.last_state_fingerprint = Some(fp);
+                                }
                             }
                             let reason = match task.schedule {
                                 ScheduleKind::OneShot { .. } => "scheduled_one_shot".to_string(),
@@ -3401,6 +3456,75 @@ impl AnvilRuntime {
         }
     }
 
+    /// Compute a fast deterministic 0-LLM fingerprint of a project's live state
+    /// (`stack_revision`, open & completed work items, active builder leases, and local git
+    /// `HEAD` + `status --porcelain`) so recurring Global Scheduler intervals skip cleanly when
+    /// nothing has changed since the last fire instead of waking agents and spamming the PM.
+    async fn compute_project_schedule_fingerprint(&self, project_id: &ProjectId) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        if let Ok(Some(proj)) = self.registry().get_project(project_id).await {
+            hasher.update(format!("rev:{};", proj.stack_revision).as_bytes());
+            if let Some(binding) = proj.properties.git_repo.as_acquired() {
+                let ws_path = binding.path.clone();
+                let git_sig = tokio::task::spawn_blocking(move || {
+                    let run_git = |args: &[&str]| -> String {
+                        std::process::Command::new("git")
+                            .args(args)
+                            .current_dir(&ws_path)
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    let head = run_git(&["rev-parse", "--short", "HEAD"]);
+                    let status = run_git(&["status", "--porcelain=v1"]);
+                    format!("head={head}|status={status}")
+                })
+                .await
+                .unwrap_or_default();
+                hasher.update(git_sig.as_bytes());
+            }
+        }
+        if let Ok(stack) = self.registry().project_stack(project_id).await {
+            for item in stack.all_active() {
+                hasher.update(format!("act:{}:{};", item.id, item.status.as_str()).as_bytes());
+            }
+            for item in &stack.queued {
+                hasher.update(format!("q:{}:{};", item.id, item.status.as_str()).as_bytes());
+            }
+        }
+        if let Ok(done) = self.registry().completed_work_history(project_id, 6).await {
+            hasher.update(format!("done_n:{};", done.len()).as_bytes());
+            for item in done {
+                hasher.update(format!("done:{};", item.id).as_bytes());
+            }
+        }
+        if let Ok(leases) = self.registry().list_active_leases(project_id).await {
+            for lease in leases {
+                hasher.update(
+                    format!(
+                        "lease:{}:{}:{}:{};",
+                        lease.lease_id,
+                        lease.harness_kind,
+                        lease.state.as_str(),
+                        lease.access.as_str()
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(12);
+        for b in digest.iter().take(6) {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
     /// Dispatch a due [`ScheduledTask`] cleanly according to its target:
     /// - [`ScheduleTarget::RunAgent`]: pings the reusable read-only Agent directly on the Shared
     ///   Agent Hall (`agent_wake_tx`) with the PM-configured context & references; the Agent runs
@@ -3421,20 +3545,27 @@ impl AnvilRuntime {
                     "wake-sch-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..8]
                 );
-                let _ = self.agent_wake_tx().send(AgentWakeRequest {
-                    wake_id: wake_id.clone(),
-                    source_kind: "scheduler".to_string(),
-                    source_id: task.id.clone(),
-                    source_label: task.title.clone(),
-                    project_id: task.project_id.clone(),
-                    profile_id: profile_id.clone(),
-                    trigger_reason: trigger_reason.to_string(),
-                    context_prompt: task.prompt.clone(),
-                    completed_work_ids: completed_ids,
-                    required_harness: task.required_harness.clone(),
-                    required_model: task.required_model.clone(),
-                    skills: task.skills.clone(),
-                });
+                self.in_flight_schedules.lock().await.insert(task.id.clone());
+                if self
+                    .agent_wake_tx()
+                    .send(AgentWakeRequest {
+                        wake_id: wake_id.clone(),
+                        source_kind: "scheduler".to_string(),
+                        source_id: task.id.clone(),
+                        source_label: task.title.clone(),
+                        project_id: task.project_id.clone(),
+                        profile_id: profile_id.clone(),
+                        trigger_reason: trigger_reason.to_string(),
+                        context_prompt: task.prompt.clone(),
+                        completed_work_ids: completed_ids,
+                        required_harness: task.required_harness.clone(),
+                        required_model: task.required_model.clone(),
+                        skills: task.skills.clone(),
+                    })
+                    .is_err()
+                {
+                    self.in_flight_schedules.lock().await.remove(&task.id);
+                }
                 wake_id
             }
             ScheduleTarget::PingProject => {
@@ -3475,10 +3606,17 @@ impl AnvilRuntime {
                     proposed_work_items,
                     created_at: Utc::now(),
                 };
-                let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                    project_id: task.project_id.clone(),
-                    signal: Box::new(packet),
-                });
+                self.in_flight_schedules.lock().await.insert(task.id.clone());
+                if self
+                    .floor_tx()
+                    .send(ProjectFloorTrigger::InternalSignal {
+                        project_id: task.project_id.clone(),
+                        signal: Box::new(packet),
+                    })
+                    .is_err()
+                {
+                    self.in_flight_schedules.lock().await.remove(&task.id);
+                }
                 signal_id
             }
         }

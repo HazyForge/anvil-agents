@@ -108,6 +108,15 @@ pub struct ScheduledTask {
     pub access: Option<LeaseAccess>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// When true (default for recurring `Interval` tasks), the Global Scheduler computes a fast
+    /// deterministic 0-LLM fingerprint of the target project (stack revision, open/completed work,
+    /// active leases, and git HEAD/status) before firing and skips ticks cleanly if nothing changed
+    /// since the last actual fire.
+    #[serde(default)]
+    pub skip_if_unchanged: bool,
+    /// Deterministic 0-LLM target project state fingerprint recorded on the last actual fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_state_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -140,6 +149,8 @@ impl ScheduledTask {
             skills: Vec::new(),
             access: None,
             enabled: true,
+            skip_if_unchanged: false,
+            last_state_fingerprint: None,
             last_fired_at: None,
             fire_count: 0,
             created_at: now,
@@ -172,6 +183,8 @@ impl ScheduledTask {
             skills: Vec::new(),
             access: None,
             enabled: true,
+            skip_if_unchanged: true,
+            last_state_fingerprint: None,
             last_fired_at: None,
             fire_count: 0,
             created_at: now,
@@ -205,6 +218,20 @@ impl ScheduledTask {
                 let step = Duration::seconds((*interval_secs).max(5) as i64);
                 *next_run_at = now + step;
             }
+        }
+    }
+
+    /// Advance a recurring interval's `next_run_at` after a 0-LLM anti-spam skip
+    /// (`skipped_unchanged` or `skipped_in_flight`) without incrementing `fire_count`.
+    pub fn advance_after_skip(&mut self, now: DateTime<Utc>) {
+        self.updated_at = now;
+        if let ScheduleKind::Interval {
+            interval_secs,
+            next_run_at,
+        } = &mut self.schedule
+        {
+            let step = Duration::seconds((*interval_secs).max(5) as i64);
+            *next_run_at = now + step;
         }
     }
 }

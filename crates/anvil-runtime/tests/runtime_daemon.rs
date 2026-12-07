@@ -729,3 +729,203 @@ fn netbird_and_tailscale_status_json_adapters_parse_cleanly() {
     }
     .is_durable());
 }
+
+#[tokio::test]
+async fn global_scheduler_skips_unchanged_recurring_intervals_until_project_state_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anvil_categorizer::{
+        AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use anvil_projects::{
+        NewWorkItem, Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ScheduleKind,
+        ScheduleTarget, ScheduledTask,
+    };
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use tokio::sync::broadcast;
+
+    struct CountingWakeOrganizer {
+        wakes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for CountingWakeOrganizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("counting-mock")
+        }
+
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: Some("counting-mock".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+
+        async fn handle_trigger(
+            &self,
+            _trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            Ok(None)
+        }
+
+        async fn wake_shared_agent(
+            &self,
+            _req: AgentWakeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(None, "node-sched"),
+        AnvilRuntimeOverrides {
+            organizer: Some(Arc::new(CountingWakeOrganizer {
+                wakes: Arc::clone(&wakes),
+            })),
+            ..AnvilRuntimeOverrides::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    let pid = ProjectId::new("pulse-flags");
+    rt.registry()
+        .register_project(Project::new("pulse-flags", "Pulse Flags"))
+        .await
+        .unwrap();
+
+    let mut rx = rt.subscribe();
+    let mut task = ScheduledTask::new_interval(
+        pid.clone(),
+        "Impatient 15s Scout",
+        "Check readiness.",
+        15,
+        ScheduleTarget::RunAgent {
+            profile_id: "grill-me-scout".into(),
+        },
+    );
+    assert!(
+        task.skip_if_unchanged,
+        "interval tasks must default skip_if_unchanged=true"
+    );
+    // Make tick #1 immediately due.
+    task.schedule = ScheduleKind::Interval {
+        interval_secs: 15,
+        next_run_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+    };
+    let task_id = task.id.clone();
+    rt.registry().upsert_scheduled_task(task).await.unwrap();
+
+    // Wait for tick #1 to fire cleanly.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "first tick must fire once");
+    let after_first = rt
+        .registry()
+        .get_scheduled_task(&task_id)
+        .await
+        .unwrap()
+        .expect("task present");
+    assert_eq!(after_first.fire_count, 1);
+    assert!(
+        after_first.last_state_fingerprint.is_some(),
+        "first fire must record project state fingerprint"
+    );
+
+    // Force tick #2 due while NOTHING changed on pulse-flags -> MUST skip with 0 wakes!
+    let mut due_again = after_first.clone();
+    due_again.schedule = ScheduleKind::Interval {
+        interval_secs: 15,
+        next_run_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+    };
+    rt.registry()
+        .upsert_scheduled_task_with_action(due_again, "upserted")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "unchanged project state MUST NOT wake agent again"
+    );
+    let after_skip = rt
+        .registry()
+        .get_scheduled_task(&task_id)
+        .await
+        .unwrap()
+        .expect("task present");
+    assert_eq!(
+        after_skip.fire_count, 1,
+        "skipped_unchanged must NOT increment fire_count"
+    );
+
+    // Now genuinely mutate project state (enqueue wi-1) and make tick #3 due -> MUST fire!
+    rt.registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Build health route", "Add /health").with_priority(5),
+        )
+        .await
+        .unwrap();
+    let mut due_after_change = after_skip.clone();
+    due_after_change.schedule = ScheduleKind::Interval {
+        interval_secs: 15,
+        next_run_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+    };
+    rt.registry()
+        .upsert_scheduled_task_with_action(due_after_change, "upserted")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        2,
+        "changing project state MUST wake agent on the next tick"
+    );
+    let after_change = rt
+        .registry()
+        .get_scheduled_task(&task_id)
+        .await
+        .unwrap()
+        .expect("task present");
+    assert_eq!(after_change.fire_count, 2);
+
+    // Verify skipped_unchanged DaemonEvent was emitted cleanly for Studio UI observability!
+    let mut saw_skipped_unchanged = false;
+    while let Ok(env) = rx.try_recv() {
+        if let DaemonEvent::ScheduledTaskChanged {
+            task_id: tid,
+            action,
+            ..
+        } = env.event
+            && tid == task_id
+            && action == "skipped_unchanged"
+        {
+            saw_skipped_unchanged = true;
+        }
+    }
+    assert!(
+        saw_skipped_unchanged,
+        "expected DaemonEvent::ScheduledTaskChanged(action=skipped_unchanged)"
+    );
+
+    rt.shutdown().await;
+}

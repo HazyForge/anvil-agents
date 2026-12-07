@@ -319,7 +319,7 @@ where
          1. Inspect only what your job requires using your narrow tools (do not waste turns).\n\
          2. If your job calls for spinning up a builder harness (e.g. `agy` with `skills=[\"grill-me\"]` and `access=\"read_only\"`) or queueing concrete follow-up work for the Project Manager, call `propose_work_item(...)` — this sends a structured work packet into the Project Manager's internal input port so the PM can enqueue & dispatch it.\n\
          3. When done, ALWAYS call `submit_report` with:\n\
-            - `outcome`: `\"pass\"` (all job criteria met), `\"findings\"` (concrete missed items, rule violations, failed checks, or proposed follow-up work for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
+            - `outcome`: `\"noop\"` (nothing actionable for the Project Manager right now — e.g. a prerequisite `read_write` builder is still actively running or nothing changed; stays silent on the Shared Agent Hall WITHOUT sending a Courier or spamming the PM — do NOT call `propose_work_item` when returning `noop`), `\"pass\"` (all job criteria verified clean), `\"findings\"` (concrete missed items, rule violations, failed checks, or ready follow-up work proposed for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
             - `summary`: crisp 1-3 sentence summary.\n\
             - `findings`: concrete bullet strings (exact file paths, rule names, or command errors; empty if `pass`).\n\
             - `suggested_next_step`: concise recommendation for the Project Manager (which builder to launch/steer, or confirm safe to settle).\n",
@@ -774,7 +774,7 @@ where
                 json!({
                     "type": "object",
                     "properties": {
-                        "outcome": { "type": "string", "enum": ["pass", "findings", "escalate"] },
+                        "outcome": { "type": "string", "enum": ["noop", "pass", "findings", "escalate"] },
                         "summary": { "type": "string", "description": "Concise 1-3 sentence conclusion" },
                         "findings": {
                             "type": "array",

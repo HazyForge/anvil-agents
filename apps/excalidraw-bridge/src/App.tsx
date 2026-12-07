@@ -743,9 +743,18 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
             ? "SCHEDULE REMOVED"
             : action === "fired"
               ? "SCHEDULER FIRED"
-              : "SCHEDULE ARMED",
+              : action === "skipped_unchanged"
+                ? "SCHEDULER SKIP (UNCHANGED)"
+                : action === "skipped_in_flight"
+                  ? "SCHEDULER SKIP (IN-FLIGHT)"
+                  : "SCHEDULE ARMED",
         detail: `${pid} · ${title} (${kind})${req ? ` [${req}]` : ""}`,
-        color: action === "fired" ? "#ea580c" : action === "deleted" ? "#64748b" : "#1d4ed8",
+        color:
+          action === "fired"
+            ? "#ea580c"
+            : action === "deleted" || action === "skipped_unchanged" || action === "skipped_in_flight"
+              ? "#64748b"
+              : "#1d4ed8",
       };
     }
     case "agent_profile_changed": {

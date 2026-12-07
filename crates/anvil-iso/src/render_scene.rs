@@ -7076,7 +7076,9 @@ impl IsoSceneEngine {
 
         let active_count = tasks.iter().filter(|t| t.enabled).count();
         let recently_fired = tasks.iter().any(|t| {
-            t.fire_count > 0 && self.event_count.saturating_sub(t.last_updated_tick) <= 4
+            t.last_action == "fired"
+                && t.fire_count > 0
+                && self.event_count.saturating_sub(t.last_updated_tick) <= 4
         });
         let sched_accent = if recently_fired {
             "#ea580c"
@@ -7302,8 +7304,13 @@ impl IsoSceneEngine {
                 let row = tidx / 2;
                 let tx = sched_cell.x + 0.65 + (col as f64) * 5.95;
                 let ty = sched_cell.y + 3.05 + (row as f64) * 2.35;
-                let just_fired = task.fire_count > 0
+                let just_fired = task.last_action == "fired"
+                    && task.fire_count > 0
                     && self.event_count.saturating_sub(task.last_updated_tick) <= 4;
+                let just_skipped = matches!(
+                    task.last_action.as_str(),
+                    "skipped_unchanged" | "skipped_in_flight"
+                ) && self.event_count.saturating_sub(task.last_updated_tick) <= 6;
                 let is_interval = task.schedule_kind == "interval";
                 let kind_tag = if is_interval {
                     let secs = task.interval_secs.unwrap_or(0);
@@ -7320,6 +7327,8 @@ impl IsoSceneEngine {
                 let face = format!("{} {}", kind_tag, shorten_wt_label(&task.project_id, 7));
                 let tpal = if just_fired {
                     IsoPalette::Orange
+                } else if just_skipped {
+                    IsoPalette::Cyan
                 } else if !task.enabled {
                     IsoPalette::Grey
                 } else if task.target_kind == "run_agent" {
@@ -7342,6 +7351,9 @@ impl IsoSceneEngine {
                     }),
                     ("Fired".into(), format!("{} time(s)", task.fire_count)),
                 ];
+                if !task.last_action.is_empty() {
+                    tfields.push(("Last Action".into(), task.last_action.clone()));
+                }
                 if let Some(ref h) = task.required_harness {
                     tfields.push(("Required Harness (OBLIGE)".into(), h.clone()));
                 }
@@ -7378,6 +7390,10 @@ impl IsoSceneEngine {
                         title: format!("Scheduled Task · {}", task.title),
                         badge: if just_fired {
                             "FIRED".into()
+                        } else if task.last_action == "skipped_unchanged" {
+                            "SKIPPED (UNCHANGED · 0 LLM)".into()
+                        } else if task.last_action == "skipped_in_flight" {
+                            "SKIPPED (IN-FLIGHT · 0 LLM)".into()
                         } else if task.enabled {
                             kind_tag
                         } else {

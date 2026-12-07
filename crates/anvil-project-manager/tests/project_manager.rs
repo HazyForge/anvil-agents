@@ -2167,3 +2167,126 @@ async fn pm_inbox_serializes_concurrent_chat_and_impatient_timer_without_stale_s
         "PM Inbox Queue must drain cleanly to idle after both turns complete"
     );
 }
+
+#[tokio::test]
+async fn wake_shared_agent_returns_none_and_skips_pm_delivery_on_quiet_noop() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(
+            Project::new("pulse-flags", "Pulse Flags").with_summary("Feature flag service"),
+        )
+        .await
+        .unwrap();
+    let wi = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Build flag health endpoint", "Implement /api/flags/health")
+                .with_priority(5),
+        )
+        .await
+        .unwrap();
+    let lease = StackLease::new(
+        "lease-pulse-flags-pi-busy",
+        pid.clone(),
+        "thread-pi-1",
+        WorkerId::new("local"),
+        HarnessKind::Pi,
+        1,
+        vec![wi.id.clone()],
+    );
+    registry.upsert_lease(lease).await.unwrap();
+
+    let profile = AgentProfile::new(
+        "*",
+        "grill-me-scout",
+        "Grill-Me Scout",
+        "Read-only readiness probe",
+        "Check active leases; return noop if a read_write builder is still active.",
+    );
+    registry.upsert_agent_profile(profile).await.unwrap();
+
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-noop",
+            "submit_report",
+            json!({
+                "outcome": "noop",
+                "summary": "wi-1 is still actively leased to pi; staying quiet without waking PM.",
+                "findings": []
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text("Staying quiet while pi is busy."));
+
+    let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tracking = SlowTrackingModel {
+        inner: mock,
+        delay: std::time::Duration::from_millis(1),
+        in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        max_concurrent: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        seen_prompts: Arc::clone(&seen_prompts),
+    };
+    let organizer = HarnessProjectOrganizer::new(tracking);
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+
+    let packet = organizer
+        .wake_shared_agent(
+            anvil_categorizer::AgentWakeRequest {
+                wake_id: "wake-noop-1".into(),
+                source_kind: "scheduler".into(),
+                source_id: "sched-test-1".into(),
+                source_label: "Readiness Probe".into(),
+                project_id: pid.clone(),
+                profile_id: "grill-me-scout".into(),
+                trigger_reason: "scheduled_interval:15s".into(),
+                context_prompt: "Check if wi-1 is settled for grill-me.".into(),
+                completed_work_ids: vec![],
+                required_harness: Some("agy".into()),
+                required_model: Some("gemini-4-neon-high".into()),
+                skills: vec!["grill-me".into()],
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("wake_shared_agent succeeds");
+
+    assert!(
+        packet.is_none(),
+        "quiet noop must return None so NO Courier Bot or PM turn is triggered!"
+    );
+
+    // Prompt sent to the Shared Read-Only Agent MUST include live active builder leases!
+    let prompts = seen_prompts.lock().unwrap().clone();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("lease-pulse-flags-pi-busy") && p.contains("Live Project Stack & Active Builder Leases")),
+        "Shared Agent Hall wake context must include live active leases"
+    );
+
+    let mut saw_noop = false;
+    let mut saw_signal = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            CategorizerEvent::SpecialistAgentUpdated {
+                profile_id, status, ..
+            } if profile_id == "grill-me-scout" && status == "noop" => {
+                saw_noop = true;
+            }
+            CategorizerEvent::ProjectSignalEmitted { .. } => {
+                saw_signal = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_noop, "expected SpecialistAgentUpdated with status=noop");
+    assert!(!saw_signal, "quiet noop must never emit ProjectSignalEmitted");
+}
