@@ -22,13 +22,24 @@ import type {
   WorktreeViz,
 } from "./types";
 
-const defaultVizHost =
-  typeof window !== "undefined" && window.location.hostname
-    ? window.location.hostname
-    : "127.0.0.1";
+const resolveDefaultVizBase = (): string => {
+  const envUrl = import.meta.env.VITE_ANVIL_VIZ_URL as string | undefined;
+  if (envUrl && envUrl.trim().length > 0) {
+    return envUrl.replace(/\/+$/, "");
+  }
+  if (typeof window === "undefined") {
+    return "http://127.0.0.1:4177";
+  }
+  const { protocol, hostname, port, origin } = window.location;
+  // When running via Vite dev server (:5177), talk to sibling Rust anvil-viz-server (:4177).
+  // When served directly by anvil-viz-server (or behind any DNS/proxy), stay same-origin.
+  if (port === "5177") {
+    return `${protocol}//${hostname || "127.0.0.1"}:4177`;
+  }
+  return origin;
+};
 
-export const SERVER_HTTP_BASE =
-  (import.meta.env.VITE_ANVIL_VIZ_URL as string | undefined) ?? `http://${defaultVizHost}:4177`;
+export const SERVER_HTTP_BASE = resolveDefaultVizBase();
 
 export const SERVER_WS_URL = SERVER_HTTP_BASE.replace(/^http/, "ws") + "/ws";
 

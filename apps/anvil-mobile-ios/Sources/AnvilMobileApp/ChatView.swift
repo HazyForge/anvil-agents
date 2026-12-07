@@ -5,13 +5,31 @@ struct ChatView: View {
 
     @State private var draftText = ""
     @State private var showInfoSheet = false
+    @State private var showLiveIso = false
     @FocusState private var composerFocused: Bool
 
     private let bottomAnchorID = "chat-bottom-anchor"
 
+    private var liveIsoURL: URL? {
+        guard let components = URLComponents(string: store.serverURL),
+              let host = components.host, !host.isEmpty else {
+            return URL(string: "http://anvil-agents.hazyforge.private:4177/live")
+        }
+        var iso = URLComponents()
+        iso.scheme = components.scheme ?? "http"
+        iso.host = host
+        iso.port = 4177
+        iso.path = "/live"
+        return iso.url
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            Group {
+                if showLiveIso, let isoURL = liveIsoURL {
+                    LiveIsoWebView(url: isoURL)
+                } else {
+                    VStack(spacing: 0) {
                 if !store.pendingReplies.isEmpty {
                     PendingRepliesStripView(
                         items: store.pendingReplies,
@@ -89,9 +107,26 @@ struct ChatView: View {
                         store.sendMessage(outgoing)
                     }
                 )
+                    }
+                }
             }
             .background(Color(red: 0.04, green: 0.055, blue: 0.08))
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        composerFocused = false
+                        showLiveIso.toggle()
+                    } label: {
+                        Label(
+                            showLiveIso ? "Chat" : "Live Iso",
+                            systemImage: showLiveIso ? "bubble.left.and.bubble.right" : "cube.transparent"
+                        )
+                        .labelStyle(.titleAndIcon)
+                        .font(.caption.weight(.semibold))
+                    }
+                    .tint(showLiveIso ? .orange : .primary)
+                    .accessibilityLabel(showLiveIso ? "Switch to Chat" : "Open Live Isometric View")
+                }
                 ToolbarItem(placement: .principal) {
                     TopologyHeaderView(
                         phase: store.connectionPhase,
@@ -112,6 +147,7 @@ struct ChatView: View {
             .sheet(isPresented: $showInfoSheet) {
                 DaemonInfoSheet(
                     serverURL: store.serverURL,
+                    liveIsoURL: liveIsoURL?.absoluteString ?? "-",
                     deviceLabel: store.deviceLabel,
                     phase: store.connectionPhase,
                     cluster: store.cluster,
@@ -140,7 +176,7 @@ private struct TopologyHeaderView: View {
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
-                Text("Anvil Chat")
+                Text("Anvil Agents")
                     .font(.headline)
             }
             Text(subtitle)
@@ -149,7 +185,7 @@ private struct TopologyHeaderView: View {
                 .lineLimit(1)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Anvil Chat, \(subtitle)")
+        .accessibilityLabel("Anvil Agents, \(subtitle)")
     }
 
     private var dotColor: Color {
@@ -561,6 +597,7 @@ private struct AuthErrorBanner: View {
 
 private struct DaemonInfoSheet: View {
     let serverURL: String
+    let liveIsoURL: String
     let deviceLabel: String
     let phase: MobileConnectionPhase
     let cluster: MobileClusterSummary?
@@ -574,6 +611,7 @@ private struct DaemonInfoSheet: View {
             List {
                 Section("Connection") {
                     LabeledContent("Target Daemon", value: serverURL.isEmpty ? "-" : serverURL)
+                    LabeledContent("Live Iso", value: liveIsoURL)
                     LabeledContent("Device", value: deviceLabel)
                     LabeledContent("State", value: "\(phase)")
                 }

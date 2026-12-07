@@ -146,8 +146,8 @@ async fn mobile_core_pairs_and_chats_via_archlinux_follower_with_wsl_leader() {
         .expect("GET /mobile");
     assert!(pwa_html.status().is_success());
     assert!(
-        pwa_html.text().await.unwrap().contains("Anvil Chat"),
-        "/mobile must serve Anvil Chat PWA"
+        pwa_html.text().await.unwrap().contains("Anvil Agents"),
+        "/mobile must serve Anvil Agents PWA"
     );
     let pwa_manifest = http
         .get(format!("{addr_arch}/mobile/manifest.json"))

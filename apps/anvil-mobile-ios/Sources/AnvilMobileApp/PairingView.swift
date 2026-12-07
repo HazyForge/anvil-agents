@@ -3,7 +3,7 @@ import SwiftUI
 struct PairingView: View {
     let store: ChatStore
 
-    @State private var daemonURL = "http://10.0.0.83:4180"
+    @State private var daemonURL = "http://anvil-agents.hazyforge.private:4180"
     @State private var pairingCode = ""
     @State private var deviceName = "iPhone"
     @State private var manualToken = ""
@@ -13,10 +13,24 @@ struct PairingView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Daemon URL (e.g. http://10.0.0.83:4180)", text: $daemonURL)
+                    TextField("Daemon URL (e.g. http://anvil-agents.hazyforge.private:4180)", text: $daemonURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    HStack(spacing: 8) {
+                        Button("NetBird DNS") {
+                            daemonURL = "http://anvil-agents.hazyforge.private:4180"
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(.orange)
+
+                        Button("Local LAN") {
+                            daemonURL = "http://10.0.0.83:4180"
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                     TextField("One-time Pairing Code (XXXX-XXXX)", text: $pairingCode)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
@@ -79,7 +93,7 @@ struct PairingView: View {
                     }
                 }
             }
-            .navigationTitle("Anvil Chat")
+            .navigationTitle("Anvil Agents")
         }
     }
 }

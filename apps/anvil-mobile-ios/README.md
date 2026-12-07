@@ -1,4 +1,4 @@
-# Anvil Chat — Thin SwiftUI iOS App (Rust UniFFI Core)
+# Anvil Agents — Thin SwiftUI iOS App (Rust UniFFI Core)
 
 This iOS app keeps **100% of chat business logic in Rust** ([`crates/anvil-mobile-core`](../../crates/anvil-mobile-core)) via **Mozilla UniFFI 0.33** and uses **SwiftUI strictly as the visual layer**.
 
@@ -43,5 +43,5 @@ This iOS app keeps **100% of chat business logic in Rust** ([`crates/anvil-mobil
    anvil-agentd pair --label "iPhone" --surface mobile
    ```
 3. Either:
-   - Enter the Arch Linux URL (e.g. `http://<arch-ip>:4180`) and pairing code in the **Anvil Chat iOS app**, **OR**
+   - Enter your daemon URL (e.g. `http://anvil-agents.hazyforge.private:4180` over NetBird or `http://10.0.0.83:4180` on LAN) and pairing code in the **Anvil Agents iOS app**, **OR**
    - For immediate testing from Safari / Add-to-Home-Screen without Xcode, open the printed `Mobile PWA: http://<arch-ip>:4180/mobile#code=XXXX-XXXX` link directly on your iPhone.

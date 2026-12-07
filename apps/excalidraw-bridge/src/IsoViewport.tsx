@@ -238,6 +238,8 @@ interface IsoViewportProps {
   editors?: EditorOption[];
   preferredEditor?: string;
   onChangePreferredEditor?: (editorId: string) => void;
+  /** Always-on scrollable Live Iso mode: dragging anywhere pans, scroll wheel pans, pinch zooms. */
+  panOnly?: boolean;
 }
 
 function pointInPoly(px: number, py: number, poly: Pt[]): boolean {
@@ -289,6 +291,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       editors = [],
       preferredEditor = "auto",
       onChangePreferredEditor,
+      panOnly = false,
     },
     ref
   ) {
@@ -296,6 +299,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const viewportSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
     const requestRenderRef = useRef<() => void>(() => {});
+    const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+    const pinchRef = useRef<{
+      startDist: number;
+      startZoom: number;
+      startMidX: number;
+      startMidY: number;
+      startPanX: number;
+      startPanY: number;
+    } | null>(null);
 
     type SceneRenderCache = {
       scene: RenderScene;
@@ -2232,6 +2244,28 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const sc = sceneRef.current;
       if (!sc) return;
 
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+
+      // Two-finger touch pinch-to-zoom + simultaneous pan
+      if (activePointersRef.current.size >= 2) {
+        const pts = Array.from(activePointersRef.current.values());
+        const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const el = containerRef.current;
+        const rect = el ? el.getBoundingClientRect() : { left: 0, top: 0 };
+        pinchRef.current = {
+          startDist: dist,
+          startZoom: cameraRef.current.zoom,
+          startMidX: (pts[0].x + pts[1].x) * 0.5 - rect.left,
+          startMidY: (pts[0].y + pts[1].y) * 0.5 - rect.top,
+          startPanX: cameraRef.current.panX,
+          startPanY: cameraRef.current.panY,
+        };
+        dragRef.current = null;
+        setHovered(null);
+        return;
+      }
+
       const hit = !spaceHeldRef.current && e.button === 0 ? hitTest(e.clientX, e.clientY) : null;
       if (hit?.isoAction?.noDrag) {
         if (!hit.isoAction.disabled && onIsoAction) {
@@ -2247,7 +2281,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       }
       const nodeInfo = hit ? sc.nodes.find((n) => n.node_id === hit.nodeId) : undefined;
 
-      if (hit && nodeInfo && e.button === 0 && !spaceHeldRef.current) {
+      if (!panOnly && hit && nodeInfo && e.button === 0 && !spaceHeldRef.current) {
         dragRef.current = {
           mode: "node",
           startClientX: e.clientX,
@@ -2276,11 +2310,35 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         setCursorStyle("grabbing");
       }
 
-      (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
       requestRenderRef.current();
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activePointersRef.current.has(e.pointerId)) {
+        activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+
+      const pinch = pinchRef.current;
+      if (pinch && activePointersRef.current.size >= 2) {
+        const pts = Array.from(activePointersRef.current.values());
+        const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const el = containerRef.current;
+        const rect = el ? el.getBoundingClientRect() : { left: 0, top: 0 };
+        const midX = (pts[0].x + pts[1].x) * 0.5 - rect.left;
+        const midY = (pts[0].y + pts[1].y) * 0.5 - rect.top;
+        const nextZoom = Math.max(0.35, Math.min(2.4, pinch.startZoom * (dist / pinch.startDist)));
+        const wx = (pinch.startMidX - pinch.startPanX) / pinch.startZoom;
+        const wy = (pinch.startMidY - pinch.startPanY) / pinch.startZoom;
+        cameraRef.current = {
+          zoom: nextZoom,
+          panX: midX - wx * nextZoom,
+          panY: midY - wy * nextZoom,
+        };
+        setZoomPct(Math.round(nextZoom * 100));
+        requestRenderRef.current();
+        return;
+      }
+
       const drag = dragRef.current;
       if (drag) {
         const dx = e.clientX - drag.startClientX;
@@ -2379,6 +2437,25 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     };
 
     const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      activePointersRef.current.delete(e.pointerId);
+      if (activePointersRef.current.size < 2 && pinchRef.current) {
+        pinchRef.current = null;
+        if (activePointersRef.current.size === 1) {
+          const [remaining] = Array.from(activePointersRef.current.values());
+          dragRef.current = {
+            mode: "pan",
+            startClientX: remaining.x,
+            startClientY: remaining.y,
+            startPanX: cameraRef.current.panX,
+            startPanY: cameraRef.current.panY,
+            worldDx: 0,
+            worldDy: 0,
+            moved: true,
+          };
+          return;
+        }
+      }
+
       const drag = dragRef.current;
       dragRef.current = null;
       setCursorStyle("default");
@@ -2409,12 +2486,34 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
       } else if (!drag.moved) {
         const hit = hitTest(e.clientX, e.clientY);
-        if (hit?.routeId && onSelectRoute) {
+        if (hit?.isoAction && !hit.isoAction.disabled && onIsoAction) {
+          onIsoAction({
+            action: hit.isoAction.action,
+            projectId: hit.isoAction.projectId,
+            path: hit.isoAction.path,
+            worktreePath: hit.isoAction.worktreePath,
+            wtMeta: hit.wtMeta,
+          });
+          setPinned(null);
+        } else if (hit?.routeId && onSelectRoute) {
           onSelectRoute(hit.routeId);
           setPinned(null);
+        } else if (panOnly && hit?.inspect) {
+          setPinned(hit.inspect);
         } else {
           setPinned(null);
         }
+      }
+    };
+
+    const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+      activePointersRef.current.delete(e.pointerId);
+      if (activePointersRef.current.size < 2) {
+        pinchRef.current = null;
+      }
+      if (activePointersRef.current.size === 0) {
+        dragRef.current = null;
+        setCursorStyle("default");
       }
     };
 
@@ -2422,11 +2521,29 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       e.preventDefault();
       const el = containerRef.current;
       if (!el) return;
+      const cam = cameraRef.current;
+
+      // In always-on Live Iso mode, plain scrolling pans smoothly across the isometric world;
+      // Ctrl/Cmd+scroll (or trackpad pinch) zooms anchored under the pointer.
+      const shouldPan =
+        (panOnly && !e.ctrlKey && !e.metaKey) ||
+        (!panOnly && (e.shiftKey || (!e.ctrlKey && !e.metaKey && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 0.4 && Math.abs(e.deltaX) > 2)));
+
+      if (shouldPan) {
+        const scale = e.deltaMode === 1 ? 28 : 1;
+        cameraRef.current = {
+          ...cam,
+          panX: cam.panX - e.deltaX * scale,
+          panY: cam.panY - e.deltaY * scale,
+        };
+        requestRenderRef.current();
+        return;
+      }
+
       const rect = el.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
 
-      const cam = cameraRef.current;
       const factor = e.deltaY < 0 ? 1.1 : 0.91;
       const nextZoom = Math.max(0.35, Math.min(2.4, cam.zoom * factor));
       const wx = (mx - cam.panX) / cam.zoom;
@@ -2462,6 +2579,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
         onPointerLeave={() => {
           hoveredIdRef.current = null;
           hoveredRouteIdRef.current = null;

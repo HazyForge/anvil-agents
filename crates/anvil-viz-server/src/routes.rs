@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
 use axum::extract::{Path, Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -8,16 +10,21 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
 
 use crate::bridge::{BurstConfigDto, LiveBridge};
 
 pub fn build_router(bridge: LiveBridge) -> Router {
+    build_router_with_static_dir(bridge, None)
+}
+
+pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    Router::new()
+    let router = Router::new()
         .route("/api/health", get(health))
         .route("/api/daemon/status", get(daemon_status))
         .route("/api/daemon/cluster", get(daemon_cluster))
@@ -89,7 +96,16 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/reset", post(reset_all))
         .route("/ws", get(ws_upgrade))
         .layer(cors)
-        .with_state(bridge)
+        .with_state(bridge);
+
+    if let Some(dir) = static_dir {
+        let index = dir.join("index.html");
+        if index.is_file() {
+            return router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
+        }
+    }
+
+    router
 }
 
 async fn health(State(bridge): State<LiveBridge>) -> Json<Value> {

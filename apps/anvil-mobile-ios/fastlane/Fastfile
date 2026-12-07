@@ -12,7 +12,7 @@ IOS_DIR = File.expand_path("..", __dir__)
 IOS_PROJECT = File.join(IOS_DIR, "AnvilMobile.xcodeproj")
 IOS_SCHEME = "AnvilMobile"
 IOS_EXPORT_DIR = File.join(IOS_DIR, "build", "export")
-IOS_IPA_NAME = "AnvilChat.ipa"
+IOS_IPA_NAME = "AnvilAgents.ipa"
 APP_IDENTIFIER = "io.hazyforge.anvilchat"
 DEVELOPMENT_TEAM = "CS54B27626"
 
@@ -154,11 +154,11 @@ platform :ios do
       upload_to_testflight(
         api_key: api_key,
         ipa: ipa_path,
-        changelog: (options[:changelog] || "Initial TestFlight build of Anvil Chat (Rust UniFFI + SwiftUI).").to_s,
+        changelog: (options[:changelog] || "Anvil Agents iOS TestFlight build (Rust UniFFI core + SwiftUI + Live Iso mode).").to_s,
         skip_waiting_for_build_processing: true
       )
 
-      UI.success("Uploaded Anvil Chat #{version} (#{build_number}) to TestFlight!")
+      UI.success("Uploaded Anvil Agents #{version} (#{build_number}) to TestFlight!")
     end
   end
 end

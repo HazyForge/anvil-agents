@@ -99,7 +99,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div className="ios-nav-title-wrap">
           <div className="ios-nav-title-row">
             <span className={`ios-status-dot ${dotClass}`} />
-            <span className="ios-nav-title">Anvil Chat</span>
+            <span className="ios-nav-title">Anvil Agents</span>
           </div>
           <div className="ios-nav-subtitle">{subtitle}</div>
         </div>

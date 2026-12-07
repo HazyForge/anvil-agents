@@ -24,7 +24,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
 
   return (
     <div className="ios-pairing">
-      <div className="ios-nav-large-title">Anvil Chat</div>
+      <div className="ios-nav-large-title">Anvil Agents</div>
 
       <div className="ios-form-group">
         <div className="ios-form-header">PAIR WITH ANVIL DAEMON</div>

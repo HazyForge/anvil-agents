@@ -29,7 +29,7 @@ pub async fn mobile_manifest_json() -> impl IntoResponse {
 }
 
 const MOBILE_MANIFEST_JSON: &str = r##"{
-  "name": "Anvil Chat",
+  "name": "Anvil Agents",
   "short_name": "Anvil",
   "start_url": "/mobile",
   "scope": "/mobile",
@@ -45,10 +45,10 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Anvil Chat" />
+  <meta name="apple-mobile-web-app-title" content="Anvil Agents" />
   <meta name="theme-color" content="#0b0e14" />
   <link rel="manifest" href="/mobile/manifest.json" />
-  <title>Anvil Chat</title>
+  <title>Anvil Agents</title>
   <style>
     :root {
       --bg: #0b0e14;
@@ -328,7 +328,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     <div class="brand">
       <div class="brand-top">
         <span id="status-dot" class="dot"></span>
-        <span>Anvil Chat</span>
+        <span>Anvil Agents</span>
       </div>
       <div id="topology" class="topology">Not connected</div>
     </div>

@@ -507,7 +507,7 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
     let page = client
         .chat_timeline(destination.clone(), None, None, 20)
         .await?;
-    println!("--- Anvil Agents Chat (destination={}) ---", page.destination);
+    println!("--- Anvil Agents (destination={}) ---", page.destination);
     for entry in &page.entries {
         println!("[{}] {}", entry.sender, entry.content);
         for w in &entry.widgets {

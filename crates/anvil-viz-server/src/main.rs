@@ -3,7 +3,29 @@ use std::path::PathBuf;
 
 use anvil_viz_server::bridge::{BurstConfigDto, LiveBridge};
 use anvil_viz_server::daemon_attach::DaemonAttachConfig;
-use anvil_viz_server::routes::build_router;
+use anvil_viz_server::routes::build_router_with_static_dir;
+
+fn resolve_static_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("ANVIL_VIZ_STATIC_DIR") {
+        let p = PathBuf::from(raw.trim());
+        if p.join("index.html").is_file() {
+            return Some(p);
+        }
+    }
+    let cwd_candidate = PathBuf::from("apps/excalidraw-bridge/dist");
+    if cwd_candidate.join("index.html").is_file() {
+        return Some(cwd_candidate);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let cand = anc.join("apps/excalidraw-bridge/dist");
+            if cand.join("index.html").is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
 
 #[tokio::main]
 async fn main() {
@@ -36,21 +58,26 @@ async fn main() {
         (b, None)
     };
     let llm = bridge.llm_status().clone();
-    let app = build_router(bridge);
+    let static_dir = resolve_static_dir();
+    let app = build_router_with_static_dir(bridge, static_dir.clone());
 
     let host: IpAddr = std::env::var("ANVIL_VIZ_HOST")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let addr = SocketAddr::new(host, port);
+    let ui_note = match &static_dir {
+        Some(dir) => format!(" | ui=http://{addr}/live (dist={})", dir.display()),
+        None => String::new(),
+    };
     if let Some(target) = attached_desc {
         println!(
-            "anvil-viz-server listening on http://{addr} (ws://{addr}/ws) [attached to anvil-agentd at {target} | llm={} model={} configured={}]",
+            "anvil-viz-server listening on http://{addr} (ws://{addr}/ws){ui_note} [attached to anvil-agentd at {target} | llm={} model={} configured={}]",
             llm.provider, llm.model, llm.configured
         );
     } else {
         println!(
-            "anvil-viz-server listening on http://{addr} (ws://{addr}/ws) [standalone | llm={} model={} configured={}]",
+            "anvil-viz-server listening on http://{addr} (ws://{addr}/ws){ui_note} [standalone | llm={} model={} configured={}]",
             llm.provider, llm.model, llm.configured
         );
     }

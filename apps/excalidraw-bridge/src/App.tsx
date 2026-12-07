@@ -1302,6 +1302,13 @@ export default function App() {
   // the promo cut); `?showcase=hold` waits for `window.__isoMotion.play()` (used by the recorder).
   const showcaseParams = useMemo(() => new URLSearchParams(window.location.search), []);
   const showcaseMode = showcaseParams.has("showcase");
+  const initialLiveIso =
+    !showcaseMode &&
+    (window.location.pathname === "/live" ||
+      window.location.pathname === "/live/" ||
+      showcaseParams.get("mode") === "live" ||
+      showcaseParams.has("live"));
+  const [liveIsoMode, setLiveIsoMode] = useState<boolean>(initialLiveIso);
   const showcaseBoard = useMemo(() => pickStoryboard(showcaseParams.get("cut")), [showcaseParams]);
   const showcaseAutoplay = showcaseMode && showcaseParams.get("showcase") !== "hold";
   // `&speed=0.85` slows the whole edit evenly (1 = as scripted).
@@ -1334,7 +1341,7 @@ export default function App() {
   } | null>(null);
   const [deleteWorktreeModal, setDeleteWorktreeModal] = useState<WorktreeHoverMeta | null>(null);
   const [snapStep, setSnapStep] = useState<number>(1);
-  const [studioOpen, setStudioOpen] = useState(true);
+  const [studioOpen, setStudioOpen] = useState(!initialLiveIso);
   const [tab, setTab] = useState<StudioTab>("chat");
 
   const [telemetry, setTelemetry] = useState<SceneTelemetry | null>(null);
@@ -1348,7 +1355,9 @@ export default function App() {
   const [eventFeed, setEventFeed] = useState<VizEvent[]>([]);
   const [timelineEvents, setTimelineEvents] = useState<VizEvent[]>([]);
   const [timelineCursor, setTimelineCursor] = useState<number>(0);
-  const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>("medium");
+  const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>(
+    initialLiveIso ? "live" : "medium"
+  );
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [stackBuilderEvents, setStackBuilderEvents] = useState<boolean>(true);
   const [expandedBuilderStacks, setExpandedBuilderStacks] = useState<Record<string, boolean>>({});
@@ -2147,12 +2156,44 @@ export default function App() {
     };
 
     connect();
+    const handleVisibility = () => {
+      if (disposed || document.visibilityState !== "visible") return;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (retryTimer !== null) {
+          window.clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        connect();
+      } else if (liveIsoMode && !activeRecordingRef.current) {
+        void bridgeApi
+          .getStateSnapshot()
+          .then((snap) => {
+            if (disposed || activeRecordingRef.current) return;
+            const filtered = snap.events.filter((e) => e.type !== "burst_window_tick");
+            timelineRef.current = filtered;
+            setTimelineEvents(filtered);
+            setBurstConfig(snap.burst_config);
+            lastGlobalPromptRef.current = snap.global_context_prompt;
+            setGlobalPrompt(snap.global_context_prompt);
+            setGlobalContext(snap.global_context ?? { projects: [] });
+            setLlmStatus(snap.llm_status);
+            setEventFeed([...filtered].reverse().slice(0, 120));
+            lastStepAtRef.current = Date.now();
+            renderAtCursor(filtered, filtered.length, true);
+          })
+          .catch(() => {
+            // WS reconnect loop handles server outages
+          });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", handleVisibility);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [wasmReady, showcaseMode, applyBundleJson, handleIncomingEvent, renderAtCursor]);
+  }, [wasmReady, showcaseMode, liveIsoMode, applyBundleJson, handleIncomingEvent, renderAtCursor]);
 
   // Drag-end isometric snapping callback -> Rust WASM inverse projection & snap
   const handleSnapNode = useCallback(
@@ -3127,11 +3168,94 @@ export default function App() {
     }
   }, [runningReceiptDemo, showToast]);
 
+  const toggleLiveIsoMode = useCallback(() => {
+    setLiveIsoMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setStudioOpen(false);
+        setPlaybackSpeed("live");
+        setIsPlaying(true);
+        if (activeRecordingRef.current) {
+          void exitRecordingReplay();
+        } else {
+          renderAtCursor(timelineRef.current, timelineRef.current.length, true);
+        }
+        try {
+          window.history.replaceState(null, "", "/live");
+        } catch {
+          // ignore history errors in sandboxed iframes
+        }
+      } else {
+        setStudioOpen(true);
+        try {
+          window.history.replaceState(null, "", "/");
+        } catch {
+          // ignore history errors
+        }
+      }
+      return next;
+    });
+  }, [exitRecordingReplay, renderAtCursor]);
+
   return (
-    <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""}`}>
+    <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""} ${liveIsoMode ? "live-iso-mode" : ""}`}>
+      {liveIsoMode ? (
+        <header className="live-iso-hud">
+          <div className="live-iso-hud-group">
+            <span className={`live-iso-badge ${connectedToRustServer ? "online" : "offline"}`}>
+              <span className="live-iso-pulse" />
+              {connectedToRustServer ? "LIVE" : "RECONNECTING"}
+            </span>
+            <span className="brand-title">ANVIL AGENTS</span>
+            {connectedToRustServer && daemonAttached && daemonHealth && (
+              <span className="status-dot daemon-live">
+                {daemonHealth.node.label} · {daemonHealth.role.role}
+                {daemonCluster && daemonCluster.peers.length > 0
+                  ? ` · ${daemonCluster.peers.filter((p) => p.online).length}/${daemonCluster.peers.length}p`
+                  : ""}
+              </span>
+            )}
+            {liveUi && anyAiBusy && (
+              <span className="status-dot llm-busy">
+                ● {activeCallModel ?? llmStatus?.model ?? "AI ACTIVE"}
+              </span>
+            )}
+          </div>
+          <div className="live-iso-hud-group">
+            <button
+              className="pill-btn"
+              onClick={() => viewportRef.current?.fitView()}
+              title="Re-center and fit the entire isometric campus"
+            >
+              Fit
+            </button>
+            <button
+              className={`pill-btn ${studioOpen && tab === "chat" ? "active" : ""}`}
+              onClick={() => {
+                if (studioOpen && tab === "chat") {
+                  setStudioOpen(false);
+                } else {
+                  openChatWindow();
+                }
+              }}
+              title="Toggle live Chat drawer"
+            >
+              Chat ({chatMessages.length})
+              {unreadReplies > 0 && <span className="unread-dot">{unreadReplies}</span>}
+            </button>
+            <button
+              className="pill-btn"
+              onClick={toggleLiveIsoMode}
+              title="Switch to full Anvil Iso Studio controls"
+            >
+              Studio
+            </button>
+          </div>
+        </header>
+      ) : (
       <header className="top-floating-bar">
         <div className="top-bar-group">
-          <span className="brand-title">ANVIL ISO STUDIO</span>
+          <span className="brand-title">ANVIL AGENTS</span>
           {activeRecording ? (
             <>
               <span
@@ -3206,6 +3330,15 @@ export default function App() {
         </div>
 
         <div className="top-bar-group">
+          {!showcaseMode && (
+            <button
+              className="pill-btn"
+              onClick={toggleLiveIsoMode}
+              title="Switch to always-on full-screen scrollable Live Iso mode (/live)"
+            >
+              ● Live Iso
+            </button>
+          )}
           <button
             className={`pill-btn ${studioOpen && tab === "chat" ? "active" : ""}`}
             onClick={openChatWindow}
@@ -3277,6 +3410,7 @@ export default function App() {
           )}
         </div>
       </header>
+      )}
 
       <div className="workspace-row">
         <div className="canvas-pane">
@@ -3299,6 +3433,7 @@ export default function App() {
               editors={availableEditors}
               preferredEditor={preferredEditor}
               onChangePreferredEditor={handleChangePreferredEditor}
+              panOnly={liveIsoMode}
             />
           )}
 
@@ -3599,7 +3734,8 @@ export default function App() {
             </div>
           )}
 
-          {/* Event-Sourced Timeline Scrubber & Slow-Mo Playback Dock */}
+          {/* Event-Sourced Timeline Scrubber & Slow-Mo Playback Dock (hidden in always-on Live Iso mode) */}
+          {!liveIsoMode && (
           <div className="timeline-dock">
             <div className="timeline-top-row">
               <div className="timeline-transport">
@@ -3877,6 +4013,7 @@ export default function App() {
               </div>
             )}
           </div>
+          )}
 
           {snapToast && !showcaseMode && <div className="snap-toast">{snapToast}</div>}
         </div>
