@@ -3,3 +3,9 @@ Frameworks/
 DerivedData/
 xcuserdata/
 Generated/Headers/
+build/
+*.ipa
+*.dSYM.zip
+.bundle/
+vendor/bundle/
+Gemfile.lock

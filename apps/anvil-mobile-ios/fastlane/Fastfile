@@ -1,0 +1,164 @@
+require "shellwords"
+require "tmpdir"
+require "fileutils"
+require "base64"
+
+default_platform(:ios)
+
+ENV["FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT"] ||= "120"
+ENV["FASTLANE_XCODEBUILD_SETTINGS_RETRIES"] ||= "8"
+
+IOS_DIR = File.expand_path("..", __dir__)
+IOS_PROJECT = File.join(IOS_DIR, "AnvilMobile.xcodeproj")
+IOS_SCHEME = "AnvilMobile"
+IOS_EXPORT_DIR = File.join(IOS_DIR, "build", "export")
+IOS_IPA_NAME = "AnvilChat.ipa"
+APP_IDENTIFIER = "io.hazyforge.anvilchat"
+DEVELOPMENT_TEAM = "CS54B27626"
+
+def load_optional_local_env_file(path)
+  return unless File.exist?(path)
+
+  File.foreach(path) do |line|
+    stripped = line.strip
+    next if stripped.empty? || stripped.start_with?("#")
+
+    key, value = stripped.split("=", 2)
+    next if key.to_s.empty? || value.nil? || !ENV[key].to_s.empty?
+
+    normalized = value.strip
+    if normalized.start_with?('"') && normalized.end_with?('"')
+      normalized = normalized[1...-1]
+    elsif normalized.start_with?("'") && normalized.end_with?("'")
+      normalized = normalized[1...-1]
+    end
+    ENV[key] = normalized
+  end
+end
+
+def configure_optional_ios_build_keychain
+  candidates = [
+    ENV["HAZY_IOS_BUILD_KEYCHAIN_ENV_FILE"],
+    File.join(Dir.home, ".config", "anvil", "ios-build-keychain.env")
+  ].compact.reject(&:empty?)
+  candidates.each do |candidate|
+    if File.exist?(candidate)
+      load_optional_local_env_file(candidate)
+      break
+    end
+  end
+
+  keychain_path = File.expand_path(ENV["HAZY_IOS_BUILD_KEYCHAIN_PATH"].to_s)
+  keychain_password = ENV["HAZY_IOS_BUILD_KEYCHAIN_PASSWORD"].to_s
+  return nil if keychain_path.empty? || keychain_password.empty?
+
+  unlock_keychain(
+    path: keychain_path,
+    password: keychain_password,
+    add_to_search_list: true,
+    set_default: false
+  )
+  sh("security set-keychain-settings -lut 21600 #{keychain_path.shellescape}", log: false)
+  %(OTHER_CODE_SIGN_FLAGS="--keychain #{keychain_path}")
+end
+
+def with_temp_asc_key_file
+  key_id = ENV["APP_STORE_CONNECT_KEY_ID"].to_s.strip
+  issuer_id = ENV["APP_STORE_CONNECT_ISSUER_ID"].to_s.strip
+  UI.user_error!("APP_STORE_CONNECT_KEY_ID is required.") if key_id.empty?
+  UI.user_error!("APP_STORE_CONNECT_ISSUER_ID is required.") if issuer_id.empty?
+
+  existing_path = ENV["APP_STORE_CONNECT_KEY_PATH"].to_s.strip
+  if !existing_path.empty? && File.exist?(existing_path)
+    return yield(key_id, issuer_id, existing_path)
+  end
+
+  content = ENV["APP_STORE_CONNECT_KEY_CONTENT"].to_s
+  UI.user_error!("Set APP_STORE_CONNECT_KEY_PATH or APP_STORE_CONNECT_KEY_CONTENT.") if content.empty?
+
+  raw_key = ENV["APP_STORE_CONNECT_KEY_CONTENT_BASE64"] == "1" ? Base64.decode64(content) : content
+  Dir.mktmpdir("anvil-asc-") do |dir|
+    key_path = File.join(dir, "AuthKey_#{key_id}.p8")
+    File.write(key_path, raw_key, perm: 0o600)
+    yield(key_id, issuer_id, key_path)
+  end
+end
+
+platform :ios do
+  desc "Build XCFramework (unless skip_rust:true), generate Xcode project, archive, and upload to TestFlight"
+  lane :testflight do |options|
+    version = (options[:version] || "0.1.0").to_s.strip
+    UI.user_error!("Pass version: x.y.z") unless version.match?(/^\d+\.\d+\.\d+$/)
+
+    unless options[:skip_rust] == true || options[:skip_rust].to_s == "true"
+      sh(File.join(IOS_DIR, "scripts", "build-ios-xcframework.sh"), "release")
+    end
+
+    Dir.chdir(IOS_DIR) do
+      sh("xcodegen", "generate")
+    end
+
+    with_temp_asc_key_file do |key_id, issuer_id, key_path|
+      api_key = app_store_connect_api_key(
+        key_id: key_id,
+        issuer_id: issuer_id,
+        key_filepath: key_path
+      )
+
+      build_number = if options[:build_number]
+        options[:build_number].to_i
+      else
+        latest_testflight_build_number(
+          api_key: api_key,
+          app_identifier: APP_IDENTIFIER,
+          initial_build_number: 0
+        ).to_i + 1
+      end
+
+      keychain_flag = configure_optional_ios_build_keychain
+      auth_xcargs = [
+        "-allowProvisioningUpdates",
+        "-authenticationKeyPath #{key_path.shellescape}",
+        "-authenticationKeyID #{key_id.shellescape}",
+        "-authenticationKeyIssuerID #{issuer_id.shellescape}"
+      ].join(" ")
+      archive_xcargs = [
+        keychain_flag,
+        "DEVELOPMENT_TEAM=#{DEVELOPMENT_TEAM}",
+        "MARKETING_VERSION=#{version}",
+        "CURRENT_PROJECT_VERSION=#{build_number}",
+        auth_xcargs
+      ].compact.join(" ")
+
+      ipa_path = File.join(IOS_EXPORT_DIR, IOS_IPA_NAME)
+      FileUtils.mkdir_p(IOS_EXPORT_DIR)
+
+      build_app(
+        project: IOS_PROJECT,
+        scheme: IOS_SCHEME,
+        configuration: "Release",
+        clean: true,
+        export_method: "app-store",
+        xcargs: archive_xcargs,
+        output_directory: IOS_EXPORT_DIR,
+        output_name: IOS_IPA_NAME,
+        export_options: {
+          method: "app-store",
+          signingStyle: "automatic",
+          stripSwiftSymbols: true,
+          uploadBitcode: false,
+          teamID: DEVELOPMENT_TEAM
+        }
+      )
+
+      upload_to_testflight(
+        api_key: api_key,
+        ipa: ipa_path,
+        changelog: (options[:changelog] || "Initial TestFlight build of Anvil Chat (Rust UniFFI + SwiftUI).").to_s,
+        skip_waiting_for_build_processing: true
+      )
+
+      UI.success("Uploaded Anvil Chat #{version} (#{build_number}) to TestFlight!")
+    end
+  end
+end

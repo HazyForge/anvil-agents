@@ -3,7 +3,7 @@ import SwiftUI
 struct PairingView: View {
     let store: ChatStore
 
-    @State private var daemonURL = "http://100.64.0.1:4180"
+    @State private var daemonURL = "http://10.0.0.83:4180"
     @State private var pairingCode = ""
     @State private var deviceName = "iPhone"
     @State private var manualToken = ""
@@ -13,7 +13,7 @@ struct PairingView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Daemon URL (e.g. http://archlinux:4180)", text: $daemonURL)
+                    TextField("Daemon URL (e.g. http://10.0.0.83:4180)", text: $daemonURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()

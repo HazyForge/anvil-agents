@@ -11,7 +11,7 @@ struct StoredCredentials: Codable, Equatable, Sendable {
 }
 
 enum KeychainStore {
-    private static let service = "com.hazyforge.anvilmobile.credentials"
+    private static let service = "io.hazyforge.anvilchat.credentials"
     private static let account = "default-daemon"
 
     static func load() -> StoredCredentials? {
