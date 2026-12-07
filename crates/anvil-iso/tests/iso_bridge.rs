@@ -3371,6 +3371,125 @@ fn pm_inbox_queue_renders_active_and_queued_envelopes_without_overlapping_floor_
     )));
 }
 
+#[test]
+fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self_tune_wire() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "pulse-flags".into(),
+        name: "Pulse Flags".into(),
+        summary: "Feature flags".into(),
+        default_agent: "pi".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "drift-watch".into(),
+        profile_name: "Drift Watch".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: false,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Sentinel drift inspector".into(),
+        access: "read_only".into(),
+        skills: vec![],
+        allowed_tools: vec!["git_diff".into(), "read_file".into()],
+        model: None,
+    });
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "grill-me-scout".into(),
+        profile_name: "Grill-Me Scout".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: false,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Inspector readiness scout".into(),
+        access: "read_only".into(),
+        skills: vec!["grill-me".into()],
+        allowed_tools: vec!["git_diff".into(), "read_file".into()],
+        model: None,
+    });
+    engine.apply(anvil_iso::VizEvent::ScheduledTaskChanged {
+        task_id: "sched-tune-1".into(),
+        project_id: "pulse-flags".into(),
+        title: "Readiness Probe".into(),
+        prompt: "Check readiness.".into(),
+        schedule_kind: "interval".into(),
+        interval_secs: Some(45),
+        next_run_at: "2026-12-07T16:40:00Z".into(),
+        target_kind: "run_agent".into(),
+        target_agent_id: Some("grill-me-scout".into()),
+        required_harness: Some("agy".into()),
+        required_model: Some("gemini-4-neon-high".into()),
+        enabled: true,
+        fire_count: 2,
+        action: "self_tuned".into(),
+    });
+
+    let scene = engine.render_scene();
+
+    // 1. Generous aisle gap >= 3.8 cells between sibling agent factories on agent_hall!
+    let bay_box = |id_match: &str| -> (f64, f64) {
+        scene
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                anvil_iso::RenderPrimitive::Box { id, x, w, .. } if id == id_match => Some((*x, *x + *w)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing bay {id_match}"))
+    };
+    let (d_min, d_max) = bay_box("spec_bay_global_drift-watch");
+    let (g_min, _g_max) = bay_box("spec_bay_global_grill-me-scout");
+    assert!(
+        g_min - d_max >= 3.5,
+        "expected generous spacing >= 3.5 cells between agent bays (drift ends at {d_max}, grill starts at {g_min}; d_min={d_min})"
+    );
+
+    // 2. Distinct personality props (RADAR for Drift Watch vs SCAN for Grill-Me Scout)!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "spec_prop_global_drift-watch" && lbl == "RADAR"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "spec_prop_global_grill-me-scout" && lbl == "SCAN"
+    )));
+
+    // 3. Prominent unclipped nameplates + floating name badges for both agents!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::FloorCaption { id, title, .. }
+            if id == "spec_nameplate_global_grill-me-scout" && title.contains("GRILL-ME SCOUT")
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
+            if id == "spec_name_badge_global_drift-watch" && text.contains("Drift Watch")
+    )));
+
+    // 4. Self-tuning dial & animated green feedback wire back to Global Scheduler!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "spec_tuner_global_grill-me-scout" && lbl == "↻45s✓"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+            if id == "conn_agent_tuned_sched_sched-tune-1"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, text, pulse: true, .. }
+            if id == "sched_tuned_badge_sched-tune-1" && text.contains("SELF-TUNED")
+    )));
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

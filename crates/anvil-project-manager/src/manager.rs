@@ -1449,6 +1449,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "pm_invoke",
                             &task,
                             target_harness.map(|h| h.to_string()),
+                            None,
                             &ev_tx,
                         )
                         .await;
@@ -3619,6 +3620,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                                 &reason,
                                 &task_ctx,
                                 Some(harness_str.clone()),
+                                None,
                                 events,
                             )
                             .await;
@@ -4167,6 +4169,43 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             ));
         }
 
+        let calling_schedule = if req.source_kind == "scheduler" {
+            registry
+                .get_scheduled_task(&req.source_id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let schedule_tuner = calling_schedule
+            .as_ref()
+            .map(|t| (registry.clone(), t.id.clone()));
+        let schedule_self_awareness_md = if let Some(ref task) = calling_schedule {
+            let cadence = match task.schedule {
+                anvil_projects::ScheduleKind::Interval { interval_secs, .. } => {
+                    format!("recurring interval every `{interval_secs}s`")
+                }
+                anvil_projects::ScheduleKind::OneShot { .. } => "one-shot".to_string(),
+            };
+            let tuned_note = task
+                .last_tuned_reason
+                .as_deref()
+                .map(|r| format!("- Last self-tune note: {r}\n"))
+                .unwrap_or_default();
+            format!(
+                "## Calling Schedule Self-Awareness (You Can Self-Tune!)\n\
+                 - Calling schedule_id: `{}` ({cadence})\n\
+                 - Total fires so far: `{}` | Consecutive quiet no-ops so far: `{}`\n\
+                 {}\
+                 - You have a self-improving `tune_schedule` tool strictly scoped to `{}`.\n\
+                 - If your calling interval feels too aggressive/impatient for the current builder workload (for example `<= 25s` while a `read_write` builder is actively working and taking ~45-90s, or you've already had quiet no-op wakes), proactively call `tune_schedule(action=\"update_interval\", interval_secs=<e.g. 45 or 60>, reason=...)` BEFORE calling `submit_report(outcome=\"noop\", ...)` so future pings respect the real pace of work!\n",
+                task.id, task.fire_count, task.consecutive_noops, tuned_note, task.id
+            )
+        } else {
+            String::new()
+        };
+
         let spec_ctx = format!(
             "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\
              Target Project: `{}` ({})\n\
@@ -4175,8 +4214,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
              Completed work IDs in batch: [{}]\n\n\
              {}\n\
              {}\n\
+             {}\n\
              You are strictly READ-ONLY. Check `Live Project Stack & Active Builder Leases` above first:\n\
-             - If nothing actionable needs the Project Manager's attention right now (for example, prerequisite `read_write` work is STILL actively leased/running and not yet settled, or no changes require action), DO NOT call `propose_work_item` — finish directly with `submit_report(outcome=\"noop\", summary=..., findings=[])` so you stay quiet on the Shared Agent Hall without spamming the Project Manager.\n\
+             - If nothing actionable needs the Project Manager's attention right now (for example, prerequisite `read_write` work is STILL actively leased/running and not yet settled, or no changes require action), DO NOT call `propose_work_item` — if the calling interval is too frequent, first self-tune it with `tune_schedule(...)`, then finish directly with `submit_report(outcome=\"noop\", summary=..., findings=[])` so you stay quiet on the Shared Agent Hall without spamming the Project Manager.\n\
              - Otherwise inspect any files you need, call `propose_work_item(...)` if follow-up builder work is actually ready for the Project Manager (preserving any required harness/model/skills references above), and ALWAYS finish with `submit_report` so your message is delivered to the Project Manager's Docking Pad.",
             req.source_id,
             req.source_kind,
@@ -4190,6 +4230,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 format!("PM-Configured References:\n{refs_md}")
             },
             req.completed_work_ids.join(", "),
+            schedule_self_awareness_md,
             open_stack_md,
             if completed_history_md.is_empty() {
                 "## Completed Work Stack History\n- (no completed items yet)\n".to_string()
@@ -4207,14 +4248,28 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             &req.trigger_reason,
             &spec_ctx,
             None,
+            schedule_tuner,
             events,
         )
         .await;
 
-        // 3. Quiet No-Op Gate: if the read-only agent determined nothing actionable needs the
-        //    Project Manager's attention (`outcome == "noop"` with no proposed work items),
-        //    stay quiet on the Shared Agent Hall — do NOT dispatch a Courier Bot or wake the PM!
-        if report.outcome == "noop" && report.proposed_work_items.is_empty() {
+        // 3. Quiet No-Op Gate + Calling Schedule consecutive-noop tracking (re-reading the live
+        //    schedule so we NEVER overwrite an interval the agent just self-tuned via `tune_schedule`!).
+        let is_quiet_noop = report.outcome == "noop" && report.proposed_work_items.is_empty();
+        if let Some(ref orig_sched) = calling_schedule
+            && let Ok(Some(mut latest_sched)) = registry.get_scheduled_task(&orig_sched.id).await
+        {
+            let next_noops = if is_quiet_noop {
+                latest_sched.consecutive_noops.saturating_add(1)
+            } else {
+                0
+            };
+            if latest_sched.consecutive_noops != next_noops {
+                latest_sched.consecutive_noops = next_noops;
+                let _ = registry.store().upsert_scheduled_task(&latest_sched).await;
+            }
+        }
+        if is_quiet_noop {
             return Ok(None);
         }
 

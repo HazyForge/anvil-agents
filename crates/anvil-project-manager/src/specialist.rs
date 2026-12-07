@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use anvil_categorizer::CategorizerEvent;
 use anvil_projects::{
-    AgentProfile, LeaseAccess, ProjectId, ProposedWorkItem, SpecialistAgentReport,
-    SpecialistCommandOutcome,
+    AgentProfile, LeaseAccess, ProjectId, ProjectRegistry, ProposedWorkItem, ScheduleKind,
+    ScheduleTarget, SpecialistAgentReport, SpecialistCommandOutcome,
 };
 use anvil_workers::{render_composed_skills_markdown, resolve_skill_sources};
 use async_trait::async_trait;
@@ -277,6 +277,7 @@ pub async fn run_specialist_agent<M>(
     trigger: &str,
     task_context: &str,
     target_harness: Option<String>,
+    schedule_tuner: Option<(ProjectRegistry, String)>,
     events_tx: &broadcast::Sender<CategorizerEvent>,
 ) -> SpecialistAgentReport
 where
@@ -318,7 +319,8 @@ where
          ## Output Protocol (Hub-and-Spoke to Project Manager)\n\
          1. Inspect only what your job requires using your narrow tools (do not waste turns).\n\
          2. If your job calls for spinning up a builder harness (e.g. `agy` with `skills=[\"grill-me\"]` and `access=\"read_only\"`) or queueing concrete follow-up work for the Project Manager, call `propose_work_item(...)` — this sends a structured work packet into the Project Manager's internal input port so the PM can enqueue & dispatch it.\n\
-         3. When done, ALWAYS call `submit_report` with:\n\
+         3. **Self-Improving Schedule Awareness (`tune_schedule`):** If you were woken by a Global Scheduler interval and `tune_schedule` is available in your tools, pay attention to your own calling cadence (`interval_secs`, `fire_count`, `consecutive_noops`). If you notice you are being pinged too aggressively while a builder is still actively working or nothing meaningful has changed yet, proactively call `tune_schedule(action=\"update_interval\", interval_secs=<sensible calmer interval>, reason=...)` to improve your own cadence before finishing!\n\
+         4. When done, ALWAYS call `submit_report` with:\n\
             - `outcome`: `\"noop\"` (nothing actionable for the Project Manager right now — e.g. a prerequisite `read_write` builder is still actively running or nothing changed; stays silent on the Shared Agent Hall WITHOUT sending a Courier or spamming the PM — do NOT call `propose_work_item` when returning `noop`), `\"pass\"` (all job criteria verified clean), `\"findings\"` (concrete missed items, rule violations, failed checks, or ready follow-up work proposed for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
             - `summary`: crisp 1-3 sentence summary.\n\
             - `findings`: concrete bullet strings (exact file paths, rule names, or command errors; empty if `pass`).\n\
@@ -760,6 +762,137 @@ where
                         required_model.as_deref().unwrap_or("default"),
                         skills.join(", ")
                     )))
+                }
+            },
+        );
+    }
+
+    if let Some((reg, calling_task_id)) = schedule_tuner {
+        let pid_check = target_project_id.clone();
+        let prof_id_check = profile.id.clone();
+        builder = builder.tool_fn(
+            ToolSpec::new(
+                "tune_schedule",
+                "Self-improve your own calling Global Scheduler interval when you notice you are being pinged too aggressively (e.g. backing off a 15s interval to 45s or 60s) or pause it if no longer needed. Strictly scoped to the calling schedule that woke you.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["update_interval", "pause"],
+                            "description": "Whether to adjust the recurring interval cadence or pause this schedule."
+                        },
+                        "interval_secs": {
+                            "type": ["integer", "null"],
+                            "description": "New recurring interval in seconds (10..=86400; required when action='update_interval')."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Concise self-improvement rationale explaining why the cadence is being adjusted."
+                        }
+                    },
+                    "required": ["action", "reason"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args: Value, _ctx: RunContext| {
+                let reg = reg.clone();
+                let calling_task_id = calling_task_id.clone();
+                let pid_check = pid_check.clone();
+                let prof_id_check = prof_id_check.clone();
+                async move {
+                    let action = args["action"].as_str().unwrap_or("").trim();
+                    let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                    if reason.is_empty() {
+                        return Ok(ToolOutput::error(
+                            "tune_schedule requires a non-empty `reason`",
+                        ));
+                    }
+                    let task_opt = match reg.get_scheduled_task(&calling_task_id).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Ok(ToolOutput::error(format!(
+                                "failed to read calling schedule `{calling_task_id}`: {e}"
+                            )));
+                        }
+                    };
+                    let Some(mut task) = task_opt else {
+                        return Ok(ToolOutput::error(format!(
+                            "calling schedule `{calling_task_id}` no longer exists (already cancelled or removed)"
+                        )));
+                    };
+                    if task.project_id != pid_check {
+                        return Ok(ToolOutput::error(
+                            "scope violation: cannot tune a schedule belonging to another project",
+                        ));
+                    }
+                    if let ScheduleTarget::RunAgent { ref profile_id } = task.target
+                        && profile_id != &prof_id_check
+                    {
+                        return Ok(ToolOutput::error(
+                            "scope violation: cannot tune a schedule targeting a different agent",
+                        ));
+                    }
+                    let now = chrono::Utc::now();
+                    match action {
+                        "update_interval" => {
+                            let Some(raw_secs) = args["interval_secs"].as_u64() else {
+                                return Ok(ToolOutput::error(
+                                    "tune_schedule(action='update_interval') requires integer `interval_secs`",
+                                ));
+                            };
+                            let clamped = raw_secs.clamp(10, 86_400);
+                            let prev_secs = match task.schedule {
+                                ScheduleKind::Interval { interval_secs, .. } => interval_secs,
+                                ScheduleKind::OneShot { .. } => 0,
+                            };
+                            let next_run_at = now + chrono::Duration::seconds(clamped as i64);
+                            task.schedule = ScheduleKind::Interval {
+                                interval_secs: clamped,
+                                next_run_at,
+                            };
+                            task.skip_if_unchanged = true;
+                            task.consecutive_noops = 0;
+                            task.last_tuned_reason = Some(reason.clone());
+                            task.updated_at = now;
+                            match reg
+                                .upsert_scheduled_task_with_action(task, "self_tuned")
+                                .await
+                            {
+                                Ok(saved) => Ok(ToolOutput::text(format!(
+                                    "Self-tuned schedule `{}` interval from {}s -> {}s (next run: {}). Reason: {}",
+                                    saved.id,
+                                    prev_secs,
+                                    clamped,
+                                    next_run_at.to_rfc3339(),
+                                    reason
+                                ))),
+                                Err(e) => Ok(ToolOutput::error(format!(
+                                    "failed to save tuned schedule: {e}"
+                                ))),
+                            }
+                        }
+                        "pause" => {
+                            task.enabled = false;
+                            task.last_tuned_reason = Some(reason.clone());
+                            task.updated_at = now;
+                            match reg
+                                .upsert_scheduled_task_with_action(task, "self_tuned")
+                                .await
+                            {
+                                Ok(saved) => Ok(ToolOutput::text(format!(
+                                    "Paused calling schedule `{}`. Reason: {}",
+                                    saved.id, reason
+                                ))),
+                                Err(e) => Ok(ToolOutput::error(format!(
+                                    "failed to pause schedule: {e}"
+                                ))),
+                            }
+                        }
+                        other => Ok(ToolOutput::error(format!(
+                            "unsupported tune_schedule action '{other}' (expected update_interval|pause)"
+                        ))),
+                    }
                 }
             },
         );

@@ -24,12 +24,12 @@ pub const MAX_VISIBLE_WORKTREES: usize = 5;
 pub const WT_BOARD_W: f64 = 10.8;
 /// Bridge channel width between the 3D Worktrees Board and the staged FS Tree plinth.
 pub const WT_BOARD_GAP: f64 = 1.6;
-/// Isometric width (along `+x`) of one Hook / Timer Mini LLM Factory bay on a project's Agents Floor.
-pub const AGENT_BAY_W: f64 = 10.2;
-/// Aisle gap between side-by-side Hook / Timer Mini LLM Factory bays.
-pub const AGENT_BAY_GAP: f64 = 1.0;
-/// Total depth (along `+y`) of a project's dedicated Hook & Timer Agents Floor.
-pub const AGENT_FLOOR_D: f64 = 13.2;
+/// Isometric width (along `+x`) of one Shared Agent Mini LLM Factory bay on `agent_hall`.
+pub const AGENT_BAY_W: f64 = 10.6;
+/// Generous aisle gap between side-by-side Shared Agent Mini LLM Factory bays.
+pub const AGENT_BAY_GAP: f64 = 3.8;
+/// Total depth (along `+y`) of the Shared Agent Hall (includes front nameplate marquee apron).
+pub const AGENT_FLOOR_D: f64 = 14.8;
 
 /// Compute the 3D bounding box of a single structural primitive, returning `(node_id, bounds)`.
 /// Cross-node edges (`Connector`, `BeltRun`, `ConveyorParcel`, `FileEditBeam`) and floating HUD
@@ -182,8 +182,8 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "lane_unsure" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
         // Global Scheduler station (13.0 x 10.6)
         "scheduler" => IsoBounds::new(0.0, 0.0, 0.0, 13.0, 10.6, 4.2),
-        // Shared Read-Only Agent Hall (minimum 1-bay width; grows dynamically with registered shared agents)
-        "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 23.0, AGENT_FLOOR_D, 5.2),
+        // Shared Read-Only Agent Hall (minimum 2-bay width; grows dynamically with registered shared agents)
+        "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 27.0, AGENT_FLOOR_D, 5.4),
         _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),
     }
 }
@@ -270,7 +270,7 @@ pub fn agent_hall_dimensions(agent_count: usize) -> (f64, f64) {
     if n == 0 {
         return (0.0, 0.0);
     }
-    let w = 1.6 + (n as f64) * AGENT_BAY_W + ((n.saturating_sub(1)) as f64) * AGENT_BAY_GAP;
+    let w = 2.0 + (n as f64) * AGENT_BAY_W + ((n.saturating_sub(1)) as f64) * AGENT_BAY_GAP;
     (w, AGENT_FLOOR_D)
 }
 

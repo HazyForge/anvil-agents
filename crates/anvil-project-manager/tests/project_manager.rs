@@ -2290,3 +2290,166 @@ async fn wake_shared_agent_returns_none_and_skips_pm_delivery_on_quiet_noop() {
     assert!(saw_noop, "expected SpecialistAgentUpdated with status=noop");
     assert!(!saw_signal, "quiet noop must never emit ProjectSignalEmitted");
 }
+
+#[tokio::test]
+async fn shared_agent_self_tunes_overly_frequent_calling_schedule_via_tune_schedule() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(
+            Project::new("pulse-flags", "Pulse Flags").with_summary("Feature flag service"),
+        )
+        .await
+        .unwrap();
+    let wi = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Build flag stats", "Add /api/flags/stats").with_priority(5),
+        )
+        .await
+        .unwrap();
+    registry
+        .upsert_lease(StackLease::new(
+            "lease-pulse-flags-pi-active",
+            pid.clone(),
+            "thread-pi-1",
+            WorkerId::new("local"),
+            HarnessKind::Pi,
+            1,
+            vec![wi.id.clone()],
+        ))
+        .await
+        .unwrap();
+    registry
+        .upsert_agent_profile(AgentProfile::new(
+            "*",
+            "grill-me-scout",
+            "Grill-Me Scout",
+            "Read-only readiness probe",
+            "Self-tune aggressive intervals when builder is still active.",
+        ))
+        .await
+        .unwrap();
+
+    let mut sched = anvil_projects::ScheduledTask::new_interval(
+        pid.clone(),
+        "Impatient 15s Grill-Me Check",
+        "Check readiness for grill-me review.",
+        15,
+        anvil_projects::ScheduleTarget::RunAgent {
+            profile_id: "grill-me-scout".into(),
+        },
+    );
+    sched.fire_count = 2;
+    sched.consecutive_noops = 1;
+    let sched_id = sched.id.clone();
+    registry.upsert_scheduled_task(sched).await.unwrap();
+
+    let mut proj_rx = registry.subscribe();
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![
+            ToolCall::new(
+                "tc-tune",
+                "tune_schedule",
+                json!({
+                    "action": "update_interval",
+                    "interval_secs": 45,
+                    "reason": "15s pings are too frequent while pi is still coding wi-1; backing off to 45s."
+                }),
+            ),
+            ToolCall::new(
+                "tc-noop",
+                "submit_report",
+                json!({
+                    "outcome": "noop",
+                    "summary": "Backed off interval from 15s to 45s while pi works on wi-1.",
+                    "findings": []
+                }),
+            ),
+        ],
+    ))
+    .push_response(ModelResponse::text(
+        "Self-tuned interval to 45s and stayed quiet.",
+    ));
+
+    let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tracking = SlowTrackingModel {
+        inner: mock,
+        delay: std::time::Duration::from_millis(1),
+        in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        max_concurrent: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        seen_prompts: Arc::clone(&seen_prompts),
+    };
+    let organizer = HarnessProjectOrganizer::new(tracking);
+    let (ev_tx, _ev_rx) = broadcast::channel(64);
+
+    let pkt = organizer
+        .wake_shared_agent(
+            anvil_categorizer::AgentWakeRequest {
+                wake_id: "wake-tune-1".into(),
+                source_kind: "scheduler".into(),
+                source_id: sched_id.clone(),
+                source_label: "Impatient 15s Grill-Me Check".into(),
+                project_id: pid.clone(),
+                profile_id: "grill-me-scout".into(),
+                trigger_reason: "scheduled_interval:15s".into(),
+                context_prompt: "Check readiness for grill-me review.".into(),
+                completed_work_ids: vec![],
+                required_harness: Some("agy".into()),
+                required_model: Some("gemini-4-neon-high".into()),
+                skills: vec!["grill-me".into()],
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("wake succeeds");
+
+    // 1. Quiet noop means ZERO Courier Bot and ZERO PM wake!
+    assert!(pkt.is_none());
+
+    // 2. Agent prompt included Calling Schedule Self-Awareness!
+    let prompts = seen_prompts.lock().unwrap().clone();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("Calling Schedule Self-Awareness") && p.contains(&sched_id)),
+        "wake prompt must expose calling schedule cadence and tune_schedule tool"
+    );
+
+    // 3. Schedule persisted cleanly with updated 45s interval & reason!
+    let updated = registry
+        .get_scheduled_task(&sched_id)
+        .await
+        .unwrap()
+        .expect("schedule persisted");
+    assert!(matches!(
+        updated.schedule,
+        anvil_projects::ScheduleKind::Interval { interval_secs: 45, .. }
+    ));
+    assert!(
+        updated
+            .last_tuned_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("backing off to 45s")
+    );
+
+    // 4. ProjectEvent::ScheduledTaskChanged emitted with action="self_tuned"!
+    let mut saw_self_tuned = false;
+    while let Ok(ev) = proj_rx.try_recv() {
+        if let anvil_projects::ProjectEvent::ScheduledTaskChanged { task, action } = ev
+            && task.id == sched_id
+            && action == "self_tuned"
+        {
+            saw_self_tuned = true;
+        }
+    }
+    assert!(saw_self_tuned, "expected ScheduledTaskChanged(action=self_tuned)");
+}

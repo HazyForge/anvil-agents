@@ -629,7 +629,7 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "outbound_bus"    @ ( 19, -28, 0),
         node "global"          @ ( 48, -17, 0),
         node "scheduler"       @ ( 68, -17, 0),
-        node "agent_hall"      @ ( 84, -17, 0),
+        node "agent_hall"      @ ( 85, -19, 0),
         node "fluff_bin"       @ ( -6,  16, 0),
         node "lane_q"          @ ( 10,  21, 0),
         node "lane_unsure"     @ ( -6,  33, 0),

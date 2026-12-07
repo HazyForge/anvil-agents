@@ -117,6 +117,13 @@ pub struct ScheduledTask {
     /// Deterministic 0-LLM target project state fingerprint recorded on the last actual fire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_state_fingerprint: Option<String>,
+    /// Number of consecutive quiet `noop` wakes on this schedule (fed to the woken agent so it
+    /// can recognize when its own calling interval is too aggressive and self-tune it).
+    #[serde(default)]
+    pub consecutive_noops: u32,
+    /// Optional reason recorded the last time the woken agent self-tuned this schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tuned_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -151,6 +158,8 @@ impl ScheduledTask {
             enabled: true,
             skip_if_unchanged: false,
             last_state_fingerprint: None,
+            consecutive_noops: 0,
+            last_tuned_reason: None,
             last_fired_at: None,
             fire_count: 0,
             created_at: now,
@@ -185,6 +194,8 @@ impl ScheduledTask {
             enabled: true,
             skip_if_unchanged: true,
             last_state_fingerprint: None,
+            consecutive_noops: 0,
+            last_tuned_reason: None,
             last_fired_at: None,
             fire_count: 0,
             created_at: now,

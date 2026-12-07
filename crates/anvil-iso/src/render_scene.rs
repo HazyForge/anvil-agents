@@ -232,7 +232,7 @@ impl IsoSceneEngine {
         let outbound_bus_cell = self.anchor("outbound_bus", IsoCoord::new(18.0, -24.0, 0.0));
         let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
         let scheduler_cell = self.anchor("scheduler", IsoCoord::new(68.0, -17.0, 0.0));
-        let agent_hall_cell = self.anchor("agent_hall", IsoCoord::new(84.0, -17.0, 0.0));
+        let agent_hall_cell = self.anchor("agent_hall", IsoCoord::new(85.0, -19.0, 0.0));
         let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
         let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 21.0, 0.0));
         let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
@@ -2329,13 +2329,13 @@ impl IsoSceneEngine {
                         .position(|id| id == &sig.source_id);
                     let origin = if let Some(bidx) = bay_match {
                         let bx = agent_hall_cell.x
-                            + 0.8
+                            + 1.0
                             + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP)
                             + AGENT_BAY_W * 0.5;
                         IsoCoord::new(bx, agent_hall_cell.y + AGENT_FLOOR_D + 0.6, 0.0)
                     } else {
                         IsoCoord::new(
-                            agent_hall_cell.x + 0.8 + AGENT_BAY_W * 0.5,
+                            agent_hall_cell.x + 1.0 + AGENT_BAY_W * 0.5,
                             agent_hall_cell.y + AGENT_FLOOR_D + 0.6,
                             0.0,
                         )
@@ -7307,6 +7307,8 @@ impl IsoSceneEngine {
                 let just_fired = task.last_action == "fired"
                     && task.fire_count > 0
                     && self.event_count.saturating_sub(task.last_updated_tick) <= 4;
+                let just_tuned = task.last_action == "self_tuned"
+                    && self.event_count.saturating_sub(task.last_updated_tick) <= 8;
                 let just_skipped = matches!(
                     task.last_action.as_str(),
                     "skipped_unchanged" | "skipped_in_flight"
@@ -7327,6 +7329,8 @@ impl IsoSceneEngine {
                 let face = format!("{} {}", kind_tag, shorten_wt_label(&task.project_id, 7));
                 let tpal = if just_fired {
                     IsoPalette::Orange
+                } else if just_tuned {
+                    IsoPalette::Green
                 } else if just_skipped {
                     IsoPalette::Cyan
                 } else if !task.enabled {
@@ -7390,6 +7394,8 @@ impl IsoSceneEngine {
                         title: format!("Scheduled Task · {}", task.title),
                         badge: if just_fired {
                             "FIRED".into()
+                        } else if task.last_action == "self_tuned" {
+                            "SELF-TUNED ✓".into()
                         } else if task.last_action == "skipped_unchanged" {
                             "SKIPPED (UNCHANGED · 0 LLM)".into()
                         } else if task.last_action == "skipped_in_flight" {
@@ -7449,7 +7455,7 @@ impl IsoSceneEngine {
                     && let Some(bidx) = agent_hall_ids.iter().position(|id| id == aid)
                 {
                     let bx = agent_hall_cell.x
-                        + 0.8
+                        + 1.0
                         + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
                     let agent_running = self
                         .global_agents
@@ -7466,6 +7472,48 @@ impl IsoSceneEngine {
                         dashed: !ping_active,
                         animated: ping_active,
                     });
+                    if just_tuned {
+                        let tuner_from = IsoCoord::new(bx + 9.0, agent_hall_cell.y + 4.4, 1.65);
+                        primitives.push(RenderPrimitive::Connector {
+                            id: format!("conn_agent_tuned_sched_{}", task.task_id),
+                            from: tuner_from,
+                            to: from_pt,
+                            color: "#15803d".into(),
+                            dashed: false,
+                            animated: true,
+                        });
+                        let new_iv = task
+                            .interval_secs
+                            .map(|s| format!("↻{s}s"))
+                            .unwrap_or_else(|| "paused".into());
+                        primitives.push(RenderPrimitive::IsoBadge {
+                            id: format!("sched_tuned_badge_{}", task.task_id),
+                            node_id: "scheduler".into(),
+                            at: IsoCoord::new(
+                                (tuner_from.x + from_pt.x) * 0.5,
+                                (tuner_from.y + from_pt.y) * 0.5,
+                                2.85,
+                            ),
+                            text: format!("🎛 SELF-TUNED {new_iv}"),
+                            bg: "#15803d".into(),
+                            fg: "#ffffff".into(),
+                            pulse: true,
+                            inspect: Some(InspectInfo {
+                                title: format!("Agent `{aid}` Self-Tuned Schedule"),
+                                badge: format!("SELF-TUNED {new_iv}"),
+                                accent: "#15803d".into(),
+                                subtitle: Some(format!(
+                                    "Agent adjusted `{}` cadence on Global Scheduler",
+                                    task.task_id
+                                )),
+                                body: Some(task.prompt.clone()),
+                                fields: vec![
+                                    ("Schedule".into(), task.task_id.clone()),
+                                    ("New Cadence".into(), new_iv),
+                                ],
+                            }),
+                        });
+                    }
                     if ping_active {
                         let req_tag = task
                             .required_harness
@@ -7531,7 +7579,7 @@ impl IsoSceneEngine {
             {
                 let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
                 let bx = agent_hall_cell.x
-                    + 0.8
+                    + 1.0
                     + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
                 primitives.push(RenderPrimitive::Connector {
                     id: format!("conn_hook_wake_agent_{}", wake.wake_id),
@@ -7647,7 +7695,7 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::FloorCaption {
             id: "agent_hall_caption".into(),
             node_id: hall_node_id.clone(),
-            at: hall_cell.add(floor_w * 0.5, floor_d + 0.55, 0.0),
+            at: hall_cell.add(floor_w * 0.5, floor_d + 1.15, 0.0),
             title: "SHARED AGENT HALL · READ-ONLY".into(),
             metric: Some(format!(
                 "{} mini LLM {}",
@@ -7695,8 +7743,58 @@ impl IsoSceneEngine {
                     })
                 });
 
-            let bx = hall_cell.x + 0.8 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
-            let by = hall_cell.y + 0.6;
+            let bx = hall_cell.x + 1.0 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+            let by = hall_cell.y + 0.65;
+
+            // Distinct visual personality & architectural archetype derived from the agent's role/name.
+            let lower_id_name = format!(
+                "{} {}",
+                profile_id.to_ascii_lowercase(),
+                agent.profile_name.to_ascii_lowercase()
+            );
+            let (persona_role, persona_icon, persona_pal, persona_accent, prop_kind) =
+                if lower_id_name.contains("grill")
+                    || lower_id_name.contains("review")
+                    || lower_id_name.contains("audit")
+                    || lower_id_name.contains("critic")
+                    || agent.skills.iter().any(|s| s.contains("grill"))
+                {
+                    ("INSPECTOR", "🔍", IsoPalette::Purple, "#9333ea", "loupe")
+                } else if lower_id_name.contains("drift")
+                    || lower_id_name.contains("watch")
+                    || lower_id_name.contains("guard")
+                    || lower_id_name.contains("sentinel")
+                    || lower_id_name.contains("monitor")
+                {
+                    ("SENTINEL", "🛰", IsoPalette::Blue, "#0284c7", "radar")
+                } else if lower_id_name.contains("proof")
+                    || lower_id_name.contains("lean")
+                    || lower_id_name.contains("verify")
+                    || lower_id_name.contains("spec")
+                    || lower_id_name.contains("test")
+                {
+                    ("VERIFIER", "✓", IsoPalette::Green, "#15803d", "seal")
+                } else if lower_id_name.contains("timer")
+                    || lower_id_name.contains("cron")
+                    || lower_id_name.contains("pulse")
+                    || agent.timer_interval_secs.is_some()
+                {
+                    ("CHRONO", "⏱", IsoPalette::Cyan, "#0d9488", "chrono")
+                } else {
+                    ("SPECIALIST", "⚙", IsoPalette::Cyan, "#0e7490", "vents")
+                };
+
+            let tuned_task = self.scheduled_tasks.values().find(|t| {
+                t.target_agent_id.as_deref() == Some(profile_id.as_str())
+                    && t.last_action == "self_tuned"
+            });
+            let tune_cap = cap_history
+                .iter()
+                .rev()
+                .find(|c| c.capability_name == "tune_schedule")
+                .copied();
+            let is_tuning = tune_cap.is_some_and(|c| c.status == "calling");
+            let has_tuned = tuned_task.is_some() || tune_cap.is_some();
 
             let (bay_pal, bay_accent) = if is_running {
                 (IsoPalette::Orange, "#ea580c")
@@ -7706,13 +7804,8 @@ impl IsoSceneEngine {
                 (IsoPalette::Purple, "#7e22ce")
             } else if is_pass {
                 (IsoPalette::Green, "#15803d")
-            } else if agent.timer_interval_secs.is_some()
-                && !agent.has_stack_drained_listener
-                && !agent.has_agent_settled_listener
-            {
-                (IsoPalette::Blue, "#1d4ed8")
             } else if is_enabled {
-                (IsoPalette::Cyan, "#0e7490")
+                (persona_pal, persona_accent)
             } else {
                 (IsoPalette::Grey, "#64748b")
             };
@@ -7764,7 +7857,7 @@ impl IsoSceneEngine {
                 bay_fields.push((format!("Finding #{}", fidx + 1), f.clone()));
             }
 
-            // 1. Bay Foundation Plinth
+            // 1. Bay Foundation Plinth + Signature Persona Trim Crest + Front Marquee Nameplate
             primitives.push(RenderPrimitive::Box {
                 id: format!("spec_bay_global_{profile_id}"),
                 node_id: hall_node_id.clone(),
@@ -7772,26 +7865,28 @@ impl IsoSceneEngine {
                 y: by,
                 z: 0.38,
                 w: AGENT_BAY_W,
-                d: 12.0,
+                d: 13.25,
                 h: 0.28,
                 palette: bay_pal,
-                opacity: if is_enabled || is_running { 0.34 } else { 0.16 },
+                opacity: if is_enabled || is_running { 0.36 } else { 0.16 },
                 dashed: !is_enabled,
                 struck: is_err,
                 face_label: None,
                 anim: AnimHint::Static,
                 inspect: Some(InspectInfo {
-                    title: format!("Shared Agent Bay: {}", agent.profile_name),
+                    title: format!("{persona_icon} {} ({persona_role})", agent.profile_name),
                     badge: if is_running {
                         "RUNNING…".into()
                     } else if is_findings {
                         format!("FINDINGS ({})", agent.findings.len().max(1))
+                    } else if agent.status == "noop" {
+                        "QUIET NO-OP".into()
                     } else if is_pass {
                         "PASS ✓".into()
                     } else if is_err {
                         "ERROR".into()
                     } else if is_enabled {
-                        "READY · RO".into()
+                        format!("{persona_role} · RO")
                     } else {
                         "DISABLED".into()
                     },
@@ -7804,6 +7899,103 @@ impl IsoSceneEngine {
                     }),
                     fields: bay_fields,
                 }),
+            });
+
+            // North signature persona accent stripe along the workshop crest
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_trim_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
+                x: bx + 0.2,
+                y: by + 0.05,
+                z: 0.66,
+                w: AGENT_BAY_W - 0.4,
+                d: 0.26,
+                h: 0.32,
+                palette: persona_pal,
+                opacity: 0.96,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            // Dedicated Front-of-Bay 3D Nameplate Marquee Plinth + Bold Unclipped FloorCaption!
+            let marquee_short = shorten_wt_label(&agent.profile_name.to_ascii_uppercase(), 18);
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_marquee_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
+                x: bx + 0.45,
+                y: by + 11.95,
+                z: 0.66,
+                w: AGENT_BAY_W - 0.9,
+                d: 1.05,
+                h: 0.46,
+                palette: persona_pal,
+                opacity: 0.96,
+                dashed: false,
+                struck: false,
+                face_label: Some(marquee_short),
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("{persona_icon} {}", agent.profile_name),
+                    badge: persona_role.into(),
+                    accent: persona_accent.into(),
+                    subtitle: Some(format!("Profile ID: `{profile_id}` · Global Read-Only Agent")),
+                    body: Some(description.clone()),
+                    fields: vec![
+                        ("Archetype".into(), persona_role.into()),
+                        ("Runs".into(), agent.run_count.to_string()),
+                    ],
+                }),
+            });
+
+            let nameplate_metric = if is_running {
+                format!("{persona_role} · RUNNING…")
+            } else if let Some(tt) = tuned_task {
+                let iv = tt
+                    .interval_secs
+                    .map(|s| format!("↻{s}s"))
+                    .unwrap_or_else(|| "paused".into());
+                format!("{persona_role} · TUNED {iv}")
+            } else if agent.status == "noop" {
+                format!("{persona_role} · QUIET ({} runs)", agent.run_count)
+            } else if agent.run_count > 0 {
+                format!("{persona_role} · {} run(s)", agent.run_count)
+            } else {
+                format!("{persona_role} · READY")
+            };
+            primitives.push(RenderPrimitive::FloorCaption {
+                id: format!("spec_nameplate_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
+                at: IsoCoord::new(bx + 0.45, by + 13.75, 0.0),
+                title: format!("{persona_icon} {}", agent.profile_name.to_ascii_uppercase()),
+                metric: Some(nameplate_metric),
+                color: bay_accent.into(),
+            });
+
+            // Prominent Floating Rooftop Identity Badge (full agent name clearly legible from afar!)
+            let name_badge_text = if let Some(ref target_p) = agent.active_project_id {
+                format!(
+                    "{persona_icon} {} → {}",
+                    shorten_wt_label(&agent.profile_name, 22),
+                    shorten_wt_label(target_p, 12)
+                )
+            } else {
+                format!(
+                    "{persona_icon} {}",
+                    shorten_wt_label(&agent.profile_name, 22)
+                )
+            };
+            primitives.push(RenderPrimitive::IsoBadge {
+                id: format!("spec_name_badge_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
+                at: IsoCoord::new(bx + 5.3, by + 0.25, 2.75),
+                text: name_badge_text,
+                bg: if is_running { "#ea580c" } else { persona_accent }.into(),
+                fg: "#ffffff".into(),
+                pulse: is_running,
+                inspect: None,
             });
 
             // 2. Trigger Intake Module
@@ -7882,21 +8074,11 @@ impl IsoSceneEngine {
                 }),
             });
 
-            let target_suffix = agent
-                .active_project_id
-                .as_deref()
-                .map(|p| format!(" → {}", shorten_wt_label(p, 10)))
-                .unwrap_or_default();
             primitives.push(RenderPrimitive::IsoBadge {
                 id: format!("spec_trig_badge_global_{profile_id}"),
                 node_id: hall_node_id.clone(),
                 at: IsoCoord::new(bx + 2.1, by + 1.25, 1.95),
-                text: format!(
-                    "{} · {}{}",
-                    trig_badge_txt,
-                    shorten_wt_label(&agent.profile_name, 12),
-                    target_suffix
-                ),
+                text: trig_badge_txt.clone(),
                 bg: trig_bg.into(),
                 fg: "#ffffff".into(),
                 pulse: is_running || this_sig_fresh,
@@ -8060,7 +8242,7 @@ Trigger: {trigger_summary}",
                 error: is_err.then(|| agent.summary.clone()),
             };
 
-            let llm_origin = IsoCoord::new(bx + 2.8, by + 2.45, 0.66);
+            let llm_origin = IsoCoord::new(bx + 2.95, by + 2.45, 0.66);
             emit_llm_building(
                 primitives,
                 LlmBuildingSpec {
@@ -8070,7 +8252,7 @@ Trigger: {trigger_summary}",
                     w: 4.6,
                     d: 4.2,
                     housing_h: 1.3,
-                    building_title: &format!("{} (Shared Read-Only Mini LLM Factory)", agent.profile_name),
+                    building_title: &format!("{persona_icon} {} ({persona_role} Mini LLM Factory)", agent.profile_name),
                     building_subtitle: &format!(
                         "global (*) · {trigger_summary} · read_only"
                     ),
@@ -8081,7 +8263,133 @@ Trigger: {trigger_summary}",
                 },
             );
 
-            let llm_center = IsoCoord::new(bx + 5.1, by + 4.55, 3.3);
+            // 4b. West Flank Architectural Personality Prop (unique 3D silhouette per persona!)
+            let (prop_base_h, prop_top_h, prop_face, prop_title) = match prop_kind {
+                "loupe" => (1.15, 1.45, "SCAN", "Optical Loupe Scanner Tower"),
+                "radar" => (1.35, 1.75, "RADAR", "Sentinel Telemetry Observatory"),
+                "seal" => (1.05, 1.25, "SEAL", "Emerald Proof Seal Pillar"),
+                "chrono" => (1.20, 1.35, "OSC", "Chrono Oscillator Column"),
+                _ => (1.00, 1.15, "VENT", "Factory Exhaust Stacks"),
+            };
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_prop_base_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
+                x: bx + 0.55,
+                y: by + 2.85,
+                z: 0.66,
+                w: 1.95,
+                d: 3.15,
+                h: prop_base_h,
+                palette: IsoPalette::Dark,
+                opacity: 0.96,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("{persona_icon} {} · {prop_title}", agent.profile_name),
+                    badge: persona_role.into(),
+                    accent: persona_accent.into(),
+                    subtitle: Some("Signature factory silhouette on Shared Agent Hall".into()),
+                    body: Some(description.clone()),
+                    fields: vec![],
+                }),
+            });
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_prop_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
+                x: bx + 0.85,
+                y: by + 3.25,
+                z: 0.66 + prop_base_h,
+                w: 1.35,
+                d: 2.25,
+                h: if is_running { prop_top_h + 0.35 } else { prop_top_h },
+                palette: if is_running { IsoPalette::Orange } else { persona_pal },
+                opacity: 0.98,
+                dashed: false,
+                struck: false,
+                face_label: Some(prop_face.into()),
+                anim: if is_running {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: None,
+            });
+
+            // 4c. East Flank Self-Tuning Cadence Dial (`tune_schedule` self-improvement unit!)
+            let tuner_face = if is_tuning {
+                "TUNE…".to_string()
+            } else if let Some(tt) = tuned_task {
+                tt.interval_secs
+                    .map(|s| format!("↻{s}s✓"))
+                    .unwrap_or_else(|| "PAUSE✓".into())
+            } else if has_tuned {
+                "TUNED✓".to_string()
+            } else {
+                "TUNE".to_string()
+            };
+            primitives.push(RenderPrimitive::Box {
+                id: format!("spec_tuner_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
+                x: bx + 8.0,
+                y: by + 2.95,
+                z: 0.66,
+                w: 2.1,
+                d: 3.05,
+                h: if is_tuning {
+                    1.42
+                } else if has_tuned {
+                    1.12
+                } else {
+                    0.76
+                },
+                palette: if is_tuning {
+                    IsoPalette::Orange
+                } else if has_tuned {
+                    IsoPalette::Green
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: if is_tuning || has_tuned { 0.98 } else { 0.66 },
+                dashed: !is_tuning && !has_tuned,
+                struck: false,
+                face_label: Some(tuner_face),
+                anim: if is_tuning {
+                    AnimHint::PulseActive
+                } else if has_tuned {
+                    AnimHint::DropIn
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: format!("Self-Tuning Cadence Dial · {}", agent.profile_name),
+                    badge: if is_tuning {
+                        "TUNING…".into()
+                    } else if has_tuned {
+                        "SELF-TUNED ✓".into()
+                    } else {
+                        "ADAPTIVE".into()
+                    },
+                    accent: if is_tuning {
+                        "#ea580c".into()
+                    } else if has_tuned {
+                        "#15803d".into()
+                    } else {
+                        "#64748b".into()
+                    },
+                    subtitle: Some(
+                        "Self-improving `tune_schedule` capability — agent can slow down or pause its own calling Global Scheduler interval when pinged too eagerly"
+                            .into(),
+                    ),
+                    body: tune_cap
+                        .and_then(|c| c.result_summary.clone())
+                        .or_else(|| Some("Ready to self-tune calling schedule cadence if woken too aggressively.".into())),
+                    fields: vec![],
+                }),
+            });
+
+            let llm_center = IsoCoord::new(bx + 5.25, by + 4.55, 3.3);
             primitives.push(RenderPrimitive::Connector {
                 id: format!("conn_spec_trig_llm_global_{profile_id}"),
                 from: IsoCoord::new(bx + 2.1, by + 2.1, 1.4),
@@ -8115,6 +8423,9 @@ Trigger: {trigger_summary}",
                 {
                     tool_names.push(c.capability_name.clone());
                 }
+            }
+            if !tool_names.iter().any(|t| t == "tune_schedule") {
+                tool_names.push("tune_schedule".into());
             }
             if !tool_names.iter().any(|t| t == "submit_report") {
                 tool_names.push("submit_report".into());
@@ -8195,6 +8506,7 @@ Trigger: {trigger_summary}",
                     "grep" => "grep",
                     "run_check_command" => "check",
                     "propose_work_item" => "propose",
+                    "tune_schedule" => "tune",
                     "submit_report" => "report",
                     other => other,
                 };
@@ -8205,7 +8517,7 @@ Trigger: {trigger_summary}",
                 } else if was_called {
                     match tname.as_str() {
                         "propose_work_item" => IsoPalette::Purple,
-                        "submit_report" => IsoPalette::Green,
+                        "tune_schedule" | "submit_report" => IsoPalette::Green,
                         _ => IsoPalette::Cyan,
                     }
                 } else {
