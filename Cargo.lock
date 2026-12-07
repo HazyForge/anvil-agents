@@ -101,6 +101,7 @@ dependencies = [
  "tokio-tungstenite",
  "uniffi",
  "uuid",
+ "wasm-bindgen",
 ]
 
 [[package]]

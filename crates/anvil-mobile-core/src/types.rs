@@ -1,10 +1,12 @@
-//! UniFFI-exported data model, errors, and observer interface for native iOS (SwiftUI)
-//! and Android (Kotlin/Compose) visual shells.
+//! Canonical mobile chat data model shared across UniFFI (`native` -> SwiftUI/Kotlin)
+//! and WASM (`wasm` -> local React iOS simulator).
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Error surface returned across the UniFFI boundary to Swift/Kotlin callers.
-#[derive(Debug, Clone, PartialEq, Eq, Error, uniffi::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Error))]
 pub enum MobileClientError {
     #[error("invalid input: {message}")]
     InvalidInput { message: String },
@@ -17,7 +19,9 @@ pub enum MobileClientError {
 }
 
 /// High-level connection lifecycle state displayed by the thin visual shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "native", derive(uniffi::Enum))]
 pub enum MobileConnectionPhase {
     Disconnected,
     Connecting,
@@ -27,7 +31,9 @@ pub enum MobileConnectionPhase {
 }
 
 /// Live chat activity indicator mirrored from the Leader (even when connected to a Follower).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "native", derive(uniffi::Enum))]
 pub enum MobileChatActivity {
     Idle,
     Buffering { count: u32 },
@@ -36,7 +42,9 @@ pub enum MobileChatActivity {
 }
 
 /// Delivery status for user-authored chat messages.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "native", derive(uniffi::Enum))]
 pub enum MobileDeliveryState {
     Sending,
     Sent,
@@ -44,7 +52,9 @@ pub enum MobileDeliveryState {
 }
 
 /// Sender role for message alignment and styling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "native", derive(uniffi::Enum))]
 pub enum MobileSenderKind {
     User,
     Assistant,
@@ -52,14 +62,16 @@ pub enum MobileSenderKind {
 }
 
 /// One row inside an inline project queue receipt card.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileReceiptItem {
     pub title: String,
     pub status: String,
 }
 
 /// Structured, read-only inline project queue receipt attached to an assistant reply.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileQueueReceipt {
     pub receipt_key: String,
     pub supersedes_key: Option<String>,
@@ -74,7 +86,8 @@ pub struct MobileQueueReceipt {
 }
 
 /// One unified item in the mobile chat timeline (durable daemon message or optimistic local send).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileChatMessage {
     pub id: String,
     pub seq: u64,
@@ -91,7 +104,8 @@ pub struct MobileChatMessage {
 }
 
 /// Unresolved actionable question or blocker awaiting a user tap/reply.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobilePendingReply {
     pub message_id: String,
     pub seq: u64,
@@ -105,7 +119,8 @@ pub struct MobilePendingReply {
 }
 
 /// Cluster & daemon topology summary so the mobile header clearly reflects Follower -> Leader routing.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileClusterSummary {
     pub target_url: String,
     pub node_id: String,
@@ -126,7 +141,8 @@ pub struct MobileClusterSummary {
 
 /// Paired device credentials returned once after claiming a pairing code.
 /// The thin SwiftUI shell persists these in iOS Keychain and passes them back to `connect()`.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileCredentials {
     pub base_url: String,
     pub bearer_token: String,
@@ -135,7 +151,8 @@ pub struct MobileCredentials {
 }
 
 /// One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileWorkerHost {
     pub node_id: String,
     pub label: String,
@@ -145,8 +162,9 @@ pub struct MobileWorkerHost {
     pub harnesses: Vec<String>,
 }
 
-/// Complete, immutable UI snapshot pushed from Rust to SwiftUI on every state change.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+/// Complete, immutable UI snapshot pushed from Rust to SwiftUI (or WASM React simulator) on every state change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileChatSnapshot {
     pub connection_phase: MobileConnectionPhase,
     pub server_url: String,
@@ -164,6 +182,7 @@ pub struct MobileChatSnapshot {
 }
 
 /// Callback implemented by the thin SwiftUI/Kotlin shell to receive immutable state snapshots.
+#[cfg(feature = "native")]
 #[uniffi::export(callback_interface)]
 pub trait MobileChatObserver: Send + Sync {
     fn on_state_changed(&self, snapshot: MobileChatSnapshot);
