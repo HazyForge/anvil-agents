@@ -25,6 +25,7 @@ import {
   getLoadedCourierAtlasSync,
   loadCourierAtlas,
 } from "./courierRenderer";
+import { drawRoadsideBanner } from "./roadsideBanner";
 
 const CELL_X_DX = 10.4;
 const CELL_X_DY = 6.0;
@@ -802,6 +803,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             } else {
               if (
                 (prim.kind === "box" && prim.anim === "pulse_active") ||
+                (prim.kind === "roadside_banner" && prim.anim === "pulse_active") ||
                 (prim.kind === "belt" && prim.active_flow) ||
                 (prim.kind === "timer_dial" && prim.is_open)
               ) {
@@ -1050,6 +1052,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
         const isDynamicNodePrim = (prim: RenderPrimitive): boolean =>
           (prim.kind === "box" && prim.anim === "pulse_active") ||
+          (prim.kind === "roadside_banner" && prim.anim === "pulse_active") ||
           (prim.kind === "belt" && prim.active_flow) ||
           (prim.kind === "timer_dial" && prim.is_open);
 
@@ -1129,7 +1132,6 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
             const linkedRoute = primToRoute.get(prim.id);
             const isLinkedSelected = linkedRoute !== undefined && linkedRoute === activeRouteId;
-            const isBillboardSign = prim.id.startsWith("spec_sign_board_");
             const poly = drawIsoBox(
               pctx,
               toScreen,
@@ -1143,25 +1145,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               prim.opacity,
               prim.dashed,
               prim.struck,
-              isBillboardSign ? undefined : prim.face_label,
+              prim.face_label,
               isHovered || isLinkedSelected,
               cam.zoom
             );
-            if (isBillboardSign && prim.face_label) {
-              drawRoadsideBillboardFace(
-                pctx,
-                toScreen,
-                bx,
-                by,
-                bz,
-                prim.w,
-                prim.d,
-                prim.h,
-                prim.face_label,
-                prim.inspect?.accent ?? PALETTES[prim.palette].stroke,
-                cam.zoom
-              );
-            }
             if (prim.palette === "green" && prim.anim === "pulse_active") {
               const topCenter = toScreen(bx + prim.w * 0.5, by + prim.d * 0.5, bz + prim.h);
               const ringP = (now * 0.0014) % 1;
@@ -1189,6 +1176,30 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               inspect: prim.inspect,
               accent: PALETTES[prim.palette].stroke,
               routeId: linkedRoute,
+            });
+          } else if (prim.kind === "roadside_banner") {
+            const animZ =
+              prim.anim === "pulse_active" ? Math.sin(now * 0.004) * 0.14 : 0;
+            const poly = drawRoadsideBanner(
+              pctx,
+              toScreen,
+              drawIsoBox,
+              prim,
+              ox,
+              oy,
+              animZ + (isDragged ? 0.5 : 0),
+              PALETTES[prim.palette],
+              PALETTES.grey,
+              PALETTES.dark,
+              isHovered,
+              cam.zoom
+            );
+            outHits.push({
+              id: prim.id,
+              nodeId: prim.node_id,
+              polygon: poly,
+              inspect: prim.inspect,
+              accent: prim.accent || PALETTES[prim.palette].stroke,
             });
           } else if (prim.kind === "belt") {
             const bx = prim.x + ox;
@@ -2897,122 +2908,6 @@ function drawIsoBox(
 
   // Outer 6-vertex silhouette hexagon for exact 2D hit-testing
   return [p001, p101, p100, p110, p010, p011];
-}
-
-/**
- * Paint a clean perspective-sheared roadside advert billboard poster right onto the
- * south-facing front vertical face `[p011 -> p111, p011 -> p010]` of a standing signboard box.
- */
-function drawRoadsideBillboardFace(
-  ctx: CanvasRenderingContext2D,
-  toScreen: (x: number, y: number, z: number) => Pt,
-  x: number,
-  y: number,
-  z: number,
-  w: number,
-  d: number,
-  h: number,
-  encodedLabel: string,
-  accent: string,
-  zoom: number
-) {
-  const tl = toScreen(x, y + d, z + h);
-  const tr = toScreen(x + w, y + d, z + h);
-  const bl = toScreen(x, y + d, z);
-  const ux = tr.x - tl.x;
-  const uy = tr.y - tl.y;
-  const vx = bl.x - tl.x;
-  const vy = bl.y - tl.y;
-  const boardW = Math.hypot(ux, uy);
-  const boardH = Math.hypot(vx, vy);
-  if (boardW < 18 || boardH < 10) return;
-
-  const [headlineRaw, subtitleRaw] = encodedLabel.split("|");
-  const headline = (headlineRaw || "").trim();
-  const subtitle = (subtitleRaw || "").trim();
-
-  ctx.save();
-  ctx.transform(ux / boardW, uy / boardW, vx / boardH, vy / boardH, tl.x, tl.y);
-
-  // Outer billboard steel trim + bright poster advert face
-  const inset = Math.max(2, Math.min(4.5, 3 * zoom));
-  ctx.fillStyle = "#1e293b";
-  ctx.fillRect(0, 0, boardW, boardH);
-
-  const px = inset;
-  const py = inset;
-  const pw = Math.max(4, boardW - inset * 2);
-  const ph = Math.max(4, boardH - inset * 2);
-  ctx.fillStyle = "#fffefb";
-  ctx.fillRect(px, py, pw, ph);
-
-  // Signature persona accent advert top ribbon
-  const barH = Math.max(3, ph * 0.24);
-  ctx.fillStyle = accent;
-  ctx.fillRect(px, py, pw, barH);
-
-  // Subtle corner billboard rivets
-  const rivetR = Math.max(1, Math.min(2, 1.3 * zoom));
-  ctx.fillStyle = "#94a3b8";
-  for (const [rx, ry] of [
-    [px + rivetR * 2, py + ph - rivetR * 2],
-    [px + pw - rivetR * 2, py + ph - rivetR * 2],
-  ]) {
-    ctx.beginPath();
-    ctx.arc(rx, ry, rivetR, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Bold signboard headline (auto-fitted cleanly to billboard width)
-  const availW = Math.max(12, pw - 10);
-  let headFs = Math.max(8, Math.min(18, ph * 0.36));
-  ctx.font = `900 ${headFs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  const measured = ctx.measureText(headline).width;
-  if (measured > availW && measured > 0) {
-    headFs = Math.max(6.5, headFs * (availW / measured));
-    ctx.font = `900 ${headFs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  }
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "#0f172a";
-  ctx.fillText(headline, px + pw * 0.5, py + barH + (ph - barH) * (subtitle ? 0.38 : 0.52));
-
-  // Crisp secondary advert tagline beneath
-  if (subtitle && boardH >= 18) {
-    let subFs = Math.max(6.2, Math.min(11.5, ph * 0.2));
-    ctx.font = `700 ${subFs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-    const subW = ctx.measureText(subtitle).width;
-    if (subW > availW && subW > 0) {
-      subFs = Math.max(5.5, subFs * (availW / subW));
-      ctx.font = `700 ${subFs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-    }
-    ctx.fillStyle = accent;
-    ctx.fillText(subtitle, px + pw * 0.5, py + barH + (ph - barH) * 0.78);
-  }
-
-  ctx.restore();
-
-  // Two small roadside billboard lamps mounted along the top rim
-  ctx.save();
-  for (const frac of [0.24, 0.76]) {
-    const stemBase = toScreen(x + w * frac, y + d * 0.5, z + h);
-    const lampHead = toScreen(x + w * frac, y + d + 0.25, z + h + 0.16);
-    ctx.strokeStyle = "#334155";
-    ctx.lineWidth = Math.max(1.2, 1.5 * zoom);
-    ctx.beginPath();
-    ctx.moveTo(stemBase.x, stemBase.y);
-    ctx.lineTo(lampHead.x, lampHead.y);
-    ctx.stroke();
-
-    ctx.fillStyle = "#fef08a";
-    ctx.strokeStyle = "#1e293b";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(lampHead.x, lampHead.y, Math.max(2, 2.4 * zoom), 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  }
-  ctx.restore();
 }
 
 function drawIsoBelt(

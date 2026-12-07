@@ -243,6 +243,26 @@ export type RenderPrimitive =
       event_seq: number;
     }
   | {
+      kind: "roadside_banner";
+      id: string;
+      node_id: string;
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      d: number;
+      h: number;
+      post_h: number;
+      facing: IsoDir;
+      headline: string;
+      subtitle?: string;
+      accent: string;
+      palette: IsoPalette;
+      lamps?: boolean;
+      anim: AnimHint;
+      inspect?: InspectInfo;
+    }
+  | {
       kind: "belt_run";
       id: string;
       node_id: string;

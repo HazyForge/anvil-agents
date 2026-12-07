@@ -3460,21 +3460,32 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
             if id == "spec_prop_global_grill-me-scout" && lbl == "SCAN"
     )));
 
-    // 3. Standing 3D roadside billboard banners (twin posts + billboard face) with ZERO stacked badges!
+    // 3. Reusable first-class `RoadsideBanner` components render across Agent Hall, Global Scheduler,
+    //    Global Context, and Project floors with ZERO stacked floating badges!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "spec_sign_board_global_grill-me-scout" && lbl.contains("GRILL-ME SCOUT")
+        anvil_iso::RenderPrimitive::RoadsideBanner { id, headline, .. }
+            if id == "banner_agent_global_grill-me-scout" && headline.contains("GRILL-ME SCOUT")
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "spec_sign_board_global_drift-watch" && lbl.contains("DRIFT WATCH")
+        anvil_iso::RenderPrimitive::RoadsideBanner { id, headline, .. }
+            if id == "banner_agent_global_drift-watch" && headline.contains("DRIFT WATCH")
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, .. }
-            if id == "spec_sign_post_l_global_grill-me-scout"
+        anvil_iso::RenderPrimitive::RoadsideBanner { id, headline, .. }
+            if id == "banner_scheduler" && headline.contains("GLOBAL SCHEDULER")
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::RoadsideBanner { id, headline, .. }
+            if id == "banner_global" && headline.contains("GLOBAL CONTEXT")
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::RoadsideBanner { id, headline, .. }
+            if id == "banner_project_pulse-flags" && headline.contains("PULSE FLAGS")
     )));
     assert!(
         !scene.primitives.iter().any(|p| matches!(

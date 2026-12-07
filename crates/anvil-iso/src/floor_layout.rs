@@ -125,6 +125,27 @@ pub fn structural_primitive_bounds(prim: &RenderPrimitive) -> Option<(&str, IsoB
             node_id.as_str(),
             IsoBounds::from_box(*x, *y, *z, *w, *d, 1.85),
         )),
+        RenderPrimitive::RoadsideBanner {
+            node_id,
+            x,
+            y,
+            z,
+            w,
+            d,
+            h,
+            post_h,
+            facing,
+            ..
+        } => {
+            let (bw, bd) = match facing {
+                crate::render_ir::IsoDir::PosX | crate::render_ir::IsoDir::NegX => (*d, *w),
+                crate::render_ir::IsoDir::PosY | crate::render_ir::IsoDir::NegY => (*w, *d),
+            };
+            Some((
+                node_id.as_str(),
+                IsoBounds::from_box(*x, *y, *z, bw, bd, *post_h + *h + 0.25),
+            ))
+        }
         RenderPrimitive::Connector { .. }
         | RenderPrimitive::ExternalCable { .. }
         | RenderPrimitive::BeltRun { .. }
@@ -174,14 +195,14 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "history" => IsoBounds::new(0.0, -1.8, 0.0, 20.6, 8.0, 5.0),
         // Outbound Bus (14.5 x 11.2) + south `outbound_bus_out_dock` (y=8.0..9.8) + `ftool_deck_outbound` (y=8.6..11.4)
         "outbound_bus" => IsoBounds::new(0.0, 0.0, 0.0, 14.5, 11.4, 4.6),
-        "global" => IsoBounds::new(0.0, 0.0, 0.0, 16.0, 8.0, 3.0),
+        "global" => IsoBounds::new(0.0, -0.9, 0.0, 16.0, 8.9, 3.8),
         "fluff_bin" => IsoBounds::new(0.0, 0.0, 0.0, 9.0, 7.0, 3.5),
         // General Q AI (13.8 x 11.2) + north `lane_q_port_in` (-0.3) + `ftool_deck_general_q` (y=8.4..11.2)
         "lane_q" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
         // ? Lookback AI (13.8 x 11.2) + north `lane_unsure_port_in` (-0.3) + `ftool_deck_lookback`
         "lane_unsure" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
-        // Global Scheduler station (13.0 x 10.6)
-        "scheduler" => IsoBounds::new(0.0, 0.0, 0.0, 13.0, 10.6, 4.2),
+        // Global Scheduler station (13.0 x 10.6 + north roadside banner)
+        "scheduler" => IsoBounds::new(0.0, -0.9, 0.0, 13.0, 11.5, 4.2),
         // Shared Read-Only Agent Hall (minimum 2-bay width; grows dynamically with registered shared agents)
         "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 27.0, AGENT_FLOOR_D, 5.4),
         _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),

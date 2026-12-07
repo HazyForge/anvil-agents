@@ -1887,6 +1887,38 @@ impl IsoSceneEngine {
             }),
         });
 
+        emit_roadside_banner(
+            &mut primitives,
+            RoadsideBannerSpec {
+                id: "banner_global".into(),
+                node_id: "global".into(),
+                origin: global_cell.add(2.0, -0.78, 0.0),
+                w: 12.0,
+                d: 0.50,
+                h: 1.95,
+                post_h: 1.25,
+                facing: IsoDir::PosY,
+                headline: "GLOBAL CONTEXT".into(),
+                subtitle: Some(format!(
+                    "{} TRACKED {}",
+                    self.projects.len(),
+                    if self.projects.len() == 1 { "PROJECT" } else { "PROJECTS" }
+                )),
+                accent: "#1971c2".into(),
+                palette: IsoPalette::Blue,
+                lamps: true,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: "GlobalProjectContext Platform".into(),
+                    badge: format!("{} PROJECTS", self.projects.len()),
+                    accent: "#1971c2".into(),
+                    subtitle: Some("Cross-project registry snapshot fed to Categorizer & PMs".into()),
+                    body: None,
+                    fields: vec![],
+                }),
+            },
+        );
+
         primitives.push(RenderPrimitive::FloorCaption {
             id: "cap_global".into(),
             node_id: "global".into(),
@@ -2448,6 +2480,61 @@ impl IsoSceneEngine {
                 metric: Some(active_metric),
                 color: "#862e9c".into(),
             });
+
+            // Project Floor Roadside Banner (north-west shoulder, clear of IN dock, Hook, and DOCK!)
+            let proj_banner_sub = if !proj.active_items.is_empty() {
+                format!("● {} ACTIVE", proj.active_items.len())
+            } else if let Some(ref a) = proj.active {
+                format!("● {} ACTIVE", a.id.to_ascii_uppercase())
+            } else {
+                let done_n = proj
+                    .recent_terminal
+                    .iter()
+                    .filter(|w| w.status == "completed")
+                    .count();
+                if done_n > 0 {
+                    format!("✓ {done_n} DONE · {} QUEUED", proj.queued.len())
+                } else if !proj.queued.is_empty() {
+                    format!("{} QUEUED", proj.queued.len())
+                } else {
+                    "READY".to_string()
+                }
+            };
+            let proj_is_active = proj.active.is_some() || !proj.active_items.is_empty();
+            emit_roadside_banner(
+                &mut primitives,
+                RoadsideBannerSpec {
+                    id: format!("banner_project_{}", proj.id),
+                    node_id: node_key.clone(),
+                    origin: pcell.add(0.45, -1.02, 0.0),
+                    w: 6.3,
+                    d: 0.46,
+                    h: 1.72,
+                    post_h: 1.15,
+                    facing: IsoDir::PosY,
+                    headline: proj.name.to_ascii_uppercase(),
+                    subtitle: Some(proj_banner_sub),
+                    accent: if proj_is_active {
+                        "#ea580c".into()
+                    } else {
+                        badge_pal.colors().stroke.into()
+                    },
+                    palette: if proj_is_active { IsoPalette::Orange } else { badge_pal },
+                    lamps: true,
+                    anim: AnimHint::Static,
+                    inspect: Some(InspectInfo {
+                        title: format!("Project Floor: {}", proj.name),
+                        badge: proj.id.clone(),
+                        accent: badge_pal.colors().stroke.into(),
+                        subtitle: Some(proj.summary.clone()),
+                        body: None,
+                        fields: vec![
+                            ("Default Harness".into(), proj.default_agent.clone()),
+                            ("Queued".into(), proj.queued.len().to_string()),
+                        ],
+                    }),
+                },
+            );
 
             // Project Badge cube
             primitives.push(RenderPrimitive::Box {
@@ -7184,6 +7271,50 @@ impl IsoSceneEngine {
         } else {
             "1× / ↻ ready".to_string()
         };
+        emit_roadside_banner(
+            primitives,
+            RoadsideBannerSpec {
+                id: "banner_scheduler".into(),
+                node_id: "scheduler".into(),
+                origin: sched_cell.add(1.3, -0.78, 0.0),
+                w: 10.4,
+                d: 0.50,
+                h: 1.95,
+                post_h: 1.25,
+                facing: IsoDir::PosY,
+                headline: "⏱ GLOBAL SCHEDULER".into(),
+                subtitle: Some(sched_metric.to_ascii_uppercase()),
+                accent: sched_accent.into(),
+                palette: if recently_fired {
+                    IsoPalette::Orange
+                } else if active_count > 0 {
+                    IsoPalette::Blue
+                } else {
+                    IsoPalette::Cyan
+                },
+                lamps: true,
+                anim: if recently_fired {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: "Global Scheduler (One-Shot & Interval Clock)".into(),
+                    badge: if recently_fired {
+                        "DISPATCHING".into()
+                    } else if active_count > 0 {
+                        format!("{active_count} ARMED")
+                    } else {
+                        "READY".into()
+                    },
+                    accent: sched_accent.into(),
+                    subtitle: Some("Single-flight + 0-LLM state-change gated global clock".into()),
+                    body: None,
+                    fields: vec![],
+                }),
+            },
+        );
+
         primitives.push(RenderPrimitive::FloorCaption {
             id: "cap_scheduler".into(),
             node_id: "scheduler".into(),
@@ -7902,8 +8033,7 @@ impl IsoSceneEngine {
                 }),
             });
 
-            // 1b. Iconic 3D Roadside Advert Billboard Sign on twin steel posts standing cleanly out
-            //     front along the south apron (zero stacked floating badges over the factory!).
+            // 1b. Reusable 3D Roadside Advert Billboard standing on the north bay shoulder
             let billboard_sub = if is_running {
                 format!("{persona_role} · RUNNING…")
             } else if let Some(tt) = tuned_task {
@@ -7919,92 +8049,40 @@ impl IsoSceneEngine {
             } else {
                 format!("{persona_role} · READ-ONLY")
             };
-            let billboard_label = format!(
-                "{persona_icon} {}|{billboard_sub}",
-                agent.profile_name.to_ascii_uppercase()
-            );
-            primitives.push(RenderPrimitive::Box {
-                id: format!("spec_sign_curb_global_{profile_id}"),
-                node_id: hall_node_id.clone(),
-                x: bx + 1.0,
-                y: sign_y,
-                z: 0.66,
-                w: 8.6,
-                d: 0.62,
-                h: 0.22,
-                palette: IsoPalette::Grey,
-                opacity: 0.94,
-                dashed: false,
-                struck: false,
-                face_label: None,
-                anim: AnimHint::Static,
-                inspect: None,
-            });
-            primitives.push(RenderPrimitive::Box {
-                id: format!("spec_sign_post_l_global_{profile_id}"),
-                node_id: hall_node_id.clone(),
-                x: bx + 1.7,
-                y: sign_y + 0.14,
-                z: 0.88,
-                w: 0.34,
-                d: 0.34,
-                h: 1.45,
-                palette: IsoPalette::Dark,
-                opacity: 0.98,
-                dashed: false,
-                struck: false,
-                face_label: None,
-                anim: AnimHint::Static,
-                inspect: None,
-            });
-            primitives.push(RenderPrimitive::Box {
-                id: format!("spec_sign_post_r_global_{profile_id}"),
-                node_id: hall_node_id.clone(),
-                x: bx + 8.55,
-                y: sign_y + 0.14,
-                z: 0.88,
-                w: 0.34,
-                d: 0.34,
-                h: 1.45,
-                palette: IsoPalette::Dark,
-                opacity: 0.98,
-                dashed: false,
-                struck: false,
-                face_label: None,
-                anim: AnimHint::Static,
-                inspect: None,
-            });
-            primitives.push(RenderPrimitive::Box {
-                id: format!("spec_sign_board_global_{profile_id}"),
-                node_id: hall_node_id.clone(),
-                x: bx + 0.55,
-                y: sign_y,
-                z: 2.28,
-                w: 9.5,
-                d: 0.50,
-                h: 2.15,
-                palette: if is_running { IsoPalette::Orange } else { persona_pal },
-                opacity: 1.0,
-                dashed: false,
-                struck: false,
-                face_label: Some(billboard_label),
-                anim: if is_running {
-                    AnimHint::PulseActive
-                } else {
-                    AnimHint::Static
-                },
-                inspect: Some(InspectInfo {
-                    title: format!("{persona_icon} {}", agent.profile_name),
-                    badge: persona_role.into(),
+            emit_roadside_banner(
+                primitives,
+                RoadsideBannerSpec {
+                    id: format!("banner_agent_global_{profile_id}"),
+                    node_id: hall_node_id.clone(),
+                    origin: IsoCoord::new(bx + 0.55, sign_y, 0.66),
+                    w: 9.5,
+                    d: 0.50,
+                    h: 2.15,
+                    post_h: 1.62,
+                    facing: IsoDir::PosY,
+                    headline: format!("{persona_icon} {}", agent.profile_name.to_ascii_uppercase()),
+                    subtitle: Some(billboard_sub.clone()),
                     accent: if is_running { "#ea580c" } else { persona_accent }.into(),
-                    subtitle: Some(format!("Profile `{profile_id}` · {billboard_sub}")),
-                    body: Some(description.clone()),
-                    fields: vec![
-                        ("Archetype".into(), persona_role.into()),
-                        ("Runs".into(), agent.run_count.to_string()),
-                    ],
-                }),
-            });
+                    palette: if is_running { IsoPalette::Orange } else { persona_pal },
+                    lamps: true,
+                    anim: if is_running {
+                        AnimHint::PulseActive
+                    } else {
+                        AnimHint::Static
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("{persona_icon} {}", agent.profile_name),
+                        badge: persona_role.into(),
+                        accent: if is_running { "#ea580c" } else { persona_accent }.into(),
+                        subtitle: Some(format!("Profile `{profile_id}` · {billboard_sub}")),
+                        body: Some(description.clone()),
+                        fields: vec![
+                            ("Archetype".into(), persona_role.into()),
+                            ("Runs".into(), agent.run_count.to_string()),
+                        ],
+                    }),
+                },
+            );
 
             // 2. Trigger Intake Module
             let (trig_label, trig_badge_txt, trig_pal, trig_bg) = if agent.has_stack_drained_listener {
@@ -10437,5 +10515,48 @@ fn push_hollow_crate_front(
         face_label: None,
         anim: AnimHint::Static,
         inspect: None,
+    });
+}
+
+/// Reusable specification for a standing 3D isometric roadside advert billboard / banner sign
+/// mountable on any platform (`agent_hall`, `scheduler`, `global`, `project:*`, etc.).
+struct RoadsideBannerSpec {
+    id: String,
+    node_id: String,
+    origin: IsoCoord,
+    w: f64,
+    d: f64,
+    h: f64,
+    post_h: f64,
+    facing: IsoDir,
+    headline: String,
+    subtitle: Option<String>,
+    accent: String,
+    palette: IsoPalette,
+    lamps: bool,
+    anim: AnimHint,
+    inspect: Option<InspectInfo>,
+}
+
+/// Emit one canonical [`RenderPrimitive::RoadsideBanner`] component onto any platform floor.
+fn emit_roadside_banner(out: &mut Vec<RenderPrimitive>, spec: RoadsideBannerSpec) {
+    out.push(RenderPrimitive::RoadsideBanner {
+        id: spec.id,
+        node_id: spec.node_id,
+        x: spec.origin.x,
+        y: spec.origin.y,
+        z: spec.origin.z,
+        w: spec.w,
+        d: spec.d,
+        h: spec.h,
+        post_h: spec.post_h,
+        facing: spec.facing,
+        headline: spec.headline,
+        subtitle: spec.subtitle,
+        accent: spec.accent,
+        palette: spec.palette,
+        lamps: spec.lamps,
+        anim: spec.anim,
+        inspect: spec.inspect,
     });
 }

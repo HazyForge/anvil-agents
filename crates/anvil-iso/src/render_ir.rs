@@ -347,6 +347,39 @@ pub enum RenderPrimitive {
         status: String,
         event_seq: u64,
     },
+    /// Standing 3D isometric roadside billboard / advert banner sign mounted on twin steel posts,
+    /// reusable across any platform (`agent_hall`, `project:*`, `scheduler`, `global`, etc.).
+    RoadsideBanner {
+        id: String,
+        node_id: String,
+        x: f64,
+        y: f64,
+        z: f64,
+        /// Signboard width along the billboard axis (`+x` when `facing=PosY`, `+y` when `facing=PosX`).
+        w: f64,
+        /// Signboard depth / thickness perpendicular to the billboard face.
+        d: f64,
+        /// Elevated signboard panel height along `+z`.
+        h: f64,
+        /// Support post height from curb base `z` up to the bottom of the signboard.
+        post_h: f64,
+        /// Billboard front-face orientation (`PosY` = south-facing along `+x` road; `PosX` = east-facing along `+y` road).
+        facing: IsoDir,
+        /// Bold uppercase headline painted onto the perspective-sheared billboard face.
+        headline: String,
+        /// Optional smaller tagline painted below the headline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        /// Signature top-ribbon & tagline accent color (CSS hex).
+        accent: String,
+        palette: IsoPalette,
+        /// Render twin miniature roadside floodlights along the top billboard rim.
+        #[serde(default)]
+        lamps: bool,
+        anim: AnimHint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspect: Option<InspectInfo>,
+    },
     /// Reusable orthogonal multi-segment conveyor belt with non-color rail/chevron cues.
     BeltRun {
         id: String,
