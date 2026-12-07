@@ -2087,6 +2087,170 @@ impl IsoSceneEngine {
             });
 
             // -----------------------------------------------------------------
+            // SIMULTANEOUS NON-BLOCKING READ-ONLY PM SIDE-THREAD POD (`RO·PM`):
+            // Sits on the open north-west west apron (`x = -2.1..-0.15, y = 1.15..3.9`),
+            // cleanly north of `p_in_dock` (`y >= 4.9`) and west of `pm_inbox` (`x >= 1.0`).
+            // Spins up whenever a Specialist Agent with `"pm-confer"` calls
+            // `ask_project_manager`, carrying the PM's live context & KB read-only
+            // WITHOUT touching `pm_inbox` or blocking the working PM!
+            // -----------------------------------------------------------------
+            if let Some(latest_ro) = proj.ro_pm_consults.last() {
+                let ro_running = latest_ro.status == "running";
+                let ro_failed = latest_ro.status == "failed";
+                let ro_fresh = ro_running
+                    || self.event_count.saturating_sub(latest_ro.tick) <= 10;
+                let ro_count = proj.ro_pm_consults.len();
+                let ro_pal = if ro_failed {
+                    IsoPalette::Red
+                } else {
+                    IsoPalette::Cyan
+                };
+                let ro_accent = if ro_failed {
+                    "#dc2626"
+                } else if ro_running {
+                    "#06b6d4"
+                } else {
+                    "#0e7490"
+                };
+
+                let mut ro_fields = vec![
+                    ("Consult ID".into(), latest_ro.consult_id.clone()),
+                    (
+                        "Requested By".into(),
+                        latest_ro.requester_profile_id.clone(),
+                    ),
+                    (
+                        "Concurrency".into(),
+                        "Non-blocking read-only side-thread (bypasses PM Inbox Queue)".into(),
+                    ),
+                    ("Total Consults".into(), ro_count.to_string()),
+                    ("Question".into(), latest_ro.question_preview.clone()),
+                ];
+                if let Some(ref m) = latest_ro.model {
+                    ro_fields.push(("Model".into(), m.clone()));
+                }
+                if latest_ro.input_tokens > 0 || latest_ro.output_tokens > 0 {
+                    ro_fields.push((
+                        "Tokens".into(),
+                        format!(
+                            "{} in / {} out",
+                            latest_ro.input_tokens, latest_ro.output_tokens
+                        ),
+                    ));
+                }
+                if let Some(ref ans) = latest_ro.answer_preview {
+                    ro_fields.push(("RO·PM Answer".into(), ans.clone()));
+                }
+
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pm_ro_pad_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x - 2.1,
+                    y: pcell.y + 1.15,
+                    z: 0.0,
+                    w: 1.95,
+                    d: 2.75,
+                    h: 0.45,
+                    palette: ro_pal,
+                    opacity: if ro_fresh { 0.88 } else { 0.56 },
+                    dashed: !ro_fresh,
+                    struck: false,
+                    face_label: None,
+                    anim: AnimHint::Static,
+                    inspect: None,
+                });
+
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pm_ro_consult_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x - 1.92,
+                    y: pcell.y + 1.35,
+                    z: 0.45,
+                    w: 1.60,
+                    d: 2.35,
+                    h: if ro_running { 1.75 } else { 1.35 },
+                    palette: ro_pal,
+                    opacity: if ro_fresh { 0.96 } else { 0.78 },
+                    dashed: false,
+                    struck: ro_failed,
+                    face_label: Some("RO·PM".into()),
+                    anim: if ro_running {
+                        AnimHint::PulseActive
+                    } else if ro_fresh {
+                        AnimHint::DropIn
+                    } else {
+                        AnimHint::Static
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("Read-Only PM Side-Thread — {}", proj.name),
+                        badge: if ro_running {
+                            "CONFERRING…".into()
+                        } else if ro_failed {
+                            "FAILED".into()
+                        } else {
+                            format!("RO·PM ×{ro_count}")
+                        },
+                        accent: ro_accent.into(),
+                        subtitle: Some(
+                            "Simultaneous read-only clone of PM context & KB (zero PM Inbox blocking)".into(),
+                        ),
+                        body: latest_ro
+                            .answer_preview
+                            .clone()
+                            .or_else(|| Some(latest_ro.question_preview.clone())),
+                        fields: ro_fields,
+                    }),
+                });
+
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("pm_ro_badge_{}", proj.id),
+                    node_id: node_key.clone(),
+                    at: pcell.add(-1.12, 1.35, if ro_running { 2.65 } else { 2.25 }),
+                    text: if ro_running {
+                        "RO·PM · LIVE".into()
+                    } else if ro_count > 1 {
+                        format!("RO·PM ×{ro_count}")
+                    } else {
+                        "RO·PM ✓".into()
+                    },
+                    bg: ro_accent.into(),
+                    fg: "#ffffff".into(),
+                    pulse: ro_running,
+                    inspect: None,
+                });
+
+                // Wire 1: Direct simultaneous confer link from requesting Agent Hall bay -> RO·PM pod
+                let requester_bay_x = agent_hall_ids
+                    .iter()
+                    .position(|id| id == &latest_ro.requester_profile_id)
+                    .map(|bidx| {
+                        agent_hall_cell.x
+                            + 1.0
+                            + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP)
+                            + AGENT_BAY_W * 0.5
+                    })
+                    .unwrap_or_else(|| agent_hall_cell.x + 1.0 + AGENT_BAY_W * 0.5);
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_agent_to_ro_pm_{}", proj.id),
+                    from: IsoCoord::new(requester_bay_x, agent_hall_cell.y + AGENT_FLOOR_D, 1.25),
+                    to: pcell.add(-1.12, 2.52, 1.45),
+                    color: if ro_failed { "#dc2626" } else { "#06b6d4" }.into(),
+                    dashed: !ro_running,
+                    animated: ro_fresh,
+                });
+
+                // Wire 2: Direct read-only context link RO·PM pod -> Project Stack & KB Plinth (bypasses pm_inbox!)
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_ro_pm_to_plinth_{}", proj.id),
+                    from: pcell.add(-0.32, 2.52, 1.25),
+                    to: pcell.add(7.2, 2.3, 1.45),
+                    color: "#0891b2".into(),
+                    dashed: true,
+                    animated: ro_fresh,
+                });
+            }
+
+            // -----------------------------------------------------------------
             // NORTH COURIER DOCKING PAD (`DOCK`, y = pcell.y - 2.4 .. pcell.y):
             // Faces the open corridor toward the Global Scheduler (`scheduler`)
             // and Shared Read-Only Agent Hall (`agent_hall`). Animated Packet
@@ -7964,6 +8128,8 @@ impl IsoSceneEngine {
                 "Reusable read-only Specialist Mini LLM Factory returning findings via Packet Courier Bot".into()
             };
 
+            let pc_specs = anvil_tools::resolve_process_contexts(&agent.process_contexts);
+            let pc_auto_tools = anvil_tools::auto_tools_for_process_contexts(&agent.process_contexts);
             let mut bay_fields = vec![
                 ("Profile ID".into(), profile_id.clone()),
                 ("Scope".into(), "Global (`*`) · Read-Only".into()),
@@ -7981,6 +8147,22 @@ impl IsoSceneEngine {
                         "(none)".into()
                     } else {
                         agent.skills.join(", ")
+                    },
+                ),
+                (
+                    "Process Contexts".into(),
+                    if pc_specs.is_empty() {
+                        "(none)".into()
+                    } else {
+                        pc_specs.iter().map(|s| s.id).collect::<Vec<_>>().join(", ")
+                    },
+                ),
+                (
+                    "Auto-Registered Tools".into(),
+                    if pc_auto_tools.is_empty() {
+                        "(none — context-only)".into()
+                    } else {
+                        pc_auto_tools.join(", ")
                     },
                 ),
                 ("Runs".into(), agent.run_count.to_string()),
@@ -8174,7 +8356,10 @@ impl IsoSceneEngine {
                         "read_file" | "git_diff" | "grep" | "list_files"
                     )
                 });
-            let ctx_label = if !agent.skills.is_empty() {
+            let ctx_label = if !pc_specs.is_empty() {
+                let tags: Vec<&str> = pc_specs.iter().take(2).map(|s| s.short_label).collect();
+                tags.join("+")
+            } else if !agent.skills.is_empty() {
                 format!("RO·{}", shorten_wt_label(&agent.skills[0], 7))
             } else {
                 "READ·ONLY".to_string()
@@ -8187,6 +8372,26 @@ impl IsoSceneEngine {
                         "(none)".into()
                     } else {
                         agent.skills.join(", ")
+                    },
+                ),
+                (
+                    "Process Contexts".into(),
+                    if pc_specs.is_empty() {
+                        "(none)".into()
+                    } else {
+                        pc_specs
+                            .iter()
+                            .map(|s| format!("{} ({})", s.id, s.short_label))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                ),
+                (
+                    "Auto-Registered Tools".into(),
+                    if pc_auto_tools.is_empty() {
+                        "none (context-only)".into()
+                    } else {
+                        pc_auto_tools.join(", ")
                     },
                 ),
             ];
@@ -8207,7 +8412,7 @@ impl IsoSceneEngine {
                 h: if ctx_active { 0.96 } else { 0.68 },
                 palette: if ctx_active {
                     IsoPalette::Orange
-                } else if ctx_cap.is_some() || !agent.skills.is_empty() {
+                } else if ctx_cap.is_some() || !agent.skills.is_empty() || !pc_specs.is_empty() {
                     IsoPalette::Cyan
                 } else {
                     IsoPalette::Grey
@@ -8482,15 +8687,14 @@ Trigger: {trigger_summary}",
                 animated: ctx_active,
             });
 
-            // 5. Narrow Read-Only Tool Deck
-            let mut tool_names: Vec<String> = agent.allowed_tools.clone();
-            if tool_names.is_empty() {
-                tool_names = vec![
-                    "git_diff".into(),
-                    "read_file".into(),
-                    "grep".into(),
-                    "propose_work_item".into(),
-                ];
+            // 5. Narrow Read-Only Tool Deck (allowlisted tools + Process Context auto-registered tools)
+            let mut tool_names: Vec<String> = Vec::new();
+            // Always prioritize Process Context auto-registered tools (`ask_project_manager`, `tune_schedule`)
+            // and actually invoked tools so they are never truncated off the 3×2 deck!
+            for auto_t in &pc_auto_tools {
+                if !tool_names.iter().any(|t| t == auto_t) {
+                    tool_names.push((*auto_t).to_string());
+                }
             }
             for c in &cap_history {
                 if c.capability_kind == "tool"
@@ -8499,13 +8703,35 @@ Trigger: {trigger_summary}",
                     tool_names.push(c.capability_name.clone());
                 }
             }
+            let base_tools: Vec<String> = if agent.allowed_tools.is_empty() {
+                vec![
+                    "git_diff".into(),
+                    "read_file".into(),
+                    "grep".into(),
+                    "propose_work_item".into(),
+                ]
+            } else {
+                agent.allowed_tools.clone()
+            };
+            for t in base_tools {
+                if !tool_names.iter().any(|existing| existing == &t) {
+                    tool_names.push(t);
+                }
+            }
             if !tool_names.iter().any(|t| t == "tune_schedule") {
                 tool_names.push("tune_schedule".into());
             }
             if !tool_names.iter().any(|t| t == "submit_report") {
                 tool_names.push("submit_report".into());
             }
-            tool_names.truncate(6);
+            // Keep at most 6 tiles on the 3×2 deck, always retaining `submit_report` if present.
+            if tool_names.len() > 6 {
+                let has_submit = tool_names.iter().any(|t| t == "submit_report");
+                tool_names.truncate(if has_submit { 5 } else { 6 });
+                if has_submit && !tool_names.iter().any(|t| t == "submit_report") {
+                    tool_names.push("submit_report".into());
+                }
+            }
 
             let tdeck_x = bx + 0.4;
             let tdeck_y = by + 7.05;
@@ -8581,6 +8807,7 @@ Trigger: {trigger_summary}",
                     "grep" => "grep",
                     "run_check_command" => "check",
                     "propose_work_item" => "propose",
+                    "ask_project_manager" => "ask pm",
                     "tune_schedule" => "tune",
                     "submit_report" => "report",
                     other => other,

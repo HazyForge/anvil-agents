@@ -15,13 +15,45 @@ use anvil_projects::{
     AgentProfile, LeaseAccess, ProjectId, ProjectRegistry, ProposedWorkItem, ScheduleKind,
     ScheduleTarget, SpecialistAgentReport, SpecialistCommandOutcome,
 };
-use anvil_workers::{render_composed_skills_markdown, resolve_skill_sources};
+use anvil_workers::{WorkerRegistry, render_composed_skills_markdown, resolve_skill_sources};
 use async_trait::async_trait;
 use harness::openai::response_model;
 use harness::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+use crate::process_context::{resolve_and_render_process_contexts, run_readonly_pm_consult};
+
+/// Runtime dependencies passed to [`run_specialist_agent`] so attached reusable Process Contexts
+/// (`"project-stacks"`, `"pm-confer"`, `"schedule-self-tune"`, ...) can inject live project state
+/// and auto-register tools (`ask_project_manager`, `tune_schedule`, ...).
+#[derive(Clone)]
+pub struct SpecialistRuntimeDeps {
+    pub registry: ProjectRegistry,
+    pub workers: Option<WorkerRegistry>,
+    pub calling_schedule_id: Option<String>,
+}
+
+impl SpecialistRuntimeDeps {
+    pub fn new(registry: ProjectRegistry) -> Self {
+        Self {
+            registry,
+            workers: None,
+            calling_schedule_id: None,
+        }
+    }
+
+    pub fn with_workers(mut self, workers: Option<WorkerRegistry>) -> Self {
+        self.workers = workers;
+        self
+    }
+
+    pub fn with_calling_schedule_id(mut self, schedule_id: Option<String>) -> Self {
+        self.calling_schedule_id = schedule_id;
+        self
+    }
+}
 
 const MAX_SPECIALIST_TURNS: usize = 8;
 const MAX_READ_BYTES: usize = 16_000;
@@ -277,7 +309,7 @@ pub async fn run_specialist_agent<M>(
     trigger: &str,
     task_context: &str,
     target_harness: Option<String>,
-    schedule_tuner: Option<(ProjectRegistry, String)>,
+    runtime_deps: Option<SpecialistRuntimeDeps>,
     events_tx: &broadcast::Sender<CategorizerEvent>,
 ) -> SpecialistAgentReport
 where
@@ -286,6 +318,25 @@ where
     let resolved_skills = resolve_skill_sources(workspace_path, &profile.skills);
     let loaded_skill_names: Vec<String> = resolved_skills.iter().map(|s| s.name.clone()).collect();
     let skills_md = render_composed_skills_markdown(&resolved_skills);
+
+    let calling_schedule = if let Some(ref deps) = runtime_deps
+        && let Some(ref sched_id) = deps.calling_schedule_id
+    {
+        deps.registry
+            .get_scheduled_task(sched_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let rendered_process_contexts = resolve_and_render_process_contexts(
+        &profile.process_contexts,
+        runtime_deps.as_ref().map(|d| &d.registry),
+        target_project_id,
+        calling_schedule.as_ref(),
+    )
+    .await;
 
     // Enforce strict read-only execution for reusable Specialist Agents: they inspect one target
     // project and send a message/proposal back to its Project Manager (never editing code directly).
@@ -336,6 +387,10 @@ where
         system_prompt.push('\n');
         system_prompt.push_str(&skills_md);
     }
+    if !rendered_process_contexts.directives_markdown.is_empty() {
+        system_prompt.push('\n');
+        system_prompt.push_str(&rendered_process_contexts.directives_markdown);
+    }
 
     let call_id = format!(
         "spec-{}-{}",
@@ -344,6 +399,11 @@ where
     );
     let factory_id = format!("agent_hall:{}", profile.id);
     let ctx_inv_id = format!("{call_id}:context_read");
+    let pc_ids: Vec<&str> = rendered_process_contexts
+        .attached_specs
+        .iter()
+        .map(|s| s.id)
+        .collect();
     let _ = events_tx.send(CategorizerEvent::FactoryCapabilityStarted {
         factory_id: factory_id.clone(),
         call_id: call_id.clone(),
@@ -351,8 +411,9 @@ where
         capability_name: "context_read".to_string(),
         capability_kind: "contract".to_string(),
         arguments_summary: format!(
-            "project={target_project_id} · trigger={trigger} · {} skill(s) · {} chars context",
+            "project={target_project_id} · trigger={trigger} · {} skill(s) · {} process_ctx · {} chars",
             loaded_skill_names.len(),
+            pc_ids.len(),
             task_context.len()
         ),
     });
@@ -363,18 +424,25 @@ where
         capability_name: "context_read".to_string(),
         capability_kind: "contract".to_string(),
         success: true,
-        result_summary: if loaded_skill_names.is_empty() {
-            format!("loaded `{target_project_id}` context ({} chars)", task_context.len())
-        } else {
-            format!(
-                "loaded `{target_project_id}` skills [{}] + context ({} chars)",
-                loaded_skill_names.join(", "),
-                task_context.len()
-            )
+        result_summary: {
+            let mut parts = vec![format!("project `{target_project_id}`")];
+            if !loaded_skill_names.is_empty() {
+                parts.push(format!("skills [{}]", loaded_skill_names.join(", ")));
+            }
+            if !pc_ids.is_empty() {
+                parts.push(format!("process_ctx [{}]", pc_ids.join(", ")));
+            }
+            if !rendered_process_contexts.auto_tools.is_empty() {
+                parts.push(format!(
+                    "auto_tools [{}]",
+                    rendered_process_contexts.auto_tools.join(", ")
+                ));
+            }
+            format!("loaded {}", parts.join(" · "))
         },
     });
 
-    let mut builder = Harness::builder(model)
+    let mut builder = Harness::builder(model.clone())
         .system_prompt(system_prompt)
         .hook(SpecialistToolVizHook::new(
             factory_id,
@@ -767,7 +835,74 @@ where
         );
     }
 
-    if let Some((reg, calling_task_id)) = schedule_tuner {
+    // --- Auto-Registered Process Context Tools (`pm-confer` -> `ask_project_manager`,
+    //     `schedule-self-tune` -> `tune_schedule`) ---
+    if rendered_process_contexts.has_auto_tool("ask_project_manager")
+        && let Some(ref deps) = runtime_deps
+    {
+        let pm_model = model.clone();
+        let pid_ro = target_project_id.clone();
+        let prof_id_ro = profile.id.clone();
+        let reg_ro = deps.registry.clone();
+        let workers_ro = deps.workers.clone();
+        let ev_tx_ro = events_tx.clone();
+        builder = builder.tool_fn(
+            ToolSpec::new(
+                "ask_project_manager",
+                "Confer directly with a simultaneous, NON-BLOCKING Read-Only Project Manager side-thread carrying the PM's live project context, KB, active leases, and stack state. Never blocks the working Project Manager or builders.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "question": {
+                            "type": "string",
+                            "description": "Focused question for the read-only Project Manager side-thread (e.g. checking a KB design decision, stack priority, or whether a deviation is intentional)."
+                        }
+                    },
+                    "required": ["question"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args: Value, _ctx: RunContext| {
+                let pm_model = pm_model.clone();
+                let pid_ro = pid_ro.clone();
+                let prof_id_ro = prof_id_ro.clone();
+                let reg_ro = reg_ro.clone();
+                let workers_ro = workers_ro.clone();
+                let ev_tx_ro = ev_tx_ro.clone();
+                async move {
+                    let question = args["question"].as_str().unwrap_or("").trim();
+                    if question.is_empty() {
+                        return Ok(ToolOutput::error(
+                            "ask_project_manager requires a non-empty `question`",
+                        ));
+                    }
+                    match run_readonly_pm_consult(
+                        pm_model,
+                        &pid_ro,
+                        &prof_id_ro,
+                        question,
+                        &reg_ro,
+                        workers_ro.as_ref(),
+                        &ev_tx_ro,
+                    )
+                    .await
+                    {
+                        Ok(out) => Ok(ToolOutput::text(format!(
+                            "[Read-Only PM Side-Thread `{}`]\n{}",
+                            out.consult_id, out.answer
+                        ))),
+                        Err(e) => Ok(ToolOutput::error(e)),
+                    }
+                }
+            },
+        );
+    }
+
+    if rendered_process_contexts.has_auto_tool("tune_schedule")
+        && let Some(ref deps) = runtime_deps
+        && let Some(calling_task_id) = deps.calling_schedule_id.clone()
+    {
+        let reg = deps.registry.clone();
         let pid_check = target_project_id.clone();
         let prof_id_check = profile.id.clone();
         builder = builder.tool_fn(
@@ -961,7 +1096,7 @@ where
         );
     }
 
-    let user_prompt = format!(
+    let mut user_prompt = format!(
         "## Trigger: {trigger}\n\
          Project: `{target_project_id}`\n\
          Target builder harness: {}\n\n\
@@ -969,6 +1104,10 @@ where
         target_harness.as_deref().unwrap_or("(unspecified)"),
         task_context.trim()
     );
+    if !rendered_process_contexts.live_context_markdown.is_empty() {
+        user_prompt.push('\n');
+        user_prompt.push_str(&rendered_process_contexts.live_context_markdown);
+    }
 
     let report = match builder.build() {
         Ok(harness) => match harness.run(user_prompt).await {

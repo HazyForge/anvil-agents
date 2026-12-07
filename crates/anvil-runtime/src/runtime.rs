@@ -39,7 +39,7 @@ use anvil_protocol::{
     ClientRequest,
     ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent, DaemonEventEnvelope,
     DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor, FailoverPolicy,
-    MeshProviderKind, NodeId, NodeIdentity, PeerRuntimeSnapshot, PmInboxItemDto,
+    MeshProviderKind, NodeId, NodeIdentity, PeerChatActivity, PeerRuntimeSnapshot, PmInboxItemDto,
     ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode,
     WorkspaceHostStatus,
 };
@@ -149,6 +149,7 @@ pub struct AnvilRuntime {
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
     in_flight_schedules: Arc<Mutex<HashSet<String>>>,
+    chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
 }
 
 impl AnvilRuntime {
@@ -303,6 +304,7 @@ impl AnvilRuntime {
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
             in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
+            chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
 
         runtime
@@ -650,6 +652,26 @@ impl AnvilRuntime {
 
     /// Persist a durable event (strictly when Leader) or broadcast a local/ephemeral event onto the stream.
     pub fn emit_event(&self, event: DaemonEvent) -> Result<DaemonEventEnvelope> {
+        if let DaemonEvent::ChatActivityChanged {
+            ref destination,
+            ref project_id,
+            ref activity,
+        } = event
+            && let Ok(mut cache) = self.chat_activity_cache.write()
+        {
+            if matches!(activity, ChatActivityState::Idle) {
+                cache.remove(destination);
+            } else {
+                cache.insert(
+                    destination.clone(),
+                    PeerChatActivity {
+                        destination: destination.clone(),
+                        project_id: project_id.clone(),
+                        activity: activity.clone(),
+                    },
+                );
+            }
+        }
         let term = self.leadership.current_term().max(1);
         let env = if event.is_durable() && self.leadership.is_leader() {
             self.daemon_store
@@ -667,6 +689,54 @@ impl AnvilRuntime {
         };
         let _ = self.events_tx.send(env.clone());
         Ok(env)
+    }
+
+    /// Snapshot of currently non-idle chat activity states per destination (replicated from Leader
+    /// to Followers over `/v1/peer/events` so mobile clients on a Follower see live typing/thinking).
+    pub fn active_chat_activities(&self) -> Vec<PeerChatActivity> {
+        self.chat_activity_cache
+            .read()
+            .map(|cache| cache.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Reconcile replicated chat activity states pulled from the Leader on a Follower peer,
+    /// broadcasting `DaemonEvent::ChatActivityChanged` transitions to local WS subscribers.
+    pub fn apply_replicated_chat_activities(&self, activities: Vec<PeerChatActivity>) {
+        let mut incoming: HashMap<String, PeerChatActivity> = HashMap::new();
+        for item in activities {
+            if !matches!(item.activity, ChatActivityState::Idle) {
+                incoming.insert(item.destination.clone(), item);
+            }
+        }
+
+        let mut transitions: Vec<(String, Option<String>, ChatActivityState)> = Vec::new();
+        if let Ok(mut cache) = self.chat_activity_cache.write() {
+            let stale_dests: Vec<String> = cache
+                .keys()
+                .filter(|dest| !incoming.contains_key(*dest))
+                .cloned()
+                .collect();
+            for dest in stale_dests {
+                cache.remove(&dest);
+                transitions.push((dest, None, ChatActivityState::Idle));
+            }
+            for (dest, item) in incoming {
+                let changed = cache.get(&dest) != Some(&item);
+                if changed {
+                    transitions.push((dest.clone(), item.project_id.clone(), item.activity.clone()));
+                    cache.insert(dest, item);
+                }
+            }
+        }
+
+        for (destination, project_id, activity) in transitions {
+            let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                destination,
+                project_id,
+                activity,
+            });
+        }
     }
 
     /// Recompute `WorkspaceHostStatus` across all tracked projects and emit `WorkspaceHostStatusChanged`
@@ -1549,6 +1619,7 @@ impl AnvilRuntime {
                             description: saved.description.clone(),
                             access: saved.access.as_str().to_string(),
                             skills: saved.skills.clone(),
+                            process_contexts: saved.process_contexts.clone(),
                             allowed_tools: saved.allowed_tools.clone(),
                             model: saved.model.clone(),
                         });
@@ -1587,6 +1658,7 @@ impl AnvilRuntime {
                                 description: String::new(),
                                 access: String::new(),
                                 skills: Vec::new(),
+                                process_contexts: Vec::new(),
                                 allowed_tools: Vec::new(),
                                 model: None,
                             });
@@ -2017,6 +2089,13 @@ impl AnvilRuntime {
 
     /// Hydrate this Follower's local SQLite stores + Markdown KB + durable event log from a Leader snapshot.
     pub async fn apply_snapshot(&self, snapshot: PeerRuntimeSnapshot) -> Result<()> {
+        let local_head = self.head_cursor();
+        if snapshot.seq < local_head.seq {
+            // Leader reset its runtime log; clear local stale events/pending replies before re-hydrating.
+            let _ = self.daemon_store.clear_runtime_tables();
+            let _ = self.emit_event(DaemonEvent::RuntimeReset);
+        }
+
         for raw_msg in snapshot.messages_json {
             if let Ok(stored) = serde_json::from_value::<StoredMessage>(raw_msg)
                 && self.history().get(&stored.id).await.ok().flatten().is_none()
@@ -3191,6 +3270,30 @@ impl AnvilRuntime {
                             active: item.active,
                         })
                         .collect(),
+                });
+                return;
+            }
+            CategorizerEvent::ReadOnlyPmConsultUpdated {
+                consult_id,
+                project_id,
+                requester_profile_id,
+                status,
+                question_preview,
+                answer_preview,
+                model,
+                input_tokens,
+                output_tokens,
+            } => {
+                let _ = self.emit_event(DaemonEvent::ReadOnlyPmConsultUpdated {
+                    consult_id: consult_id.clone(),
+                    project_id: project_id.clone(),
+                    requester_profile_id: requester_profile_id.clone(),
+                    status: status.clone(),
+                    question_preview: question_preview.clone(),
+                    answer_preview: answer_preview.clone(),
+                    model: model.clone(),
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
                 });
                 return;
             }

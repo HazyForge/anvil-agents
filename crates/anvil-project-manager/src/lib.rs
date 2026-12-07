@@ -5,6 +5,7 @@
 //! and `anvil-tools` with zero circular dependencies.
 
 pub mod manager;
+pub mod process_context;
 pub mod specialist;
 
 pub use anvil_categorizer::{
@@ -14,4 +15,8 @@ pub use manager::{
     HarnessProjectOrganizer, build_stack_contract_markdown,
     build_stack_contract_markdown_for_harness,
 };
-pub use specialist::run_specialist_agent;
+pub use process_context::{
+    ReadOnlyPmConsultOutput, RenderedProcessContexts, render_full_project_stacks_markdown,
+    resolve_and_render_process_contexts, run_readonly_pm_consult,
+};
+pub use specialist::{SpecialistRuntimeDeps, run_specialist_agent};

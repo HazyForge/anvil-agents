@@ -365,6 +365,12 @@ pub struct AgentProfile {
     /// Curated skills explicitly composed into this agent's isolated context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// Reusable Process Context IDs attached to this agent (e.g. `"project-stacks"`,
+    /// `"pm-confer"`, `"schedule-self-tune"`). Each Process Context injects its reusable
+    /// directive (+ optional live stack context) and automatically registers any declared
+    /// `auto_tools` (e.g. `ask_project_manager`, `tune_schedule`) onto the LLM harness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_contexts: Vec<String>,
     /// Allowlisted lightweight tools (`git_diff`, `read_file`, `list_files`, `grep`, `run_check_command`).
     /// When empty, defaults to safe read-only inspection (`git_diff`, `read_file`, `list_files`, `grep`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -425,6 +431,7 @@ impl AgentProfile {
             access: LeaseAccess::ReadOnly,
             context_policy: ContextPolicy::Strict,
             skills: Vec::new(),
+            process_contexts: Vec::new(),
             allowed_tools: Vec::new(),
             allowed_commands: Vec::new(),
             triggers: vec![AgentTrigger::Manual],
@@ -489,6 +496,19 @@ impl AgentProfile {
         S: Into<String>,
     {
         self.skills = skills
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_process_contexts<I, S>(mut self, contexts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.process_contexts = contexts
             .into_iter()
             .map(|s| s.into().trim().to_string())
             .filter(|s| !s.is_empty())

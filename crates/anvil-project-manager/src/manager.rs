@@ -26,13 +26,13 @@ use harness::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::specialist::run_specialist_agent;
+use crate::specialist::{SpecialistRuntimeDeps, run_specialist_agent};
 
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
 const MAX_INSPECT_CALLS_PER_RUN: usize = 2;
 
-const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
+pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
     HarnessKind::Codex,
     HarnessKind::Claude,
     HarnessKind::Agy,
@@ -1361,6 +1361,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let reg = registry.clone();
             let pid = project_id.clone();
             let spec_model = self.model.clone();
+            let w_opt = self.workers.clone();
             let ev_tx = events.clone();
             builder = builder.tool_fn(
                 spec_for(
@@ -1390,6 +1391,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let reg = reg.clone();
                     let pid = pid.clone();
                     let spec_model = spec_model.clone();
+                    let w_opt = w_opt.clone();
                     let ev_tx = ev_tx.clone();
                     async move {
                         let profile_id = args["profile_id"].as_str().unwrap_or("").trim().to_string();
@@ -1449,7 +1451,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "pm_invoke",
                             &task,
                             target_harness.map(|h| h.to_string()),
-                            None,
+                            Some(SpecialistRuntimeDeps::new(reg.clone()).with_workers(w_opt.clone())),
                             &ev_tx,
                         )
                         .await;
@@ -3064,302 +3066,316 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         project_id: &ProjectId,
         registry: &ProjectRegistry,
     ) -> String {
-        let Ok(Some(proj)) = registry.get_project(project_id).await else {
-            return String::new();
-        };
-        let mut out = String::new();
-        out.push_str("## Workspace & Builder Harness State\n");
-        match &proj.properties.git_repo {
-            PropertyState::Missing => {
-                out.push_str("- git_repo property: MISSING (Property Steward ACTIVE — do NOT guess real repo paths; ask user or offer isolated scratch git init)\n");
-            }
-            PropertyState::Dismissed => {
-                out.push_str("- git_repo property: DISMISSED (permanently silent — do NOT ask about git)\n");
-            }
-            PropertyState::Acquired(b) => {
-                out.push_str(&format!(
-                    "- git_repo property: ACQUIRED ({}, branch={})\n",
-                    b.compact_label(),
-                    b.default_branch.as_deref().unwrap_or("unknown")
-                ));
-            }
+        render_builder_context_snapshot(self.workers.as_ref(), project_id, registry, false).await
+    }
+}
+
+pub(crate) async fn render_builder_context_snapshot(
+    workers: Option<&WorkerRegistry>,
+    project_id: &ProjectId,
+    registry: &ProjectRegistry,
+    readonly: bool,
+) -> String {
+    let Ok(Some(proj)) = registry.get_project(project_id).await else {
+        return String::new();
+    };
+    let mut out = String::new();
+    out.push_str("## Workspace & Builder Harness State\n");
+    match &proj.properties.git_repo {
+        PropertyState::Missing => {
+            out.push_str("- git_repo property: MISSING (Property Steward ACTIVE — do NOT guess real repo paths; ask user or offer isolated scratch git init)\n");
         }
+        PropertyState::Dismissed => {
+            out.push_str("- git_repo property: DISMISSED (permanently silent — do NOT ask about git)\n");
+        }
+        PropertyState::Acquired(b) => {
+            out.push_str(&format!(
+                "- git_repo property: ACQUIRED ({}, branch={})\n",
+                b.compact_label(),
+                b.default_branch.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "- preferred_builder: {} ({}) | paused={} | stack_rev=r{}\n",
+        proj.properties.preferred_harness,
+        proj.properties.preferred_model,
+        proj.properties.builder_paused,
+        proj.stack_revision
+    ));
+
+    let desired_limit = proj.properties.desired_worktree_limit as usize;
+    let mut override_streak = proj.properties.consecutive_worktree_overrides;
+    if let Some(workers) = workers
+        && let Some(binding) = proj.properties.git_repo.as_acquired()
+    {
+        let worktrees = workers
+            .inspect_worktrees(&binding.worker_id, &binding.path, None)
+            .await
+            .unwrap_or_default();
+        if !worktrees.is_empty() {
+            if !readonly && worktrees.len() <= desired_limit && override_streak > 0 {
+                let _ = registry.set_worktree_override_state(project_id, 0, None).await;
+                override_streak = 0;
+            }
+            let budget_status = worktree_budget_label(worktrees.len(), desired_limit);
+            out.push_str(&format!(
+                "- worktree_policy: desired_limit={} | live={}/{} ({}) | override_streak={}{}\n",
+                desired_limit,
+                worktrees.len(),
+                desired_limit,
+                budget_status,
+                override_streak,
+                proj.properties
+                    .last_worktree_override_reason
+                    .as_deref()
+                    .filter(|_| override_streak > 0)
+                    .map(|r| format!(" | last_override=\"{}\"", truncate_str(r, 90)))
+                    .unwrap_or_default()
+            ));
+            for wt in &worktrees {
+                out.push_str(&format!("    * {}\n", format_worktree_line(wt)));
+            }
+        } else {
+            out.push_str(&format!(
+                "- worktree_policy: desired_limit={} | live=0 | override_streak={}\n",
+                desired_limit, override_streak
+            ));
+        }
+    } else {
         out.push_str(&format!(
-            "- preferred_builder: {} ({}) | paused={} | stack_rev=r{}\n",
-            proj.properties.preferred_harness,
-            proj.properties.preferred_model,
-            proj.properties.builder_paused,
-            proj.stack_revision
+            "- worktree_policy: desired_limit={} (soft target)\n",
+            desired_limit
         ));
+    }
 
-        let desired_limit = proj.properties.desired_worktree_limit as usize;
-        let mut override_streak = proj.properties.consecutive_worktree_overrides;
-        if let Some(workers) = &self.workers
-            && let Some(binding) = proj.properties.git_repo.as_acquired()
-        {
-            let worktrees = workers
-                .inspect_worktrees(&binding.worker_id, &binding.path, None)
-                .await
-                .unwrap_or_default();
-            if !worktrees.is_empty() {
-                if worktrees.len() <= desired_limit && override_streak > 0 {
-                    let _ = registry.set_worktree_override_state(project_id, 0, None).await;
-                    override_streak = 0;
-                }
-                let budget_status = worktree_budget_label(worktrees.len(), desired_limit);
-                out.push_str(&format!(
-                    "- worktree_policy: desired_limit={} | live={}/{} ({}) | override_streak={}{}\n",
-                    desired_limit,
-                    worktrees.len(),
-                    desired_limit,
-                    budget_status,
-                    override_streak,
-                    proj.properties
-                        .last_worktree_override_reason
-                        .as_deref()
-                        .filter(|_| override_streak > 0)
-                        .map(|r| format!(" | last_override=\"{}\"", truncate_str(r, 90)))
-                        .unwrap_or_default()
-                ));
-                for wt in &worktrees {
-                    out.push_str(&format!("    * {}\n", format_worktree_line(wt)));
-                }
+    let active_leases = registry.list_active_leases(project_id).await.unwrap_or_default();
+    if !active_leases.is_empty() {
+        out.push_str(&format!("- active_stack_leases ({}):\n", active_leases.len()));
+        for lease in &active_leases {
+            let claimed = if lease.claimed_work_ids.is_empty() {
+                "none".to_string()
             } else {
-                out.push_str(&format!(
-                    "- worktree_policy: desired_limit={} | live=0 | override_streak={}\n",
-                    desired_limit, override_streak
-                ));
-            }
-        } else {
+                lease
+                    .claimed_work_ids
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let role_tag = lease
+                .role
+                .as_deref()
+                .map(|r| format!(" | role={r}"))
+                .unwrap_or_default();
+            let scope_tag = if lease.owned_paths.is_empty() {
+                " | scope=WHOLE_WORKSPACE".to_string()
+            } else {
+                format!(" | owned_paths=[{}]", lease.owned_paths.join(", "))
+            };
+            let wt_tag = lease
+                .worktree_path
+                .as_deref()
+                .map(|p| format!(" | worktree={p}"))
+                .unwrap_or_default();
+            let skills_tag = if lease.skills.is_empty() {
+                String::new()
+            } else {
+                format!(" | skills=[{}]", lease.skills.join(", "))
+            };
             out.push_str(&format!(
-                "- worktree_policy: desired_limit={} (soft target)\n",
-                desired_limit
+                "    * {} [{}]{role_tag} | access={} | context={} | state={} | rev=r{} | round={}/{} | claimed=[{}]{scope_tag}{wt_tag}{skills_tag} | baseline_head={}{}\n",
+                lease.lease_id,
+                lease.harness_kind,
+                lease.access.as_str(),
+                lease.context_policy.as_str(),
+                lease.state.as_str(),
+                lease.stack_revision,
+                lease.negotiation_round,
+                MAX_NEGOTIATION_ROUNDS,
+                claimed,
+                lease.baseline_git_head.as_deref().unwrap_or("unborn"),
+                lease
+                    .note
+                    .as_deref()
+                    .map(|n| format!(" | note=\"{}\"", truncate_str(n, 100)))
+                    .unwrap_or_default()
             ));
         }
+    } else {
+        out.push_str("- active_stack_leases: NONE (free to open 1+ disjoint scoped leases)\n");
+    }
 
-        let active_leases = registry.list_active_leases(project_id).await.unwrap_or_default();
-        if !active_leases.is_empty() {
-            out.push_str(&format!("- active_stack_leases ({}):\n", active_leases.len()));
-            for lease in &active_leases {
-                let claimed = if lease.claimed_work_ids.is_empty() {
-                    "none".to_string()
-                } else {
-                    lease
-                        .claimed_work_ids
-                        .iter()
-                        .map(|w| w.as_str())
+    if let Ok(stored) = registry.list_harness_events(project_id, 0, 200).await {
+        out.push_str(&format!(
+            "- stored_verbatim_harness_events: {} (call `inspect_working_thread` first to inspect directly)\n",
+            stored.len()
+        ));
+    }
+
+    let mut any_live_thread = false;
+    if let Some(workers) = workers
+        && let Some(binding) = proj.properties.git_repo.as_acquired()
+    {
+        for h in ALL_LOCAL_HARNESSES {
+            if let Ok(Some(snap)) = workers
+                .thread_snapshot(project_id, &binding.worker_id, h)
+                .await
+            {
+                any_live_thread = true;
+                out.push_str(&format!(
+                    "- managed_thread[{}]: {} | state={} | active_tool={} | pending_steer={} | pending_follow_up={}\n",
+                    h,
+                    snap.thread_id,
+                    if snap.is_busy { "BUSY" } else { "IDLE" },
+                    snap.active_tool.as_deref().unwrap_or("none"),
+                    snap.pending_steering,
+                    snap.pending_follow_up
+                ));
+                if !snap.rolling_summary.trim().is_empty() {
+                    out.push_str(&format!("- managed_thread_summary[{h}]:\n"));
+                    for line in snap
+                        .rolling_summary
+                        .lines()
+                        .rev()
+                        .take(6)
                         .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let role_tag = lease
-                    .role
-                    .as_deref()
-                    .map(|r| format!(" | role={r}"))
-                    .unwrap_or_default();
-                let scope_tag = if lease.owned_paths.is_empty() {
-                    " | scope=WHOLE_WORKSPACE".to_string()
-                } else {
-                    format!(" | owned_paths=[{}]", lease.owned_paths.join(", "))
-                };
-                let wt_tag = lease
-                    .worktree_path
-                    .as_deref()
-                    .map(|p| format!(" | worktree={p}"))
-                    .unwrap_or_default();
-                let skills_tag = if lease.skills.is_empty() {
-                    String::new()
-                } else {
-                    format!(" | skills=[{}]", lease.skills.join(", "))
-                };
-                out.push_str(&format!(
-                    "    * {} [{}]{role_tag} | access={} | context={} | state={} | rev=r{} | round={}/{} | claimed=[{}]{scope_tag}{wt_tag}{skills_tag} | baseline_head={}{}\n",
-                    lease.lease_id,
-                    lease.harness_kind,
-                    lease.access.as_str(),
-                    lease.context_policy.as_str(),
-                    lease.state.as_str(),
-                    lease.stack_revision,
-                    lease.negotiation_round,
-                    MAX_NEGOTIATION_ROUNDS,
-                    claimed,
-                    lease.baseline_git_head.as_deref().unwrap_or("unborn"),
-                    lease
-                        .note
-                        .as_deref()
-                        .map(|n| format!(" | note=\"{}\"", truncate_str(n, 100)))
-                        .unwrap_or_default()
-                ));
-            }
-        } else {
-            out.push_str("- active_stack_leases: NONE (free to open 1+ disjoint scoped leases)\n");
-        }
-
-        if let Ok(stored) = registry.list_harness_events(project_id, 0, 200).await {
-            out.push_str(&format!(
-                "- stored_verbatim_harness_events: {} (call `inspect_working_thread` first to inspect directly)\n",
-                stored.len()
-            ));
-        }
-
-        let mut any_live_thread = false;
-        if let Some(workers) = &self.workers
-            && let Some(binding) = proj.properties.git_repo.as_acquired()
-        {
-            for h in ALL_LOCAL_HARNESSES {
-                if let Ok(Some(snap)) = workers
-                    .thread_snapshot(project_id, &binding.worker_id, h)
-                    .await
-                {
-                    any_live_thread = true;
-                    out.push_str(&format!(
-                        "- managed_thread[{}]: {} | state={} | active_tool={} | pending_steer={} | pending_follow_up={}\n",
-                        h,
-                        snap.thread_id,
-                        if snap.is_busy { "BUSY" } else { "IDLE" },
-                        snap.active_tool.as_deref().unwrap_or("none"),
-                        snap.pending_steering,
-                        snap.pending_follow_up
-                    ));
-                    if !snap.rolling_summary.trim().is_empty() {
-                        out.push_str(&format!("- managed_thread_summary[{h}]:\n"));
-                        for line in snap
-                            .rolling_summary
-                            .lines()
-                            .rev()
-                            .take(6)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                        {
-                            out.push_str(&format!("    {line}\n"));
-                        }
+                        .into_iter()
+                        .rev()
+                    {
+                        out.push_str(&format!("    {line}\n"));
                     }
                 }
             }
         }
-        if !any_live_thread {
-            out.push_str("- managed_threads: (none started yet — all builders idle)\n");
-        }
-
-        if let Ok(threads) = registry.list_threads(project_id).await {
-            let externals: Vec<_> = threads
-                .into_iter()
-                .filter(|t| t.ownership == ThreadOwnership::External)
-                .take(3)
-                .collect();
-            if !externals.is_empty() {
-                out.push_str("- external_threads (read-only context):\n");
-                for ext in externals {
-                    out.push_str(&format!(
-                        "    * [{} {} @ {}] {}\n",
-                        ext.harness_kind,
-                        ext.model,
-                        ext.worker_id,
-                        truncate_str(&ext.rolling_summary, 220)
-                    ));
-                }
-            }
-        }
-
-        if let Ok(profiles) = registry.list_agent_profiles(project_id).await {
-            let enabled: Vec<_> = profiles.into_iter().filter(|p| p.enabled).collect();
-            if !enabled.is_empty() {
-                out.push_str("\n## Shared Read-Only Agent Hall Profiles (pass as `target_agent_id` in `schedule_task`, or call via `invoke_agent`)\n");
-                for p in enabled {
-                    let trigger_tags: Vec<String> = p
-                        .triggers
-                        .iter()
-                        .map(|t| match t {
-                            AgentTrigger::Manual => "manual".to_string(),
-                            AgentTrigger::OnAgentSettled {
-                                harnesses,
-                                path_globs,
-                            } => {
-                                let h = if harnesses.is_empty() {
-                                    "*".to_string()
-                                } else {
-                                    harnesses.join(",")
-                                };
-                                let g = if path_globs.is_empty() {
-                                    "*".to_string()
-                                } else {
-                                    path_globs.join(",")
-                                };
-                                format!("on_agent_settled(h={h}, paths={g})")
-                            }
-                            AgentTrigger::OnStackDrained {
-                                ignore_internal_work,
-                            } => {
-                                if *ignore_internal_work {
-                                    "on_stack_drained(user_work)".to_string()
-                                } else {
-                                    "on_stack_drained(all)".to_string()
-                                }
-                            }
-                            AgentTrigger::Timer { interval_secs, .. } => {
-                                format!("timer(every {interval_secs}s)")
-                            }
-                        })
-                        .collect();
-                    let skills_part = if p.skills.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" | skills=[{}]", p.skills.join(", "))
-                    };
-                    let cmds_part = if p.allowed_commands.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" | cmds=[{}]", p.allowed_commands.join(", "))
-                    };
-                    out.push_str(&format!(
-                        "- `{}` ({}) [access={} | triggers=[{}]{skills_part}{cmds_part}] — {}\n",
-                        p.id,
-                        p.name,
-                        p.access.as_str(),
-                        trigger_tags.join(", "),
-                        p.description
-                    ));
-                }
-            }
-        }
-
-        if let Ok(scheduled) = registry.list_scheduled_tasks(Some(project_id)).await {
-            let active_tasks: Vec<_> = scheduled.into_iter().filter(|t| t.enabled).collect();
-            if !active_tasks.is_empty() {
-                out.push_str("\n## Active Global Scheduler Tasks (cancel via `schedule_task(action=\"cancel\", task_id=...)` once fulfilled)\n");
-                for t in active_tasks {
-                    let cadence = match t.schedule {
-                        anvil_projects::ScheduleKind::OneShot { run_at } => {
-                            format!("one_shot @ {}", run_at.to_rfc3339())
-                        }
-                        anvil_projects::ScheduleKind::Interval { interval_secs, .. } => {
-                            format!("every {interval_secs}s")
-                        }
-                    };
-                    let tgt = match &t.target {
-                        ScheduleTarget::PingProject => "ping_project".to_string(),
-                        ScheduleTarget::RunAgent { profile_id } => format!("agent:{profile_id}"),
-                    };
-                    out.push_str(&format!(
-                        "- `{}` \"{}\" ({cadence} | target={tgt} | fires={} | harness={} | model={})\n",
-                        t.id,
-                        t.title,
-                        t.fire_count,
-                        t.required_harness.as_deref().unwrap_or("any"),
-                        t.required_model.as_deref().unwrap_or("default"),
-                    ));
-                }
-            }
-        }
-
-        let completed_md = render_completed_work_history(registry, project_id, 8).await;
-        if !completed_md.is_empty() {
-            out.push('\n');
-            out.push_str(&completed_md);
-        }
-        out.push('\n');
-        out
     }
+    if !any_live_thread {
+        out.push_str("- managed_threads: (none started yet — all builders idle)\n");
+    }
+
+    if let Ok(threads) = registry.list_threads(project_id).await {
+        let externals: Vec<_> = threads
+            .into_iter()
+            .filter(|t| t.ownership == ThreadOwnership::External)
+            .take(3)
+            .collect();
+        if !externals.is_empty() {
+            out.push_str("- external_threads (read-only context):\n");
+            for ext in externals {
+                out.push_str(&format!(
+                    "    * [{} {} @ {}] {}\n",
+                    ext.harness_kind,
+                    ext.model,
+                    ext.worker_id,
+                    truncate_str(&ext.rolling_summary, 220)
+                ));
+            }
+        }
+    }
+
+    if let Ok(profiles) = registry.list_agent_profiles(project_id).await {
+        let enabled: Vec<_> = profiles.into_iter().filter(|p| p.enabled).collect();
+        if !enabled.is_empty() {
+            out.push_str("\n## Shared Read-Only Agent Hall Profiles (pass as `target_agent_id` in `schedule_task`, or call via `invoke_agent`)\n");
+            for p in enabled {
+                let trigger_tags: Vec<String> = p
+                    .triggers
+                    .iter()
+                    .map(|t| match t {
+                        AgentTrigger::Manual => "manual".to_string(),
+                        AgentTrigger::OnAgentSettled {
+                            harnesses,
+                            path_globs,
+                        } => {
+                            let h = if harnesses.is_empty() {
+                                "*".to_string()
+                            } else {
+                                harnesses.join(",")
+                            };
+                            let g = if path_globs.is_empty() {
+                                "*".to_string()
+                            } else {
+                                path_globs.join(",")
+                            };
+                            format!("on_agent_settled(h={h}, paths={g})")
+                        }
+                        AgentTrigger::OnStackDrained {
+                            ignore_internal_work,
+                        } => {
+                            if *ignore_internal_work {
+                                "on_stack_drained(user_work)".to_string()
+                            } else {
+                                "on_stack_drained(all)".to_string()
+                            }
+                        }
+                        AgentTrigger::Timer { interval_secs, .. } => {
+                            format!("timer(every {interval_secs}s)")
+                        }
+                    })
+                    .collect();
+                let skills_part = if p.skills.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | skills=[{}]", p.skills.join(", "))
+                };
+                let ctx_part = if p.process_contexts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | process_contexts=[{}]", p.process_contexts.join(", "))
+                };
+                let cmds_part = if p.allowed_commands.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | cmds=[{}]", p.allowed_commands.join(", "))
+                };
+                out.push_str(&format!(
+                    "- `{}` ({}) [access={} | triggers=[{}]{skills_part}{ctx_part}{cmds_part}] — {}\n",
+                    p.id,
+                    p.name,
+                    p.access.as_str(),
+                    trigger_tags.join(", "),
+                    p.description
+                ));
+            }
+        }
+    }
+
+    if let Ok(scheduled) = registry.list_scheduled_tasks(Some(project_id)).await {
+        let active_tasks: Vec<_> = scheduled.into_iter().filter(|t| t.enabled).collect();
+        if !active_tasks.is_empty() {
+            out.push_str("\n## Active Global Scheduler Tasks (cancel via `schedule_task(action=\"cancel\", task_id=...)` once fulfilled)\n");
+            for t in active_tasks {
+                let cadence = match t.schedule {
+                    anvil_projects::ScheduleKind::OneShot { run_at } => {
+                        format!("one_shot @ {}", run_at.to_rfc3339())
+                    }
+                    anvil_projects::ScheduleKind::Interval { interval_secs, .. } => {
+                        format!("every {interval_secs}s")
+                    }
+                };
+                let tgt = match &t.target {
+                    ScheduleTarget::PingProject => "ping_project".to_string(),
+                    ScheduleTarget::RunAgent { profile_id } => format!("agent:{profile_id}"),
+                };
+                out.push_str(&format!(
+                    "- `{}` \"{}\" ({cadence} | target={tgt} | fires={} | harness={} | model={})\n",
+                    t.id,
+                    t.title,
+                    t.fire_count,
+                    t.required_harness.as_deref().unwrap_or("any"),
+                    t.required_model.as_deref().unwrap_or("default"),
+                ));
+            }
+        }
+    }
+
+    let completed_md = render_completed_work_history(registry, project_id, 8).await;
+    if !completed_md.is_empty() {
+        out.push('\n');
+        out.push_str(&completed_md);
+    }
+    out.push('\n');
+    out
 }
 
 #[async_trait]
@@ -3620,7 +3636,10 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                                 &reason,
                                 &task_ctx,
                                 Some(harness_str.clone()),
-                                None,
+                                Some(
+                                    SpecialistRuntimeDeps::new(registry.clone())
+                                        .with_workers(self.workers.clone()),
+                                ),
                                 events,
                             )
                             .await;
@@ -4103,9 +4122,18 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             required_model: req.required_model.clone(),
         });
 
-        let completed_history_md =
-            render_completed_work_history(registry, &req.project_id, 10).await;
-        let open_stack_md = {
+        let has_project_stacks_ctx = profile
+            .process_contexts
+            .iter()
+            .any(|c| anvil_tools::ProcessContextId::parse(c) == Some(anvil_tools::ProcessContextId::ProjectStacks));
+        let completed_history_md = if has_project_stacks_ctx {
+            String::new()
+        } else {
+            render_completed_work_history(registry, &req.project_id, 10).await
+        };
+        let open_stack_md = if has_project_stacks_ctx {
+            String::new()
+        } else {
             let mut lines = Vec::new();
             if let Ok(stack) = registry.project_stack(&req.project_id).await {
                 for item in stack.all_active() {
@@ -4178,33 +4206,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         } else {
             None
         };
-        let schedule_tuner = calling_schedule
-            .as_ref()
-            .map(|t| (registry.clone(), t.id.clone()));
-        let schedule_self_awareness_md = if let Some(ref task) = calling_schedule {
-            let cadence = match task.schedule {
-                anvil_projects::ScheduleKind::Interval { interval_secs, .. } => {
-                    format!("recurring interval every `{interval_secs}s`")
-                }
-                anvil_projects::ScheduleKind::OneShot { .. } => "one-shot".to_string(),
-            };
-            let tuned_note = task
-                .last_tuned_reason
-                .as_deref()
-                .map(|r| format!("- Last self-tune note: {r}\n"))
-                .unwrap_or_default();
-            format!(
-                "## Calling Schedule Self-Awareness (You Can Self-Tune!)\n\
-                 - Calling schedule_id: `{}` ({cadence})\n\
-                 - Total fires so far: `{}` | Consecutive quiet no-ops so far: `{}`\n\
-                 {}\
-                 - You have a self-improving `tune_schedule` tool strictly scoped to `{}`.\n\
-                 - If your calling interval feels too aggressive/impatient for the current builder workload (for example `<= 25s` while a `read_write` builder is actively working and taking ~45-90s, or you've already had quiet no-op wakes), proactively call `tune_schedule(action=\"update_interval\", interval_secs=<e.g. 45 or 60>, reason=...)` BEFORE calling `submit_report(outcome=\"noop\", ...)` so future pings respect the real pace of work!\n",
-                task.id, task.fire_count, task.consecutive_noops, tuned_note, task.id
-            )
-        } else {
-            String::new()
-        };
+        let runtime_deps = SpecialistRuntimeDeps::new(registry.clone())
+            .with_workers(self.workers.clone())
+            .with_calling_schedule_id(calling_schedule.as_ref().map(|t| t.id.clone()));
 
         let spec_ctx = format!(
             "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\
@@ -4212,12 +4216,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
              Context & Instructions Set By Project Manager:\n{}\n\
              {}\
              Completed work IDs in batch: [{}]\n\n\
-             {}\n\
-             {}\n\
-             {}\n\
-             You are strictly READ-ONLY. Check `Live Project Stack & Active Builder Leases` above first:\n\
+             {}\
+             {}\
+             You are strictly READ-ONLY. Check the target project's Live Project Stack & Active Builder Leases first:\n\
              - If nothing actionable needs the Project Manager's attention right now (for example, prerequisite `read_write` work is STILL actively leased/running and not yet settled, or no changes require action), DO NOT call `propose_work_item` — if the calling interval is too frequent, first self-tune it with `tune_schedule(...)`, then finish directly with `submit_report(outcome=\"noop\", summary=..., findings=[])` so you stay quiet on the Shared Agent Hall without spamming the Project Manager.\n\
-             - Otherwise inspect any files you need, call `propose_work_item(...)` if follow-up builder work is actually ready for the Project Manager (preserving any required harness/model/skills references above), and ALWAYS finish with `submit_report` so your message is delivered to the Project Manager's Docking Pad.",
+             - Otherwise inspect any files you need (and confer with the read-only Project Manager side-thread via `ask_project_manager` if attached and helpful), call `propose_work_item(...)` if follow-up builder work is actually ready for the Project Manager (preserving any required harness/model/skills references above), and ALWAYS finish with `submit_report` so your message is delivered to the Project Manager's Docking Pad.",
             req.source_id,
             req.source_kind,
             req.trigger_reason,
@@ -4230,12 +4233,17 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 format!("PM-Configured References:\n{refs_md}")
             },
             req.completed_work_ids.join(", "),
-            schedule_self_awareness_md,
-            open_stack_md,
-            if completed_history_md.is_empty() {
-                "## Completed Work Stack History\n- (no completed items yet)\n".to_string()
+            if open_stack_md.is_empty() {
+                String::new()
             } else {
-                completed_history_md
+                format!("{open_stack_md}\n")
+            },
+            if has_project_stacks_ctx {
+                String::new()
+            } else if completed_history_md.is_empty() {
+                "## Completed Work Stack History\n- (no completed items yet)\n\n".to_string()
+            } else {
+                format!("{completed_history_md}\n")
             }
         );
 
@@ -4248,7 +4256,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             &req.trigger_reason,
             &spec_ctx,
             None,
-            schedule_tuner,
+            Some(runtime_deps),
             events,
         )
         .await;
@@ -4781,7 +4789,7 @@ async fn dispatch_to_builder(
     }
 }
 
-async fn render_completed_work_history(
+pub(crate) async fn render_completed_work_history(
     registry: &ProjectRegistry,
     project_id: &ProjectId,
     limit: usize,
@@ -4807,7 +4815,7 @@ async fn render_completed_work_history(
     out
 }
 
-async fn render_project_plinth(registry: &ProjectRegistry, project_id: &ProjectId) -> String {
+pub(crate) async fn render_project_plinth(registry: &ProjectRegistry, project_id: &ProjectId) -> String {
     match registry.project_plinth(project_id, 2400, 3).await {
         Ok(plinth) => {
             let mut s = plinth.snapshot.render_compact();
@@ -5311,7 +5319,7 @@ fn format_worktree_line(wt: &WorktreeInfo) -> String {
     )
 }
 
-fn find_matching_worktree(list: &[WorktreeInfo], query: &str) -> Option<WorktreeInfo> {
+pub(crate) fn find_matching_worktree(list: &[WorktreeInfo], query: &str) -> Option<WorktreeInfo> {
     let q = query.trim();
     if q.is_empty() {
         return None;
@@ -5329,7 +5337,7 @@ fn find_matching_worktree(list: &[WorktreeInfo], query: &str) -> Option<Worktree
         .cloned()
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let out: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {

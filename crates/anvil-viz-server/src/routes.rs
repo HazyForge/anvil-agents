@@ -69,6 +69,7 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/projects/agents", get(list_project_agents))
         .route("/api/projects/agents/upsert", post(upsert_project_agent))
         .route("/api/projects/agents/delete", post(delete_project_agent))
+        .route("/api/process-contexts", get(list_process_contexts))
         .route("/api/projects/signals/fire", post(fire_project_signal))
         .route("/api/schedules", get(list_schedules))
         .route("/api/schedules/upsert", post(upsert_schedule))
@@ -837,6 +838,16 @@ async fn project_lease(
 #[derive(Deserialize)]
 struct ProjectAgentsQuery {
     project_id: String,
+}
+
+async fn list_process_contexts() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "process_contexts": anvil_tools::builtin_process_contexts(),
+        })),
+    )
 }
 
 async fn list_project_agents(

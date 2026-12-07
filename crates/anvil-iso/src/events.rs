@@ -72,6 +72,7 @@ pub enum VizEventKind {
     ScheduledTaskChanged,
     SchedulerPingedAgent,
     PmInboxUpdated,
+    ReadOnlyPmConsultUpdated,
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
@@ -124,6 +125,7 @@ impl VizEventKind {
             Self::ScheduledTaskChanged => "scheduled_task_changed",
             Self::SchedulerPingedAgent => "scheduler_pinged_agent",
             Self::PmInboxUpdated => "pm_inbox_updated",
+            Self::ReadOnlyPmConsultUpdated => "read_only_pm_consult_updated",
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
@@ -750,6 +752,8 @@ pub enum VizEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        process_contexts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_tools: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
@@ -801,6 +805,23 @@ pub enum VizEvent {
         active: Option<PmInboxItemViz>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queued: Vec<PmInboxItemViz>,
+    },
+    /// A Specialist Agent conferred directly with a simultaneous, non-blocking Read-Only Project
+    /// Manager side-thread (`ask_project_manager`) WITHOUT touching or blocking `pm_inbox`.
+    ReadOnlyPmConsultUpdated {
+        consult_id: String,
+        project_id: String,
+        requester_profile_id: String,
+        status: String,
+        question_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
     },
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {
@@ -885,6 +906,7 @@ impl VizEvent {
             Self::ScheduledTaskChanged { .. } => VizEventKind::ScheduledTaskChanged,
             Self::SchedulerPingedAgent { .. } => VizEventKind::SchedulerPingedAgent,
             Self::PmInboxUpdated { .. } => VizEventKind::PmInboxUpdated,
+            Self::ReadOnlyPmConsultUpdated { .. } => VizEventKind::ReadOnlyPmConsultUpdated,
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,

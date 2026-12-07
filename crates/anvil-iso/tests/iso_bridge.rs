@@ -2928,6 +2928,7 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
         description: "Reusable read-only agent watching stack drain and proposing AGY grill-me".into(),
         access: "read_only".into(),
         skills: vec!["grill-me".into()],
+        process_contexts: vec![],
         allowed_tools: vec![
             "git_diff".into(),
             "read_file".into(),
@@ -3126,6 +3127,7 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         description: "Proposes read-only AGY grill-me review after stack drains".into(),
         access: "read_only".into(),
         skills: vec!["grill-me".into()],
+        process_contexts: vec![],
         allowed_tools: vec![
             "git_diff".into(),
             "read_file".into(),
@@ -3145,6 +3147,7 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         description: "Periodic 30m API contract drift check".into(),
         access: "read_only".into(),
         skills: vec!["pulse-api-rules".into()],
+        process_contexts: vec![],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: Some("gpt-6.2-sol".into()),
     });
@@ -3393,6 +3396,7 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
         description: "Sentinel drift inspector".into(),
         access: "read_only".into(),
         skills: vec![],
+        process_contexts: vec![],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: None,
     });
@@ -3408,6 +3412,7 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
         description: "Inspector readiness scout".into(),
         access: "read_only".into(),
         skills: vec!["grill-me".into()],
+        process_contexts: vec![],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: None,
     });
@@ -3511,6 +3516,166 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
         p,
         anvil_iso::RenderPrimitive::IsoBadge { id, text, pulse: true, .. }
             if id == "sched_tuned_badge_sched-tune-1" && text.contains("SELF-TUNED")
+    )));
+}
+
+#[test]
+fn process_contexts_auto_expose_ask_pm_tool_and_nonblocking_ro_pm_side_thread_pod() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "pulse-flags".into(),
+        name: "Pulse Flags".into(),
+        summary: "Feature flag service".into(),
+        default_agent: "pi".into(),
+    });
+    // Agent A attaches `project-stacks` (0 tools) + `pm-confer` (auto-registers `ask_project_manager`)
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "grill-me-scout".into(),
+        profile_name: "Grill-Me Scout".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: false,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Readiness scout with PM confer process context".into(),
+        access: "read_only".into(),
+        skills: vec!["grill-me".into()],
+        process_contexts: vec!["project-stacks".into(), "pm-confer".into()],
+        allowed_tools: vec!["git_diff".into(), "read_file".into()],
+        model: None,
+    });
+    // Agent B attaches ONLY `project-stacks` (context-only, 0 auto tools!)
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "drift-watch".into(),
+        profile_name: "Drift Watch".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: false,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Drift watch with stacks context only".into(),
+        access: "read_only".into(),
+        skills: vec![],
+        process_contexts: vec!["project-stacks".into()],
+        allowed_tools: vec!["git_diff".into(), "read_file".into()],
+        model: None,
+    });
+    // Simultaneous non-blocking RO·PM side-thread consultation runs WHILE working PM inbox is busy!
+    engine.apply(anvil_iso::VizEvent::PmInboxUpdated {
+        project_id: "pulse-flags".into(),
+        active: Some(anvil_iso::PmInboxItemViz {
+            id: "pmq-1".into(),
+            source_kind: "chat".into(),
+            label: "Active working PM turn".into(),
+            active: true,
+        }),
+        queued: vec![],
+    });
+    engine.apply(anvil_iso::VizEvent::ReadOnlyPmConsultUpdated {
+        consult_id: "ropm-test1".into(),
+        project_id: "pulse-flags".into(),
+        requester_profile_id: "grill-me-scout".into(),
+        status: "running".into(),
+        question_preview: "Is omitting DB ping on /api/flags/health intentional per KB?".into(),
+        answer_preview: None,
+        model: None,
+        input_tokens: 0,
+        output_tokens: 0,
+    });
+
+    let scene = engine.render_scene();
+
+    // 1. `grill-me-scout` auto-exposes `ask_project_manager` ("ask pm") on its Tool Deck + `STACKS+PM·CONFER` context badge!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "spec_tool_global_grill-me-scout_ask_project_manager" && lbl == "ask pm"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "spec_ctx_global_grill-me-scout" && lbl.contains("STACKS") && lbl.contains("PM")
+    )));
+    // 2. `drift-watch` (only `project-stacks`) does NOT get `ask_project_manager`!
+    assert!(!scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, .. }
+            if id == "spec_tool_global_drift-watch_ask_project_manager"
+    )));
+    // 3. Simultaneous cyan `RO·PM` side-thread pod renders cleanly north of `p_in_dock` & west of `pm_inbox` (ZERO overlap)!
+    let ro_pod = scene
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::Box {
+                id,
+                x,
+                y,
+                w,
+                d,
+                face_label: Some(lbl),
+                ..
+            } if id == "pm_ro_consult_pulse-flags" && lbl == "RO·PM" => Some((*x, *y, *w, *d)),
+            _ => None,
+        })
+        .expect("expected pm_ro_consult_pulse-flags RO·PM pod");
+    let dock = scene
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::PortDock { id, x, y, w, d, .. }
+                if id == "p_in_dock_pulse-flags" =>
+            {
+                Some((*x, *y, *w, *d))
+            }
+            _ => None,
+        })
+        .expect("expected p_in_dock_pulse-flags");
+    let inbox = scene
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            anvil_iso::RenderPrimitive::Box { id, x, y, w, d, .. }
+                if id == "pm_inbox_pulse-flags" =>
+            {
+                Some((*x, *y, *w, *d))
+            }
+            _ => None,
+        })
+        .expect("expected pm_inbox_pulse-flags");
+
+    assert!(
+        ro_pod.1 + ro_pod.3 < dock.1,
+        "RO·PM pod (y={}..{}) must sit cleanly north of p_in_dock (y={})",
+        ro_pod.1,
+        ro_pod.1 + ro_pod.3,
+        dock.1
+    );
+    assert!(
+        ro_pod.0 + ro_pod.2 < inbox.0,
+        "RO·PM pod (x={}..{}) must sit cleanly west of pm_inbox (x={})",
+        ro_pod.0,
+        ro_pod.0 + ro_pod.2,
+        inbox.0
+    );
+    // 4. Both live animated cyan wires connect agent_hall -> RO·PM -> pplinth!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+            if id == "conn_agent_to_ro_pm_pulse-flags"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+            if id == "conn_ro_pm_to_plinth_pulse-flags"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, text, pulse: true, .. }
+            if id == "pm_ro_badge_pulse-flags" && text.contains("RO·PM")
     )));
 }
 

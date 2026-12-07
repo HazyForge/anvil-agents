@@ -239,6 +239,8 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        process_contexts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_tools: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
@@ -288,6 +290,23 @@ pub enum DaemonEvent {
         active: Option<PmInboxItemDto>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queued: Vec<PmInboxItemDto>,
+    },
+    /// A Specialist Agent conferred directly with a simultaneous, non-blocking Read-Only Project
+    /// Manager side-thread (`ask_project_manager`) WITHOUT touching or blocking `pm_inbox`.
+    ReadOnlyPmConsultUpdated {
+        consult_id: String,
+        project_id: String,
+        requester_profile_id: String,
+        status: String,
+        question_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
     },
     WorkspaceHostStatusChanged {
         project_id: String,
@@ -377,6 +396,7 @@ impl DaemonEvent {
             | Self::ScheduledTaskChanged { .. }
             | Self::SchedulerPingedAgent { .. }
             | Self::PmInboxUpdated { .. }
+            | Self::ReadOnlyPmConsultUpdated { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
 

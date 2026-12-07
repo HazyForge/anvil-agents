@@ -6814,6 +6814,27 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
                 })
                 .collect(),
         },
+        CategorizerEvent::ReadOnlyPmConsultUpdated {
+            consult_id,
+            project_id,
+            requester_profile_id,
+            status,
+            question_preview,
+            answer_preview,
+            model,
+            input_tokens,
+            output_tokens,
+        } => VizEvent::ReadOnlyPmConsultUpdated {
+            consult_id,
+            project_id,
+            requester_profile_id,
+            status,
+            question_preview,
+            answer_preview,
+            model,
+            input_tokens,
+            output_tokens,
+        },
     }
 }
 

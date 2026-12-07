@@ -2453,3 +2453,478 @@ async fn shared_agent_self_tunes_overly_frequent_calling_schedule_via_tune_sched
     }
     assert!(saw_self_tuned, "expected ScheduledTaskChanged(action=self_tuned)");
 }
+
+#[derive(Clone)]
+struct ProcessContextInspectModel {
+    inner: MockModel,
+    seen_system_prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    seen_tool_names: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+#[async_trait::async_trait]
+impl harness::prelude::Model for ProcessContextInspectModel {
+    fn name(&self) -> &str {
+        "process-context-inspect-mock"
+    }
+
+    async fn complete(
+        &self,
+        request: harness::prelude::ModelRequest,
+        ctx: &harness::prelude::RunContext,
+    ) -> harness::Result<ModelResponse> {
+        let mut combined = request.system_prompt.clone().unwrap_or_default();
+        for m in &request.messages {
+            combined.push('\n');
+            combined.push_str(&m.content);
+        }
+        let tools: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+        self.seen_system_prompts.lock().unwrap().push(combined);
+        self.seen_tool_names.lock().unwrap().push(tools);
+        self.inner.complete(request, ctx).await
+    }
+}
+
+#[tokio::test]
+async fn process_context_auto_registers_ask_project_manager_and_injects_full_stacks() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(Project::new("pulse-flags", "Pulse Flags").with_summary("Rust flag service"))
+        .await
+        .unwrap();
+    let wi1 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new(
+                "Add /api/flags/health",
+                "Implement unauthenticated liveness endpoint returning JSON ok.",
+            )
+            .with_priority(10),
+        )
+        .await
+        .unwrap();
+    registry.claim_next(&pid).await.unwrap();
+    registry
+        .steer(
+            &pid,
+            Some(&wi1.id),
+            "Keep response flat JSON without nested db object.",
+            vec![],
+        )
+        .await
+        .unwrap();
+    registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Add /api/flags/stats", "Return total and enabled flag counts.")
+                .with_priority(5),
+        )
+        .await
+        .unwrap();
+    registry
+        .write_kb(
+            &pid,
+            "api-design-notes",
+            "API Design Notes",
+            "Keep /api/flags/health unauthenticated and intentionally omit DB ping since flags live in memory.",
+        )
+        .await
+        .unwrap();
+
+    // 1. Agent WITH `["project-stacks", "pm-confer"]` gets FULL live stacks + AUTO-REGISTERED `ask_project_manager`
+    let scout_with_confer = AgentProfile::new_global(
+        "grill-me-scout",
+        "Grill-Me Scout",
+        "Readiness scout",
+        "Inspect stacks and optionally confer with PM.",
+    )
+    .with_process_contexts(["project-stacks", "pm-confer"]);
+    registry
+        .upsert_agent_profile(scout_with_confer.clone())
+        .await
+        .unwrap();
+
+    let mock_a = MockModel::new();
+    mock_a
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-rep-a",
+                "submit_report",
+                json!({
+                    "outcome": "pass",
+                    "summary": "Reviewed full stack context.",
+                    "findings": []
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Done."));
+    let seen_sys_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_tools_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model_a = ProcessContextInspectModel {
+        inner: mock_a,
+        seen_system_prompts: Arc::clone(&seen_sys_a),
+        seen_tool_names: Arc::clone(&seen_tools_a),
+    };
+    let (ev_tx, _ev_rx) = broadcast::channel(64);
+    let _rep_a = anvil_project_manager::run_specialist_agent(
+        model_a,
+        &pid,
+        &scout_with_confer,
+        None,
+        "manual",
+        "Inspect current stack.",
+        None,
+        Some(anvil_project_manager::SpecialistRuntimeDeps::new(
+            registry.clone(),
+        )),
+        &ev_tx,
+    )
+    .await;
+
+    let sys_a = seen_sys_a.lock().unwrap()[0].clone();
+    let tools_a = seen_tools_a.lock().unwrap()[0].clone();
+    assert!(
+        sys_a.contains("Add /api/flags/health"),
+        "full active stack item must be injected"
+    );
+    assert!(
+        sys_a.contains("Keep response flat JSON"),
+        "steering notes must be injected"
+    );
+    assert!(
+        sys_a.contains("Add /api/flags/stats"),
+        "queued stack item must be injected"
+    );
+    assert!(sys_a.contains("api-design-notes"), "KB index must be injected");
+    assert!(
+        sys_a.contains("Process Context: `pm-confer`"),
+        "pm-confer directive must be injected"
+    );
+    assert!(
+        tools_a.iter().any(|t| t == "ask_project_manager"),
+        "attaching `pm-confer` must auto-register `ask_project_manager` (got: {tools_a:?})"
+    );
+
+    // 2. Agent WITH ONLY `["project-stacks"]` (context-only, 0 auto tools!) gets stacks but NO `ask_project_manager`
+    let context_only_agent = AgentProfile::new_global(
+        "drift-watch",
+        "Drift Watch",
+        "Stacks-only agent",
+        "Inspect stacks without conferring.",
+    )
+    .with_process_contexts(["project-stacks"]);
+    let mock_b = MockModel::new();
+    mock_b
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-rep-b",
+                "submit_report",
+                json!({
+                    "outcome": "pass",
+                    "summary": "Checked stacks only.",
+                    "findings": []
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Done."));
+    let seen_sys_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_tools_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model_b = ProcessContextInspectModel {
+        inner: mock_b,
+        seen_system_prompts: Arc::clone(&seen_sys_b),
+        seen_tool_names: Arc::clone(&seen_tools_b),
+    };
+    let _rep_b = anvil_project_manager::run_specialist_agent(
+        model_b,
+        &pid,
+        &context_only_agent,
+        None,
+        "manual",
+        "Inspect current stack.",
+        None,
+        Some(anvil_project_manager::SpecialistRuntimeDeps::new(
+            registry.clone(),
+        )),
+        &ev_tx,
+    )
+    .await;
+
+    let sys_b = seen_sys_b.lock().unwrap()[0].clone();
+    let tools_b = seen_tools_b.lock().unwrap()[0].clone();
+    assert!(sys_b.contains("Add /api/flags/health"));
+    assert!(
+        !tools_b.iter().any(|t| t == "ask_project_manager"),
+        "context-only `project-stacks` must NOT auto-register `ask_project_manager` (got: {tools_b:?})"
+    );
+}
+
+/// Model that simulates a slow active working PM turn (`350ms` holding `pm_inbox`) while
+/// concurrently handling a read-only PM side-thread consultation (`ask_project_manager`) cleanly!
+#[derive(Clone)]
+struct ConcurrentWorkingAndReadOnlyPmModel {
+    working_pm_entered: Arc<tokio::sync::Notify>,
+    working_pm_finished_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    ro_pm_tools_seen: Arc<std::sync::Mutex<Vec<String>>>,
+    scout_step: Arc<std::sync::atomic::AtomicUsize>,
+    ro_pm_step: Arc<std::sync::atomic::AtomicUsize>,
+    working_pm_step: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl harness::prelude::Model for ConcurrentWorkingAndReadOnlyPmModel {
+    fn name(&self) -> &str {
+        "concurrent-working-and-ro-pm-mock"
+    }
+
+    async fn complete(
+        &self,
+        request: harness::prelude::ModelRequest,
+        _ctx: &harness::prelude::RunContext,
+    ) -> harness::Result<ModelResponse> {
+        let sys = request.system_prompt.as_deref().unwrap_or("");
+
+        if sys.starts_with("You are a simultaneous, NON-BLOCKING **Read-Only Project Manager Side-Thread**") {
+            let step = self
+                .ro_pm_step
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if step == 0 {
+                *self.ro_pm_tools_seen.lock().unwrap() =
+                    request.tools.iter().map(|t| t.name.clone()).collect();
+                return Ok(ModelResponse::tool_calls(
+                    "",
+                    vec![ToolCall::new(
+                        "tc-ro-kb",
+                        "read_kb",
+                        json!({ "slug": "api-design-notes" }),
+                    )],
+                ));
+            }
+            return Ok(ModelResponse::text(
+                "Per KB `api-design-notes`, omitting DB ping and auth on /api/flags/health is intentional because flags live in memory.",
+            ));
+        }
+
+        if sys.starts_with("You are a focused Floor Specialist Agent") {
+            let step = self
+                .scout_step
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return match step {
+                0 => Ok(ModelResponse::tool_calls(
+                    "",
+                    vec![ToolCall::new(
+                        "tc-ask-pm",
+                        "ask_project_manager",
+                        json!({ "question": "Is omitting DB ping and auth on /api/flags/health intentional per KB?" }),
+                    )],
+                )),
+                1 => Ok(ModelResponse::tool_calls(
+                    "",
+                    vec![ToolCall::new(
+                        "tc-submit",
+                        "submit_report",
+                        json!({
+                            "outcome": "pass",
+                            "summary": "Conferred with RO·PM side-thread; omitting DB ping is intentional per KB.",
+                            "findings": []
+                        }),
+                    )],
+                )),
+                _ => Ok(ModelResponse::text("Conferred and submitted report.")),
+            };
+        }
+
+        // Otherwise this is the WORKING Project Manager holding `pm_inbox` (`turn_lock`)!
+        let step = self
+            .working_pm_step
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if step == 0 {
+            self.working_pm_entered.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let resp = ModelResponse::tool_calls(
+                "",
+                vec![ToolCall::new(
+                    "tc-keep",
+                    "keep_stack_unchanged",
+                    json!({ "reason": "Slow working PM turn complete" }),
+                )],
+            );
+            *self.working_pm_finished_at.lock().unwrap() = Some(std::time::Instant::now());
+            return Ok(resp);
+        }
+        Ok(ModelResponse::text("Working PM turn completed."))
+    }
+}
+
+#[tokio::test]
+async fn ask_project_manager_runs_simultaneously_without_blocking_active_working_pm_turn() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(Project::new("pulse-flags", "Pulse Flags").with_summary("Feature flags"))
+        .await
+        .unwrap();
+    registry
+        .write_kb(
+            &pid,
+            "api-design-notes",
+            "API Design Notes",
+            "Keep /api/flags/health unauthenticated and intentionally omit DB ping since flags live in memory.",
+        )
+        .await
+        .unwrap();
+    let scout = AgentProfile::new_global(
+        "grill-me-scout",
+        "Grill-Me Scout",
+        "Readiness scout",
+        "Confer with RO·PM when checking design decisions.",
+    )
+    .with_process_contexts(["project-stacks", "pm-confer"]);
+    registry.upsert_agent_profile(scout).await.unwrap();
+
+    let working_pm_entered = Arc::new(tokio::sync::Notify::new());
+    let working_pm_finished_at = Arc::new(std::sync::Mutex::new(None));
+    let ro_pm_tools_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model = ConcurrentWorkingAndReadOnlyPmModel {
+        working_pm_entered: Arc::clone(&working_pm_entered),
+        working_pm_finished_at: Arc::clone(&working_pm_finished_at),
+        ro_pm_tools_seen: Arc::clone(&ro_pm_tools_seen),
+        scout_step: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ro_pm_step: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        working_pm_step: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let organizer = Arc::new(HarnessProjectOrganizer::new(model));
+    let (ev_tx, mut ev_rx) = broadcast::channel(128);
+
+    // 1. Start a slow WORKING PM turn holding `pm_inbox`'s serialized lock for 350ms!
+    let org_a = Arc::clone(&organizer);
+    let reg_a = registry.clone();
+    let tx_a = ev_tx.clone();
+    let pid_a = pid.clone();
+    let working_pm_task = tokio::spawn(async move {
+        let global_context = reg_a.global_context().await.unwrap_or_default();
+        let plinth = reg_a.project_plinth(&pid_a, 1000, 3).await.unwrap();
+        let req = ProjectOrganizeRequest {
+            call_id: "call-slow-working-pm".into(),
+            burst_id: BurstId::generate(),
+            project_id: pid_a,
+            intent: ClauseIntent::NewWork,
+            title: "Hold PM inbox busy".into(),
+            directive: "Inspect stack while holding working PM lock.".into(),
+            priority: 5,
+            source_message_ids: vec!["m-slow-1".into()],
+            target_work_id: None,
+            history_tail: vec![],
+            global_context,
+            project_context: plinth.snapshot.render_compact(),
+        };
+        org_a.organize(req, &reg_a, &tx_a).await
+    });
+
+    // Wait until working PM is confirmed mid-turn holding `pm_inbox`!
+    working_pm_entered.notified().await;
+
+    // 2. Simultaneously wake `grill-me-scout` calling `ask_project_manager(...)`!
+    let _pkt = organizer
+        .wake_shared_agent(
+            anvil_categorizer::AgentWakeRequest {
+                wake_id: "wake-confer-1".into(),
+                source_kind: "scheduler".into(),
+                source_id: "sched-confer".into(),
+                source_label: "Confer Probe".into(),
+                project_id: pid.clone(),
+                profile_id: "grill-me-scout".into(),
+                trigger_reason: "scheduled_interval:30s".into(),
+                context_prompt: "Check /api/flags/health design.".into(),
+                completed_work_ids: vec![],
+                required_harness: None,
+                required_model: None,
+                skills: vec![],
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("scout wake succeeds");
+    let scout_finished_at = std::time::Instant::now();
+
+    let working_pm_res = working_pm_task.await.unwrap();
+    assert!(working_pm_res.is_ok(), "working PM turn must succeed cleanly");
+    let working_finished = working_pm_finished_at
+        .lock()
+        .unwrap()
+        .expect("working PM completion timestamp recorded");
+
+    // 3. CRITICAL PROOF: `ask_project_manager` + scout finished BEFORE the slow working PM released `pm_inbox`!
+    assert!(
+        scout_finished_at < working_finished,
+        "RO·PM side-thread MUST NOT block on working PM's pm_inbox lock (scout finished after working PM!)"
+    );
+
+    // 4. RO·PM side-thread had ONLY read-only tools — ZERO mutating PM tools!
+    let ro_tools = ro_pm_tools_seen.lock().unwrap().clone();
+    assert!(
+        ro_tools.iter().any(|t| t == "read_kb"),
+        "RO·PM must expose read_kb"
+    );
+    assert!(
+        ro_tools.iter().any(|t| t == "inspect_working_thread"),
+        "RO·PM must expose inspect_working_thread"
+    );
+    for forbidden in [
+        "add_todo",
+        "feed_builder",
+        "broker_lease",
+        "sync_work_status",
+        "publish_update",
+        "schedule_task",
+        "abort_builder",
+    ] {
+        assert!(
+            !ro_tools.iter().any(|t| t == forbidden),
+            "RO·PM side-thread must NEVER expose mutating tool `{forbidden}` (got: {ro_tools:?})"
+        );
+    }
+
+    // 5. Verify live `ReadOnlyPmConsultUpdated` telemetry emitted `running` -> `completed` with KB answer!
+    let mut saw_running = false;
+    let mut saw_completed_with_kb = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ReadOnlyPmConsultUpdated {
+            project_id,
+            requester_profile_id,
+            status,
+            answer_preview,
+            ..
+        } = ev
+            && project_id == "pulse-flags"
+            && requester_profile_id == "grill-me-scout"
+        {
+            if status == "running" {
+                saw_running = true;
+            }
+            if status == "completed"
+                && answer_preview
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("api-design-notes")
+            {
+                saw_completed_with_kb = true;
+            }
+        }
+    }
+    assert!(saw_running, "expected ReadOnlyPmConsultUpdated(running)");
+    assert!(
+        saw_completed_with_kb,
+        "expected ReadOnlyPmConsultUpdated(completed) containing KB answer"
+    );
+}

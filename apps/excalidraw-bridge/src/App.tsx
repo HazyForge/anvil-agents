@@ -727,6 +727,22 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         color: queued.length > 0 ? "#ea580c" : act ? "#0e7490" : "#64748b",
       };
     }
+    case "read_only_pm_consult_updated": {
+      const pid = s("project_id");
+      const req = s("requester_profile_id") || "agent";
+      const st = s("status") || "running";
+      const q = s("question_preview");
+      const ans = s("answer_preview");
+      const toks =
+        typeof ev.input_tokens === "number" && (ev.input_tokens > 0 || (typeof ev.output_tokens === "number" && ev.output_tokens > 0))
+          ? ` (${ev.input_tokens}/${ev.output_tokens} tok)`
+          : "";
+      return {
+        badge: st === "running" ? "RO·PM CONSULT" : st === "failed" ? "RO·PM ERR" : "RO·PM ANSWER",
+        detail: `${req} ↔ RO·PM(${pid})${toks}: ${ans || q}`,
+        color: st === "failed" ? "#dc2626" : st === "running" ? "#06b6d4" : "#0e7490",
+      };
+    }
     case "scheduled_task_changed": {
       const pid = s("project_id");
       const title = s("title") || s("task_id");
@@ -1826,6 +1842,7 @@ export default function App() {
         ev.type === "scheduled_task_changed" ||
         ev.type === "scheduler_pinged_agent" ||
         ev.type === "pm_inbox_updated" ||
+        ev.type === "read_only_pm_consult_updated" ||
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
@@ -3060,7 +3077,8 @@ export default function App() {
         t === "agent_profile_changed" ||
         t === "scheduled_task_changed" ||
         t === "scheduler_pinged_agent" ||
-        t === "pm_inbox_updated"
+        t === "pm_inbox_updated" ||
+        t === "read_only_pm_consult_updated"
       ) {
         count++;
       }
@@ -5252,6 +5270,7 @@ export default function App() {
                     "scheduled_task_changed",
                     "scheduler_pinged_agent",
                     "pm_inbox_updated",
+                    "read_only_pm_consult_updated",
                     "work_activated",
                     "work_completed",
                   ]);

@@ -417,6 +417,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             description,
             access,
             skills,
+            process_contexts,
             allowed_tools,
             model,
         } => vec![VizEvent::AgentProfileChanged {
@@ -431,6 +432,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             description: description.clone(),
             access: access.clone(),
             skills: skills.clone(),
+            process_contexts: process_contexts.clone(),
             allowed_tools: allowed_tools.clone(),
             model: model.clone(),
         }],
@@ -509,6 +511,27 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                     active: item.active,
                 })
                 .collect(),
+        }],
+        DaemonEvent::ReadOnlyPmConsultUpdated {
+            consult_id,
+            project_id,
+            requester_profile_id,
+            status,
+            question_preview,
+            answer_preview,
+            model,
+            input_tokens,
+            output_tokens,
+        } => vec![VizEvent::ReadOnlyPmConsultUpdated {
+            consult_id: consult_id.clone(),
+            project_id: project_id.clone(),
+            requester_profile_id: requester_profile_id.clone(),
+            status: status.clone(),
+            question_preview: question_preview.clone(),
+            answer_preview: answer_preview.clone(),
+            model: model.clone(),
+            input_tokens: *input_tokens,
+            output_tokens: *output_tokens,
         }],
         DaemonEvent::KbDocWritten {
             project_id,

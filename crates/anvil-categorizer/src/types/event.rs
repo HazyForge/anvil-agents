@@ -200,6 +200,25 @@ pub enum CategorizerEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queued: Vec<PmInboxItemSummary>,
     },
+    /// A Specialist Agent conferred directly with a simultaneous, non-blocking Read-Only Project
+    /// Manager side-thread (`ask_project_manager` auto-registered via `"pm-confer"` Process Context)
+    /// WITHOUT acquiring or blocking the working Project Manager's serialized Inbox Queue.
+    ReadOnlyPmConsultUpdated {
+        consult_id: String,
+        project_id: String,
+        requester_profile_id: String,
+        /// `"running"`, `"completed"`, or `"failed"`.
+        status: String,
+        question_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+    },
     /// System / assistant emitted an outbound reply persisted to `HistoryStore` for the Chat Window.
     AssistantReplied {
         burst_id: BurstId,

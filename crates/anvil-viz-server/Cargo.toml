@@ -13,6 +13,7 @@ anvil-messages = { path = "../anvil-messages" }
 anvil-project-manager = { path = "../anvil-project-manager" }
 anvil-projects = { path = "../anvil-projects" }
 anvil-protocol = { path = "../anvil-protocol" }
+anvil-tools = { path = "../anvil-tools" }
 anvil-workers = { path = "../anvil-workers" }
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }

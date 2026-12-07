@@ -189,6 +189,8 @@ pub struct ConfiguredTriggerViz {
     #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
+    pub process_contexts: Vec<String>,
+    #[serde(default)]
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -209,6 +211,8 @@ pub struct GlobalAgentViz {
     pub access: String,
     #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub process_contexts: Vec<String>,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
     #[serde(default)]
@@ -232,6 +236,27 @@ pub struct GlobalAgentViz {
 
 fn default_idle_status() -> String {
     "idle".to_string()
+}
+
+/// Live or recent simultaneous Read-Only Project Manager side-thread consultation
+/// spawned when an agent with `"pm-confer"` calls `ask_project_manager` without blocking `pm_inbox`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadOnlyPmConsultViz {
+    pub consult_id: String,
+    pub requester_profile_id: String,
+    /// `"running"`, `"completed"`, or `"failed"`.
+    pub status: String,
+    pub question_preview: String,
+    #[serde(default)]
+    pub answer_preview: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub tick: u64,
 }
 
 /// Durable one-shot or recurring task tracked on the Global Scheduler (`scheduler`).
@@ -358,6 +383,9 @@ pub struct ProjectVizState {
     /// Waiting envelopes queued behind the active PM LLM turn in strict FIFO order.
     #[serde(default)]
     pub pm_inbox_queued: Vec<PmInboxItemViz>,
+    /// Simultaneous, non-blocking Read-Only PM side-thread consultations (bypassing `pm_inbox`).
+    #[serde(default)]
+    pub ro_pm_consults: Vec<ReadOnlyPmConsultViz>,
     // Live Isometric Filesystem Tree state (populated when git_repo / folder workspace is acquired)
     #[serde(default)]
     pub fs_entries: Vec<FsTreeEntryViz>,
@@ -2072,6 +2100,7 @@ impl IsoSceneEngine {
                         recent_signals: Vec::new(),
                         pm_inbox_active: None,
                         pm_inbox_queued: Vec::new(),
+                        ro_pm_consults: Vec::new(),
                         fs_entries: Vec::new(),
                         fs_file_edit_seq: BTreeMap::new(),
                         fs_diff_previews: BTreeMap::new(),
@@ -2804,6 +2833,7 @@ impl IsoSceneEngine {
                         description: String::new(),
                         access: "read_only".to_string(),
                         skills: skills.clone(),
+                        process_contexts: Vec::new(),
                         allowed_tools: Vec::new(),
                         model: None,
                         status: status.clone(),
@@ -2869,6 +2899,7 @@ impl IsoSceneEngine {
                 description,
                 access,
                 skills,
+                process_contexts,
                 allowed_tools,
                 model,
             } => {
@@ -2897,6 +2928,7 @@ impl IsoSceneEngine {
                                 access.clone()
                             },
                             skills: skills.clone(),
+                            process_contexts: process_contexts.clone(),
                             allowed_tools: allowed_tools.clone(),
                             model: model.clone(),
                             status: prev.as_ref().map(|p| p.status.clone()).unwrap_or_else(|| "idle".to_string()),
@@ -2926,6 +2958,7 @@ impl IsoSceneEngine {
                                     access
                                 },
                                 skills,
+                                process_contexts,
                                 allowed_tools,
                                 model,
                             },
@@ -3001,6 +3034,7 @@ impl IsoSceneEngine {
                         description: String::new(),
                         access: "read_only".to_string(),
                         skills: Vec::new(),
+                        process_contexts: Vec::new(),
                         allowed_tools: Vec::new(),
                         model: None,
                         status: "idle".to_string(),
@@ -3041,6 +3075,59 @@ impl IsoSceneEngine {
                 let proj = self.ensure_project(&project_id, tick);
                 proj.pm_inbox_active = active;
                 proj.pm_inbox_queued = queued;
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::ReadOnlyPmConsultUpdated {
+                consult_id,
+                project_id,
+                requester_profile_id,
+                status,
+                question_preview,
+                answer_preview,
+                model,
+                input_tokens,
+                output_tokens,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                if let Some(existing) = proj
+                    .ro_pm_consults
+                    .iter_mut()
+                    .find(|c| c.consult_id == consult_id)
+                {
+                    existing.status = status.clone();
+                    if answer_preview.is_some() {
+                        existing.answer_preview = answer_preview;
+                    }
+                    if model.is_some() {
+                        existing.model = model;
+                    }
+                    if input_tokens > 0 {
+                        existing.input_tokens = input_tokens;
+                    }
+                    if output_tokens > 0 {
+                        existing.output_tokens = output_tokens;
+                    }
+                    existing.tick = tick;
+                } else {
+                    proj.ro_pm_consults.push(ReadOnlyPmConsultViz {
+                        consult_id: consult_id.clone(),
+                        requester_profile_id: requester_profile_id.clone(),
+                        status: status.clone(),
+                        question_preview,
+                        answer_preview,
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        tick,
+                    });
+                    if proj.ro_pm_consults.len() > 12 {
+                        let drop_n = proj.ro_pm_consults.len() - 12;
+                        proj.ro_pm_consults.drain(0..drop_n);
+                    }
+                }
+                proj.last_event_note = Some(format!(
+                    "RO·PM consult ({requester_profile_id}): {status}"
+                ));
                 proj.last_touched_tick = tick;
             }
             VizEvent::WorkspaceTreeSnapshot {
@@ -4655,6 +4742,7 @@ impl IsoSceneEngine {
                 recent_signals: Vec::new(),
                 pm_inbox_active: None,
                 pm_inbox_queued: Vec::new(),
+                ro_pm_consults: Vec::new(),
                 fs_entries: Vec::new(),
                 fs_file_edit_seq: BTreeMap::new(),
                 fs_diff_previews: BTreeMap::new(),

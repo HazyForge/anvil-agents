@@ -170,6 +170,7 @@ dependencies = [
  "anvil-project-manager",
  "anvil-projects",
  "anvil-protocol",
+ "anvil-tools",
  "anvil-workers",
  "async-trait",
  "axum",
