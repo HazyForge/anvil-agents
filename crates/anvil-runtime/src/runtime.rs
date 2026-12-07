@@ -39,8 +39,9 @@ use anvil_protocol::{
     ClientRequest,
     ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent, DaemonEventEnvelope,
     DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor, FailoverPolicy,
-    MeshProviderKind, NodeId, NodeIdentity, PeerRuntimeSnapshot, ProjectOverviewDto,
-    PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode, WorkspaceHostStatus,
+    MeshProviderKind, NodeId, NodeIdentity, PeerRuntimeSnapshot, PmInboxItemDto,
+    ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode,
+    WorkspaceHostStatus,
 };
 use anvil_workers::{CanonicalThreadEvent, WorkerRegistry};
 use async_trait::async_trait;
@@ -2375,7 +2376,14 @@ impl AnvilRuntime {
                             }
                         }
                     }
-                    let _ = org.handle_trigger(trigger, &rt.registry(), &ev_tx).await;
+                    let org_clone = org.clone();
+                    let reg_clone = rt.registry();
+                    let ev_tx_clone = ev_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = org_clone
+                            .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
+                            .await;
+                    });
                 }
             }));
         }
@@ -3103,6 +3111,31 @@ impl AnvilRuntime {
                     summary: summary.clone(),
                     completed_work_ids: completed_work_ids.clone(),
                     proposed_work_titles: proposed_work_titles.clone(),
+                });
+                return;
+            }
+            CategorizerEvent::PmInboxUpdated {
+                project_id,
+                active,
+                queued,
+            } => {
+                let _ = self.emit_event(DaemonEvent::PmInboxUpdated {
+                    project_id: project_id.clone(),
+                    active: active.as_ref().map(|item| PmInboxItemDto {
+                        id: item.id.clone(),
+                        source_kind: item.source_kind.clone(),
+                        label: item.label.clone(),
+                        active: item.active,
+                    }),
+                    queued: queued
+                        .iter()
+                        .map(|item| PmInboxItemDto {
+                            id: item.id.clone(),
+                            source_kind: item.source_kind.clone(),
+                            label: item.label.clone(),
+                            active: item.active,
+                        })
+                        .collect(),
                 });
                 return;
             }

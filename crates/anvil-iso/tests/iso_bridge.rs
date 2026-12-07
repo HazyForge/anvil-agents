@@ -3264,6 +3264,113 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
     )));
 }
 
+#[test]
+fn pm_inbox_queue_renders_active_and_queued_envelopes_without_overlapping_floor_elements() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "pulse-flags".into(),
+        name: "Pulse Flags".into(),
+        summary: "Feature flag service".into(),
+        default_agent: "pi".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::PmInboxUpdated {
+        project_id: "pulse-flags".into(),
+        active: Some(anvil_iso::PmInboxItemViz {
+            id: "pmq-1".into(),
+            source_kind: "chat".into(),
+            label: "[new_work] Add /api/flags/stats".into(),
+            active: true,
+        }),
+        queued: vec![
+            anvil_iso::PmInboxItemViz {
+                id: "pmq-2".into(),
+                source_kind: "scheduler".into(),
+                label: "Impatient Grill-Me Check · scheduled_interval".into(),
+                active: false,
+            },
+            anvil_iso::PmInboxItemViz {
+                id: "pmq-3".into(),
+                source_kind: "checkpoint".into(),
+                label: "agent_settled:pi".into(),
+                active: false,
+            },
+        ],
+    });
+
+    let scene = engine.render_scene();
+    let find_box = |target_id: &str| -> (f64, f64, f64, f64) {
+        scene
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                anvil_iso::RenderPrimitive::Box { id, x, y, w, d, .. } if id == target_id => {
+                    Some((*x, *y, *x + *w, *y + *d))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing box primitive {target_id}"))
+    };
+
+    let inbox = find_box("pm_inbox_pulse-flags");
+    for other_id in [
+        "pbadge_pulse-flags",
+        "pprop_git_pulse-flags",
+        "pagent_housing_pulse-flags",
+        "pplinth_pulse-flags",
+    ] {
+        let other = find_box(other_id);
+        let overlaps = inbox.0 < other.2 && inbox.2 > other.0 && inbox.1 < other.3 && inbox.3 > other.1;
+        assert!(
+            !overlaps,
+            "pm_inbox_pulse-flags {inbox:?} must not overlap {other_id} {other:?}"
+        );
+    }
+
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pm_inbox_active_pulse-flags" && lbl == "CHAT"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pm_inbox_q_pulse-flags_0" && lbl == "SCHED"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pm_inbox_q_pulse-flags_1" && lbl == "CHK"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, text, pulse: true, .. }
+            if id == "pm_inbox_badge_pulse-flags" && text == "Q·2"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+            if id == "conn_pm_inbox_to_llm_pulse-flags"
+    )));
+
+    // Draining back to idle removes active/queued envelopes and badge cleanly.
+    engine.apply(anvil_iso::VizEvent::PmInboxUpdated {
+        project_id: "pulse-flags".into(),
+        active: None,
+        queued: vec![],
+    });
+    let idle_scene = engine.render_scene();
+    assert!(!idle_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, .. } if id == "pm_inbox_badge_pulse-flags"
+    )));
+    assert!(idle_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), dashed: true, .. }
+            if id == "pm_inbox_pulse-flags" && lbl == "inbox"
+    )));
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

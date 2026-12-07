@@ -36,8 +36,8 @@ pub use belt_router::{
 };
 pub use events::{
     BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz,
-    OutboundDeliveryTelemetryViz, OutboundItemViz, ProjectQueueReceiptViz, QueueReceiptItemViz,
-    VizEvent, VizEventKind, WorktreeViz,
+    OutboundDeliveryTelemetryViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
+    QueueReceiptItemViz, VizEvent, VizEventKind, WorktreeViz,
 };
 pub use floor_layout::{
     AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, FloorPlacer, OccupiedGroup, PlacementBias,

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::events::{
-    BurstFlushReason, FileDiffPreviewViz, FsTreeEntryViz, OutboundItemViz, VizEvent, VizEventKind,
-    WorktreeViz,
+    BurstFlushReason, FileDiffPreviewViz, FsTreeEntryViz, OutboundItemViz, PmInboxItemViz,
+    VizEvent, VizEventKind, WorktreeViz,
 };
 use crate::grid::{IsoCoord, ScreenPoint};
 use crate::iso_graph;
@@ -352,6 +352,12 @@ pub struct ProjectVizState {
     /// Recent internal signal packets delivered straight into this project's `SIG` input port.
     #[serde(default)]
     pub recent_signals: Vec<ProjectSignalViz>,
+    /// Active envelope currently holding this project's serialized FIFO PM LLM turn lock.
+    #[serde(default)]
+    pub pm_inbox_active: Option<PmInboxItemViz>,
+    /// Waiting envelopes queued behind the active PM LLM turn in strict FIFO order.
+    #[serde(default)]
+    pub pm_inbox_queued: Vec<PmInboxItemViz>,
     // Live Isometric Filesystem Tree state (populated when git_repo / folder workspace is acquired)
     #[serde(default)]
     pub fs_entries: Vec<FsTreeEntryViz>,
@@ -2064,6 +2070,8 @@ impl IsoSceneEngine {
                         specialist_agents: BTreeMap::new(),
                         configured_triggers: BTreeMap::new(),
                         recent_signals: Vec::new(),
+                        pm_inbox_active: None,
+                        pm_inbox_queued: Vec::new(),
                         fs_entries: Vec::new(),
                         fs_file_edit_seq: BTreeMap::new(),
                         fs_diff_previews: BTreeMap::new(),
@@ -3024,6 +3032,16 @@ impl IsoSceneEngine {
                     let drop_n = self.agent_wake_pings.len() - 16;
                     self.agent_wake_pings.drain(0..drop_n);
                 }
+            }
+            VizEvent::PmInboxUpdated {
+                project_id,
+                active,
+                queued,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                proj.pm_inbox_active = active;
+                proj.pm_inbox_queued = queued;
+                proj.last_touched_tick = tick;
             }
             VizEvent::WorkspaceTreeSnapshot {
                 project_id,
@@ -4635,6 +4653,8 @@ impl IsoSceneEngine {
                 specialist_agents: BTreeMap::new(),
                 configured_triggers: BTreeMap::new(),
                 recent_signals: Vec::new(),
+                pm_inbox_active: None,
+                pm_inbox_queued: Vec::new(),
                 fs_entries: Vec::new(),
                 fs_file_edit_seq: BTreeMap::new(),
                 fs_diff_previews: BTreeMap::new(),

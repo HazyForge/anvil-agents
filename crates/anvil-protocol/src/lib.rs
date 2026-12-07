@@ -20,7 +20,7 @@ pub use chat::{
     ChatTimelinePage, ChatWidgetDto, PendingReplyItem,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
-pub use events::{DaemonEvent, DaemonEventEnvelope, WorkspaceHostStatus};
+pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};
 pub use node::{
     ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS, MeshLocalEndpoint,
     MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodeRole, PROTOCOL_VERSION, PeerInfo,

@@ -48,6 +48,6 @@ pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 pub use responder::HarnessResponder;
 pub use types::{
     AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst,
-    CutClause, ProcessedBurst, RouteAction, StrictCutBurst, StrictCutClause, StrictSubjectKind,
-    is_placeholder_project_name, strict_openai_schema,
+    CutClause, PmInboxItemSummary, ProcessedBurst, RouteAction, StrictCutBurst, StrictCutClause,
+    StrictSubjectKind, is_placeholder_project_name, strict_openai_schema,
 };

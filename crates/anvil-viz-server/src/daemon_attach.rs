@@ -11,8 +11,8 @@ use std::time::Duration;
 use anvil_agentd::DaemonClient;
 use anvil_categorizer::{CategorizerEvent, OutboundBusEvent};
 use anvil_iso::{
-    BurstFlushReason, ChatWidgetViz, OutboundItemViz, ProjectQueueReceiptViz, QueueReceiptItemViz,
-    VizEvent,
+    BurstFlushReason, ChatWidgetViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
+    QueueReceiptItemViz, VizEvent,
 };
 use anvil_projects::GlobalProjectContext;
 use anvil_protocol::{
@@ -487,6 +487,28 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             summary: summary.clone(),
             required_harness: required_harness.clone(),
             required_model: required_model.clone(),
+        }],
+        DaemonEvent::PmInboxUpdated {
+            project_id,
+            active,
+            queued,
+        } => vec![VizEvent::PmInboxUpdated {
+            project_id: project_id.clone(),
+            active: active.as_ref().map(|item| PmInboxItemViz {
+                id: item.id.clone(),
+                source_kind: item.source_kind.clone(),
+                label: item.label.clone(),
+                active: item.active,
+            }),
+            queued: queued
+                .iter()
+                .map(|item| PmInboxItemViz {
+                    id: item.id.clone(),
+                    source_kind: item.source_kind.clone(),
+                    label: item.label.clone(),
+                    active: item.active,
+                })
+                .collect(),
         }],
         DaemonEvent::KbDocWritten {
             project_id,

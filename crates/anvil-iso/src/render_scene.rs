@@ -2310,11 +2310,11 @@ impl IsoSceneEngine {
                     "#0e7490"
                 };
 
-                // Wire from the Docking Pad straight into the Project Manager AI
+                // Wire from the Docking Pad straight into the Project Manager's serialized Inbox Queue
                 primitives.push(RenderPrimitive::Connector {
                     id: format!("conn_dock_to_pm_{}", proj.id),
                     from: dock_target,
-                    to: pcell.add(4.8, 4.4, 2.3),
+                    to: pcell.add(5.6, 3.44, 1.08),
                     color: sig_color.into(),
                     dashed: !sig_is_fresh,
                     animated: sig_is_fresh,
@@ -2534,6 +2534,195 @@ impl IsoSceneEngine {
                         ),
                     ],
                 }),
+            });
+
+            // Serialized Per-Project PM Inbox Queue Tray (x=1.0..6.55, y=2.95..3.93 — strictly clear of pbadge, pprop_git, pagent_housing, and pplinth)
+            let inbox_queued_len = proj.pm_inbox_queued.len();
+            let inbox_has_activity = proj.pm_inbox_active.is_some() || inbox_queued_len > 0;
+            let inbox_tray_pal = if inbox_queued_len > 0 {
+                IsoPalette::Orange
+            } else if proj.pm_inbox_active.is_some() {
+                IsoPalette::Cyan
+            } else {
+                IsoPalette::Grey
+            };
+            let inbox_badge_label = if inbox_queued_len > 0 && proj.pm_inbox_active.is_some() {
+                format!("ACTIVE + {inbox_queued_len} QUEUED")
+            } else if inbox_queued_len > 0 {
+                format!("{inbox_queued_len} QUEUED")
+            } else if proj.pm_inbox_active.is_some() {
+                "SERIALIZING 1 TURN".to_string()
+            } else {
+                "IDLE".to_string()
+            };
+            let mut inbox_fields: Vec<(String, String)> = Vec::new();
+            if let Some(ref act) = proj.pm_inbox_active {
+                inbox_fields.push((
+                    "Active Turn".into(),
+                    format!("[{}] {}", act.source_kind.to_ascii_uppercase(), act.label),
+                ));
+            }
+            for (qidx, qitem) in proj.pm_inbox_queued.iter().enumerate() {
+                inbox_fields.push((
+                    format!("Queued #{}", qidx + 1),
+                    format!("[{}] {}", qitem.source_kind.to_ascii_uppercase(), qitem.label),
+                ));
+            }
+            if inbox_fields.is_empty() {
+                inbox_fields.push((
+                    "Guarantee".into(),
+                    "1 PM LLM turn at a time · FIFO · fresh snapshot post-lock".into(),
+                ));
+            }
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pm_inbox_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 1.0,
+                y: pcell.y + 2.95,
+                z: 0.65,
+                w: 5.55,
+                d: 0.98,
+                h: 0.34,
+                palette: inbox_tray_pal,
+                opacity: if inbox_has_activity { 0.96 } else { 0.72 },
+                dashed: !inbox_has_activity,
+                struck: false,
+                face_label: if !inbox_has_activity {
+                    Some("inbox".into())
+                } else {
+                    None
+                },
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: format!("PM Serialized Inbox Queue — {}", proj.name),
+                    badge: inbox_badge_label,
+                    accent: if inbox_queued_len > 0 {
+                        "#ea580c".into()
+                    } else if proj.pm_inbox_active.is_some() {
+                        "#0e7490".into()
+                    } else {
+                        "#475569".into()
+                    },
+                    subtitle: Some(
+                        "Per-project FIFO lock serializing Chat, Global Scheduler, Agent Courier, and Checkpoint envelopes into the PM LLM"
+                            .into(),
+                    ),
+                    body: Some(
+                        "Concurrent arrivals stack visibly here instead of racing on stale project snapshots; each turn refreshes live ProjectStack, leases, and schedules only after acquiring the lock."
+                            .into(),
+                    ),
+                    fields: inbox_fields,
+                }),
+            });
+
+            let pm_source_style = |kind: &str| -> (&'static str, IsoPalette, &'static str) {
+                match kind {
+                    "chat" => ("CHAT", IsoPalette::Yellow, "#b45309"),
+                    "agent" => ("AGENT", IsoPalette::Purple, "#7e22ce"),
+                    "scheduler" | "timer" => ("SCHED", IsoPalette::Blue, "#1d4ed8"),
+                    "checkpoint" => ("CHK", IsoPalette::Cyan, "#0e7490"),
+                    "stack" => ("STK", IsoPalette::Green, "#15803d"),
+                    "property" => ("PROP", IsoPalette::Yellow, "#b45309"),
+                    _ => ("MSG", IsoPalette::Grey, "#475569"),
+                }
+            };
+
+            if let Some(ref act) = proj.pm_inbox_active {
+                let (tag, _src_pal, accent) = pm_source_style(&act.source_kind);
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pm_inbox_active_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x + 1.14,
+                    y: pcell.y + 3.04,
+                    z: 1.0,
+                    w: 1.32,
+                    d: 0.80,
+                    h: 0.68,
+                    palette: IsoPalette::Orange,
+                    opacity: 1.0,
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(tag.into()),
+                    anim: AnimHint::PulseActive,
+                    inspect: Some(InspectInfo {
+                        title: format!("Active PM Turn · {tag}"),
+                        badge: "HOLDING LOCK".into(),
+                        accent: accent.into(),
+                        subtitle: Some(act.label.clone()),
+                        body: Some("Currently executing inside the Project Manager LLM; waiting envelopes stay queued FIFO until this turn finishes.".into()),
+                        fields: vec![
+                            ("Entry ID".into(), act.id.clone()),
+                            ("Source".into(), act.source_kind.clone()),
+                        ],
+                    }),
+                });
+            }
+
+            for (qidx, qitem) in proj.pm_inbox_queued.iter().take(8).enumerate() {
+                let (tag, qpal, accent) = pm_source_style(&qitem.source_kind);
+                let col = qidx % 4;
+                let layer = qidx / 4;
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pm_inbox_q_{}_{}", proj.id, qidx),
+                    node_id: node_key.clone(),
+                    x: pcell.x + 2.62 + (col as f64) * 0.96,
+                    y: pcell.y + 3.05,
+                    z: 1.0 + (layer as f64) * 0.66,
+                    w: 0.86,
+                    d: 0.78,
+                    h: 0.58,
+                    palette: qpal,
+                    opacity: 0.98,
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(tag.into()),
+                    anim: AnimHint::DropIn,
+                    inspect: Some(InspectInfo {
+                        title: format!("Queued PM Envelope #{} · {tag}", qidx + 1),
+                        badge: "WAITING FIFO".into(),
+                        accent: accent.into(),
+                        subtitle: Some(qitem.label.clone()),
+                        body: Some("Waiting for the active PM turn to finish so this envelope reads the updated stack cleanly without racing.".into()),
+                        fields: vec![
+                            ("Entry ID".into(), qitem.id.clone()),
+                            ("Source".into(), qitem.source_kind.clone()),
+                            ("Queue Position".into(), format!("#{}", qidx + 1)),
+                        ],
+                    }),
+                });
+            }
+
+            if inbox_queued_len > 0 {
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("pm_inbox_badge_{}", proj.id),
+                    node_id: node_key.clone(),
+                    at: pcell.add(4.4, 2.95, 2.15),
+                    text: format!("Q·{inbox_queued_len}"),
+                    bg: "#ea580c".into(),
+                    fg: "#ffffff".into(),
+                    pulse: true,
+                    inspect: Some(InspectInfo {
+                        title: format!("PM Inbox Queue Depth ({})", proj.id),
+                        badge: format!("{inbox_queued_len} WAITING"),
+                        accent: "#ea580c".into(),
+                        subtitle: Some("Serialized behind the active PM LLM turn".into()),
+                        body: None,
+                        fields: vec![],
+                    }),
+                });
+            }
+
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_pm_inbox_to_llm_{}", proj.id),
+                from: pcell.add(1.85, 3.93, 1.25),
+                to: pcell.add(2.95, 4.6, 2.35),
+                color: if inbox_has_activity {
+                    "#ea580c".into()
+                } else {
+                    "#94a3b8".into()
+                },
+                dashed: !inbox_has_activity,
+                animated: inbox_has_activity,
             });
 
             // Dedicated Project Agent / Q&A AI Building (reuses distinct green Model Box + ModelTag when answering!)

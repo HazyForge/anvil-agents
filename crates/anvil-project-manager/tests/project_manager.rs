@@ -1950,3 +1950,220 @@ async fn schedule_task_persists_one_shot_and_interval_and_hard_enforces_harness_
     assert_eq!(leases.len(), 1);
     assert_eq!(leases[0].harness_kind, HarnessKind::Agy);
 }
+
+#[derive(Clone)]
+struct SlowTrackingModel {
+    inner: MockModel,
+    delay: std::time::Duration,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
+    seen_prompts: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl harness::prelude::Model for SlowTrackingModel {
+    fn name(&self) -> &str {
+        "slow-tracking-mock"
+    }
+
+    async fn complete(
+        &self,
+        request: harness::prelude::ModelRequest,
+        ctx: &harness::prelude::RunContext,
+    ) -> harness::Result<ModelResponse> {
+        let now = self
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.max_concurrent
+            .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+        let prompt_text = request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(mut guard) = self.seen_prompts.lock() {
+            guard.push(prompt_text);
+        }
+        tokio::time::sleep(self.delay).await;
+        let res = self.inner.complete(request, ctx).await;
+        self.in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        res
+    }
+}
+
+#[tokio::test]
+async fn pm_inbox_serializes_concurrent_chat_and_impatient_timer_without_stale_snapshot_race() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(
+            Project::new("pulse-flags", "Pulse Flags").with_summary("Feature flag service"),
+        )
+        .await
+        .unwrap();
+
+    // Turn 1 (Chat): creates wi-1 via add_todo, then finishes.
+    // Turn 2 (Impatient Scheduler interval arriving concurrently): sees wi-1 in its post-lock fresh snapshot and calls keep_stack_unchanged!
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-chat-add",
+            "add_todo",
+            json!({
+                "title": "Add /api/flags/stats endpoint",
+                "prompt": "Implement GET /api/flags/stats and tests.",
+                "priority": 5
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text(
+        "Queued wi-1 to implement GET /api/flags/stats.",
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-sched-hold",
+            "keep_stack_unchanged",
+            json!({
+                "reason": "wi-1 is still queued/not finished yet; holding off grill-me review."
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text(
+        "Held off early grill-me review while wi-1 is still open.",
+    ));
+
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tracked_model = SlowTrackingModel {
+        inner: mock,
+        delay: std::time::Duration::from_millis(80),
+        in_flight: Arc::clone(&in_flight),
+        max_concurrent: Arc::clone(&max_concurrent),
+        seen_prompts: Arc::clone(&seen_prompts),
+    };
+
+    let organizer = Arc::new(HarnessProjectOrganizer::new(tracked_model));
+    let (ev_tx, mut ev_rx) = broadcast::channel(128);
+    let global_context = registry.global_context().await.unwrap();
+    let stale_plinth = registry.project_plinth(&pid, 1000, 3).await.unwrap();
+
+    let org_chat = Arc::clone(&organizer);
+    let reg_chat = registry.clone();
+    let tx_chat = ev_tx.clone();
+    let pid_chat = pid.clone();
+    let chat_task = tokio::spawn(async move {
+        org_chat
+            .organize(
+                ProjectOrganizeRequest {
+                    call_id: "call-chat-race".into(),
+                    burst_id: BurstId::generate(),
+                    project_id: pid_chat,
+                    intent: ClauseIntent::NewWork,
+                    title: "Add /api/flags/stats".into(),
+                    directive: "Build GET /api/flags/stats with tests.".into(),
+                    priority: 5,
+                    source_message_ids: vec!["m-race-1".into()],
+                    target_work_id: None,
+                    history_tail: vec![],
+                    global_context,
+                    project_context: stale_plinth.snapshot.render_compact(),
+                },
+                &reg_chat,
+                &tx_chat,
+            )
+            .await
+            .expect("chat organize succeeds")
+    });
+
+    // Give Chat 20ms to acquire the per-project PM Inbox lock, then fire the impatient scheduler ping right on top of it!
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let org_sched = Arc::clone(&organizer);
+    let reg_sched = registry.clone();
+    let tx_sched = ev_tx.clone();
+    let pid_sched = pid.clone();
+    let sched_task = tokio::spawn(async move {
+        let sig = ProjectSignalPacket::new(
+            "sig-impatient-1",
+            pid_sched.clone(),
+            ProjectSignalSourceKind::Scheduler,
+            "sched-impatient-1",
+            "Impatient Grill-Me Check",
+            "scheduled_interval",
+            "Is it time for a read-only AGY grill-me session yet?",
+        );
+        org_sched
+            .handle_trigger(
+                ProjectFloorTrigger::InternalSignal {
+                    project_id: pid_sched,
+                    signal: Box::new(sig),
+                },
+                &reg_sched,
+                &tx_sched,
+            )
+            .await
+            .expect("scheduler trigger succeeds")
+    });
+
+    let (chat_out, sched_out) = tokio::join!(chat_task, sched_task);
+    assert_eq!(chat_out.unwrap().tool_calls_executed, 1);
+    assert_eq!(sched_out.unwrap().unwrap().tool_calls_executed, 1);
+
+    // 1. ZERO concurrent PM LLM overlap on the same project!
+    assert_eq!(
+        max_concurrent.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "PM Inbox Queue must strictly serialize concurrent Chat + Scheduler turns per project"
+    );
+
+    // 2. Second turn (impatient scheduler) MUST see wi-1 created by the first turn (zero stale snapshot)!
+    let prompts = seen_prompts.lock().unwrap().clone();
+    assert!(prompts.len() >= 3, "expected prompts from both turns, got {}", prompts.len());
+    let sched_turn_prompt = prompts
+        .iter()
+        .find(|p| p.contains("Impatient Grill-Me Check") || p.contains("Courier Docking Pad Delivery"))
+        .expect("expected scheduler turn prompt");
+    assert!(
+        sched_turn_prompt.contains("wi-1") && sched_turn_prompt.contains("Add /api/flags/stats"),
+        "queued second turn must refresh live ProjectStack AFTER acquiring PM Inbox lock; got:\n{sched_turn_prompt}"
+    );
+
+    // 3. PmInboxUpdated telemetry must show queued depth >= 1 during contention and drain cleanly at the end!
+    let mut saw_queued_scheduler = false;
+    let mut last_inbox: Option<(bool, usize)> = None;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::PmInboxUpdated {
+            project_id,
+            active,
+            queued,
+        } = ev
+            && project_id == "pulse-flags"
+        {
+            if active.as_ref().is_some_and(|a| a.source_kind == "chat")
+                && queued.iter().any(|q| q.source_kind == "scheduler")
+            {
+                saw_queued_scheduler = true;
+            }
+            last_inbox = Some((active.is_some(), queued.len()));
+        }
+    }
+    assert!(
+        saw_queued_scheduler,
+        "expected PmInboxUpdated showing scheduler envelope queued behind active chat turn"
+    );
+    assert_eq!(
+        last_inbox,
+        Some((false, 0)),
+        "PM Inbox Queue must drain cleanly to idle after both turns complete"
+    );
+}

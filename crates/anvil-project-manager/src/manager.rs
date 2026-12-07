@@ -1,11 +1,12 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
     AgentWakeRequest, CategorizerEvent, OutboundFacts, OutboundItem, OutboundPublisher,
-    ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
-    ReceiptActionKind, Result, StackReceiptHint,
+    PmInboxItemSummary, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
+    ProjectStackOrganizer, ReceiptActionKind, Result, StackReceiptHint,
 };
 use anvil_messages::BurstId;
 use anvil_projects::{
@@ -100,7 +101,11 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
    - Each project maintains a durable **Completed Work Stack History** (`wi-1`, `wi-2`, ... with builder harness, origin, and summaries) that is automatically injected into your context AND into every builder's `stack-contract.md`.
    - When a Docking Pad courier delivers a message or work proposal:
      1. ALWAYS call `inspect_working_thread` first to check active leases and open work items so you NEVER duplicate work someone is already doing!
-     2. Decide whether to enqueue (`add_todo(..., origin="internal:<source_id>", required_harness=..., required_model=...)`) and dispatch (`feed_builder` with the exact required `harness`, `model`, `access`, and `skills`) or call `keep_stack_unchanged`. Passing `origin="internal:<source_id>"` prevents infinite listener recursion.
+     2. **Serialized PM Inbox & Situational Judgment (Early / Impatient Envelopes):** Envelopes from Chat, the Global Scheduler, Shared Read-Only Agents, and Builder Checkpoints arrive in your per-project Inbox Queue one at a time. You decide what fits the current situation:
+        - If an impatient or recurring scheduled envelope asks whether it is time for a review / `grill-me` / follow-up step while an active `read_write` builder is still working on prerequisite feature(s) (open lease or incomplete prerequisite work items), **hold off cleanly**: call `leave_undisturbed` (or `keep_stack_unchanged`) — do NOT interrupt the active builder, do NOT start the review prematurely, and do NOT spam Chat.
+        - Once the prerequisite work is completed and settled, accept the envelope: enqueue (`add_todo(..., origin="internal:<source_id>", required_harness=..., required_model=...)`) and dispatch (`feed_builder` with the exact required `harness`, `model`, `access`, and `skills`) AND cancel any one-purpose recurring reminder via `schedule_task(action="cancel", task_id=...)` so it stops pinging once fulfilled!
+        - Passing `origin="internal:<source_id>"` prevents infinite listener recursion.
+     3. **Evaluating Review / `grill-me` Findings:** When a `read_only` review or `grill-me` builder finishes (`agent_settled`), read its output (`inspect_working_thread` + `read_thread_entries`), mark the review item `completed` and settle its lease, and evaluate whether its findings should be acted on: summarize the key findings and your recommendation concisely in Chat (`publish_update(kind="result")`, or `kind="question", requires_reply=true` when adopting the review's changes needs the user's decision unless the user already told you to apply fixes automatically).
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -211,11 +216,95 @@ impl Hook for ProjectAgentVizHook {
     }
 }
 
+#[derive(Default)]
+struct PmInboxQueue {
+    active: Option<PmInboxItemSummary>,
+    queued: VecDeque<PmInboxItemSummary>,
+}
+
+/// Per-project serialized FIFO Inbox Queue preventing concurrent Project Manager LLM turns
+/// (e.g. simultaneous Chat burst + impatient Scheduler interval + Agent Courier + Builder Checkpoint)
+/// from racing on stale stack snapshots.
+struct PmInboxState {
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    queue: Mutex<PmInboxQueue>,
+}
+
+impl PmInboxState {
+    fn new() -> Self {
+        Self {
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            queue: Mutex::new(PmInboxQueue::default()),
+        }
+    }
+}
+
+struct PmInboxWaitGuard {
+    project_id: String,
+    entry_id: String,
+    inbox: Arc<PmInboxState>,
+    events: broadcast::Sender<CategorizerEvent>,
+    armed: bool,
+}
+
+impl Drop for PmInboxWaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let snapshot = if let Ok(mut q) = self.inbox.queue.lock() {
+            q.queued.retain(|item| item.id != self.entry_id);
+            Some((q.active.clone(), q.queued.iter().cloned().collect()))
+        } else {
+            None
+        };
+        if let Some((active, queued)) = snapshot {
+            let _ = self.events.send(CategorizerEvent::PmInboxUpdated {
+                project_id: self.project_id.clone(),
+                active,
+                queued,
+            });
+        }
+    }
+}
+
+struct PmInboxTurnGuard {
+    project_id: String,
+    entry_id: String,
+    inbox: Arc<PmInboxState>,
+    events: broadcast::Sender<CategorizerEvent>,
+    // Declared LAST so `Drop::drop` clears `active` and emits `PmInboxUpdated` BEFORE releasing
+    // the FIFO `OwnedMutexGuard` to the next queued waiter!
+    _lock_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for PmInboxTurnGuard {
+    fn drop(&mut self) {
+        let snapshot = if let Ok(mut q) = self.inbox.queue.lock() {
+            if q.active.as_ref().is_some_and(|a| a.id == self.entry_id) {
+                q.active = None;
+            }
+            q.queued.retain(|item| item.id != self.entry_id);
+            Some((q.active.clone(), q.queued.iter().cloned().collect()))
+        } else {
+            None
+        };
+        if let Some((active, queued)) = snapshot {
+            let _ = self.events.send(CategorizerEvent::PmInboxUpdated {
+                project_id: self.project_id.clone(),
+                active,
+                queued,
+            });
+        }
+    }
+}
+
 /// Unified Project Floor Agent built on bare [`harness::Harness`] + [`Hook`] + optional [`WorkerRegistry`].
 pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     model: M,
     workers: Option<WorkerRegistry>,
     outbound: Option<Arc<dyn OutboundPublisher>>,
+    pm_inboxes: Mutex<HashMap<ProjectId, Arc<PmInboxState>>>,
 }
 
 impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
@@ -224,6 +313,87 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             model,
             workers: None,
             outbound: None,
+            pm_inboxes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn inbox_for(&self, project_id: &ProjectId) -> Arc<PmInboxState> {
+        let mut map = self
+            .pm_inboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(project_id.clone())
+                .or_insert_with(|| Arc::new(PmInboxState::new())),
+        )
+    }
+
+    async fn acquire_pm_inbox_turn(
+        &self,
+        project_id: &ProjectId,
+        source_kind: &str,
+        label: String,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> PmInboxTurnGuard {
+        let inbox = self.inbox_for(project_id);
+        let entry_id = format!("pmq-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let waiting_entry = PmInboxItemSummary {
+            id: entry_id.clone(),
+            source_kind: source_kind.to_string(),
+            label: truncate_str(label.trim(), 56),
+            active: false,
+        };
+
+        let queued_snapshot = if let Ok(mut q) = inbox.queue.lock() {
+            q.queued.push_back(waiting_entry.clone());
+            Some((q.active.clone(), q.queued.iter().cloned().collect()))
+        } else {
+            None
+        };
+        if let Some((active, queued)) = queued_snapshot {
+            let _ = events.send(CategorizerEvent::PmInboxUpdated {
+                project_id: project_id.to_string(),
+                active,
+                queued,
+            });
+        }
+
+        let mut wait_guard = PmInboxWaitGuard {
+            project_id: project_id.to_string(),
+            entry_id: entry_id.clone(),
+            inbox: Arc::clone(&inbox),
+            events: events.clone(),
+            armed: true,
+        };
+
+        let lock_guard = inbox.turn_lock.clone().lock_owned().await;
+        wait_guard.armed = false;
+
+        let active_snapshot = if let Ok(mut q) = inbox.queue.lock() {
+            q.queued.retain(|item| item.id != entry_id);
+            let active_entry = PmInboxItemSummary {
+                active: true,
+                ..waiting_entry
+            };
+            q.active = Some(active_entry);
+            Some((q.active.clone(), q.queued.iter().cloned().collect()))
+        } else {
+            None
+        };
+        if let Some((active, queued)) = active_snapshot {
+            let _ = events.send(CategorizerEvent::PmInboxUpdated {
+                project_id: project_id.to_string(),
+                active,
+                queued,
+            });
+        }
+
+        PmInboxTurnGuard {
+            project_id: project_id.to_string(),
+            entry_id,
+            inbox,
+            events: events.clone(),
+            _lock_guard: lock_guard,
         }
     }
 
@@ -3152,6 +3322,35 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             }
         }
 
+        if let Ok(scheduled) = registry.list_scheduled_tasks(Some(project_id)).await {
+            let active_tasks: Vec<_> = scheduled.into_iter().filter(|t| t.enabled).collect();
+            if !active_tasks.is_empty() {
+                out.push_str("\n## Active Global Scheduler Tasks (cancel via `schedule_task(action=\"cancel\", task_id=...)` once fulfilled)\n");
+                for t in active_tasks {
+                    let cadence = match t.schedule {
+                        anvil_projects::ScheduleKind::OneShot { run_at } => {
+                            format!("one_shot @ {}", run_at.to_rfc3339())
+                        }
+                        anvil_projects::ScheduleKind::Interval { interval_secs, .. } => {
+                            format!("every {interval_secs}s")
+                        }
+                    };
+                    let tgt = match &t.target {
+                        ScheduleTarget::PingProject => "ping_project".to_string(),
+                        ScheduleTarget::RunAgent { profile_id } => format!("agent:{profile_id}"),
+                    };
+                    out.push_str(&format!(
+                        "- `{}` \"{}\" ({cadence} | target={tgt} | fires={} | harness={} | model={})\n",
+                        t.id,
+                        t.title,
+                        t.fire_count,
+                        t.required_harness.as_deref().unwrap_or("any"),
+                        t.required_model.as_deref().unwrap_or("default"),
+                    ));
+                }
+            }
+        }
+
         let completed_md = render_completed_work_history(registry, project_id, 8).await;
         if !completed_md.is_empty() {
             out.push('\n');
@@ -3171,10 +3370,25 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
 
     async fn organize(
         &self,
-        req: ProjectOrganizeRequest,
+        mut req: ProjectOrganizeRequest,
         registry: &ProjectRegistry,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> Result<ProjectOrganizerOutput> {
+        let _inbox_guard = self
+            .acquire_pm_inbox_turn(
+                &req.project_id,
+                "chat",
+                format!("[{}] {}", req.intent.as_str(), req.title),
+                events,
+            )
+            .await;
+        // Refresh live project & global snapshots AFTER acquiring the serialized per-project
+        // inbox lock so earlier queued turns (e.g. timers/checkpoints) are never overwritten
+        // by a stale pre-lock view.
+        req.project_context = render_project_plinth(registry, &req.project_id).await;
+        if let Ok(live_global) = registry.global_context().await {
+            req.global_context = live_global;
+        }
         let builder_ctx = self.render_builder_context(&req.project_id, registry).await;
         let user_prompt = build_user_directive_prompt(&req, &builder_ctx);
         self.execute_floor_run(
@@ -3204,7 +3418,22 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 project_id,
                 property,
             } => {
-                // Deterministic 0-LLM gate: permanently silent once Acquired or Dismissed!
+                // Deterministic 0-LLM pre-check before entering the PM Inbox Queue.
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                if property == "git_repo" && proj.properties.git_repo.is_resolved() {
+                    return Ok(None);
+                }
+                let _inbox_guard = self
+                    .acquire_pm_inbox_turn(
+                        &project_id,
+                        "property",
+                        format!("missing {property}"),
+                        events,
+                    )
+                    .await;
+                // Re-check after acquiring the inbox lock in case a preceding turn resolved it.
                 let Some(proj) = registry.get_project(&project_id).await? else {
                     return Ok(None);
                 };
@@ -3399,6 +3628,21 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     }
                 }
 
+                let _inbox_guard = self
+                    .acquire_pm_inbox_turn(
+                        &project_id,
+                        "checkpoint",
+                        reason.clone(),
+                        events,
+                    )
+                    .await;
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                if proj.properties.builder_paused {
+                    return Ok(None);
+                }
+
                 let live_global = registry.global_context().await.unwrap_or_default();
                 let plinth_text = render_project_plinth(registry, &project_id).await;
                 let builder_ctx = self.render_builder_context(&project_id, registry).await;
@@ -3498,6 +3742,32 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     return Ok(None);
                 }
                 if !proj.properties.git_repo.is_acquired() {
+                    return Ok(None);
+                }
+                let active_leases = registry.list_active_leases(&project_id).await.unwrap_or_default();
+                if !active_leases.is_empty()
+                    && active_leases.iter().all(|l| l.state.blocks_auto_dispatch())
+                {
+                    return Ok(None);
+                }
+
+                let _inbox_guard = self
+                    .acquire_pm_inbox_turn(
+                        &project_id,
+                        "stack",
+                        reason.clone(),
+                        events,
+                    )
+                    .await;
+                // Re-validate live state after acquiring the per-project inbox lock.
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                let stack = registry.project_stack(&project_id).await?;
+                if proj.properties.builder_paused
+                    || stack.is_idle()
+                    || !proj.properties.git_repo.is_acquired()
+                {
                     return Ok(None);
                 }
                 let active_leases = registry.list_active_leases(&project_id).await.unwrap_or_default();
@@ -3648,6 +3918,21 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 };
                 let signal = delivered_signal;
 
+                let _inbox_guard = self
+                    .acquire_pm_inbox_turn(
+                        &project_id,
+                        signal.source_kind.as_str(),
+                        format!("{} · {}", signal.source_label, signal.trigger_reason),
+                        events,
+                    )
+                    .await;
+                let Some(proj) = registry.get_project(&project_id).await? else {
+                    return Ok(None);
+                };
+                if proj.properties.builder_paused {
+                    return Ok(None);
+                }
+
                 let live_global = registry.global_context().await.unwrap_or_default();
                 let plinth_text = render_project_plinth(registry, &project_id).await;
                 let builder_ctx = self.render_builder_context(&project_id, registry).await;
@@ -3713,11 +3998,12 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                      {}\
                      {}\
                      ## Instructions For Project Manager\n\
-                     1. FIRST call `inspect_working_thread` to check active leases and open work items so you NEVER duplicate work someone is already doing.\n\
-                     2. Decide using your normal tools whether to create work item(s) and assign them to an appropriate builder with a lease (or call `keep_stack_unchanged` if already covered or no action needed).\n\
+                     1. FIRST call `inspect_working_thread` to check active leases and open work items so you NEVER duplicate work someone is already doing or interrupt an active `read_write` builder prematurely.\n\
+                     2. Exercise situational judgment: if this is an impatient/early recurring check asking whether to start a post-work review (e.g. `grill-me`) while a builder is STILL actively implementing prerequisite work, hold off cleanly (`leave_undisturbed` or `keep_stack_unchanged` — do NOT start the review early and do NOT spam Chat). Once the prerequisite work is completed and settled, accept the envelope!\n\
                      3. If accepting/enqueuing work (and remember: if a specific `harness` or `model` was requested, you MUST oblige — pass `required_harness` / `required_model` to `add_todo` and exact `harness` / `model` to `feed_builder`!):\n\
                         - `add_todo(title=..., prompt=..., priority=..., agent_name=<harness>, required_harness=<if specified>, required_model=<if specified>, origin=\"{internal_origin}\")`\n\
                         - `feed_builder(work_ids=[<new wi-N>], harness=<harness>, model=<if specified>, access=<access>, role=<role>, skills=<skills>, context_policy=\"project_only\", prompt=...)`\n\
+                        - If this fulfilled a one-purpose recurring interval listed under `Active Global Scheduler Tasks`, call `schedule_task(action=\"cancel\", task_id=<sched-...>)` so it stops firing once fulfilled.\n\
                      4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                      ## GlobalProjectContext\n{}\n",

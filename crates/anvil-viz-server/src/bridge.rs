@@ -14,7 +14,7 @@ use anvil_categorizer::{
 };
 use anvil_iso::{
     BurstFlushReason, ChatWidgetViz, FsTreeEntryViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
-    ProjectQueueReceiptViz, QueueReceiptItemViz, VizEvent, WorktreeViz,
+    PmInboxItemViz, ProjectQueueReceiptViz, QueueReceiptItemViz, VizEvent, WorktreeViz,
 };
 use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
@@ -5227,9 +5227,16 @@ fn spawn_wiring_tasks(
                         }
                     }
                 }
-                debounce.lock().await.mark_started(&pid, Instant::now());
-                let _ = org.handle_trigger(trigger, &reg, &ev_tx).await;
-                debounce.lock().await.mark_finished(&pid, Instant::now());
+                let org_clone = org.clone();
+                let reg_clone = reg.clone();
+                let ev_tx_clone = ev_tx.clone();
+                let debounce_clone = Arc::clone(&debounce);
+                let pid_clone = pid.clone();
+                tokio::spawn(async move {
+                    debounce_clone.lock().await.mark_started(&pid_clone, Instant::now());
+                    let _ = org_clone.handle_trigger(trigger, &reg_clone, &ev_tx_clone).await;
+                    debounce_clone.lock().await.mark_finished(&pid_clone, Instant::now());
+                });
             }
         }));
     }
@@ -6784,6 +6791,28 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             summary,
             completed_work_ids,
             proposed_work_titles,
+        },
+        CategorizerEvent::PmInboxUpdated {
+            project_id,
+            active,
+            queued,
+        } => VizEvent::PmInboxUpdated {
+            project_id,
+            active: active.map(|item| PmInboxItemViz {
+                id: item.id,
+                source_kind: item.source_kind,
+                label: item.label,
+                active: item.active,
+            }),
+            queued: queued
+                .into_iter()
+                .map(|item| PmInboxItemViz {
+                    id: item.id,
+                    source_kind: item.source_kind,
+                    label: item.label,
+                    active: item.active,
+                })
+                .collect(),
         },
     }
 }

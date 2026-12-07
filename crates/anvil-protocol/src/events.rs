@@ -26,6 +26,16 @@ impl WorkspaceHostStatus {
     }
 }
 
+/// One envelope inside a Project Manager's per-project serialized FIFO Inbox Queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmInboxItemDto {
+    pub id: String,
+    /// `"chat"`, `"scheduler"`, `"agent"`, `"checkpoint"`, `"stack"`, or `"property"`.
+    pub source_kind: String,
+    pub label: String,
+    pub active: bool,
+}
+
 /// Ordered, durable daemon event stamped with `(term, seq)` and originating `NodeId`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonEventEnvelope {
@@ -271,6 +281,14 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         required_model: Option<String>,
     },
+    /// Per-project Project Manager Inbox Queue snapshot (enqueued, promoted to active, or drained).
+    PmInboxUpdated {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<PmInboxItemDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued: Vec<PmInboxItemDto>,
+    },
     WorkspaceHostStatusChanged {
         project_id: String,
         host_id: NodeId,
@@ -358,6 +376,7 @@ impl DaemonEvent {
             | Self::AgentProfileChanged { .. }
             | Self::ScheduledTaskChanged { .. }
             | Self::SchedulerPingedAgent { .. }
+            | Self::PmInboxUpdated { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
 

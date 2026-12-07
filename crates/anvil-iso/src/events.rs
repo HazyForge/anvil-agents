@@ -71,6 +71,7 @@ pub enum VizEventKind {
     AgentProfileChanged,
     ScheduledTaskChanged,
     SchedulerPingedAgent,
+    PmInboxUpdated,
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
@@ -122,6 +123,7 @@ impl VizEventKind {
             Self::AgentProfileChanged => "agent_profile_changed",
             Self::ScheduledTaskChanged => "scheduled_task_changed",
             Self::SchedulerPingedAgent => "scheduler_pinged_agent",
+            Self::PmInboxUpdated => "pm_inbox_updated",
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
@@ -282,6 +284,17 @@ pub struct OutboundDeliveryTelemetryViz {
     pub widgets_emitted: usize,
     #[serde(default)]
     pub requires_reply_preserved: bool,
+}
+
+/// One envelope sitting inside a Project Manager's per-project serialized FIFO Inbox Queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmInboxItemViz {
+    pub id: String,
+    /// `"chat"`, `"scheduler"`, `"agent"`, `"checkpoint"`, `"stack"`, or `"property"`.
+    pub source_kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// Typed visualization event emitted by the real `anvil-messages` & `anvil-projects` runtime
@@ -781,6 +794,14 @@ pub enum VizEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         required_model: Option<String>,
     },
+    /// Per-project Project Manager Inbox Queue snapshot (enqueued, promoted to active, or drained).
+    PmInboxUpdated {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<PmInboxItemViz>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued: Vec<PmInboxItemViz>,
+    },
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {
         project_id: String,
@@ -863,6 +884,7 @@ impl VizEvent {
             Self::AgentProfileChanged { .. } => VizEventKind::AgentProfileChanged,
             Self::ScheduledTaskChanged { .. } => VizEventKind::ScheduledTaskChanged,
             Self::SchedulerPingedAgent { .. } => VizEventKind::SchedulerPingedAgent,
+            Self::PmInboxUpdated { .. } => VizEventKind::PmInboxUpdated,
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,

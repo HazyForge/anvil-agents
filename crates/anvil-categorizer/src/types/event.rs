@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 use crate::types::clause::{CutBurst, CutClause};
 use crate::types::routing::RouteAction;
 
+/// One envelope sitting inside a Project Manager's per-project serialized FIFO Inbox Queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmInboxItemSummary {
+    pub id: String,
+    /// `"chat"`, `"scheduler"`, `"agent"`, `"checkpoint"`, `"stack"`, or `"property"`.
+    pub source_kind: String,
+    pub label: String,
+    pub active: bool,
+}
+
 /// Real-time observability events emitted as bursts flow through the Cutter, Categorizer, and Router.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -180,6 +190,15 @@ pub enum CategorizerEvent {
         completed_work_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         proposed_work_titles: Vec<String>,
+    },
+    /// Per-project Project Manager Inbox Queue snapshot emitted whenever an envelope is queued,
+    /// promoted to the active serialized PM LLM turn, or drained on completion.
+    PmInboxUpdated {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<PmInboxItemSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued: Vec<PmInboxItemSummary>,
     },
     /// System / assistant emitted an outbound reply persisted to `HistoryStore` for the Chat Window.
     AssistantReplied {

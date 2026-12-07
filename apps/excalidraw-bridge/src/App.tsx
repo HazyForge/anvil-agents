@@ -703,6 +703,30 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         color: "#ea580c",
       };
     }
+    case "pm_inbox_updated": {
+      const pid = s("project_id");
+      const act =
+        ev.active && typeof ev.active === "object"
+          ? (ev.active as { source_kind?: string; label?: string })
+          : null;
+      const queued = Array.isArray(ev.queued)
+        ? (ev.queued as Array<{ source_kind?: string; label?: string }>)
+        : [];
+      const actStr = act
+        ? `active=[${(act.source_kind || "msg").toUpperCase()}] ${act.label || ""}`
+        : "idle";
+      const qStr =
+        queued.length > 0
+          ? ` · queued(${queued.length}): ${queued
+              .map((q) => `[${(q.source_kind || "msg").toUpperCase()}]`)
+              .join(", ")}`
+          : "";
+      return {
+        badge: queued.length > 0 ? `PM INBOX Q·${queued.length}` : act ? "PM INBOX" : "PM INBOX IDLE",
+        detail: `${pid} · ${actStr}${qStr}`,
+        color: queued.length > 0 ? "#ea580c" : act ? "#0e7490" : "#64748b",
+      };
+    }
     case "scheduled_task_changed": {
       const pid = s("project_id");
       const title = s("title") || s("task_id");
@@ -1788,6 +1812,7 @@ export default function App() {
         ev.type === "agent_profile_changed" ||
         ev.type === "scheduled_task_changed" ||
         ev.type === "scheduler_pinged_agent" ||
+        ev.type === "pm_inbox_updated" ||
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
@@ -3021,7 +3046,8 @@ export default function App() {
         t === "project_signal_emitted" ||
         t === "agent_profile_changed" ||
         t === "scheduled_task_changed" ||
-        t === "scheduler_pinged_agent"
+        t === "scheduler_pinged_agent" ||
+        t === "pm_inbox_updated"
       ) {
         count++;
       }
@@ -5212,6 +5238,7 @@ export default function App() {
                     "agent_profile_changed",
                     "scheduled_task_changed",
                     "scheduler_pinged_agent",
+                    "pm_inbox_updated",
                     "work_activated",
                     "work_completed",
                   ]);
