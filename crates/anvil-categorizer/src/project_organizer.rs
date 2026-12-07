@@ -88,6 +88,28 @@ impl ProjectFloorTrigger {
     }
 }
 
+/// Typed wake ping sent by the Global Scheduler (or a project lifecycle hook) directly to a
+/// reusable read-only Specialist Agent on the Shared Agent Hall (`agent_hall`), carrying the
+/// project context and references set by the Project Manager. The woken Agent runs read-only
+/// and returns its outgoing [`ProjectSignalPacket`] (`source_kind = Agent`) to deliver back to
+/// the target Project Manager's Docking Pad (`DOCK`).
+#[derive(Debug, Clone)]
+pub struct AgentWakeRequest {
+    pub wake_id: String,
+    /// `"scheduler"`, `"listener"`, or `"timer"`.
+    pub source_kind: String,
+    pub source_id: String,
+    pub source_label: String,
+    pub project_id: ProjectId,
+    pub profile_id: String,
+    pub trigger_reason: String,
+    pub context_prompt: String,
+    pub completed_work_ids: Vec<String>,
+    pub required_harness: Option<String>,
+    pub required_model: Option<String>,
+    pub skills: Vec<String>,
+}
+
 /// Real LLM + tool execution result from a Project Floor Agent run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectOrganizerOutput {
@@ -133,5 +155,19 @@ pub trait ProjectStackOrganizer: Send + Sync {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Wake a reusable read-only Specialist Agent on the Shared Agent Hall directly from the
+    /// Global Scheduler (or a project lifecycle hook) without waking the Project Manager first.
+    /// Returns the Agent's completed outgoing [`ProjectSignalPacket`] (`source_kind = Agent`)
+    /// ready to be delivered to the target Project Manager's Docking Pad (`DOCK`).
+    async fn wake_shared_agent(
+        &self,
+        req: AgentWakeRequest,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<Option<ProjectSignalPacket>> {
+        let _ = (req, registry, events);
+        Ok(None)
     }
 }

@@ -193,20 +193,13 @@ function samplePolyline(
 
 function shortMissionLabel(mission: CourierMissionViz, stage: "deliver" | "handoff" | "return" | "idle"): string {
   if (mission.trigger_reason === "standby" || !mission.project_id) {
-    return "COURIER · READY";
+    return "AGENT COURIER · READY";
   }
-  const srcTag =
-    mission.source_kind === "scheduler"
-      ? "SCHED"
-      : mission.source_kind === "timer"
-        ? "TMR"
-        : mission.source_kind === "agent"
-          ? "AGENT"
-          : "HOOK";
+  const srcTag = mission.source_id || "AGENT";
   const reqTag = mission.required_harness ? ` [${mission.required_harness}]` : "";
   if (stage === "deliver") return `${srcTag} → ${mission.project_id}${reqTag}`;
   if (stage === "handoff") return `DOCK HANDOFF · ${mission.project_id}${reqTag}`;
-  if (stage === "return") return `RETURNING`;
+  if (stage === "return") return `RETURNING · ${srcTag}`;
   return `READY · ${srcTag}`;
 }
 

@@ -3,16 +3,16 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
-    CategorizerEvent, OutboundFacts, OutboundItem, OutboundPublisher, ProjectFloorTrigger,
-    ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind,
-    Result, StackReceiptHint,
+    AgentWakeRequest, CategorizerEvent, OutboundFacts, OutboundItem, OutboundPublisher,
+    ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    ReceiptActionKind, Result, StackReceiptHint,
 };
 use anvil_messages::BurstId;
 use anvil_projects::{
     AgentTrigger, ContextPolicy, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
-    NewWorkItem, ProjectId, ProjectRegistry, PropertyState, ScheduleTarget, ScheduledTask,
-    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
-    WorkspaceBinding,
+    NewWorkItem, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
+    PropertyState, ScheduleTarget, ScheduledTask, StackLease, ThreadOwnership, ThreadStatus,
+    TrackedThread, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
 };
 use anvil_tools::ProjectManagerTool;
 use anvil_workers::{
@@ -3580,91 +3580,72 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     return Ok(None);
                 }
 
-                // 1. Emit the incoming Listener / Timer / Agent internal packet visibly into the project's SIG port!
+                // If a caller sent a signal targeting a shared Agent Hall profile directly into
+                // `handle_trigger`, honor the exact causal order: wake the Agent FIRST
+                // (`SchedulerPingedAgent` -> Agent runs on `agent_hall`), then deliver the Agent's
+                // completed message (`source_kind = "agent"`) into the Project Manager's Docking Pad.
+                let delivered_signal = if let Some(ref prof_id) = signal.profile_id {
+                    let wake_req = AgentWakeRequest {
+                        wake_id: signal.signal_id.clone(),
+                        source_kind: signal.source_kind.as_str().to_string(),
+                        source_id: signal.source_id.clone(),
+                        source_label: signal.source_label.clone(),
+                        project_id: project_id.clone(),
+                        profile_id: prof_id.clone(),
+                        trigger_reason: signal.trigger_reason.clone(),
+                        context_prompt: signal.summary.clone(),
+                        completed_work_ids: signal.completed_work_ids.clone(),
+                        required_harness: signal.required_harness.clone(),
+                        required_model: signal.required_model.clone(),
+                        skills: signal
+                            .proposed_work_items
+                            .iter()
+                            .flat_map(|p| p.skills.iter().cloned())
+                            .collect(),
+                    };
+                    match self.wake_shared_agent(wake_req, registry, events).await? {
+                        Some(mut agent_pkt) => {
+                            if !signal.proposed_work_items.is_empty() {
+                                agent_pkt
+                                    .proposed_work_items
+                                    .extend(signal.proposed_work_items.clone());
+                            }
+                            agent_pkt
+                        }
+                        None => *signal,
+                    }
+                } else {
+                    *signal
+                };
+
+                // Emit the actual Docking Pad delivery into the Project Manager (`source_kind="agent"`
+                // when an Agent Hall specialist delivers its findings/proposals, or `"scheduler"`
+                // ONLY for direct `PingProject` schedules that do not go through an agent).
                 let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
-                    signal_id: signal.signal_id.clone(),
+                    signal_id: delivered_signal.signal_id.clone(),
                     project_id: project_id.to_string(),
-                    source_kind: signal.source_kind.as_str().to_string(),
-                    source_id: signal.source_id.clone(),
-                    source_label: signal.source_label.clone(),
-                    trigger_reason: signal.trigger_reason.clone(),
-                    summary: signal.summary.clone(),
-                    completed_work_ids: signal.completed_work_ids.clone(),
-                    proposed_work_titles: signal
+                    source_kind: delivered_signal.source_kind.as_str().to_string(),
+                    source_id: delivered_signal.source_id.clone(),
+                    source_label: delivered_signal.source_label.clone(),
+                    trigger_reason: delivered_signal.trigger_reason.clone(),
+                    summary: delivered_signal.summary.clone(),
+                    completed_work_ids: delivered_signal.completed_work_ids.clone(),
+                    proposed_work_titles: delivered_signal
                         .proposed_work_items
                         .iter()
                         .map(|p| p.title.clone())
                         .collect(),
                 });
 
-                let completed_history_md =
-                    render_completed_work_history(registry, &project_id, 10).await;
-                let ws_path = proj
-                    .properties
-                    .git_repo
-                    .as_acquired()
-                    .map(|b| b.path.clone());
-
-                // 2. If this signal summons a configured Floor Specialist Agent, run it in its isolated
-                //    `harness-core` loop with the Completed Work Stack History so it can inspect & propose work!
-                let mut specialist_report_md = String::new();
-                let mut all_proposed = signal.proposed_work_items.clone();
-                if let Some(ref prof_id) = signal.profile_id
-                    && let Ok(Some(profile)) = registry.get_agent_profile(&project_id, prof_id).await
-                    && profile.enabled
+                let all_proposed = delivered_signal.proposed_work_items.clone();
+                let specialist_report_md = if delivered_signal.source_kind
+                    == ProjectSignalSourceKind::Agent
                 {
-                    let spec_ctx = format!(
-                        "Internal Project Signal: source=`{}` ({}) | reason=`{}`\n\
-                         Summary: {}\n\
-                         Completed work IDs in batch: [{}]\n\n\
-                         {}\n\
-                         Inspect any files you need, call `propose_work_item(...)` if follow-up builder work (e.g. starting `agy` with `grill-me`) should be sent to the Project Manager, and ALWAYS finish with `submit_report`.",
-                        signal.source_id,
-                        signal.source_kind.as_str(),
-                        signal.trigger_reason,
-                        signal.summary,
-                        signal.completed_work_ids.join(", "),
-                        if completed_history_md.is_empty() {
-                            "## Completed Work Stack History\n- (no completed items yet)\n".to_string()
-                        } else {
-                            completed_history_md.clone()
-                        }
-                    );
-                    let report = run_specialist_agent(
-                        self.model.clone(),
-                        &project_id,
-                        &profile,
-                        ws_path.as_deref().map(Path::new),
-                        &signal.trigger_reason,
-                        &spec_ctx,
-                        None,
-                        events,
-                    )
-                    .await;
-                    let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
-                        signal_id: format!("sig-agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                        project_id: project_id.to_string(),
-                        source_kind: "agent".to_string(),
-                        source_id: profile.id.clone(),
-                        source_label: profile.name.clone(),
-                        trigger_reason: if report.proposed_work_items.is_empty() {
-                            format!("{}:handoff", signal.trigger_reason)
-                        } else {
-                            format!("{}:proposal", signal.trigger_reason)
-                        },
-                        summary: report.summary.clone(),
-                        completed_work_ids: signal.completed_work_ids.clone(),
-                        proposed_work_titles: report
-                            .proposed_work_items
-                            .iter()
-                            .map(|p| p.title.clone())
-                            .collect(),
-                    });
-                    if !report.proposed_work_items.is_empty() {
-                        all_proposed.extend(report.proposed_work_items.clone());
-                    }
-                    specialist_report_md = report.render_for_pm();
-                }
+                    delivered_signal.summary.clone()
+                } else {
+                    String::new()
+                };
+                let signal = delivered_signal;
 
                 let live_global = registry.global_context().await.unwrap_or_default();
                 let plinth_text = render_project_plinth(registry, &project_id).await;
@@ -3794,6 +3775,127 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 }
             }
         }
+    }
+
+    async fn wake_shared_agent(
+        &self,
+        req: AgentWakeRequest,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<Option<ProjectSignalPacket>> {
+        let Some(proj) = registry.get_project(&req.project_id).await? else {
+            return Ok(None);
+        };
+        if proj.properties.builder_paused {
+            return Ok(None);
+        }
+        let Some(profile) = registry
+            .get_agent_profile(&req.project_id, &req.profile_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !profile.enabled {
+            return Ok(None);
+        }
+
+        // 1. Global Scheduler (or Hook) pings the Shared Agent Hall directly with context & references!
+        //    Notice: NO `ProjectSignalEmitted` to the Project Manager's Docking Pad yet.
+        let _ = events.send(CategorizerEvent::SchedulerPingedAgent {
+            wake_id: req.wake_id.clone(),
+            source_kind: req.source_kind.clone(),
+            source_id: req.source_id.clone(),
+            source_label: req.source_label.clone(),
+            project_id: req.project_id.to_string(),
+            profile_id: profile.id.clone(),
+            trigger_reason: req.trigger_reason.clone(),
+            summary: req.context_prompt.clone(),
+            required_harness: req.required_harness.clone(),
+            required_model: req.required_model.clone(),
+        });
+
+        let completed_history_md =
+            render_completed_work_history(registry, &req.project_id, 10).await;
+        let ws_path = proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .map(|b| b.path.clone());
+
+        let mut refs_md = String::new();
+        if let Some(ref rh) = req.required_harness {
+            refs_md.push_str(&format!("- Required follow-up harness (PM must oblige): `{rh}`\n"));
+        }
+        if let Some(ref rm) = req.required_model {
+            refs_md.push_str(&format!("- Required follow-up model (PM must oblige): `{rm}`\n"));
+        }
+        if !req.skills.is_empty() {
+            refs_md.push_str(&format!(
+                "- Referenced follow-up skills: [{}]\n",
+                req.skills.join(", ")
+            ));
+        }
+
+        let spec_ctx = format!(
+            "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\
+             Target Project: `{}` ({})\n\
+             Context & Instructions Set By Project Manager:\n{}\n\
+             {}\
+             Completed work IDs in batch: [{}]\n\n\
+             {}\n\
+             You are strictly READ-ONLY. Inspect any files you need, call `propose_work_item(...)` if follow-up builder work should be delivered to the Project Manager (preserving any required harness/model/skills references above), and ALWAYS finish with `submit_report` so your message is delivered to the Project Manager's Docking Pad.",
+            req.source_id,
+            req.source_kind,
+            req.trigger_reason,
+            req.project_id,
+            proj.name,
+            req.context_prompt,
+            if refs_md.is_empty() {
+                String::new()
+            } else {
+                format!("PM-Configured References:\n{refs_md}")
+            },
+            req.completed_work_ids.join(", "),
+            if completed_history_md.is_empty() {
+                "## Completed Work Stack History\n- (no completed items yet)\n".to_string()
+            } else {
+                completed_history_md
+            }
+        );
+
+        // 2. Run the read-only Specialist Agent on the Shared Agent Hall.
+        let report = run_specialist_agent(
+            self.model.clone(),
+            &req.project_id,
+            &profile,
+            ws_path.as_deref().map(Path::new),
+            &req.trigger_reason,
+            &spec_ctx,
+            None,
+            events,
+        )
+        .await;
+
+        // 3. Build the Agent's outgoing message packet to deliver back to the Project Manager's Docking Pad!
+        let trigger_reason = if report.proposed_work_items.is_empty() {
+            format!("{}:handoff", req.trigger_reason)
+        } else {
+            format!("{}:proposal", req.trigger_reason)
+        };
+        let mut pkt = ProjectSignalPacket::new(
+            format!("sig-agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            req.project_id.clone(),
+            ProjectSignalSourceKind::Agent,
+            profile.id.clone(),
+            profile.name.clone(),
+            trigger_reason,
+            report.render_for_pm(),
+        );
+        pkt.completed_work_ids = req.completed_work_ids;
+        pkt.required_harness = req.required_harness;
+        pkt.required_model = req.required_model;
+        pkt.proposed_work_items = report.proposed_work_items;
+        Ok(Some(pkt))
     }
 }
 

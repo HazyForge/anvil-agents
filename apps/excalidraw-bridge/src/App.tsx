@@ -691,6 +691,18 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         color,
       };
     }
+    case "scheduler_pinged_agent": {
+      const pid = s("project_id");
+      const prof = s("profile_id");
+      const srcKind = (s("source_kind") || "scheduler").toLowerCase();
+      const reason = s("trigger_reason");
+      const req = [s("required_harness"), s("required_model")].filter(Boolean).join(" · ");
+      return {
+        badge: srcKind === "listener" ? "HOOK → AGENT" : "SCHEDULER → AGENT",
+        detail: `${prof} woken for ${pid} (${reason})${req ? ` [${req}]` : ""}`,
+        color: "#ea580c",
+      };
+    }
     case "scheduled_task_changed": {
       const pid = s("project_id");
       const title = s("title") || s("task_id");
@@ -1775,6 +1787,7 @@ export default function App() {
         ev.type === "project_signal_emitted" ||
         ev.type === "agent_profile_changed" ||
         ev.type === "scheduled_task_changed" ||
+        ev.type === "scheduler_pinged_agent" ||
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
@@ -3007,7 +3020,8 @@ export default function App() {
         t === "specialist_agent_updated" ||
         t === "project_signal_emitted" ||
         t === "agent_profile_changed" ||
-        t === "scheduled_task_changed"
+        t === "scheduled_task_changed" ||
+        t === "scheduler_pinged_agent"
       ) {
         count++;
       }
@@ -5197,6 +5211,7 @@ export default function App() {
                     "project_signal_emitted",
                     "agent_profile_changed",
                     "scheduled_task_changed",
+                    "scheduler_pinged_agent",
                     "work_activated",
                     "work_completed",
                   ]);

@@ -1732,14 +1732,31 @@ async fn internal_stack_drained_signal_summons_specialist_proposes_agy_grill_me_
     assert!(agy_md.contains("Interrogate completed implementation assumptions and edge cases."));
     assert!(agy_md.contains("READ-ONLY LEASE"));
 
-    // Verify BOTH listener signal AND specialist proposal signal were emitted!
-    let mut signal_kinds = Vec::new();
+    // Verify causal order: SchedulerPingedAgent wakes the Agent FIRST, and ONLY THEN does
+    // the Agent deliver its proposal (`ProjectSignalEmitted` with `source_kind = "agent"`) to the PM!
+    let mut causal_events = Vec::new();
     while let Ok(ev) = ev_rx.try_recv() {
-        if let CategorizerEvent::ProjectSignalEmitted { source_kind, .. } = ev {
-            signal_kinds.push(source_kind);
+        match ev {
+            CategorizerEvent::SchedulerPingedAgent {
+                source_kind,
+                profile_id,
+                ..
+            } => causal_events.push(format!("wake:{source_kind}->{profile_id}")),
+            CategorizerEvent::ProjectSignalEmitted {
+                source_kind,
+                source_id,
+                ..
+            } => causal_events.push(format!("dock:{source_kind}:{source_id}")),
+            _ => {}
         }
     }
-    assert_eq!(signal_kinds, vec!["listener", "agent"]);
+    assert_eq!(
+        causal_events,
+        vec![
+            "wake:listener->post-batch-griller",
+            "dock:agent:post-batch-griller"
+        ]
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

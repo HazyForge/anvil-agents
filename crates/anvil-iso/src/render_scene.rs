@@ -2320,56 +2320,69 @@ impl IsoSceneEngine {
                     animated: sig_is_fresh,
                 });
 
-                // Resolve Courier Bot departure coordinate from Global Scheduler or matching Shared Agent Hall bay
-                let bay_match = agent_hall_ids
-                    .iter()
-                    .position(|id| id == &sig.source_id);
-                let origin = if matches!(sig.source_kind.as_str(), "agent" | "listener")
-                    && let Some(bidx) = bay_match
-                {
-                    let bx = agent_hall_cell.x
-                        + 0.8
-                        + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP)
-                        + AGENT_BAY_W * 0.5;
-                    IsoCoord::new(bx, agent_hall_cell.y + AGENT_FLOOR_D + 0.6, 0.0)
-                } else if matches!(sig.source_kind.as_str(), "agent" | "listener")
-                    && !agent_hall_ids.is_empty()
-                {
-                    IsoCoord::new(
-                        agent_hall_cell.x + 0.8 + AGENT_BAY_W * 0.5,
-                        agent_hall_cell.y + AGENT_FLOOR_D + 0.6,
-                        0.0,
-                    )
-                } else {
-                    scheduler_cell.add(6.5, 11.2, 0.0)
-                };
+                if sig.source_kind == "agent" {
+                    // ONLY Agents on the Shared Agent Hall walk/deliver messages via the animated
+                    // Packet Courier Bot to the target Project Manager's Docking Pad (`DOCK`).
+                    // The Global Scheduler NEVER spawns a Courier Bot — it only wakes agents!
+                    let bay_match = agent_hall_ids
+                        .iter()
+                        .position(|id| id == &sig.source_id);
+                    let origin = if let Some(bidx) = bay_match {
+                        let bx = agent_hall_cell.x
+                            + 0.8
+                            + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP)
+                            + AGENT_BAY_W * 0.5;
+                        IsoCoord::new(bx, agent_hall_cell.y + AGENT_FLOOR_D + 0.6, 0.0)
+                    } else {
+                        IsoCoord::new(
+                            agent_hall_cell.x + 0.8 + AGENT_BAY_W * 0.5,
+                            agent_hall_cell.y + AGENT_FLOOR_D + 0.6,
+                            0.0,
+                        )
+                    };
 
-                let age = self.event_count.saturating_sub(sig.tick);
-                let phase = if age <= 2 {
-                    "handoff"
-                } else if age <= 5 {
-                    "returning"
-                } else {
-                    "idle"
-                };
-                let sched_match = self.scheduled_tasks.get(&sig.source_id);
+                    let age = self.event_count.saturating_sub(sig.tick);
+                    let phase = if age <= 2 {
+                        "handoff"
+                    } else if age <= 5 {
+                        "returning"
+                    } else {
+                        "idle"
+                    };
+                    let wake_match = self
+                        .agent_wake_pings
+                        .iter()
+                        .rev()
+                        .find(|w| w.project_id == proj.id && w.profile_id == sig.source_id);
 
-                courier_missions.push(CourierMissionViz {
-                    id: format!("courier_{}_{}", proj.id, sig.signal_id),
-                    project_id: proj.id.clone(),
-                    source_kind: sig.source_kind.clone(),
-                    source_id: sig.source_id.clone(),
-                    label: sig.source_label.clone(),
-                    trigger_reason: sig.trigger_reason.clone(),
-                    origin,
-                    dock_stand,
-                    dock_target,
-                    event_tick: sig.tick,
-                    current_tick: self.event_count,
-                    phase: phase.to_string(),
-                    required_harness: sched_match.and_then(|t| t.required_harness.clone()),
-                    required_model: sched_match.and_then(|t| t.required_model.clone()),
-                });
+                    courier_missions.push(CourierMissionViz {
+                        id: format!("courier_{}_{}", proj.id, sig.signal_id),
+                        project_id: proj.id.clone(),
+                        source_kind: sig.source_kind.clone(),
+                        source_id: sig.source_id.clone(),
+                        label: sig.source_label.clone(),
+                        trigger_reason: sig.trigger_reason.clone(),
+                        origin,
+                        dock_stand,
+                        dock_target,
+                        event_tick: sig.tick,
+                        current_tick: self.event_count,
+                        phase: phase.to_string(),
+                        required_harness: wake_match.and_then(|w| w.required_harness.clone()),
+                        required_model: wake_match.and_then(|w| w.required_model.clone()),
+                    });
+                } else if matches!(sig.source_kind.as_str(), "scheduler" | "timer") {
+                    // Direct `PingProject` (no specialist agent): direct signal wire from Global
+                    // Scheduler -> Project Docking Pad (no Courier Bot started from Scheduler).
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_sched_ping_dock_{}", proj.id),
+                        from: scheduler_cell.add(6.5, 10.6, 0.95),
+                        to: dock_target,
+                        color: if sig_is_fresh { "#ea580c" } else { "#1d4ed8" }.into(),
+                        dashed: !sig_is_fresh,
+                        animated: sig_is_fresh,
+                    });
+                }
             }
 
             // Floor slab
@@ -4543,7 +4556,6 @@ impl IsoSceneEngine {
             agent_hall_cell,
             &mut nodes,
             &mut primitives,
-            &mut courier_missions,
         );
 
         // -------------------------------------------------------------------
@@ -4555,6 +4567,7 @@ impl IsoSceneEngine {
                 &agent_hall_ids,
                 &mut nodes,
                 &mut primitives,
+                &mut courier_missions,
             );
         }
 
@@ -6849,9 +6862,10 @@ impl IsoSceneEngine {
     }
 
     /// Emit the Global Scheduler (`scheduler`) station hosting durable one-shot delays (`1×`)
-    /// and recurring intervals (`↻`). When due, it dispatches an animated Packet Courier Bot to
-    /// either ping a project's North Docking Pad (`DOCK`) or wake a reusable read-only Specialist
-    /// Agent in the Shared Agent Hall.
+    /// and recurring intervals (`↻`) registered by Project Managers (`schedule_task`).
+    /// When due, the Global Scheduler wakes reusable read-only Agents on the Shared Agent Hall
+    /// via a wake ping carrying context & references — it NEVER spawns a Courier Bot itself;
+    /// the woken Agent delivers its own message to the target Project Manager's Docking Pad.
     fn emit_global_scheduler(
         &self,
         sched_cell: IsoCoord,
@@ -6859,7 +6873,6 @@ impl IsoSceneEngine {
         agent_hall_cell: IsoCoord,
         nodes: &mut Vec<DraggableNodeInfo>,
         primitives: &mut Vec<RenderPrimitive>,
-        courier_missions: &mut Vec<CourierMissionViz>,
     ) {
         let sched_w = 13.0;
         let sched_d = 10.6;
@@ -6960,7 +6973,7 @@ impl IsoSceneEngine {
                     "SQLite-backed global scheduler populated by PM `schedule_task` tool or Studio API".into(),
                 ),
                 body: Some(
-                    "Drives both delayed one-shot checks (`after_secs`) and recurring intervals (`interval_secs`). Dispatches Packet Courier Bots to project Docking Pads or wakes shared read-only agents.".into(),
+                    "Drives both delayed one-shot checks (`after_secs`) and recurring intervals (`interval_secs`) registered by Project Managers. When due, it pings the target Agent on the Shared Agent Hall with stored context & references to wake it up — the Agent then delivers its message to the Project Manager's Docking Pad.".into(),
                 ),
                 fields: task_fields,
             }),
@@ -7020,23 +7033,50 @@ impl IsoSceneEngine {
             inspect: None,
         });
 
-        // Courier Dispatch Apron on the Scheduler pad
+        // Wake Ping Bus module on the Scheduler pad (pure ping emitter — zero couriers start here!)
+        let any_wake_fresh = self
+            .agent_wake_pings
+            .iter()
+            .any(|w| w.source_kind == "scheduler" && self.event_count.saturating_sub(w.tick) <= 6);
         primitives.push(RenderPrimitive::Box {
-            id: "scheduler_dispatch_bay".into(),
+            id: "scheduler_ping_bus".into(),
             node_id: "scheduler".into(),
             x: sched_cell.x + 5.5,
             y: sched_cell.y + 0.55,
             z: 0.55,
             w: 6.9,
             d: 2.0,
-            h: 0.45,
-            palette: IsoPalette::Dark,
-            opacity: 0.92,
+            h: if any_wake_fresh { 0.88 } else { 0.48 },
+            palette: if any_wake_fresh {
+                IsoPalette::Orange
+            } else {
+                IsoPalette::Dark
+            },
+            opacity: 0.94,
             dashed: false,
             struck: false,
-            face_label: Some("COURIER BAY".into()),
-            anim: AnimHint::Static,
-            inspect: None,
+            face_label: Some(if any_wake_fresh {
+                "PINGING…".into()
+            } else {
+                "WAKE PING".into()
+            }),
+            anim: if any_wake_fresh {
+                AnimHint::PulseActive
+            } else {
+                AnimHint::Static
+            },
+            inspect: Some(InspectInfo {
+                title: "Global Scheduler Wake Ping Bus".into(),
+                badge: if any_wake_fresh { "PINGING AGENT" } else { "READY" }.into(),
+                accent: if any_wake_fresh { "#ea580c" } else { "#1d4ed8" }.into(),
+                subtitle: Some(
+                    "Wakes reusable read-only Agents on the Shared Agent Hall with PM-set context & references".into(),
+                ),
+                body: Some(
+                    "The Global Scheduler does not spawn couriers — it pings the target Agent on the Shared Agent Hall to wake it up, and that Agent delivers its message back to the Project Manager's Docking Pad.".into(),
+                ),
+                fields: vec![],
+            }),
         });
 
         // Task cards (2 columns × 3 rows)
@@ -7168,7 +7208,37 @@ impl IsoSceneEngine {
                     }),
                 });
 
-                // Wire to the matching shared agent bay if this task wakes a RunAgent specialist
+                let just_armed = task.last_action == "upserted"
+                    && self.event_count.saturating_sub(task.last_updated_tick) <= 6;
+                let latest_wake = self
+                    .agent_wake_pings
+                    .iter()
+                    .rev()
+                    .find(|w| w.source_id == task.task_id);
+                let wake_fresh = latest_wake
+                    .is_some_and(|w| self.event_count.saturating_sub(w.tick) <= 8);
+
+                // 1. PM -> Global Scheduler registration wire (shows PM set this instance on the Scheduler!)
+                if let Some((pidx, _)) = self
+                    .projects
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.id == task.project_id)
+                {
+                    let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
+                    if just_armed || task.enabled {
+                        primitives.push(RenderPrimitive::Connector {
+                            id: format!("conn_pm_to_sched_{}", task.task_id),
+                            from: project_tool_center(pcell, "schedule_task"),
+                            to: IsoCoord::new(tx + 2.75, ty + 1.95, 1.05),
+                            color: if just_armed { "#0284c7" } else { "#64748b" }.into(),
+                            dashed: !just_armed,
+                            animated: just_armed,
+                        });
+                    }
+                }
+
+                // 2. Global Scheduler -> Shared Agent Hall wake ping wire & pulsing badge!
                 if task.target_kind == "run_agent"
                     && let Some(ref aid) = task.target_agent_id
                     && let Some(bidx) = agent_hall_ids.iter().position(|id| id == aid)
@@ -7176,52 +7246,113 @@ impl IsoSceneEngine {
                     let bx = agent_hall_cell.x
                         + 0.8
                         + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+                    let agent_running = self
+                        .global_agents
+                        .get(aid)
+                        .is_some_and(|a| a.status == "running");
+                    let ping_active = just_fired || wake_fresh || agent_running;
+                    let from_pt = IsoCoord::new(tx + 5.55, ty + 0.98, 1.15);
+                    let to_pt = IsoCoord::new(bx + 2.1, agent_hall_cell.y + 1.85, 1.45);
                     primitives.push(RenderPrimitive::Connector {
                         id: format!("conn_sched_to_agent_{}", task.task_id),
-                        from: IsoCoord::new(tx + 5.55, ty + 0.98, 1.15),
-                        to: IsoCoord::new(bx + 2.1, agent_hall_cell.y + 1.85, 1.4),
-                        color: if just_fired { "#ea580c" } else { "#7e22ce" }.into(),
-                        dashed: !just_fired,
-                        animated: just_fired,
+                        from: from_pt,
+                        to: to_pt,
+                        color: if ping_active { "#ea580c" } else { "#7e22ce" }.into(),
+                        dashed: !ping_active,
+                        animated: ping_active,
                     });
+                    if ping_active {
+                        let req_tag = task
+                            .required_harness
+                            .as_deref()
+                            .map(|h| format!(" [{h}]"))
+                            .unwrap_or_default();
+                        primitives.push(RenderPrimitive::IsoBadge {
+                            id: format!("sched_wake_badge_{}", task.task_id),
+                            node_id: "scheduler".into(),
+                            at: IsoCoord::new(
+                                (from_pt.x + to_pt.x) * 0.5,
+                                (from_pt.y + to_pt.y) * 0.5,
+                                2.35,
+                            ),
+                            text: format!(
+                                "⚡ PING · {}{}",
+                                shorten_wt_label(&task.project_id, 11),
+                                req_tag
+                            ),
+                            bg: "#ea580c".into(),
+                            fg: "#ffffff".into(),
+                            pulse: true,
+                            inspect: Some(InspectInfo {
+                                title: format!("Scheduler Wake Ping → `{aid}`"),
+                                badge: "WAKING AGENT".into(),
+                                accent: "#ea580c".into(),
+                                subtitle: Some(format!(
+                                    "Context & references from `{}` passed to Shared Agent Hall",
+                                    task.project_id
+                                )),
+                                body: Some(task.prompt.clone()),
+                                fields: vec![
+                                    ("Scheduled Task".into(), task.task_id.clone()),
+                                    ("Target Project".into(), task.project_id.clone()),
+                                    ("Woken Agent".into(), aid.clone()),
+                                ],
+                            }),
+                        });
+                    }
                 }
             }
         }
 
-        // If no live courier missions have fired yet, park one standby Courier Bot at the
-        // Global Scheduler dispatch apron so the animated courier is visibly ready on the floor.
-        if courier_missions.is_empty() {
-            let standby = sched_cell.add(6.5, sched_d + 0.6, 0.0);
-            courier_missions.push(CourierMissionViz {
-                id: "courier_standby_scheduler".into(),
-                project_id: String::new(),
-                source_kind: "scheduler".into(),
-                source_id: "scheduler".into(),
-                label: "Anvil Packet Courier".into(),
-                trigger_reason: "standby".into(),
-                origin: standby,
-                dock_stand: standby,
-                dock_target: sched_cell.add(6.5, sched_d - 0.8, 0.8),
-                event_tick: 0,
-                current_tick: self.event_count,
-                phase: "idle".into(),
-                required_harness: None,
-                required_model: None,
-            });
+        // 3. Also draw wake conduits for project lifecycle hooks (`on_stack_drained`) pinging Agent Hall!
+        for wake in self.agent_wake_pings.iter().rev().take(4) {
+            if wake.source_kind != "listener" {
+                continue;
+            }
+            let age = self.event_count.saturating_sub(wake.tick);
+            let agent_running = self
+                .global_agents
+                .get(&wake.profile_id)
+                .is_some_and(|a| a.status == "running");
+            if age > 8 && !agent_running {
+                continue;
+            }
+            if let Some((pidx, _)) = self
+                .projects
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.id == wake.project_id)
+                && let Some(bidx) = agent_hall_ids.iter().position(|id| id == &wake.profile_id)
+            {
+                let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
+                let bx = agent_hall_cell.x
+                    + 0.8
+                    + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_hook_wake_agent_{}", wake.wake_id),
+                    from: pcell.add(7.92, -1.15, 1.15),
+                    to: IsoCoord::new(bx + 2.1, agent_hall_cell.y + 1.85, 1.45),
+                    color: "#ea580c".into(),
+                    dashed: false,
+                    animated: true,
+                });
+            }
         }
     }
 
     /// Emit the draggable Shared Read-Only Agent Hall (`agent_hall`) hosting all reusable
     /// read-only Specialist Agents (`project_id = "*"`). Every agent renders as a full Mini LLM
     /// Factory (housing + dark compute plinth + green LLM model box + `ModelTag`) with trigger
-    /// intake, read-only Context Reader, narrow tool deck, and truthful cross-floor context-read
-    /// wires reaching down to whichever target project it is currently inspecting.
+    /// intake, read-only Context Reader, narrow tool deck, truthful cross-floor context-read
+    /// wires reaching down to whichever target project it is currently inspecting, and a standby
+    /// Agent Packet Courier Bot ready to deliver messages back to Project Managers.
     fn emit_shared_agent_hall(
         &self,
         hall_cell: IsoCoord,
         agent_ids: &[String],
         nodes: &mut Vec<DraggableNodeInfo>,
         primitives: &mut Vec<RenderPrimitive>,
+        courier_missions: &mut Vec<CourierMissionViz>,
     ) {
         let (floor_w, floor_d) = agent_hall_dimensions(agent_ids.len());
         if floor_w <= 0.0 {
@@ -7349,11 +7480,15 @@ impl IsoSceneEngine {
                     .find(|(_, p)| p.id == pid)
             });
 
-            let this_sig_fresh = target_proj.is_some_and(|(_, p)| {
-                p.recent_signals.last().is_some_and(|s| {
-                    s.source_id == *profile_id && self.event_count.saturating_sub(s.tick) <= 6
-                })
+            let this_wake_fresh = self.agent_wake_pings.iter().any(|w| {
+                w.profile_id == *profile_id && self.event_count.saturating_sub(w.tick) <= 6
             });
+            let this_sig_fresh = this_wake_fresh
+                || target_proj.is_some_and(|(_, p)| {
+                    p.recent_signals.last().is_some_and(|s| {
+                        s.source_id == *profile_id && self.event_count.saturating_sub(s.tick) <= 6
+                    })
+                });
 
             let bx = hall_cell.x + 0.8 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
             let by = hall_cell.y + 0.6;
@@ -7495,8 +7630,16 @@ impl IsoSceneEngine {
                 )
             } else {
                 (
-                    "SCHED".to_string(),
-                    "📅 SHARED".to_string(),
+                    if is_running || this_wake_fresh {
+                        "PING!".to_string()
+                    } else {
+                        "SCHED".to_string()
+                    },
+                    if this_wake_fresh {
+                        "⚡ WOKEN".to_string()
+                    } else {
+                        "📅 SHARED".to_string()
+                    },
                     if is_running || this_sig_fresh { IsoPalette::Orange } else { IsoPalette::Purple },
                     if is_running || this_sig_fresh { "#ea580c" } else { "#7e22ce" },
                 )
@@ -7996,6 +8139,29 @@ Trigger: {trigger_summary}",
                     });
                 }
             }
+        }
+
+        // Park one standby Agent Packet Courier Bot on the Shared Agent Hall's south apron when no
+        // live Agent delivery mission is currently active (Courier Bots ALWAYS originate from the
+        // Shared Agent Hall, never from the Global Scheduler!).
+        if courier_missions.is_empty() {
+            let standby = hall_cell.add(floor_w * 0.5, floor_d + 0.6, 0.0);
+            courier_missions.push(CourierMissionViz {
+                id: "courier_standby_agent_hall".into(),
+                project_id: String::new(),
+                source_kind: "agent".into(),
+                source_id: agent_ids.first().cloned().unwrap_or_else(|| "agent_hall".into()),
+                label: "Agent Packet Courier".into(),
+                trigger_reason: "standby".into(),
+                origin: standby,
+                dock_stand: standby,
+                dock_target: hall_cell.add(floor_w * 0.5, floor_d - 0.8, 0.8),
+                event_tick: 0,
+                current_tick: self.event_count,
+                phase: "idle".into(),
+                required_harness: None,
+                required_model: None,
+            });
         }
     }
 

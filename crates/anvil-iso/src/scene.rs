@@ -252,7 +252,27 @@ pub struct ScheduledTaskViz {
     pub required_model: Option<String>,
     pub enabled: bool,
     pub fire_count: u64,
+    #[serde(default)]
+    pub last_action: String,
     pub last_updated_tick: u64,
+}
+
+/// Live wake ping sent from the Global Scheduler (or a project lifecycle hook) directly to a
+/// reusable read-only Specialist Agent on the Shared Agent Hall (`agent_hall`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentWakePingViz {
+    pub wake_id: String,
+    /// `"scheduler"`, `"listener"`, or `"timer"`.
+    pub source_kind: String,
+    pub source_id: String,
+    pub source_label: String,
+    pub project_id: String,
+    pub profile_id: String,
+    pub trigger_reason: String,
+    pub summary: String,
+    pub required_harness: Option<String>,
+    pub required_model: Option<String>,
+    pub tick: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,6 +709,7 @@ pub struct IsoSceneEngine {
     pub(crate) projects: Vec<ProjectVizState>,
     pub(crate) global_agents: BTreeMap<String, GlobalAgentViz>,
     pub(crate) scheduled_tasks: BTreeMap<String, ScheduledTaskViz>,
+    pub(crate) agent_wake_pings: Vec<AgentWakePingViz>,
     pub(crate) bin_entries: Vec<BinEntryViz>,
     pub(crate) last_event_kind: Option<VizEventKind>,
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
@@ -745,6 +766,7 @@ impl IsoSceneEngine {
             projects: Vec::new(),
             global_agents: BTreeMap::new(),
             scheduled_tasks: BTreeMap::new(),
+            agent_wake_pings: Vec::new(),
             bin_entries: Vec::new(),
             last_event_kind: None,
             daemon_topology: None,
@@ -1209,6 +1231,7 @@ impl IsoSceneEngine {
         self.projects.clear();
         self.global_agents.clear();
         self.scheduled_tasks.clear();
+        self.agent_wake_pings.clear();
         self.bin_entries.clear();
         self.last_event_kind = None;
         self.fs_folded_by_project.clear();
@@ -2938,9 +2961,68 @@ impl IsoSceneEngine {
                             required_model,
                             enabled,
                             fire_count,
+                            last_action: action,
                             last_updated_tick: tick,
                         },
                     );
+                }
+            }
+            VizEvent::SchedulerPingedAgent {
+                wake_id,
+                source_kind,
+                source_id,
+                source_label,
+                project_id,
+                profile_id,
+                trigger_reason,
+                summary,
+                required_harness,
+                required_model,
+            } => {
+                let _ = self.ensure_project(&project_id, tick);
+                let entry = self
+                    .global_agents
+                    .entry(profile_id.clone())
+                    .or_insert_with(|| GlobalAgentViz {
+                        profile_id: profile_id.clone(),
+                        profile_name: profile_id.clone(),
+                        enabled: true,
+                        has_stack_drained_listener: trigger_reason.contains("stack_drained"),
+                        has_agent_settled_listener: trigger_reason.contains("agent_settled"),
+                        timer_interval_secs: None,
+                        description: String::new(),
+                        access: "read_only".to_string(),
+                        skills: Vec::new(),
+                        allowed_tools: Vec::new(),
+                        model: None,
+                        status: "idle".to_string(),
+                        active_project_id: Some(project_id.clone()),
+                        last_trigger: trigger_reason.clone(),
+                        summary: String::new(),
+                        findings: Vec::new(),
+                        run_count: 0,
+                        last_updated_tick: tick,
+                    });
+                entry.active_project_id = Some(project_id.clone());
+                entry.last_trigger = trigger_reason.clone();
+                entry.last_updated_tick = tick;
+
+                self.agent_wake_pings.push(AgentWakePingViz {
+                    wake_id,
+                    source_kind,
+                    source_id,
+                    source_label,
+                    project_id,
+                    profile_id,
+                    trigger_reason,
+                    summary,
+                    required_harness,
+                    required_model,
+                    tick,
+                });
+                if self.agent_wake_pings.len() > 16 {
+                    let drop_n = self.agent_wake_pings.len() - 16;
+                    self.agent_wake_pings.drain(0..drop_n);
                 }
             }
             VizEvent::WorkspaceTreeSnapshot {

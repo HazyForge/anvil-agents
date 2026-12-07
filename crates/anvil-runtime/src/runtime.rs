@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anvil_categorizer::{
-    AdoptedRepoReport, BurstCategorizer, BurstPipeline, CategorizerEvent, ChatWidget,
-    HarnessCategorizer, HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder,
-    LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent,
-    OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts,
-    OutboundItem, OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
-    ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, StackReceiptVerifier,
-    WorkspaceAdopter, build_live_openai_model, build_outbound_instant_model,
+    AdoptedRepoReport, AgentWakeRequest, BurstCategorizer, BurstPipeline, CategorizerEvent,
+    ChatWidget, HarnessCategorizer, HarnessOutboundComposer, HarnessProjectDiscoverer,
+    HarnessResponder, LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig,
+    OutboundBusEvent, OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundDestination,
+    OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher, ProjectDiscoverer,
+    ProjectDiscoverySource, ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker,
+    StackReceiptVerifier, WorkspaceAdopter, build_live_openai_model, build_outbound_instant_model,
 };
 use anvil_messages::{
     BurstConfig, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent, MessageIngress,
@@ -122,6 +122,7 @@ struct RuntimeCore {
     ingress: MessageIngress,
     outbound_bus: OutboundChatBus,
     floor_tx: mpsc::UnboundedSender<ProjectFloorTrigger>,
+    agent_wake_tx: mpsc::UnboundedSender<AgentWakeRequest>,
     burst_config: BurstConfig,
     checkpoint_interval_secs: u64,
 }
@@ -267,6 +268,7 @@ impl AnvilRuntime {
 
         let (events_tx, _) = broadcast::channel(1024);
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+        let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
         let core = RuntimeCore {
             history,
@@ -275,6 +277,7 @@ impl AnvilRuntime {
             ingress,
             outbound_bus,
             floor_tx,
+            agent_wake_tx,
             burst_config: config.burst_config,
             checkpoint_interval_secs: config.checkpoint_interval_secs,
         };
@@ -303,6 +306,7 @@ impl AnvilRuntime {
             .spawn_background_loops(
                 burst_rx,
                 floor_rx,
+                agent_wake_rx,
                 pipeline,
                 final_organizer,
                 config.checkpoint_interval_secs,
@@ -354,6 +358,14 @@ impl AnvilRuntime {
 
     fn floor_tx(&self) -> mpsc::UnboundedSender<ProjectFloorTrigger> {
         self.core.read().expect("runtime core lock").floor_tx.clone()
+    }
+
+    fn agent_wake_tx(&self) -> mpsc::UnboundedSender<AgentWakeRequest> {
+        self.core
+            .read()
+            .expect("runtime core lock")
+            .agent_wake_tx
+            .clone()
     }
 
     pub fn burst_config(&self) -> BurstConfig {
@@ -475,6 +487,7 @@ impl AnvilRuntime {
             old_workers.clone(),
         )?;
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+        let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
         {
             let mut g = self.core.write().expect("runtime core lock");
@@ -483,6 +496,7 @@ impl AnvilRuntime {
             g.ingress = ingress;
             g.outbound_bus = outbound_bus;
             g.floor_tx = floor_tx;
+            g.agent_wake_tx = agent_wake_tx;
         }
 
         {
@@ -492,6 +506,7 @@ impl AnvilRuntime {
         self.spawn_background_loops(
             burst_rx,
             floor_rx,
+            agent_wake_rx,
             pipeline,
             final_organizer,
             checkpoint_secs,
@@ -549,17 +564,26 @@ impl AnvilRuntime {
             outbound_bus.clone(),
         );
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+        let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
         {
             let mut g = self.core.write().expect("runtime core lock");
             g.ingress = new_ingress;
             g.floor_tx = floor_tx;
+            g.agent_wake_tx = agent_wake_tx;
             g.burst_config = burst_config.clone();
             g.checkpoint_interval_secs = next_chk;
         }
 
-        self.spawn_background_loops(burst_rx, floor_rx, pipeline, final_organizer, next_chk)
-            .await;
+        self.spawn_background_loops(
+            burst_rx,
+            floor_rx,
+            agent_wake_rx,
+            pipeline,
+            final_organizer,
+            next_chk,
+        )
+        .await;
 
         let _ = self.emit_event(DaemonEvent::BurstConfigUpdated {
             quiet_window_ms: burst_config.quiet_window.as_millis() as u64,
@@ -1706,20 +1730,15 @@ impl AnvilRuntime {
                 match self.registry().get_scheduled_task(&task_id).await {
                     Ok(Some(mut task)) => {
                         let now = Utc::now();
-                        let packet = self.build_scheduled_signal_packet(&task, "manual_fire").await;
                         task.advance_after_fire(now);
                         let _ = self.registry().upsert_scheduled_task(task.clone()).await;
-                        let signal_id = packet.signal_id.clone();
-                        let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                            project_id: task.project_id.clone(),
-                            signal: Box::new(packet),
-                        });
+                        let dispatch_id = self.dispatch_scheduled_task(&task, "manual_fire").await;
                         DaemonWireFrame::ok(
                             req_id,
                             ClientResponsePayload::Json(json!({
                                 "fired": true,
                                 "task_id": task.id,
-                                "signal_id": signal_id,
+                                "signal_id": dispatch_id,
                                 "project_id": task.project_id.as_str(),
                             })),
                         )
@@ -2240,12 +2259,44 @@ impl AnvilRuntime {
         &self,
         mut burst_rx: mpsc::UnboundedReceiver<anvil_messages::MessageBurst>,
         mut floor_rx: mpsc::UnboundedReceiver<ProjectFloorTrigger>,
+        mut agent_wake_rx: mpsc::UnboundedReceiver<AgentWakeRequest>,
         pipeline: Option<BurstPipeline>,
         project_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
         checkpoint_interval_secs: u64,
     ) {
         let mut tasks = Vec::new();
         let (floor_events_tx, mut floor_events_rx) = broadcast::channel::<CategorizerEvent>(256);
+
+        // 1b. Shared Read-Only Agent Hall Wake Runner:
+        //     Receives wake pings directly from the Global Scheduler (or lifecycle hooks),
+        //     wakes the reusable read-only Specialist Agent on `agent_hall` WITHOUT waking
+        //     the target Project Manager first, and ONLY delivers the Agent's finished
+        //     message (`source_kind = Agent`) to the Project Manager's Docking Pad (`floor_tx`)!
+        if let Some(org) = project_organizer.clone() {
+            let rt = self.clone();
+            let ev_tx = floor_events_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Some(wake_req) = agent_wake_rx.recv().await {
+                    if !rt.leadership.is_leader() {
+                        continue;
+                    }
+                    let org = org.clone();
+                    let rt = rt.clone();
+                    let ev_tx = ev_tx.clone();
+                    tokio::spawn(async move {
+                        let pid = wake_req.project_id.clone();
+                        if let Ok(Some(agent_msg)) =
+                            org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await
+                        {
+                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                project_id: pid,
+                                signal: Box::new(agent_msg),
+                            });
+                        }
+                    });
+                }
+            }));
+        }
 
         // 1. Project Floor trigger runner with loop guard + leader check + HostOffline guard.
         if let Some(org) = project_organizer {
@@ -2695,13 +2746,9 @@ impl AnvilRuntime {
                                     format!("scheduled_interval:{interval_secs}s")
                                 }
                             };
-                            let packet = rt.build_scheduled_signal_packet(&task, &reason).await;
                             task.advance_after_fire(now_utc);
                             let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
-                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                                project_id: task.project_id.clone(),
-                                signal: Box::new(packet),
-                            });
+                            let _ = rt.dispatch_scheduled_task(&task, &reason).await;
                         }
                     }
 
@@ -2750,34 +2797,29 @@ impl AnvilRuntime {
                                 .into_iter()
                                 .map(|w| w.id.to_string())
                                 .collect();
-                            let packet = ProjectSignalPacket {
-                                signal_id: format!(
-                                    "sig-tmr-{}",
+                            let _ = rt.agent_wake_tx().send(AgentWakeRequest {
+                                wake_id: format!(
+                                    "wake-tmr-{}",
                                     &uuid::Uuid::new_v4().simple().to_string()[..8]
                                 ),
-                                project_id: proj.id.clone(),
-                                source_kind: ProjectSignalSourceKind::Timer,
+                                source_kind: "timer".to_string(),
                                 source_id: profile.id.clone(),
                                 source_label: profile.name.clone(),
+                                project_id: proj.id.clone(),
+                                profile_id: profile.id.clone(),
                                 trigger_reason: format!("timer_tick:{interval_secs}s"),
-                                summary: timer_prompt
+                                context_prompt: timer_prompt
                                     .map(str::to_string)
                                     .unwrap_or_else(|| {
                                         format!(
-                                            "Scheduled {interval_secs}s timer fired for `{}`",
+                                            "Scheduled {interval_secs}s timer ping for `{}`",
                                             profile.name
                                         )
                                     }),
                                 completed_work_ids: completed_ids,
-                                profile_id: Some(profile.id.clone()),
                                 required_harness: None,
                                 required_model: None,
-                                proposed_work_items: Vec::new(),
-                                created_at: Utc::now(),
-                            };
-                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                                project_id: proj.id.clone(),
-                                signal: Box::new(packet),
+                                skills: profile.skills.clone(),
                             });
                         }
                     }
@@ -2993,6 +3035,41 @@ impl AnvilRuntime {
                     skills: skills.clone(),
                     summary: summary.clone(),
                     findings: findings.clone(),
+                });
+                return;
+            }
+            CategorizerEvent::SchedulerPingedAgent {
+                wake_id,
+                source_kind,
+                source_id,
+                source_label,
+                project_id,
+                profile_id,
+                trigger_reason,
+                summary,
+                required_harness,
+                required_model,
+            } => {
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: "local_chat".to_string(),
+                    project_id: Some(project_id.clone()),
+                    activity: ChatActivityState::Thinking {
+                        summary: format!(
+                            "Global Scheduler woke {profile_id} ({trigger_reason}) for {project_id}"
+                        ),
+                    },
+                });
+                let _ = self.emit_event(DaemonEvent::SchedulerPingedAgent {
+                    wake_id: wake_id.clone(),
+                    source_kind: source_kind.clone(),
+                    source_id: source_id.clone(),
+                    source_label: source_label.clone(),
+                    project_id: project_id.clone(),
+                    profile_id: profile_id.clone(),
+                    trigger_reason: trigger_reason.clone(),
+                    summary: summary.clone(),
+                    required_harness: required_harness.clone(),
+                    required_model: required_model.clone(),
                 });
                 return;
             }
@@ -3291,11 +3368,12 @@ impl AnvilRuntime {
         }
     }
 
-    async fn build_scheduled_signal_packet(
-        &self,
-        task: &ScheduledTask,
-        trigger_reason: &str,
-    ) -> ProjectSignalPacket {
+    /// Dispatch a due [`ScheduledTask`] cleanly according to its target:
+    /// - [`ScheduleTarget::RunAgent`]: pings the reusable read-only Agent directly on the Shared
+    ///   Agent Hall (`agent_wake_tx`) with the PM-configured context & references; the Agent runs
+    ///   first and delivers its finished message to the Project Manager afterward.
+    /// - [`ScheduleTarget::PingProject`]: pings the target Project Manager directly (`floor_tx`).
+    async fn dispatch_scheduled_task(&self, task: &ScheduledTask, trigger_reason: &str) -> String {
         let completed_ids: Vec<String> = self
             .registry()
             .completed_work_history(&task.project_id, 10)
@@ -3304,43 +3382,72 @@ impl AnvilRuntime {
             .into_iter()
             .map(|w| w.id.to_string())
             .collect();
-        let profile_id = match &task.target {
-            ScheduleTarget::PingProject => None,
-            ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
-        };
-        let mut proposed_work_items = Vec::new();
-        if profile_id.is_none()
-            && (task.required_harness.is_some()
-                || task.required_model.is_some()
-                || !task.skills.is_empty()
-                || task.access.is_some())
-        {
-            proposed_work_items.push(anvil_projects::ProposedWorkItem {
-                title: task.title.clone(),
-                prompt: task.prompt.clone(),
-                priority: 0,
-                target_harness: task.required_harness.clone(),
-                required_model: task.required_model.clone(),
-                access: task.access,
-                skills: task.skills.clone(),
-                owned_paths: Vec::new(),
-                role: Some("scheduled-task".to_string()),
-            });
-        }
-        ProjectSignalPacket {
-            signal_id: format!("sig-sch-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-            project_id: task.project_id.clone(),
-            source_kind: ProjectSignalSourceKind::Scheduler,
-            source_id: task.id.clone(),
-            source_label: task.title.clone(),
-            trigger_reason: trigger_reason.to_string(),
-            summary: task.prompt.clone(),
-            completed_work_ids: completed_ids,
-            profile_id,
-            required_harness: task.required_harness.clone(),
-            required_model: task.required_model.clone(),
-            proposed_work_items,
-            created_at: Utc::now(),
+        match &task.target {
+            ScheduleTarget::RunAgent { profile_id } => {
+                let wake_id = format!(
+                    "wake-sch-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let _ = self.agent_wake_tx().send(AgentWakeRequest {
+                    wake_id: wake_id.clone(),
+                    source_kind: "scheduler".to_string(),
+                    source_id: task.id.clone(),
+                    source_label: task.title.clone(),
+                    project_id: task.project_id.clone(),
+                    profile_id: profile_id.clone(),
+                    trigger_reason: trigger_reason.to_string(),
+                    context_prompt: task.prompt.clone(),
+                    completed_work_ids: completed_ids,
+                    required_harness: task.required_harness.clone(),
+                    required_model: task.required_model.clone(),
+                    skills: task.skills.clone(),
+                });
+                wake_id
+            }
+            ScheduleTarget::PingProject => {
+                let mut proposed_work_items = Vec::new();
+                if task.required_harness.is_some()
+                    || task.required_model.is_some()
+                    || !task.skills.is_empty()
+                    || task.access.is_some()
+                {
+                    proposed_work_items.push(anvil_projects::ProposedWorkItem {
+                        title: task.title.clone(),
+                        prompt: task.prompt.clone(),
+                        priority: 0,
+                        target_harness: task.required_harness.clone(),
+                        required_model: task.required_model.clone(),
+                        access: task.access,
+                        skills: task.skills.clone(),
+                        owned_paths: Vec::new(),
+                        role: Some("scheduled-task".to_string()),
+                    });
+                }
+                let signal_id = format!(
+                    "sig-sch-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let packet = ProjectSignalPacket {
+                    signal_id: signal_id.clone(),
+                    project_id: task.project_id.clone(),
+                    source_kind: ProjectSignalSourceKind::Scheduler,
+                    source_id: task.id.clone(),
+                    source_label: task.title.clone(),
+                    trigger_reason: trigger_reason.to_string(),
+                    summary: task.prompt.clone(),
+                    completed_work_ids: completed_ids,
+                    profile_id: None,
+                    required_harness: task.required_harness.clone(),
+                    required_model: task.required_model.clone(),
+                    proposed_work_items,
+                    created_at: Utc::now(),
+                };
+                let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                    project_id: task.project_id.clone(),
+                    signal: Box::new(packet),
+                });
+                signal_id
+            }
         }
     }
 
@@ -3419,30 +3526,25 @@ impl AnvilRuntime {
                 .registry()
                 .set_stack_drain_watermark(project_id, &batch_sig)
                 .await;
-            let packet = ProjectSignalPacket {
-                signal_id: format!(
-                    "sig-lst-{}",
+            let _ = self.agent_wake_tx().send(AgentWakeRequest {
+                wake_id: format!(
+                    "wake-lst-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..8]
                 ),
+                source_kind: "listener".to_string(),
+                source_id: "on_stack_drained".to_string(),
+                source_label: format!("Stack Drain Hook ({})", proj.name),
                 project_id: project_id.clone(),
-                source_kind: ProjectSignalSourceKind::Listener,
-                source_id: profile.id.clone(),
-                source_label: profile.name.clone(),
+                profile_id: profile.id.clone(),
                 trigger_reason: "stack_drained".to_string(),
-                summary: format!(
+                context_prompt: format!(
                     "Work stack drained (0 active, 0 queued, 0 open leases) after completing [{}].",
                     eligible.join(", ")
                 ),
                 completed_work_ids: eligible,
-                profile_id: Some(profile.id.clone()),
                 required_harness: None,
                 required_model: None,
-                proposed_work_items: Vec::new(),
-                created_at: Utc::now(),
-            };
-            let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                project_id: project_id.clone(),
-                signal: Box::new(packet),
+                skills: profile.skills.clone(),
             });
         }
     }

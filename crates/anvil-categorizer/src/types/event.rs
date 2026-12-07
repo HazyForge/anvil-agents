@@ -143,8 +143,30 @@ pub enum CategorizerEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<String>,
     },
-    /// Internal system signal packet sent directly into a project's Internal Signal Input Port
-    /// from an Event Listener (e.g. `on_stack_drained`), Project Timer, or Specialist Agent.
+    /// Global Scheduler (or a project lifecycle hook like `on_stack_drained`) pinged a reusable
+    /// read-only Specialist Agent on the Shared Agent Hall with target project context and
+    /// PM-configured references to wake it up. The Agent runs on `agent_hall` first and only
+    /// delivers its finished message (`ProjectSignalEmitted` with `source_kind="agent"`) to
+    /// the target Project Manager's Docking Pad afterward.
+    SchedulerPingedAgent {
+        wake_id: String,
+        /// `"scheduler"`, `"listener"`, or `"timer"`.
+        source_kind: String,
+        /// Origin ID (e.g. `sched-f57b9677` or `on_stack_drained`).
+        source_id: String,
+        source_label: String,
+        project_id: String,
+        profile_id: String,
+        trigger_reason: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_model: Option<String>,
+    },
+    /// Internal system signal packet delivered into a project's Docking Pad (`DOCK`)
+    /// from an Agent delivering its completed report/proposal (`source_kind="agent"`)
+    /// or a direct `PingProject` schedule (`source_kind="scheduler"`).
     ProjectSignalEmitted {
         signal_id: String,
         project_id: String,

@@ -70,6 +70,7 @@ pub enum VizEventKind {
     ProjectSignalEmitted,
     AgentProfileChanged,
     ScheduledTaskChanged,
+    SchedulerPingedAgent,
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
@@ -120,6 +121,7 @@ impl VizEventKind {
             Self::ProjectSignalEmitted => "project_signal_emitted",
             Self::AgentProfileChanged => "agent_profile_changed",
             Self::ScheduledTaskChanged => "scheduled_task_changed",
+            Self::SchedulerPingedAgent => "scheduler_pinged_agent",
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
@@ -762,6 +764,23 @@ pub enum VizEvent {
         fire_count: u64,
         action: String,
     },
+    /// Global Scheduler (or a project hook) pinged a reusable read-only Specialist Agent on the
+    /// Shared Agent Hall with context & references to wake it up before it reports back to the PM.
+    SchedulerPingedAgent {
+        wake_id: String,
+        /// `"scheduler"`, `"listener"`, or `"timer"`.
+        source_kind: String,
+        source_id: String,
+        source_label: String,
+        project_id: String,
+        profile_id: String,
+        trigger_reason: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_model: Option<String>,
+    },
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {
         project_id: String,
@@ -843,6 +862,7 @@ impl VizEvent {
             Self::ProjectSignalEmitted { .. } => VizEventKind::ProjectSignalEmitted,
             Self::AgentProfileChanged { .. } => VizEventKind::AgentProfileChanged,
             Self::ScheduledTaskChanged { .. } => VizEventKind::ScheduledTaskChanged,
+            Self::SchedulerPingedAgent { .. } => VizEventKind::SchedulerPingedAgent,
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,

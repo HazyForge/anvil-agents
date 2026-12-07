@@ -255,6 +255,22 @@ pub enum DaemonEvent {
         fire_count: u64,
         action: String,
     },
+    /// Global Scheduler (or a project hook) pinged a reusable read-only Specialist Agent on the
+    /// Shared Agent Hall with context & references to wake it up before it reports back to the PM.
+    SchedulerPingedAgent {
+        wake_id: String,
+        source_kind: String,
+        source_id: String,
+        source_label: String,
+        project_id: String,
+        profile_id: String,
+        trigger_reason: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_model: Option<String>,
+    },
     WorkspaceHostStatusChanged {
         project_id: String,
         host_id: NodeId,
@@ -341,6 +357,7 @@ impl DaemonEvent {
             | Self::ProjectSignalEmitted { .. }
             | Self::AgentProfileChanged { .. }
             | Self::ScheduledTaskChanged { .. }
+            | Self::SchedulerPingedAgent { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
 

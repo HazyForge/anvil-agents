@@ -41,7 +41,8 @@ pub use ports::{
     AdoptedRepoReport, BurstCategorizer, ResponseSpeaker, SpeakerOutput, WorkspaceAdopter,
 };
 pub use project_organizer::{
-    ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    AgentWakeRequest, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
+    ProjectStackOrganizer,
 };
 pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 pub use responder::HarnessResponder;

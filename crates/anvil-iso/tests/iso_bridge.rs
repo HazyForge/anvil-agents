@@ -2913,7 +2913,7 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
-        summary: "Test global scheduler, shared agent hall, north docking pad, and courier missions".into(),
+        summary: "Test PM -> Global Scheduler -> Agent Hall wake -> Agent Courier -> Project DOCK".into(),
         default_agent: "codex".into(),
     });
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
@@ -2935,6 +2935,7 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
         ],
         model: Some("gpt-6.2-sol".into()),
     });
+    // Phase 1: PM registers scheduled task in the Global Scheduler targeting `post-batch-griller`
     engine.apply(anvil_iso::VizEvent::ScheduledTaskChanged {
         task_id: "sch-grill-1".into(),
         project_id: "pulse-flags".into(),
@@ -2943,14 +2944,78 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
         schedule_kind: "one_shot".into(),
         interval_secs: None,
         next_run_at: "2026-12-07T00:45:00Z".into(),
-        target_kind: "ping_project".into(),
-        target_agent_id: None,
+        target_kind: "run_agent".into(),
+        target_agent_id: Some("post-batch-griller".into()),
         required_harness: Some("agy".into()),
         required_model: Some("gemini-4-neon-high".into()),
         enabled: true,
         fire_count: 0,
         action: "upserted".into(),
     });
+    let armed_scene = engine.render_scene();
+    // PM -> Global Scheduler registration wire exists, and standby Courier Bot parks at Agent Hall (NOT Scheduler)!
+    assert!(armed_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+            if id == "conn_pm_to_sched_sch-grill-1"
+    )));
+    assert!(
+        armed_scene
+            .courier_missions
+            .iter()
+            .all(|m| m.source_kind == "agent" && m.id == "courier_standby_agent_hall"),
+        "standby Courier Bot must park at Shared Agent Hall, never Global Scheduler"
+    );
+
+    // Phase 2: Global Scheduler fires and pings the Agent directly (`SchedulerPingedAgent`) — NO Courier yet!
+    engine.apply(anvil_iso::VizEvent::ScheduledTaskChanged {
+        task_id: "sch-grill-1".into(),
+        project_id: "pulse-flags".into(),
+        title: "One-shot AGY Grill-Me Check".into(),
+        prompt: "Run grill-me review with AGY.".into(),
+        schedule_kind: "one_shot".into(),
+        interval_secs: None,
+        next_run_at: "2026-12-07T00:45:00Z".into(),
+        target_kind: "run_agent".into(),
+        target_agent_id: Some("post-batch-griller".into()),
+        required_harness: Some("agy".into()),
+        required_model: Some("gemini-4-neon-high".into()),
+        enabled: false,
+        fire_count: 1,
+        action: "fired".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::SchedulerPingedAgent {
+        wake_id: "wake-sch-1".into(),
+        source_kind: "scheduler".into(),
+        source_id: "sch-grill-1".into(),
+        source_label: "One-shot AGY Grill-Me Check".into(),
+        project_id: "pulse-flags".into(),
+        profile_id: "post-batch-griller".into(),
+        trigger_reason: "scheduled_one_shot".into(),
+        summary: "Run grill-me review with AGY.".into(),
+        required_harness: Some("agy".into()),
+        required_model: Some("gemini-4-neon-high".into()),
+    });
+    let wake_scene = engine.render_scene();
+    assert!(wake_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+            if id == "conn_sched_to_agent_sch-grill-1"
+    )));
+    assert!(wake_scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::IsoBadge { id, pulse: true, .. }
+            if id == "sched_wake_badge_sch-grill-1"
+    )));
+    assert!(
+        wake_scene
+            .courier_missions
+            .iter()
+            .all(|m| m.phase == "idle"),
+        "Global Scheduler waking an Agent must NOT dispatch a Courier Bot to DOCK before the Agent finishes!"
+    );
+
+    // Phase 3: Work completes and the Agent finishes & delivers its message (`source_kind="agent"`) to `DOCK`!
     engine.apply(anvil_iso::VizEvent::WorkCompleted {
         project_id: "pulse-flags".into(),
         work_id: "wi-1".into(),
@@ -2964,25 +3029,29 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
         result_summary: "Rendered dashboard stats bar".into(),
     });
     engine.apply(anvil_iso::VizEvent::ProjectSignalEmitted {
-        signal_id: "sig-lst-1".into(),
+        signal_id: "sig-agent-1".into(),
         project_id: "pulse-flags".into(),
-        source_kind: "listener".into(),
+        source_kind: "agent".into(),
         source_id: "post-batch-griller".into(),
         source_label: "Post-Batch Griller".into(),
-        trigger_reason: "stack_drained".into(),
-        summary: "Work stack drained after [wi-1, wi-2]".into(),
+        trigger_reason: "scheduled_one_shot:proposal".into(),
+        summary: "Proposes AGY grill-me review after inspecting diff".into(),
         completed_work_ids: vec!["wi-1".into(), "wi-2".into()],
         proposed_work_titles: vec!["AGY Grill-Me Review".into()],
     });
 
     let scene = engine.render_scene();
-    // 1. Global Scheduler (`scheduler`) + armed task slab render!
+    // 1. Global Scheduler (`scheduler`) + Wake Ping Bus + task slab render!
     assert!(scene.nodes.iter().any(|n| n.node_id == "scheduler"));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, .. } if id == "sched_task_sch-grill-1"
     )));
-    // 2. North Courier Docking Pad (`DOCK`), Hook sensor (`HOOK!`), landed parcel (`DRAIN`), and live CourierMissionViz!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, .. } if id == "scheduler_ping_bus"
+    )));
+    // 2. North Courier Docking Pad (`DOCK`), landed Agent parcel (`PROP`), and live Agent Courier Mission from `agent_hall`!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::PortDock { id, stencil, .. }
@@ -2991,31 +3060,36 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "pdock_hook_pulse-flags" && lbl == "HOOK!"
+            if id == "pdock_pkt_pulse-flags" && lbl == "PROP"
     )));
-    assert!(scene.primitives.iter().any(|p| matches!(
-        p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "pdock_pkt_pulse-flags" && lbl == "DRAIN"
-    )));
-    assert!(
-        scene.courier_missions.iter().any(|m| {
+    let agent_hall_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "agent_hall")
+        .expect("agent_hall node");
+    let mission = scene
+        .courier_missions
+        .iter()
+        .find(|m| {
             m.project_id == "pulse-flags"
+                && m.source_kind == "agent"
                 && m.source_id == "post-batch-griller"
                 && m.phase == "handoff"
-        }),
-        "expected live courier mission in handoff phase for pulse-flags"
+        })
+        .expect("expected live Agent courier mission in handoff phase for pulse-flags");
+    assert!(
+        mission.origin.x >= agent_hall_node.bounds.min_x
+            && mission.origin.x <= agent_hall_node.bounds.max_x,
+        "Agent Courier Bot origin {:?} must depart from agent_hall {:?}, NOT Global Scheduler!",
+        mission.origin,
+        agent_hall_node.bounds
     );
-    // 3. Completed Work Stack History renders stacked green slabs (`✓2`) + wire to hook sensor!
+    assert_eq!(mission.required_harness.as_deref(), Some("agy"));
+    // 3. Completed Work Stack History renders stacked green slabs (`✓2`)!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
             if id.starts_with("pdone_pulse-flags_") && lbl == "✓2"
-    )));
-    assert!(scene.primitives.iter().any(|p| matches!(
-        p,
-        anvil_iso::RenderPrimitive::Connector { id, .. }
-            if id == "conn_history_to_hook_pulse-flags"
     )));
 }
 
