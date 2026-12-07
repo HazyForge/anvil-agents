@@ -468,9 +468,20 @@ pub enum ProjectManagerTool {
         row = 4,
         col = 0,
         mutates_stack = false,
-        desc = "Invoke a configured project Floor/Specialist Agent profile by `profile_id` (e.g. Lean verifier, spec enforcer, syntax/rules auditor, or custom job agent). Runs isolated with its own scoped skills/tools and returns structured findings directly to the Project Manager."
+        desc = "Invoke a shared read-only Specialist Agent profile by `profile_id` (e.g. Lean verifier, spec enforcer, griller, or drift watcher) scoped strictly to this project; returns structured findings or work proposals directly to the Project Manager."
     )]
     InvokeAgent,
+    #[tool(
+        name = "schedule_task",
+        label = "sched",
+        group = Control,
+        target = SpecialistAgent,
+        row = 4,
+        col = 1,
+        mutates_stack = true,
+        desc = "Create, list, or cancel durable one-shot (`after_secs`) or recurring (`interval_secs`) tasks on the Global Scheduler for this project (either pinging this project's Docking Pad directly or waking a shared read-only Specialist Agent)."
+    )]
+    ScheduleTask,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -628,7 +639,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 25);
+        assert_eq!(ProjectManagerTool::ALL.len(), 26);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

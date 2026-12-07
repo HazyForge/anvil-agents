@@ -1743,3 +1743,193 @@ async fn internal_stack_drained_signal_summons_specialist_proposes_agy_grill_me_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn schedule_task_persists_one_shot_and_interval_and_hard_enforces_harness_and_model_obligations() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(Project::new("pulse-flags", "Pulse Flags").with_summary("Feature flag service"))
+        .await
+        .unwrap();
+
+    // Turn 1: PM creates a one-shot task + an interval task via `schedule_task`, and queues wi-1 with hard required_harness + required_model.
+    // Turn 2: PM attempts to broker_lease with WRONG harness ("codex") -> MUST be rejected in Rust!
+    // Turn 3: PM attempts to broker_lease with right harness ("agy") + WRONG model ("gpt-6.2-sol") -> MUST be rejected in Rust!
+    // Turn 4: PM brokers lease with exact required harness ("agy") + required model ("gemini-4-neon-high") -> MUST succeed!
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![
+            ToolCall::new(
+                "tc-sch-1",
+                "schedule_task",
+                json!({
+                    "action": "create",
+                    "title": "One-shot AGY review",
+                    "prompt": "Run read-only grill-me check on Pulse Flags.",
+                    "after_secs": 30,
+                    "required_harness": "agy",
+                    "required_model": "gemini-4-neon-high"
+                }),
+            ),
+            ToolCall::new(
+                "tc-sch-2",
+                "schedule_task",
+                json!({
+                    "action": "create",
+                    "title": "Hourly drift watch",
+                    "prompt": "Check API schema drift.",
+                    "interval_secs": 3600,
+                    "target_agent_id": "drift-watch"
+                }),
+            ),
+            ToolCall::new(
+                "tc-add-1",
+                "add_todo",
+                json!({
+                    "title": "Obliged AGY review",
+                    "prompt": "Audit /api/flags/stats with AGY.",
+                    "priority": 5,
+                    "required_harness": "agy",
+                    "required_model": "gemini-4-neon-high"
+                }),
+            ),
+        ],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-lease-wrong-harness",
+            "broker_lease",
+            json!({
+                "claimed_work_ids": ["wi-1"],
+                "state": "active",
+                "harness": "codex",
+                "model": "gemini-4-neon-high",
+                "access": "read_only"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-lease-wrong-model",
+            "broker_lease",
+            json!({
+                "claimed_work_ids": ["wi-1"],
+                "state": "active",
+                "harness": "agy",
+                "model": "gpt-6.2-sol",
+                "access": "read_only"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-lease-ok",
+            "broker_lease",
+            json!({
+                "claimed_work_ids": ["wi-1"],
+                "state": "active",
+                "harness": "agy",
+                "model": "gemini-4-neon-high",
+                "access": "read_only",
+                "skills": ["grill-me"]
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text(
+        "Scheduled both tasks and obliged AGY + gemini-4-neon-high.",
+    ));
+
+    let organizer = HarnessProjectOrganizer::new(mock);
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    let global_context = registry.global_context().await.unwrap();
+    let plinth = registry.project_plinth(&pid, 1000, 3).await.unwrap();
+
+    let out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-sch-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Schedule & oblige AGY".into(),
+                directive: "Schedule a one-shot check and hourly drift check, and oblige AGY gemini-4-neon-high.".into(),
+                priority: 5,
+                source_message_ids: vec!["m-1".into()],
+                target_work_id: None,
+                history_tail: vec![],
+                global_context,
+                project_context: plinth.snapshot.render_compact(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organizer succeeded");
+    assert_eq!(out.tool_calls_executed, 6);
+
+    // 1. Both durable scheduled tasks persisted with exact schedule kinds & obligations!
+    let tasks = registry.list_scheduled_tasks(Some(&pid)).await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    let oneshot = tasks
+        .iter()
+        .find(|t| t.title == "One-shot AGY review")
+        .expect("one-shot task persisted");
+    assert_eq!(oneshot.required_harness.as_deref(), Some("agy"));
+    assert_eq!(oneshot.required_model.as_deref(), Some("gemini-4-neon-high"));
+    let recurring = tasks
+        .iter()
+        .find(|t| t.title == "Hourly drift watch")
+        .expect("interval task persisted");
+    assert!(matches!(
+        recurring.schedule,
+        anvil_projects::ScheduleKind::Interval { interval_secs: 3600, .. }
+    ));
+    assert!(matches!(
+        &recurring.target,
+        anvil_projects::ScheduleTarget::RunAgent { profile_id } if profile_id == "drift-watch"
+    ));
+
+    // 2. Verify tool call results proved Rust hard-rejected wrong harness & wrong model, then accepted exact match!
+    let mut rejected_wrong_harness = false;
+    let mut rejected_wrong_model = false;
+    let mut accepted_exact = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            success,
+            result_summary,
+            ..
+        } = ev
+        {
+            if tool_call_id == "tc-lease-wrong-harness" {
+                assert!(!success, "wrong harness must fail");
+                assert!(result_summary.contains("HARD CONSTRAINT VIOLATION"));
+                rejected_wrong_harness = true;
+            } else if tool_call_id == "tc-lease-wrong-model" {
+                assert!(!success, "wrong model must fail");
+                assert!(result_summary.contains("HARD CONSTRAINT VIOLATION"));
+                rejected_wrong_model = true;
+            } else if tool_call_id == "tc-lease-ok" {
+                assert!(success, "matching harness+model must succeed: {result_summary}");
+                accepted_exact = true;
+            }
+        }
+    }
+    assert!(rejected_wrong_harness, "must reject mismatched harness");
+    assert!(rejected_wrong_model, "must reject mismatched model");
+    assert!(accepted_exact, "must accept exact matching harness and model");
+
+    // 3. Only the obliged AGY lease exists on the project!
+    let leases = registry.list_active_leases(&pid).await.unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].harness_kind, HarnessKind::Agy);
+}

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::agent_profile::ScheduledTask;
 use super::id::{ProjectId, WorkItemId};
 use super::project::Project;
 use super::work_item::{SteeringNote, WorkItem};
@@ -65,5 +66,9 @@ pub enum ProjectEvent {
     KbUpdated {
         project_id: ProjectId,
         slug: String,
+    },
+    ScheduledTaskChanged {
+        task: ScheduledTask,
+        action: String,
     },
 }

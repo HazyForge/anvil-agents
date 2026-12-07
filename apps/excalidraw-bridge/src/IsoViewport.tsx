@@ -19,6 +19,12 @@ import {
   type EvaluatedParcel,
   type ShowcaseConveyorState,
 } from "./conveyorRender";
+import {
+  drawLiveCourierSprite,
+  evaluateCourierMission,
+  getLoadedCourierAtlasSync,
+  loadCourierAtlas,
+} from "./courierRenderer";
 
 const CELL_X_DX = 10.4;
 const CELL_X_DY = 6.0;
@@ -322,6 +328,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     };
     const staticLayerRef = useRef<StaticLayerCache | null>(null);
     const beamLaunchAtRef = useRef<Map<string, number>>(new Map());
+    const courierLaunchAtRef = useRef<Map<string, number>>(new Map());
     const fsEditPulseAtRef = useRef<Map<string, { seq: number; at: number }>>(new Map());
     const conveyorMotionRef = useRef<ConveyorMotionMode>(conveyorMotion);
     conveyorMotionRef.current = conveyorMotion;
@@ -367,6 +374,21 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         setPinned(null);
       }
     }, [selectedRouteId]);
+
+    // Preload the Anvil Packet Courier Bot 8-dir sprite atlas once and redraw when ready.
+    useEffect(() => {
+      let alive = true;
+      loadCourierAtlas()
+        .then(() => {
+          if (alive) requestRenderRef.current();
+        })
+        .catch(() => {
+          // Graceful fallback if atlas image is unavailable in a minimal test environment.
+        });
+      return () => {
+        alive = false;
+      };
+    }, []);
 
     const cameraRef = useRef({ panX: 0, panY: 0, zoom: 1.15 });
     const [zoomPct, setZoomPct] = useState(115);
@@ -2097,6 +2119,33 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           }
         }
 
+        // Live Anvil Packet Courier Bots (Global Scheduler & Shared Agent Hall -> Project Docking Pads)
+        let anyCourierAnimating = false;
+        const courierAtlas = getLoadedCourierAtlasSync();
+        const courierMissions = sceneRef.current?.courier_missions ?? [];
+        if (courierAtlas && courierMissions.length > 0) {
+          const liveMissionKeys = new Set<string>();
+          for (const mission of courierMissions) {
+            liveMissionKeys.add(`${mission.id}@${mission.event_tick}`);
+            const evaluated = evaluateCourierMission(
+              mission,
+              now,
+              courierLaunchAtRef.current,
+              courierAtlas,
+              motionMode
+            );
+            if (evaluated.activeMotion) {
+              anyCourierAnimating = true;
+            }
+            drawLiveCourierSprite(ctx, toScreen, evaluated, courierAtlas, cam.zoom);
+          }
+          for (const key of Array.from(courierLaunchAtRef.current.keys())) {
+            if (!liveMissionKeys.has(key)) {
+              courierLaunchAtRef.current.delete(key);
+            }
+          }
+        }
+
         // Pulsing notification badges on top
         for (const badge of badges) {
           if (!badge.pulse) continue;
@@ -2118,6 +2167,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           isDraggingNow ||
           anySpringActive ||
           anyBeamAnimating ||
+          anyCourierAnimating ||
           anyRouteTraveling ||
           (anyParcelMoving && !showcaseState && motionMode !== "off");
         lastThrottleMs = hasBriskMotion ? 16 : 48;

@@ -265,13 +265,26 @@ pub enum ClientRequest {
     },
     FireProjectSignal {
         project_id: String,
-        /// `"listener"`, `"timer"`, or `"agent"`.
+        /// `"listener"`, `"timer"`, `"scheduler"`, or `"agent"`.
         source_kind: String,
         source_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_id: Option<String>,
+    },
+    ListScheduledTasks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    UpsertScheduledTask {
+        task: Value,
+    },
+    DeleteScheduledTask {
+        task_id: String,
+    },
+    FireScheduledTask {
+        task_id: String,
     },
 
     // --- Device Pairing & Notification Hooks ---

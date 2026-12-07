@@ -180,14 +180,19 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "lane_q" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
         // ? Lookback AI (13.8 x 11.2) + north `lane_unsure_port_in` (-0.3) + `ftool_deck_lookback`
         "lane_unsure" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
+        // Global Scheduler station (13.0 x 10.6)
+        "scheduler" => IsoBounds::new(0.0, 0.0, 0.0, 13.0, 10.6, 4.2),
+        // Shared Read-Only Agent Hall (minimum 1-bay width; grows dynamically with registered shared agents)
+        "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 23.0, AGENT_FLOOR_D, 5.2),
         _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),
     }
 }
 
 /// True aggregate local bounds (relative to `project:{idx}` anchor), including the protruding
-/// west conveyor input dock (`p_in_dock_*` at `x = -2.1`), project pad, tool deck, and builder bay.
+/// west conveyor input dock (`p_in_dock_*` at `x = -2.1`), north Courier Docking Pad (`y = -2.6`),
+/// project pad, tool deck, and builder bay.
 pub const fn project_group_local_bounds() -> IsoBounds {
-    IsoBounds::new(-2.1, 0.0, 0.0, 16.0, 30.6, 5.5)
+    IsoBounds::new(-2.1, -2.6, 0.0, 16.0, 30.6, 5.5)
 }
 
 /// Preferred default slot coordinate for project index `pidx` before collision resolution.
@@ -258,36 +263,15 @@ pub fn fs_island_dimensions(
     }
 }
 
-/// Count unique configured/active Hook, Timer, or Specialist Agent bays on a project's Agents Floor.
-pub fn agents_floor_bay_count(proj: &ProjectVizState) -> usize {
-    let mut ids: BTreeSet<&str> = BTreeSet::new();
-    for id in proj.configured_triggers.keys() {
-        ids.insert(id.as_str());
-    }
-    for id in proj.specialist_agents.keys() {
-        ids.insert(id.as_str());
-    }
-    ids.len().min(4)
-}
-
-/// Single-source-of-truth `(total_w, total_d)` dimensions of a project's dedicated Hook & Timer Agents Floor.
-/// Returns `(0.0, 0.0)` when the project has no configured hook/timer/specialist agents.
-pub fn agents_floor_dimensions(proj: &ProjectVizState) -> (f64, f64) {
-    let n = agents_floor_bay_count(proj);
+/// Single-source-of-truth `(total_w, total_d)` dimensions of the Shared Read-Only Agent Hall (`agent_hall`)
+/// for `agent_count` reusable read-only Specialist Mini LLM Factories (clamped to `1..=4`).
+pub fn agent_hall_dimensions(agent_count: usize) -> (f64, f64) {
+    let n = agent_count.min(4);
     if n == 0 {
         return (0.0, 0.0);
     }
     let w = 1.6 + (n as f64) * AGENT_BAY_W + ((n.saturating_sub(1)) as f64) * AGENT_BAY_GAP;
     (w, AGENT_FLOOR_D)
-}
-
-/// Local bounds of a project's Hook & Timer Agents Floor relative to its anchor (`min_x = 0, min_y = 0`).
-pub fn agents_floor_local_bounds(proj: &ProjectVizState) -> IsoBounds {
-    let (w, d) = agents_floor_dimensions(proj);
-    if w <= 0.0 {
-        return IsoBounds::new(0.0, 0.0, 0.0, AGENT_BAY_W + 1.6, AGENT_FLOOR_D, 5.2);
-    }
-    IsoBounds::new(0.0, 0.0, 0.0, w, d, 5.2)
 }
 
 /// Local bounds of an FS Island relative to its anchor (`min_x = 0, min_y = 0`).

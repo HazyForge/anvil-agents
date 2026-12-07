@@ -4363,6 +4363,7 @@ impl LiveBridge {
             .collect();
         let kind = match source_kind.trim().to_ascii_lowercase().as_str() {
             "timer" => anvil_projects::ProjectSignalSourceKind::Timer,
+            "scheduler" => anvil_projects::ProjectSignalSourceKind::Scheduler,
             "agent" => anvil_projects::ProjectSignalSourceKind::Agent,
             _ => anvil_projects::ProjectSignalSourceKind::Listener,
         };
@@ -4395,6 +4396,160 @@ impl LiveBridge {
             "project_id": project_id,
             "source_kind": kind.as_str(),
             "source_id": source_id,
+        }))
+    }
+
+    /// List durable tasks on the Global Scheduler (all projects or filtered to one `project_id`).
+    pub async fn list_scheduled_tasks(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<Vec<anvil_projects::ScheduledTask>, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::ListScheduledTasks { project_id },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let tasks: Vec<anvil_projects::ScheduledTask> =
+                    serde_json::from_value(val["tasks"].clone()).unwrap_or_default();
+                return Ok(tasks);
+            }
+            return Ok(Vec::new());
+        }
+        let pid = project_id.map(ProjectId::new);
+        self.registry()
+            .await
+            .list_scheduled_tasks(pid.as_ref())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Create or update a durable task on the Global Scheduler.
+    pub async fn upsert_scheduled_task(
+        &self,
+        task_json: serde_json::Value,
+    ) -> Result<anvil_projects::ScheduledTask, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::UpsertScheduledTask { task: task_json },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let saved: anvil_projects::ScheduledTask =
+                    serde_json::from_value(val["task"].clone())
+                        .map_err(|e| format!("failed to parse scheduled task: {e}"))?;
+                return Ok(saved);
+            }
+            return Err("unexpected response from UpsertScheduledTask".into());
+        }
+        let parsed: anvil_projects::ScheduledTask = serde_json::from_value(task_json)
+            .map_err(|e| format!("invalid scheduled task JSON: {e}"))?;
+        self.registry()
+            .await
+            .upsert_scheduled_task(parsed)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Delete a durable task from the Global Scheduler.
+    pub async fn delete_scheduled_task(&self, task_id: String) -> Result<bool, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::DeleteScheduledTask { task_id },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                return Ok(val["deleted"].as_bool().unwrap_or(false));
+            }
+            return Ok(false);
+        }
+        self.registry()
+            .await
+            .delete_scheduled_task(&task_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Manually fire a durable scheduled task now (sending a Courier to its project Docking Pad or waking its read-only Specialist Agent).
+    pub async fn fire_scheduled_task(&self, task_id: String) -> Result<serde_json::Value, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::FireScheduledTask { task_id },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                return Ok(val);
+            }
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        let reg = self.registry().await;
+        let Some(mut task) = reg
+            .get_scheduled_task(&task_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Err(format!("scheduled task `{task_id}` not found"));
+        };
+        let completed_ids: Vec<String> = reg
+            .completed_work_history(&task.project_id, 10)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id.to_string())
+            .collect();
+        let signal_id = format!("sig-sch-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let mut packet = anvil_projects::ProjectSignalPacket::new(
+            signal_id.clone(),
+            task.project_id.clone(),
+            anvil_projects::ProjectSignalSourceKind::Scheduler,
+            task.id.clone(),
+            task.title.clone(),
+            "manual_fire",
+            task.prompt.clone(),
+        );
+        packet.completed_work_ids = completed_ids;
+        packet.profile_id = match &task.target {
+            anvil_projects::ScheduleTarget::PingProject => None,
+            anvil_projects::ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
+        };
+        packet.required_harness = task.required_harness.clone();
+        packet.required_model = task.required_model.clone();
+        task.advance_after_fire(chrono::Utc::now());
+        let _ = reg.upsert_scheduled_task(task.clone()).await;
+        let tx = { self.inner.read().await.floor_tx.clone() };
+        let _ = tx.send(ProjectFloorTrigger::InternalSignal {
+            project_id: task.project_id.clone(),
+            signal: Box::new(packet),
+        });
+        Ok(serde_json::json!({
+            "fired": true,
+            "task_id": task.id,
+            "signal_id": signal_id,
+            "project_id": task.project_id.as_str(),
         }))
     }
 
@@ -6732,6 +6887,43 @@ fn map_project_event(ev: ProjectEvent) -> VizEvent {
             title: slug.clone(),
             slug,
         },
+        ProjectEvent::ScheduledTaskChanged { task, action } => {
+            let (schedule_kind, interval_secs, next_run_at) = match task.schedule {
+                anvil_projects::ScheduleKind::OneShot { run_at } => {
+                    ("one_shot".to_string(), None, run_at.to_rfc3339())
+                }
+                anvil_projects::ScheduleKind::Interval {
+                    interval_secs,
+                    next_run_at,
+                } => (
+                    "interval".to_string(),
+                    Some(interval_secs),
+                    next_run_at.to_rfc3339(),
+                ),
+            };
+            let (target_kind, target_agent_id) = match task.target {
+                anvil_projects::ScheduleTarget::PingProject => ("ping_project".to_string(), None),
+                anvil_projects::ScheduleTarget::RunAgent { profile_id } => {
+                    ("run_agent".to_string(), Some(profile_id))
+                }
+            };
+            VizEvent::ScheduledTaskChanged {
+                task_id: task.id,
+                project_id: task.project_id.to_string(),
+                title: task.title,
+                prompt: task.prompt,
+                schedule_kind,
+                interval_secs,
+                next_run_at,
+                target_kind,
+                target_agent_id,
+                required_harness: task.required_harness,
+                required_model: task.required_model,
+                enabled: task.enabled,
+                fire_count: task.fire_count,
+                action,
+            }
+        }
         ProjectEvent::LeaseUpdated { lease } => VizEvent::LeaseUpdated {
             project_id: lease.project_id.to_string(),
             lease_id: lease.lease_id,

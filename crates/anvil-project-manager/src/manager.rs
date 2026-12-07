@@ -10,8 +10,9 @@ use anvil_categorizer::{
 use anvil_messages::BurstId;
 use anvil_projects::{
     AgentTrigger, ContextPolicy, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
-    NewWorkItem, ProjectId, ProjectRegistry, PropertyState, StackLease, ThreadOwnership,
-    ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
+    NewWorkItem, ProjectId, ProjectRegistry, PropertyState, ScheduleTarget, ScheduledTask,
+    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
+    WorkspaceBinding,
 };
 use anvil_tools::ProjectManagerTool;
 use anvil_workers::{
@@ -73,8 +74,9 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
 6. Multi-Harness Addressing (`harness` parameter & `set_builder_harness`):
    - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), `claude` (Claude Code, default `claude-opus-5-5`), and `agy` (Antigravity CLI, default `gemini-4-neon-high`).
    - Address specific builders directly by passing `harness="codex"` or `harness="claude"` to `broker_lease`, `feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`, and `abort_builder`, and tag `agent_name` in `add_todo`.
+   - **HARD OBLIGATION — Explicit `required_harness` / `required_model`:** Whenever a user request, scheduled task, or Courier Docking Pad proposal explicitly asks for a specific builder `harness` (e.g. `agy`, `claude`, `codex`, `pi`) and/or a specific `model` (e.g. `gemini-4-neon-high`, `claude-opus-5-5`, `gpt-6.2-sol`), YOU MUST OBLIGE! Pass `required_harness` / `required_model` to `add_todo` AND dispatch that exact `harness` and `model` to `feed_builder` / `broker_lease` (Rust enforces these constraints and rejects mismatches).
    - `set_builder_harness` only updates the project's default harness — it NEVER shuts down other running builders.
-   - When the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer `claude` (`model="claude-opus-5-5"`) — unless the user explicitly requested a different harness.
+   - When NO specific harness was requested and the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer `claude` (`model="claude-opus-5-5"`).
 
 7. Worktree Coordination, Soft Limit & Non-Timid Consolidation (`coordinate_worktrees`):
    - Each project has a configurable **soft** `desired_worktree_limit` (default `3`) shown under `Workspace & Builder Harness State`. Stay at or under `desired_worktree_limit` by default—this is soft coordination context, NOT a hard git wrapper.
@@ -91,10 +93,13 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
    - You may invoke any configured specialist on demand via `invoke_agent(profile_id, task, target_harness?)`. Specialists with `on_agent_settled` triggers ALSO run automatically whenever a matching builder settles, and their structured `Specialist Agent Reports` are delivered straight back to YOU.
    - **Hub-and-Spoke Findings Handoff:** Specialist agents never edit code or message builders directly — they return `pass`, `findings`, `escalate`, or structured `propose_work_item` packets back to YOU. When a specialist reports concrete `findings` (missed checks, contract drift, rule violations, or failed verification commands), do NOT prematurely mark the work `completed` or settle its lease: route a concise, targeted follow-up (`feed_builder` or `queue_follow_up`) back to the owning builder harness referencing the exact findings, and settle once verified!
 
-9. Internal Project Signals (Event Listeners, Project Timers, & Completed Work Stack History):
-   - Besides user chat clauses (arriving via the Splitter), a project can receive direct **Internal Project Signals** (`on_stack_drained` listener, `timer` schedule, or specialist work proposals) through its own Internal Input Port.
+9. Global Scheduler, Shared Read-Only Agents, Docking Pad & Completed Work Stack History:
+   - Use `schedule_task` whenever the user asks for a delayed one-shot task (`after_secs`) or a recurring periodic task (`interval_secs`). You may target either a direct project ping (omit `target_agent_id`) or a shared read-only Specialist Agent (`target_agent_id`), and attach explicit `required_harness` / `required_model` / `skills` / `access`.
+   - Besides user chat clauses (arriving via the Splitter), a project receives direct **Courier Docking Pad (`DOCK`) packets** from the Global Scheduler, `on_stack_drained` hooks, or Shared Read-Only Specialist Agents.
    - Each project maintains a durable **Completed Work Stack History** (`wi-1`, `wi-2`, ... with builder harness, origin, and summaries) that is automatically injected into your context AND into every builder's `stack-contract.md`.
-   - When an Internal Signal delivers a proposed follow-up work item (for example, launching `agy` with `access="read_only"` and `skills=["grill-me"]` once the stack drains), evaluate it and — if appropriate — queue it with `add_todo(..., origin="internal:<source_id>")` and dispatch it via `feed_builder` with the requested `harness`, `access`, and `skills`! Passing `origin="internal:<source_id>"` prevents infinite listener recursion while keeping the work tracked cleanly on the Outside Stack.
+   - When a Docking Pad courier delivers a message or work proposal:
+     1. ALWAYS call `inspect_working_thread` first to check active leases and open work items so you NEVER duplicate work someone is already doing!
+     2. Decide whether to enqueue (`add_todo(..., origin="internal:<source_id>", required_harness=..., required_model=...)`) and dispatch (`feed_builder` with the exact required `harness`, `model`, `access`, and `skills`) or call `keep_stack_unchanged`. Passing `origin="internal:<source_id>"` prevents infinite listener recursion.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -295,7 +300,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "prompt": { "type": "string", "description": "Clear actionable directive for the coding builder" },
                             "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" },
                             "agent_name": { "type": ["string", "null"], "description": "Optional target builder harness/role (e.g. 'codex', 'claude', 'agy', 'pi')" },
-                            "origin": { "type": ["string", "null"], "description": "Optional origin tag: omit/'user' for user requests, or 'internal:<source_id>' when queueing from an Internal Project Signal (listener/timer/specialist)" }
+                            "origin": { "type": ["string", "null"], "description": "Optional origin tag: omit/'user' for user requests, or 'internal:<source_id>' when queueing from a Docking Pad / Scheduler / Specialist signal" },
+                            "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Hard harness constraint when explicitly requested by user, scheduler, or specialist proposal (enforced in code — PM MUST oblige)" },
+                            "required_model": { "type": ["string", "null"], "description": "Hard model constraint when explicitly requested by user, scheduler, or specialist proposal (enforced in code — PM MUST oblige)" }
                         },
                         "required": ["title", "prompt", "priority"],
                         "additionalProperties": false
@@ -313,12 +320,25 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let mut new_item = NewWorkItem::new(title, prompt)
                             .with_priority(priority)
                             .with_source_messages(src_msgs);
-                        if let Some(agent) = args["agent_name"]
+                        if let Some(req_h) = args["required_harness"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            new_item = new_item.with_required_harness(req_h).with_agent(req_h);
+                        } else if let Some(agent) = args["agent_name"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
                             new_item = new_item.with_agent(agent);
+                        }
+                        if let Some(req_m) = args["required_model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            new_item = new_item.with_required_model(req_m);
                         }
                         if let Some(origin) = args["origin"]
                             .as_str()
@@ -890,6 +910,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "enum": ["project_only", "strict", "host_default", null],
                                 "description": "Host isolation policy for this builder ('project_only' default, 'strict' ignores repo AGENTS.md/CLAUDE.md too, 'host_default' loads host config)"
                             },
+                            "model": {
+                                "type": ["string", "null"],
+                                "description": "Optional explicit model requested for this lease (validated against work item required_model obligations)"
+                            },
                             "note": { "type": ["string", "null"], "description": "Concise broker decision / escalation note" }
                         },
                         "required": ["claimed_work_ids", "state"],
@@ -938,6 +962,43 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             _ => proj.properties.preferred_harness,
                         };
+                        let requested_model = args["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if state.is_open()
+                            && let Ok(stack) = reg.project_stack(&pid).await
+                        {
+                            for wid in &claimed {
+                                if let Some(item) = stack
+                                    .all_active()
+                                    .into_iter()
+                                    .chain(stack.queued.iter())
+                                    .find(|w| w.id == *wid)
+                                {
+                                    if let Some(ref req_h_str) = item.required_harness
+                                        && let Some(req_h) = HarnessKind::parse_loose(req_h_str)
+                                        && req_h != harness
+                                    {
+                                        return Ok(ToolOutput::error(format!(
+                                            "HARD CONSTRAINT VIOLATION: work item {} explicitly requires harness `{req_h}` — you MUST oblige and broker `{req_h}` instead of `{harness}`.",
+                                            item.id
+                                        )));
+                                    }
+                                    if let Some(ref req_m) = item.required_model
+                                        && !req_m.trim().is_empty()
+                                        && let Some(explicit_m) = requested_model
+                                        && !explicit_m.eq_ignore_ascii_case(req_m.trim())
+                                    {
+                                        return Ok(ToolOutput::error(format!(
+                                            "HARD CONSTRAINT VIOLATION: work item {} explicitly requires model `{}` — you MUST oblige instead of `{explicit_m}`.",
+                                            item.id,
+                                            req_m.trim()
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         let role = args["role"]
                             .as_str()
                             .map(str::trim)
@@ -1211,6 +1272,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         }
                         let report = run_specialist_agent(
                             spec_model,
+                            &pid,
                             &profile,
                             ws_path.as_deref().map(Path::new),
                             "pm_invoke",
@@ -1220,6 +1282,227 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         )
                         .await;
                         Ok(ToolOutput::text(report.render_for_pm()))
+                    }
+                },
+            );
+        }
+
+        {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::ScheduleTask,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["create", "list", "cancel"],
+                                "description": "Create a one-shot or recurring task on the Global Scheduler, list scheduled tasks for this project, or cancel one by task_id."
+                            },
+                            "task_id": {
+                                "type": ["string", "null"],
+                                "description": "Existing scheduled task ID (required when action='cancel')."
+                            },
+                            "title": {
+                                "type": ["string", "null"],
+                                "description": "Concise title for the scheduled task (required when action='create')."
+                            },
+                            "prompt": {
+                                "type": ["string", "null"],
+                                "description": "Full self-contained instruction delivered when the schedule fires (required when action='create')."
+                            },
+                            "after_secs": {
+                                "type": ["integer", "null"],
+                                "description": "One-shot delay in seconds from now (mutually exclusive with interval_secs)."
+                            },
+                            "interval_secs": {
+                                "type": ["integer", "null"],
+                                "description": "Recurring interval in seconds (mutually exclusive with after_secs)."
+                            },
+                            "target_agent_id": {
+                                "type": ["string", "null"],
+                                "description": "Optional shared read-only Specialist Agent profile_id to wake against this project; omit to ping this project's Docking Pad directly."
+                            },
+                            "required_harness": {
+                                "type": ["string", "null"],
+                                "enum": ["pi", "codex", "claude", "agy", null],
+                                "description": "Optional hard builder harness constraint when this task fires (PM MUST oblige)."
+                            },
+                            "required_model": {
+                                "type": ["string", "null"],
+                                "description": "Optional hard model constraint when this task fires (PM MUST oblige)."
+                            },
+                            "skills": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional skill names to carry onto the scheduled run."
+                            },
+                            "access": {
+                                "type": ["string", "null"],
+                                "enum": ["read_write", "read_only", null],
+                                "description": "Optional access mode requested when this task fires."
+                            }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let action = args["action"].as_str().unwrap_or("").trim();
+                        match action {
+                            "list" => match reg.list_scheduled_tasks(Some(&pid)).await {
+                                Ok(tasks) if tasks.is_empty() => Ok(ToolOutput::text(format!(
+                                    "No scheduled tasks registered on the Global Scheduler for `{pid}`."
+                                ))),
+                                Ok(tasks) => {
+                                    let lines: Vec<String> = tasks
+                                        .iter()
+                                        .map(|t| {
+                                            let cadence = match t.schedule {
+                                                anvil_projects::ScheduleKind::OneShot { run_at } => {
+                                                    format!("one_shot @ {}", run_at.to_rfc3339())
+                                                }
+                                                anvil_projects::ScheduleKind::Interval {
+                                                    interval_secs,
+                                                    next_run_at,
+                                                } => format!(
+                                                    "every {interval_secs}s (next {})",
+                                                    next_run_at.to_rfc3339()
+                                                ),
+                                            };
+                                            let tgt = match &t.target {
+                                                ScheduleTarget::PingProject => "ping_project".to_string(),
+                                                ScheduleTarget::RunAgent { profile_id } => {
+                                                    format!("agent:{profile_id}")
+                                                }
+                                            };
+                                            format!(
+                                                "- {} [{}] \"{}\" ({cadence} | target={tgt} | harness={} | model={} | fires={})",
+                                                t.id,
+                                                if t.enabled { "enabled" } else { "done/disabled" },
+                                                t.title,
+                                                t.required_harness.as_deref().unwrap_or("any"),
+                                                t.required_model.as_deref().unwrap_or("default"),
+                                                t.fire_count
+                                            )
+                                        })
+                                        .collect();
+                                    Ok(ToolOutput::text(format!(
+                                        "Global Scheduler tasks for `{pid}` ({}):\n{}",
+                                        tasks.len(),
+                                        lines.join("\n")
+                                    )))
+                                }
+                                Err(e) => Ok(ToolOutput::error(format!("schedule_task list failed: {e}"))),
+                            },
+                            "cancel" => {
+                                let tid = args["task_id"].as_str().unwrap_or("").trim().to_string();
+                                if tid.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "schedule_task(action='cancel') requires `task_id`",
+                                    ));
+                                }
+                                match reg.delete_scheduled_task(&tid).await {
+                                    Ok(true) => Ok(ToolOutput::text(format!(
+                                        "Cancelled Global Scheduler task `{tid}` for `{pid}`."
+                                    ))),
+                                    Ok(false) => Ok(ToolOutput::error(format!(
+                                        "scheduled task `{tid}` not found"
+                                    ))),
+                                    Err(e) => Ok(ToolOutput::error(format!(
+                                        "schedule_task cancel failed: {e}"
+                                    ))),
+                                }
+                            }
+                            "create" => {
+                                let title = args["title"].as_str().unwrap_or("").trim().to_string();
+                                let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                                if title.is_empty() || prompt.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "schedule_task(action='create') requires non-empty `title` and `prompt`",
+                                    ));
+                                }
+                                let after_secs = args["after_secs"].as_u64();
+                                let interval_secs = args["interval_secs"].as_u64();
+                                if after_secs.is_some() == interval_secs.is_some() {
+                                    return Ok(ToolOutput::error(
+                                        "provide EXACTLY ONE of `after_secs` (one-shot) or `interval_secs` (recurring)",
+                                    ));
+                                }
+                                let target = match args["target_agent_id"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(aid) => ScheduleTarget::RunAgent {
+                                        profile_id: aid.to_string(),
+                                    },
+                                    None => ScheduleTarget::PingProject,
+                                };
+                                let mut task = if let Some(secs) = after_secs {
+                                    ScheduledTask::new_one_shot(
+                                        pid.clone(),
+                                        title,
+                                        prompt,
+                                        secs,
+                                        target,
+                                    )
+                                } else {
+                                    ScheduledTask::new_interval(
+                                        pid.clone(),
+                                        title,
+                                        prompt,
+                                        interval_secs.unwrap_or(60),
+                                        target,
+                                    )
+                                };
+                                task.required_harness = args["required_harness"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_ascii_lowercase());
+                                task.required_model = args["required_model"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                task.skills = args["skills"]
+                                    .as_array()
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|v| v.as_str().map(str::trim))
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                task.access = args["access"]
+                                    .as_str()
+                                    .and_then(LeaseAccess::parse_loose);
+
+                                match reg.upsert_scheduled_task(task).await {
+                                    Ok(saved) => Ok(ToolOutput::text(format!(
+                                        "Scheduled `{}` on Global Scheduler for `{pid}`: \"{}\" (next_run={}, harness={}, model={})",
+                                        saved.id,
+                                        saved.title,
+                                        saved.next_run_at().to_rfc3339(),
+                                        saved.required_harness.as_deref().unwrap_or("any"),
+                                        saved.required_model.as_deref().unwrap_or("default"),
+                                    ))),
+                                    Err(e) => Ok(ToolOutput::error(format!(
+                                        "schedule_task create failed: {e}"
+                                    ))),
+                                }
+                            }
+                            other => Ok(ToolOutput::error(format!(
+                                "unsupported schedule_task action '{other}' (expected create|list|cancel)"
+                            ))),
+                        }
                     }
                 },
             );
@@ -3100,6 +3383,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             );
                             let report = run_specialist_agent(
                                 self.model.clone(),
+                                &project_id,
                                 &profile,
                                 ws_path.as_deref().map(Path::new),
                                 &reason,
@@ -3348,6 +3632,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     );
                     let report = run_specialist_agent(
                         self.model.clone(),
+                        &project_id,
                         &profile,
                         ws_path.as_deref().map(Path::new),
                         &signal.trigger_reason,
@@ -3356,22 +3641,26 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         events,
                     )
                     .await;
+                    let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
+                        signal_id: format!("sig-agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                        project_id: project_id.to_string(),
+                        source_kind: "agent".to_string(),
+                        source_id: profile.id.clone(),
+                        source_label: profile.name.clone(),
+                        trigger_reason: if report.proposed_work_items.is_empty() {
+                            format!("{}:handoff", signal.trigger_reason)
+                        } else {
+                            format!("{}:proposal", signal.trigger_reason)
+                        },
+                        summary: report.summary.clone(),
+                        completed_work_ids: signal.completed_work_ids.clone(),
+                        proposed_work_titles: report
+                            .proposed_work_items
+                            .iter()
+                            .map(|p| p.title.clone())
+                            .collect(),
+                    });
                     if !report.proposed_work_items.is_empty() {
-                        let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
-                            signal_id: format!("sig-agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                            project_id: project_id.to_string(),
-                            source_kind: "agent".to_string(),
-                            source_id: profile.id.clone(),
-                            source_label: profile.name.clone(),
-                            trigger_reason: format!("{}:proposal", signal.trigger_reason),
-                            summary: report.summary.clone(),
-                            completed_work_ids: signal.completed_work_ids.clone(),
-                            proposed_work_titles: report
-                                .proposed_work_items
-                                .iter()
-                                .map(|p| p.title.clone())
-                                .collect(),
-                        });
                         all_proposed.extend(report.proposed_work_items.clone());
                     }
                     specialist_report_md = report.render_for_pm();
@@ -3402,9 +3691,10 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let internal_origin = format!("internal:{}", signal.source_id);
                 let mut proposed_block = String::new();
                 if !all_proposed.is_empty() {
-                    proposed_block.push_str("## Proposed Work Items From Internal Signal (Ready For PM Decision)\n");
+                    proposed_block.push_str("## Proposed Work Items Dropped Off At Docking Pad (Ready For PM Decision)\n");
                     for (idx, item) in all_proposed.iter().enumerate() {
                         let harness_str = item.target_harness.as_deref().unwrap_or("default");
+                        let model_str = item.required_model.as_deref().unwrap_or("default");
                         let access_str = item.access.map(|a| a.as_str()).unwrap_or("read_write");
                         let skills_str = if item.skills.is_empty() {
                             "[]".to_string()
@@ -3413,7 +3703,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         };
                         let role_str = item.role.as_deref().unwrap_or("specialist-task");
                         proposed_block.push_str(&format!(
-                            "{}. **{}** (target_harness=`{harness_str}`, access=`{access_str}`, role=`{role_str}`, skills=`{skills_str}`, priority={})\n   Prompt: {}\n",
+                            "{}. **{}** (target_harness=`{harness_str}`, required_model=`{model_str}`, access=`{access_str}`, role=`{role_str}`, skills=`{skills_str}`, priority={})\n   Prompt: {}\n",
                             idx + 1,
                             item.title,
                             item.priority,
@@ -3423,21 +3713,30 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     proposed_block.push('\n');
                 }
 
+                let mut req_constraints = String::new();
+                if let Some(ref rh) = signal.required_harness {
+                    req_constraints.push_str(&format!("- HARD REQUIRED HARNESS (MUST OBLIGE): `{rh}`\n"));
+                }
+                if let Some(ref rm) = signal.required_model {
+                    req_constraints.push_str(&format!("- HARD REQUIRED MODEL (MUST OBLIGE): `{rm}`\n"));
+                }
+
                 let prompt = format!(
-                    "## Trigger: Internal Project Signal ({} · {} · source=`{}`)\n\
-                     This packet arrived directly into `{project_id}`'s Internal Signal Input Port (not from user chat / Splitter).\n\
-                     - Signal summary: {}\n\
+                    "## Trigger: Courier Docking Pad Delivery ({} · {} · source=`{}`)\n\
+                     A Courier delivered this packet to `{project_id}`'s Docking Pad (`DOCK`) from the Global Scheduler / Shared Read-Only Agent Hall (not from user chat / Splitter).\n\
+                     - Packet summary: {}\n\
                      - Completed batch work IDs: [{}]\n\
-                     - Required `origin` tag if you enqueue work from this signal: `\"{internal_origin}\"` (pass `origin=\"{internal_origin}\"` to `add_todo` so listeners do not loop infinitely!)\n\n\
+                     {}\
+                     - Required `origin` tag if you enqueue work from this packet: `\"{internal_origin}\"` (pass `origin=\"{internal_origin}\"` to `add_todo` so listeners do not loop infinitely!)\n\n\
                      {}\
                      {}\
                      ## Instructions For Project Manager\n\
-                     1. Decide using your normal tools whether to accept and enqueue/dispatch the proposed work item(s) above.\n\
-                     2. If accepting a proposed work item (such as launching `agy` with `access=\"read_only\"` and `skills=[\"grill-me\"]`), call:\n\
-                        - `add_todo(title=..., prompt=..., priority=..., agent_name=<target_harness>, origin=\"{internal_origin}\")`\n\
-                        - `feed_builder(work_ids=[<new wi-N>], harness=<target_harness>, access=<access>, role=<role>, skills=<skills>, context_policy=\"project_only\", prompt=...)`\n\
-                     3. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\
-                     4. If no action is warranted, call `keep_stack_unchanged`.\n\n\
+                     1. FIRST call `inspect_working_thread` to check active leases and open work items so you NEVER duplicate work someone is already doing.\n\
+                     2. Decide using your normal tools whether to create work item(s) and assign them to an appropriate builder with a lease (or call `keep_stack_unchanged` if already covered or no action needed).\n\
+                     3. If accepting/enqueuing work (and remember: if a specific `harness` or `model` was requested, you MUST oblige — pass `required_harness` / `required_model` to `add_todo` and exact `harness` / `model` to `feed_builder`!):\n\
+                        - `add_todo(title=..., prompt=..., priority=..., agent_name=<harness>, required_harness=<if specified>, required_model=<if specified>, origin=\"{internal_origin}\")`\n\
+                        - `feed_builder(work_ids=[<new wi-N>], harness=<harness>, model=<if specified>, access=<access>, role=<role>, skills=<skills>, context_policy=\"project_only\", prompt=...)`\n\
+                     4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                      ## GlobalProjectContext\n{}\n",
                     signal.source_kind.as_str(),
@@ -3445,10 +3744,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     signal.source_id,
                     signal.summary,
                     signal.completed_work_ids.join(", "),
+                    req_constraints,
                     if specialist_report_md.is_empty() {
                         String::new()
                     } else {
-                        format!("## Specialist Agent Report\n{specialist_report_md}\n")
+                        format!("## Read-Only Specialist Agent Report\n{specialist_report_md}\n")
                     },
                     proposed_block,
                     live_global.render_for_prompt()
@@ -3649,32 +3949,72 @@ async fn dispatch_to_builder(
         )));
     };
 
-    // Resolve target harness: explicit arg -> first work item's `agent_name` -> project preferred_harness.
+    // Enforce HARD `required_harness` / `required_model` constraints on all targeted work items!
     let mut work_item_harness: Option<HarnessKind> = None;
-    if target.harness.is_none()
-        && let Some(first_wid) = work_ids.first()
-        && let Ok(stack) = reg.project_stack(pid).await
-    {
-        let found = stack
+    let mut enforced_harness: Option<HarnessKind> = None;
+    let mut enforced_model: Option<String> = None;
+    if let Ok(stack) = reg.project_stack(pid).await {
+        let open_items: Vec<_> = stack
             .all_active()
             .into_iter()
             .chain(stack.queued.iter())
-            .find(|w| w.id.as_str() == first_wid);
-        if let Some(item) = found {
-            work_item_harness = HarnessKind::parse_loose(&item.agent_name);
+            .collect();
+        for wid in &work_ids {
+            if let Some(item) = open_items.iter().find(|w| w.id.as_str() == wid.as_str()) {
+                if work_item_harness.is_none() {
+                    work_item_harness = HarnessKind::parse_loose(&item.agent_name);
+                }
+                if let Some(ref req_h_str) = item.required_harness
+                    && let Some(req_h) = HarnessKind::parse_loose(req_h_str)
+                {
+                    if let Some(prev) = enforced_harness
+                        && prev != req_h
+                    {
+                        return Ok(ToolOutput::error(format!(
+                            "HARD CONSTRAINT CONFLICT: work items [{}] require different harnesses (`{prev}` vs `{req_h}`) — dispatch them separately.",
+                            work_ids.join(", ")
+                        )));
+                    }
+                    if let Some(explicit_h) = target.harness
+                        && explicit_h != req_h
+                    {
+                        return Ok(ToolOutput::error(format!(
+                            "HARD CONSTRAINT VIOLATION: work item {} explicitly requires harness `{req_h}` — you MUST oblige and dispatch `{req_h}` instead of `{explicit_h}`.",
+                            item.id
+                        )));
+                    }
+                    enforced_harness = Some(req_h);
+                }
+                if let Some(ref req_m) = item.required_model
+                    && !req_m.trim().is_empty()
+                {
+                    let req_m = req_m.trim().to_string();
+                    if let Some(ref explicit_m) = target.model
+                        && !explicit_m.trim().eq_ignore_ascii_case(&req_m)
+                    {
+                        return Ok(ToolOutput::error(format!(
+                            "HARD CONSTRAINT VIOLATION: work item {} explicitly requires model `{req_m}` — you MUST oblige instead of `{explicit_m}`.",
+                            item.id
+                        )));
+                    }
+                    enforced_model = Some(req_m);
+                }
+            }
         }
     }
-    let harness = target
-        .harness
+    let harness = enforced_harness
+        .or(target.harness)
         .or(work_item_harness)
         .unwrap_or(proj.properties.preferred_harness);
-    let model = target.model.unwrap_or_else(|| {
-        if harness == proj.properties.preferred_harness {
-            proj.properties.preferred_model.clone()
-        } else {
-            harness.default_model().to_string()
-        }
-    });
+    let model = enforced_model
+        .or(target.model)
+        .unwrap_or_else(|| {
+            if harness == proj.properties.preferred_harness {
+                proj.properties.preferred_model.clone()
+            } else {
+                harness.default_model().to_string()
+            }
+        });
 
     if mode != DispatchMode::Steer
         && let Ok(Some(existing_lease)) = reg.get_active_lease_for_harness(pid, harness).await

@@ -23,12 +23,12 @@ pub use store::InMemoryProjectStore;
 pub use store::SqliteProjectStore;
 pub use types::{
     AgentProfile, AgentTrigger, ContextPolicy, DEFAULT_BUILDER_MODEL,
-    DEFAULT_DESIRED_WORKTREE_LIMIT, GitCommitSummary, GitRepoSnapshot, GlobalProjectContext,
-    HarnessEventRecord, HarnessKind, KbDoc, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict,
-    LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
+    DEFAULT_DESIRED_WORKTREE_LIMIT, GLOBAL_AGENT_SCOPE, GitCommitSummary, GitRepoSnapshot,
+    GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc, LOCAL_WORKER_ID, LeaseAccess,
+    LeaseConflict, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
     ProjectPlinthContext, ProjectProperties, ProjectSignalPacket, ProjectSignalSourceKind,
-    ProjectSnapshot, ProjectStack, PropertyState, ProposedWorkItem, SpecialistAgentReport,
-    SpecialistCommandOutcome, StackLease, SteeringNote, ThreadOwnership, ThreadStatus,
-    TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
-    lease_scope_paths_overlap, normalize_lease_scope_path, sanitize_profile_id,
+    ProjectSnapshot, ProjectStack, PropertyState, ProposedWorkItem, ScheduleKind, ScheduleTarget,
+    ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome, StackLease, SteeringNote,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkerId,
+    WorkspaceBinding, lease_scope_paths_overlap, normalize_lease_scope_path, sanitize_profile_id,
 };

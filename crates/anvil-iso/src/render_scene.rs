@@ -5,15 +5,15 @@ use anvil_tools::{CapabilityKind, HarnessFactoryId, ProjectManagerTool, ToolGrou
 use crate::belt_router::{BeltRouter, BeltSpec, BeltTerminal, ObstacleRect};
 use crate::events::VizEventKind;
 use crate::floor_layout::{
-    AGENT_BAY_GAP, AGENT_BAY_W, MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, agents_floor_bay_count,
-    agents_floor_dimensions, fs_island_dimensions, fs_tree_plinth_dimensions,
+    AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, MAX_VISIBLE_WORKTREES, WT_BOARD_GAP,
+    agent_hall_dimensions, fs_island_dimensions, fs_tree_plinth_dimensions,
     preferred_project_slot, sync_node_group_bounds, worktree_board_dimensions,
 };
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
 use crate::render_ir::{
-    AnimHint, BeltChevronStyle, BeltRailStyle, DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir,
-    ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
+    AnimHint, BeltChevronStyle, BeltRailStyle, CourierMissionViz, DraggableNodeInfo, InspectInfo,
+    IsoBounds, IsoDir, ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
 };
 use crate::rules::BehaviorOp;
 use crate::scene::{
@@ -224,15 +224,23 @@ impl IsoSceneEngine {
     pub fn render_scene(&self) -> RenderScene {
         let mut nodes: Vec<DraggableNodeInfo> = Vec::new();
         let mut primitives: Vec<RenderPrimitive> = Vec::new();
+        let mut courier_missions: Vec<CourierMissionViz> = Vec::new();
 
         let history_cell = self.anchor("history", IsoCoord::new(-13.0, 0.0, 0.0));
         let belt_cell = self.anchor("belt", IsoCoord::new(19.0, 0.0, 0.0));
         let splitter_cell = self.anchor("router_splitter", IsoCoord::new(35.0, 6.0, 0.0));
         let outbound_bus_cell = self.anchor("outbound_bus", IsoCoord::new(18.0, -24.0, 0.0));
         let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
+        let scheduler_cell = self.anchor("scheduler", IsoCoord::new(68.0, -17.0, 0.0));
+        let agent_hall_cell = self.anchor("agent_hall", IsoCoord::new(84.0, -17.0, 0.0));
         let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
         let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 21.0, 0.0));
         let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
+
+        // Stable sorted bay ordering for the Shared Read-Only Agent Hall (`agent_hall`).
+        let mut agent_hall_ids: Vec<String> = self.global_agents.keys().cloned().collect();
+        agent_hall_ids.sort();
+        agent_hall_ids.truncate(4);
 
         let on_belt_bursts: Vec<_> = self
             .flushed_bursts
@@ -2047,277 +2055,213 @@ impl IsoSceneEngine {
             });
 
             // -----------------------------------------------------------------
-            // INTERNAL PROJECT SIGNAL APRON (West side beside IN dock):
-            //   1) Event Listener (`plistener_*`, y=0.6..2.35): watches OnStackDrained / OnAgentSettled
-            //   2) Project Timer (`ptimer_*`, y=2.65..4.4): periodic scheduled triggers
-            //   3) Internal Signal Input Port (`p_sig_in_*`, y=7.95..9.8): dedicated non-splitter ingress
+            // NORTH COURIER DOCKING PAD (`DOCK`, y = pcell.y - 2.4 .. pcell.y):
+            // Faces the open corridor toward the Global Scheduler (`scheduler`)
+            // and Shared Read-Only Agent Hall (`agent_hall`). Animated Packet
+            // Courier Bots walk from those global stations to drop off scheduled
+            // pings, stack-drain alerts, and specialist proposals directly into
+            // the Project Manager (bypasses the Chat Splitter).
             // -----------------------------------------------------------------
-            let armed_listeners: Vec<&crate::scene::ConfiguredTriggerViz> = proj
-                .configured_triggers
+            let armed_global_hooks: Vec<&crate::scene::GlobalAgentViz> = self
+                .global_agents
                 .values()
-                .filter(|t| {
-                    t.enabled && (t.has_stack_drained_listener || t.has_agent_settled_listener)
+                .filter(|a| {
+                    a.enabled && (a.has_stack_drained_listener || a.has_agent_settled_listener)
                 })
                 .collect();
-            let armed_timers: Vec<&crate::scene::ConfiguredTriggerViz> = proj
-                .configured_triggers
+            let proj_schedules: Vec<&crate::scene::ScheduledTaskViz> = self
+                .scheduled_tasks
                 .values()
-                .filter(|t| t.enabled && t.timer_interval_secs.is_some())
+                .filter(|t| t.project_id == proj.id && t.enabled)
                 .collect();
             let latest_sig = proj.recent_signals.last();
             let sig_is_fresh = latest_sig
                 .is_some_and(|s| self.event_count.saturating_sub(s.tick) <= 6);
             let listener_firing = sig_is_fresh
                 && latest_sig.is_some_and(|s| s.source_kind == "listener");
-            let timer_firing = sig_is_fresh
-                && latest_sig.is_some_and(|s| s.source_kind == "timer");
-            let agent_proposing = sig_is_fresh
-                && latest_sig.is_some_and(|s| s.source_kind == "agent");
+            let sig_count = proj.recent_signals.len();
+            let dock_armed = !proj_schedules.is_empty() || !armed_global_hooks.is_empty();
 
-            // 1. Event Listener Module (`EVT`)
-            let listener_armed = !armed_listeners.is_empty();
-            let listener_pal = if listener_firing {
+            let dock_pal = if sig_is_fresh {
                 IsoPalette::Orange
-            } else if listener_armed {
+            } else if latest_sig.is_some_and(|s| s.source_kind == "agent") {
+                IsoPalette::Purple
+            } else if dock_armed || sig_count > 0 {
                 IsoPalette::Cyan
             } else {
                 IsoPalette::Grey
             };
-            let listener_fields: Vec<(String, String)> = if armed_listeners.is_empty() {
-                vec![("Status".into(), "No event listeners configured".into())]
-            } else {
-                armed_listeners
+
+            // 1. Ground Landing Apron slab (`pdock_apron_*`)
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pdock_apron_{}", proj.id),
+                node_id: node_key.clone(),
+                x: pcell.x + 9.0,
+                y: pcell.y - 2.5,
+                z: 0.0,
+                w: 5.8,
+                d: 2.5,
+                h: 0.24,
+                palette: dock_pal,
+                opacity: if sig_is_fresh || dock_armed || sig_count > 0 {
+                    0.46
+                } else {
+                    0.26
+                },
+                dashed: !sig_is_fresh && !dock_armed && sig_count == 0,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: None,
+            });
+
+            // 2. Compact Global Hook Indicator on the west cheek of the Docking Pad (when shared hooks watch this floor)
+            if !armed_global_hooks.is_empty() || listener_firing {
+                let hook_fields: Vec<(String, String)> = armed_global_hooks
                     .iter()
-                    .map(|l| {
+                    .map(|a| {
                         let mut kinds = Vec::new();
-                        if l.has_stack_drained_listener {
+                        if a.has_stack_drained_listener {
                             kinds.push("on_stack_drained");
                         }
-                        if l.has_agent_settled_listener {
+                        if a.has_agent_settled_listener {
                             kinds.push("on_agent_settled");
                         }
-                        (l.profile_id.clone(), format!("{} [{}]", l.profile_name, kinds.join(", ")))
-                    })
-                    .collect()
-            };
-            primitives.push(RenderPrimitive::Box {
-                id: format!("plistener_{}", proj.id),
-                node_id: node_key.clone(),
-                x: pcell.x - 2.1,
-                y: pcell.y + 0.6,
-                z: 0.0,
-                w: 2.0,
-                d: 1.75,
-                h: if listener_firing {
-                    1.45
-                } else if listener_armed {
-                    1.05
-                } else {
-                    0.55
-                },
-                palette: listener_pal,
-                opacity: if listener_armed || listener_firing { 0.96 } else { 0.58 },
-                dashed: !listener_armed && !listener_firing,
-                struck: false,
-                face_label: Some(if listener_firing {
-                    "EVT!".into()
-                } else if listener_armed {
-                    format!("EVT·{}", armed_listeners.len())
-                } else {
-                    "EVT".into()
-                }),
-                anim: if listener_firing {
-                    AnimHint::PulseActive
-                } else {
-                    AnimHint::Static
-                },
-                inspect: Some(InspectInfo {
-                    title: format!("Project Event Listener — {}", proj.name),
-                    badge: if listener_firing {
-                        "FIRING".into()
-                    } else if listener_armed {
-                        format!("{} ARMED", armed_listeners.len())
-                    } else {
-                        "IDLE".into()
-                    },
-                    accent: if listener_firing { "#ea580c" } else { "#0e7490" }.into(),
-                    subtitle: Some(
-                        "Watches project stack lifecycle (e.g. on_stack_drained) and sends packets straight into the SIG input port".into(),
-                    ),
-                    body: latest_sig
-                        .filter(|s| s.source_kind == "listener")
-                        .map(|s| format!("Last fired ({}): {}", s.trigger_reason, s.summary)),
-                    fields: listener_fields,
-                }),
-            });
-
-            // 2. Project Timer Module (`TMR`)
-            let timer_armed = !armed_timers.is_empty();
-            let shortest_interval = armed_timers
-                .iter()
-                .filter_map(|t| t.timer_interval_secs)
-                .min();
-            let timer_label = if timer_firing {
-                "TMR!".to_string()
-            } else if let Some(secs) = shortest_interval {
-                if secs >= 60 && secs % 60 == 0 {
-                    format!("{}m", secs / 60)
-                } else {
-                    format!("{secs}s")
-                }
-            } else {
-                "TMR".to_string()
-            };
-            let timer_pal = if timer_firing {
-                IsoPalette::Orange
-            } else if timer_armed {
-                IsoPalette::Blue
-            } else {
-                IsoPalette::Grey
-            };
-            let timer_fields: Vec<(String, String)> = if armed_timers.is_empty() {
-                vec![("Status".into(), "No project timers configured".into())]
-            } else {
-                armed_timers
-                    .iter()
-                    .map(|t| {
                         (
-                            t.profile_id.clone(),
-                            format!(
-                                "{} (every {}s)",
-                                t.profile_name,
-                                t.timer_interval_secs.unwrap_or(0)
-                            ),
+                            a.profile_id.clone(),
+                            format!("{} [{}]", a.profile_name, kinds.join(", ")),
                         )
                     })
-                    .collect()
-            };
-            primitives.push(RenderPrimitive::Box {
-                id: format!("ptimer_{}", proj.id),
-                node_id: node_key.clone(),
-                x: pcell.x - 2.1,
-                y: pcell.y + 2.65,
-                z: 0.0,
-                w: 2.0,
-                d: 1.75,
-                h: if timer_firing {
-                    1.45
-                } else if timer_armed {
-                    1.05
-                } else {
-                    0.55
-                },
-                palette: timer_pal,
-                opacity: if timer_armed || timer_firing { 0.96 } else { 0.58 },
-                dashed: !timer_armed && !timer_firing,
-                struck: false,
-                face_label: Some(timer_label),
-                anim: if timer_firing {
-                    AnimHint::PulseActive
-                } else {
-                    AnimHint::Static
-                },
-                inspect: Some(InspectInfo {
-                    title: format!("Project Timer — {}", proj.name),
-                    badge: if timer_firing {
-                        "TICKING".into()
-                    } else if timer_armed {
-                        format!("{} ARMED", armed_timers.len())
-                    } else {
-                        "IDLE".into()
-                    },
-                    accent: if timer_firing { "#ea580c" } else { "#1d4ed8" }.into(),
-                    subtitle: Some(
-                        "Scheduled periodic timer emitting direct Internal Signal packets into this project's SIG input port".into(),
-                    ),
-                    body: latest_sig
-                        .filter(|s| s.source_kind == "timer")
-                        .map(|s| format!("Last tick ({}): {}", s.trigger_reason, s.summary)),
-                    fields: timer_fields,
-                }),
-            });
-
-            // 3. Dedicated Internal Project Signal Input Port (`SIG`) — completely distinct from Splitter `IN·A`
-            let sig_count = proj.recent_signals.len();
-            let sig_port_pal = if sig_is_fresh {
-                IsoPalette::Orange
-            } else if sig_count > 0 || listener_armed || timer_armed {
-                IsoPalette::Purple
-            } else {
-                IsoPalette::Grey
-            };
-            let mut sig_fields = vec![
-                ("Project".into(), proj.id.clone()),
-                ("Total Internal Signals".into(), sig_count.to_string()),
-            ];
-            if let Some(sig) = latest_sig {
-                sig_fields.push(("Latest Source".into(), format!("{} ({})", sig.source_label, sig.source_kind)));
-                sig_fields.push(("Trigger".into(), sig.trigger_reason.clone()));
-                if !sig.completed_work_ids.is_empty() {
-                    sig_fields.push(("Completed Batch".into(), sig.completed_work_ids.join(", ")));
-                }
-                if !sig.proposed_work_titles.is_empty() {
-                    sig_fields.push(("Proposed Work".into(), sig.proposed_work_titles.join(" · ")));
-                }
-            }
-            primitives.push(RenderPrimitive::PortDock {
-                id: format!("p_sig_in_{}", proj.id),
-                node_id: node_key.clone(),
-                role: "input".into(),
-                x: pcell.x - 2.1,
-                y: pcell.y + 7.95,
-                z: 0.0,
-                w: 2.0,
-                d: 1.85,
-                facing: IsoDir::NegX,
-                stencil: "SIG".into(),
-                palette: sig_port_pal,
-                active: sig_is_fresh || sig_count > 0,
-                queued_count: sig_count,
-                inspect: Some(InspectInfo {
-                    title: format!("{} Internal Signal Port (SIG)", proj.name),
-                    badge: if sig_is_fresh {
-                        "INCOMING".into()
-                    } else {
-                        format!("{sig_count} signals")
-                    },
-                    accent: if sig_is_fresh { "#ea580c" } else { "#7e22ce" }.into(),
-                    subtitle: Some(
-                        "Direct internal project ingress from Listeners, Timers, and Specialist Agents (bypasses Chat Splitter)".into(),
-                    ),
-                    body: latest_sig.map(|s| s.summary.clone()),
-                    fields: sig_fields,
-                }),
-            });
-
-            // Live Internal Signal Packet cube + wire routing into PM AI when a signal arrives
-            if let Some(sig) = latest_sig {
-                let pkt_label = if sig.source_kind == "timer" {
-                    "TMR".to_string()
-                } else if sig.source_kind == "agent" {
-                    "PROP".to_string()
-                } else {
-                    "DRAIN".to_string()
-                };
+                    .collect();
                 primitives.push(RenderPrimitive::Box {
-                    id: format!("psig_pkt_{}", proj.id),
+                    id: format!("pdock_hook_{}", proj.id),
                     node_id: node_key.clone(),
-                    x: pcell.x - 1.75,
-                    y: pcell.y + 8.3,
-                    z: 0.95,
-                    w: 1.3,
-                    d: 1.15,
-                    h: if sig_is_fresh { 1.05 } else { 0.65 },
-                    palette: if sig_is_fresh {
+                    x: pcell.x + 7.1,
+                    y: pcell.y - 1.9,
+                    z: 0.0,
+                    w: 1.65,
+                    d: 1.5,
+                    h: if listener_firing { 1.15 } else { 0.62 },
+                    palette: if listener_firing {
                         IsoPalette::Orange
-                    } else if sig.source_kind == "agent" {
-                        IsoPalette::Purple
-                    } else if sig.source_kind == "timer" {
-                        IsoPalette::Blue
                     } else {
                         IsoPalette::Cyan
                     },
-                    opacity: if sig_is_fresh { 1.0 } else { 0.82 },
+                    opacity: 0.94,
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(if listener_firing {
+                        "HOOK!".into()
+                    } else {
+                        format!("HK·{}", armed_global_hooks.len().max(1))
+                    }),
+                    anim: if listener_firing {
+                        AnimHint::PulseActive
+                    } else {
+                        AnimHint::Static
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("Shared Stack Hook Sensor — {}", proj.name),
+                        badge: if listener_firing {
+                            "TRIGGERED".into()
+                        } else {
+                            format!("{} SHARED", armed_global_hooks.len())
+                        },
+                        accent: if listener_firing { "#ea580c" } else { "#0e7490" }.into(),
+                        subtitle: Some(
+                            "Wakes reusable read-only Specialist Agents in the Shared Agent Hall when this project's stack drains".into(),
+                        ),
+                        body: latest_sig
+                            .filter(|s| s.source_kind == "listener")
+                            .map(|s| format!("Last fired ({}): {}", s.trigger_reason, s.summary)),
+                        fields: hook_fields,
+                    }),
+                });
+            }
+
+            // 3. Dedicated North Courier Docking Pad Port (`DOCK`)
+            let mut dock_fields = vec![
+                ("Project".into(), proj.id.clone()),
+                ("Courier Deliveries".into(), sig_count.to_string()),
+                ("Armed Schedules".into(), proj_schedules.len().to_string()),
+                ("Shared Hook Agents".into(), armed_global_hooks.len().to_string()),
+            ];
+            if let Some(sig) = latest_sig {
+                dock_fields.push((
+                    "Latest Courier".into(),
+                    format!("{} ({})", sig.source_label, sig.source_kind),
+                ));
+                dock_fields.push(("Trigger".into(), sig.trigger_reason.clone()));
+                if !sig.completed_work_ids.is_empty() {
+                    dock_fields.push(("Completed Batch".into(), sig.completed_work_ids.join(", ")));
+                }
+                if !sig.proposed_work_titles.is_empty() {
+                    dock_fields.push(("Proposed Work".into(), sig.proposed_work_titles.join(" · ")));
+                }
+            }
+            primitives.push(RenderPrimitive::PortDock {
+                id: format!("p_dock_{}", proj.id),
+                node_id: node_key.clone(),
+                role: "input".into(),
+                x: pcell.x + 9.9,
+                y: pcell.y - 2.15,
+                z: 0.24,
+                w: 4.0,
+                d: 1.85,
+                facing: IsoDir::NegY,
+                stencil: "DOCK".into(),
+                palette: dock_pal,
+                active: sig_is_fresh || sig_count > 0 || dock_armed,
+                queued_count: sig_count,
+                inspect: Some(InspectInfo {
+                    title: format!("{} Courier Docking Pad (DOCK)", proj.name),
+                    badge: if sig_is_fresh {
+                        "HANDOFF".into()
+                    } else if sig_count > 0 {
+                        format!("{sig_count} delivered")
+                    } else if dock_armed {
+                        "READY".into()
+                    } else {
+                        "STANDBY".into()
+                    },
+                    accent: if sig_is_fresh { "#ea580c" } else { "#0e7490" }.into(),
+                    subtitle: Some(
+                        "Packet Courier Bots deliver Global Scheduler pings and read-only Agent Hall findings here before PM triage".into(),
+                    ),
+                    body: latest_sig.map(|s| s.summary.clone()),
+                    fields: dock_fields,
+                }),
+            });
+
+            // 4. Landed Courier Parcel + PM Handoff Wire + Live CourierMissionViz!
+            if let Some(sig) = latest_sig {
+                let pkt_label = match sig.source_kind.as_str() {
+                    "scheduler" => "SCHED".to_string(),
+                    "timer" => "TMR".to_string(),
+                    "agent" => "PROP".to_string(),
+                    "listener" => "DRAIN".to_string(),
+                    _ => "MSG".to_string(),
+                };
+                let pkt_pal = if sig_is_fresh {
+                    IsoPalette::Orange
+                } else if sig.source_kind == "agent" {
+                    IsoPalette::Purple
+                } else if matches!(sig.source_kind.as_str(), "scheduler" | "timer") {
+                    IsoPalette::Blue
+                } else {
+                    IsoPalette::Cyan
+                };
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pdock_pkt_{}", proj.id),
+                    node_id: node_key.clone(),
+                    x: pcell.x + 11.2,
+                    y: pcell.y - 1.75,
+                    z: 0.96,
+                    w: 1.4,
+                    d: 1.1,
+                    h: if sig_is_fresh { 1.02 } else { 0.64 },
+                    palette: pkt_pal,
+                    opacity: if sig_is_fresh { 1.0 } else { 0.86 },
                     dashed: false,
                     struck: false,
                     face_label: Some(pkt_label),
@@ -2327,10 +2271,10 @@ impl IsoSceneEngine {
                         AnimHint::DropIn
                     },
                     inspect: Some(InspectInfo {
-                        title: format!("Internal Packet · {}", sig.source_label),
+                        title: format!("Courier Parcel · {}", sig.source_label),
                         badge: sig.source_kind.to_ascii_uppercase(),
-                        accent: "#7e22ce".into(),
-                        subtitle: Some(format!("Trigger: {} → PM AI", sig.trigger_reason)),
+                        accent: "#0e7490".into(),
+                        subtitle: Some(format!("Delivered via DOCK ({}) → PM AI", sig.trigger_reason)),
                         body: Some(sig.summary.clone()),
                         fields: vec![
                             ("Signal ID".into(), sig.signal_id.clone()),
@@ -2353,55 +2297,78 @@ impl IsoSceneEngine {
                         ],
                     }),
                 });
-                let sig_src_coord = if listener_firing || sig.source_kind == "listener" {
-                    pcell.add(-1.1, 1.48, 1.15)
-                } else if timer_firing || sig.source_kind == "timer" {
-                    pcell.add(-1.1, 3.52, 1.15)
-                } else if agents_floor_bay_count(proj) > 0 {
-                    let ag_cell = self.agents_floor_anchor_for(pidx, &proj.id);
-                    let mut bay_ids: Vec<&str> = proj
-                        .configured_triggers
-                        .keys()
-                        .chain(proj.specialist_agents.keys())
-                        .map(String::as_str)
-                        .collect();
-                    bay_ids.sort_unstable();
-                    bay_ids.dedup();
-                    let bidx = bay_ids
-                        .iter()
-                        .position(|id| *id == sig.source_id.as_str())
-                        .unwrap_or(0)
-                        .min(3);
-                    let bx = ag_cell.x + 0.8 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
-                    IsoCoord::new(bx + 5.0, ag_cell.y + 5.1, 3.6)
-                } else {
-                    pcell.add(3.6, 6.4, 3.6)
-                };
-                let sig_port_top = pcell.add(-1.1, 8.88, 1.45);
+
+                let dock_target = pcell.add(11.9, -1.2, 1.3);
+                let dock_stand = pcell.add(11.9, -3.15, 0.0);
                 let sig_color = if sig_is_fresh {
                     "#ea580c"
-                } else if agent_proposing || sig.source_kind == "agent" {
+                } else if sig.source_kind == "agent" {
                     "#7e22ce"
-                } else if sig.source_kind == "timer" {
+                } else if matches!(sig.source_kind.as_str(), "scheduler" | "timer") {
                     "#1d4ed8"
                 } else {
                     "#0e7490"
                 };
+
+                // Wire from the Docking Pad straight into the Project Manager AI
                 primitives.push(RenderPrimitive::Connector {
-                    id: format!("conn_sig_src_to_port_{}", proj.id),
-                    from: sig_src_coord,
-                    to: sig_port_top,
+                    id: format!("conn_dock_to_pm_{}", proj.id),
+                    from: dock_target,
+                    to: pcell.add(4.8, 4.4, 2.3),
                     color: sig_color.into(),
                     dashed: !sig_is_fresh,
                     animated: sig_is_fresh,
                 });
-                primitives.push(RenderPrimitive::Connector {
-                    id: format!("conn_sig_port_to_pm_{}", proj.id),
-                    from: sig_port_top,
-                    to: pcell.add(2.0, 6.2, 2.2),
-                    color: sig_color.into(),
-                    dashed: !sig_is_fresh,
-                    animated: sig_is_fresh,
+
+                // Resolve Courier Bot departure coordinate from Global Scheduler or matching Shared Agent Hall bay
+                let bay_match = agent_hall_ids
+                    .iter()
+                    .position(|id| id == &sig.source_id);
+                let origin = if matches!(sig.source_kind.as_str(), "agent" | "listener")
+                    && let Some(bidx) = bay_match
+                {
+                    let bx = agent_hall_cell.x
+                        + 0.8
+                        + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP)
+                        + AGENT_BAY_W * 0.5;
+                    IsoCoord::new(bx, agent_hall_cell.y + AGENT_FLOOR_D + 0.6, 0.0)
+                } else if matches!(sig.source_kind.as_str(), "agent" | "listener")
+                    && !agent_hall_ids.is_empty()
+                {
+                    IsoCoord::new(
+                        agent_hall_cell.x + 0.8 + AGENT_BAY_W * 0.5,
+                        agent_hall_cell.y + AGENT_FLOOR_D + 0.6,
+                        0.0,
+                    )
+                } else {
+                    scheduler_cell.add(6.5, 11.2, 0.0)
+                };
+
+                let age = self.event_count.saturating_sub(sig.tick);
+                let phase = if age <= 2 {
+                    "handoff"
+                } else if age <= 5 {
+                    "returning"
+                } else {
+                    "idle"
+                };
+                let sched_match = self.scheduled_tasks.get(&sig.source_id);
+
+                courier_missions.push(CourierMissionViz {
+                    id: format!("courier_{}_{}", proj.id, sig.signal_id),
+                    project_id: proj.id.clone(),
+                    source_kind: sig.source_kind.clone(),
+                    source_id: sig.source_id.clone(),
+                    label: sig.source_label.clone(),
+                    trigger_reason: sig.trigger_reason.clone(),
+                    origin,
+                    dock_stand,
+                    dock_target,
+                    event_tick: sig.tick,
+                    current_tick: self.event_count,
+                    phase: phase.to_string(),
+                    required_harness: sched_match.and_then(|t| t.required_harness.clone()),
+                    required_model: sched_match.and_then(|t| t.required_model.clone()),
                 });
             }
 
@@ -3002,9 +2969,9 @@ impl IsoSceneEngine {
                 }
                 if listener_firing {
                     primitives.push(RenderPrimitive::Connector {
-                        id: format!("conn_history_to_listener_{}", proj.id),
+                        id: format!("conn_history_to_hook_{}", proj.id),
                         from: pcell.add(9.5, 6.95, 1.75 + (shown_count as f64) * 0.56),
-                        to: pcell.add(-1.1, 1.48, 1.45),
+                        to: pcell.add(7.92, -1.15, 1.15),
                         color: "#15803d".into(),
                         dashed: true,
                         animated: true,
@@ -4563,22 +4530,32 @@ impl IsoSceneEngine {
                 );
             }
 
-            // -----------------------------------------------------------------
-            // ZONE 5: DEDICATED HOOK & TIMER AGENTS FLOOR (`agents:<project_id>`)
-            // Renders every hook-based, timer-based, or specialist agent as a full
-            // Mini LLM Factory on a dedicated side platform with live context-read
-            // wires (Work History + FS Island), curated skills, and per-tool cubes!
-            // -----------------------------------------------------------------
-            if agents_floor_bay_count(proj) > 0 {
-                self.emit_project_agents_floor(
-                    pidx,
-                    proj,
-                    pcell,
-                    builder_bound,
-                    &mut nodes,
-                    &mut primitives,
-                );
-            }
+            // Per-project agent side floors have been replaced by the Global Scheduler (`scheduler`)
+            // and Shared Read-Only Agent Hall (`agent_hall`) emitted right after the project loop.
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 5B: GLOBAL SCHEDULER (`scheduler`) — Durable One-Shot & Interval Clock
+        // -------------------------------------------------------------------
+        self.emit_global_scheduler(
+            scheduler_cell,
+            &agent_hall_ids,
+            agent_hall_cell,
+            &mut nodes,
+            &mut primitives,
+            &mut courier_missions,
+        );
+
+        // -------------------------------------------------------------------
+        // NODE 5C: SHARED READ-ONLY AGENT HALL (`agent_hall`) — Reusable Mini LLM Factories
+        // -------------------------------------------------------------------
+        if !agent_hall_ids.is_empty() {
+            self.emit_shared_agent_hall(
+                agent_hall_cell,
+                &agent_hall_ids,
+                &mut nodes,
+                &mut primitives,
+            );
         }
 
         // -------------------------------------------------------------------
@@ -6867,59 +6844,410 @@ impl IsoSceneEngine {
             primitives,
             routes,
             active_route_id: self.latest_route_id.clone(),
+            courier_missions,
         }
     }
 
-    /// Emit the dedicated draggable Hook & Timer Agents Floor (`agents:<project_id>`) positioned
-    /// on the side of its parent project. Each configured/active hook, timer, or specialist agent
-    /// renders as its own full Mini LLM Factory (housing + dark pedestal + distinct green LLM box
-    /// + `ModelTag`), with trigger intake (`HOOK·DRAIN` / `HOOK·SETTLE` / `TMR·Nm`), context-read
-    /// wires from the project's Completed Work Stack History (`✓N`) and FS Island, curated skills,
-    /// and a live per-agent Mini Tool Deck driven by `SpecialistToolVizHook`.
-    fn emit_project_agents_floor(
+    /// Emit the Global Scheduler (`scheduler`) station hosting durable one-shot delays (`1×`)
+    /// and recurring intervals (`↻`). When due, it dispatches an animated Packet Courier Bot to
+    /// either ping a project's North Docking Pad (`DOCK`) or wake a reusable read-only Specialist
+    /// Agent in the Shared Agent Hall.
+    fn emit_global_scheduler(
         &self,
-        pidx: usize,
-        proj: &ProjectVizState,
-        pcell: IsoCoord,
-        builder_bound: bool,
+        sched_cell: IsoCoord,
+        agent_hall_ids: &[String],
+        agent_hall_cell: IsoCoord,
+        nodes: &mut Vec<DraggableNodeInfo>,
+        primitives: &mut Vec<RenderPrimitive>,
+        courier_missions: &mut Vec<CourierMissionViz>,
+    ) {
+        let sched_w = 13.0;
+        let sched_d = 10.6;
+        let mut tasks: Vec<&crate::scene::ScheduledTaskViz> =
+            self.scheduled_tasks.values().collect();
+        tasks.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| a.next_run_at.cmp(&b.next_run_at))
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+
+        let active_count = tasks.iter().filter(|t| t.enabled).count();
+        let recently_fired = tasks.iter().any(|t| {
+            t.fire_count > 0 && self.event_count.saturating_sub(t.last_updated_tick) <= 4
+        });
+        let sched_accent = if recently_fired {
+            "#ea580c"
+        } else if active_count > 0 {
+            "#1d4ed8"
+        } else {
+            "#0e7490"
+        };
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "scheduler".into(),
+            label: "GLOBAL SCHEDULER".into(),
+            anchor: sched_cell,
+            width: sched_w,
+            depth: sched_d,
+            bounds: IsoBounds::from_box(sched_cell.x, sched_cell.y, sched_cell.z, sched_w, sched_d, 4.2),
+            accent: sched_accent.into(),
+        });
+
+        let task_fields: Vec<(String, String)> = if tasks.is_empty() {
+            vec![("Status".into(), "Standing by for `schedule_task` or API timers".into())]
+        } else {
+            tasks
+                .iter()
+                .take(6)
+                .map(|t| {
+                    let kind = if t.schedule_kind == "interval" {
+                        let secs = t.interval_secs.unwrap_or(0);
+                        if secs >= 60 && secs % 60 == 0 {
+                            format!("↻ {}m", secs / 60)
+                        } else {
+                            format!("↻ {secs}s")
+                        }
+                    } else {
+                        "1× one-shot".to_string()
+                    };
+                    let obligation = match (&t.required_harness, &t.required_model) {
+                        (Some(h), Some(m)) => format!(" [{h} · {m}]"),
+                        (Some(h), None) => format!(" [{h}]"),
+                        (None, Some(m)) => format!(" [{m}]"),
+                        (None, None) => String::new(),
+                    };
+                    (
+                        t.task_id.clone(),
+                        format!("{} · {} → {}{}", kind, t.title, t.project_id, obligation),
+                    )
+                })
+                .collect()
+        };
+
+        primitives.push(RenderPrimitive::Box {
+            id: "scheduler_pad".into(),
+            node_id: "scheduler".into(),
+            x: sched_cell.x,
+            y: sched_cell.y,
+            z: 0.0,
+            w: sched_w,
+            d: sched_d,
+            h: 0.55,
+            palette: if recently_fired {
+                IsoPalette::Orange
+            } else if active_count > 0 {
+                IsoPalette::Blue
+            } else {
+                IsoPalette::Cyan
+            },
+            opacity: 0.90,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Global Scheduler (One-Shot & Interval Clock)".into(),
+                badge: if recently_fired {
+                    "DISPATCHING".into()
+                } else if active_count > 0 {
+                    format!("{active_count} ARMED")
+                } else {
+                    "READY".into()
+                },
+                accent: sched_accent.into(),
+                subtitle: Some(
+                    "SQLite-backed global scheduler populated by PM `schedule_task` tool or Studio API".into(),
+                ),
+                body: Some(
+                    "Drives both delayed one-shot checks (`after_secs`) and recurring intervals (`interval_secs`). Dispatches Packet Courier Bots to project Docking Pads or wakes shared read-only agents.".into(),
+                ),
+                fields: task_fields,
+            }),
+        });
+
+        let sched_metric = if active_count > 0 {
+            format!(
+                "{active_count} armed · {} fired",
+                tasks.iter().map(|t| t.fire_count).sum::<u64>()
+            )
+        } else if !tasks.is_empty() {
+            format!(
+                "{} done · {} fired",
+                tasks.len(),
+                tasks.iter().map(|t| t.fire_count).sum::<u64>()
+            )
+        } else {
+            "1× / ↻ ready".to_string()
+        };
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_scheduler".into(),
+            node_id: "scheduler".into(),
+            at: sched_cell.add(0.4, sched_d + 0.65, 0.0),
+            title: "GLOBAL SCHEDULER".into(),
+            metric: Some(sched_metric),
+            color: sched_accent.into(),
+        });
+
+        // Header Clock Module
+        primitives.push(RenderPrimitive::Box {
+            id: "scheduler_clock".into(),
+            node_id: "scheduler".into(),
+            x: sched_cell.x + 0.6,
+            y: sched_cell.y + 0.55,
+            z: 0.55,
+            w: 4.5,
+            d: 2.0,
+            h: if recently_fired { 1.35 } else { 1.05 },
+            palette: if recently_fired {
+                IsoPalette::Orange
+            } else {
+                IsoPalette::Blue
+            },
+            opacity: 0.96,
+            dashed: false,
+            struck: false,
+            face_label: Some(if recently_fired {
+                "TICK!".into()
+            } else {
+                "CLOCK".into()
+            }),
+            anim: if recently_fired {
+                AnimHint::PulseActive
+            } else {
+                AnimHint::Static
+            },
+            inspect: None,
+        });
+
+        // Courier Dispatch Apron on the Scheduler pad
+        primitives.push(RenderPrimitive::Box {
+            id: "scheduler_dispatch_bay".into(),
+            node_id: "scheduler".into(),
+            x: sched_cell.x + 5.5,
+            y: sched_cell.y + 0.55,
+            z: 0.55,
+            w: 6.9,
+            d: 2.0,
+            h: 0.45,
+            palette: IsoPalette::Dark,
+            opacity: 0.92,
+            dashed: false,
+            struck: false,
+            face_label: Some("COURIER BAY".into()),
+            anim: AnimHint::Static,
+            inspect: None,
+        });
+
+        // Task cards (2 columns × 3 rows)
+        if tasks.is_empty() {
+            primitives.push(RenderPrimitive::Box {
+                id: "sched_empty_slot".into(),
+                node_id: "scheduler".into(),
+                x: sched_cell.x + 0.8,
+                y: sched_cell.y + 3.2,
+                z: 0.55,
+                w: 11.4,
+                d: 2.2,
+                h: 0.35,
+                palette: IsoPalette::Grey,
+                opacity: 0.52,
+                dashed: true,
+                struck: false,
+                face_label: Some("1× / ↻ schedules".into()),
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: "No Active Scheduled Tasks".into(),
+                    badge: "STANDBY".into(),
+                    accent: "#64748b".into(),
+                    subtitle: Some("Ask in Chat to schedule a delayed or recurring check".into()),
+                    body: Some(
+                        "Example: 'In 20 seconds, have AGY run a read-only grill-me review on Pulse Flags'.".into(),
+                    ),
+                    fields: vec![],
+                }),
+            });
+        } else {
+            for (tidx, task) in tasks.iter().take(6).enumerate() {
+                let col = tidx % 2;
+                let row = tidx / 2;
+                let tx = sched_cell.x + 0.65 + (col as f64) * 5.95;
+                let ty = sched_cell.y + 3.05 + (row as f64) * 2.35;
+                let just_fired = task.fire_count > 0
+                    && self.event_count.saturating_sub(task.last_updated_tick) <= 4;
+                let is_interval = task.schedule_kind == "interval";
+                let kind_tag = if is_interval {
+                    let secs = task.interval_secs.unwrap_or(0);
+                    if secs >= 60 && secs % 60 == 0 {
+                        format!("↻{}m", secs / 60)
+                    } else {
+                        format!("↻{secs}s")
+                    }
+                } else if !task.enabled && task.fire_count > 0 {
+                    "1×✓".to_string()
+                } else {
+                    "1×".to_string()
+                };
+                let face = format!("{} {}", kind_tag, shorten_wt_label(&task.project_id, 7));
+                let tpal = if just_fired {
+                    IsoPalette::Orange
+                } else if !task.enabled {
+                    IsoPalette::Grey
+                } else if task.target_kind == "run_agent" {
+                    IsoPalette::Purple
+                } else {
+                    IsoPalette::Blue
+                };
+                let mut tfields = vec![
+                    ("Task ID".into(), task.task_id.clone()),
+                    ("Project".into(), task.project_id.clone()),
+                    ("Schedule".into(), if is_interval {
+                        format!("Interval every {}s", task.interval_secs.unwrap_or(0))
+                    } else {
+                        "One-Shot delay".into()
+                    }),
+                    ("Next Run".into(), task.next_run_at.clone()),
+                    ("Target".into(), match &task.target_agent_id {
+                        Some(aid) => format!("Wake Shared Agent `{aid}`"),
+                        None => "Ping Project Docking Pad".into(),
+                    }),
+                    ("Fired".into(), format!("{} time(s)", task.fire_count)),
+                ];
+                if let Some(ref h) = task.required_harness {
+                    tfields.push(("Required Harness (OBLIGE)".into(), h.clone()));
+                }
+                if let Some(ref m) = task.required_model {
+                    tfields.push(("Required Model (OBLIGE)".into(), m.clone()));
+                }
+
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("sched_task_{}", task.task_id),
+                    node_id: "scheduler".into(),
+                    x: tx,
+                    y: ty,
+                    z: 0.55,
+                    w: 5.55,
+                    d: 1.95,
+                    h: if just_fired {
+                        1.18
+                    } else if task.enabled {
+                        0.82
+                    } else {
+                        0.45
+                    },
+                    palette: tpal,
+                    opacity: if task.enabled || just_fired { 0.96 } else { 0.62 },
+                    dashed: !task.enabled,
+                    struck: false,
+                    face_label: Some(face),
+                    anim: if just_fired {
+                        AnimHint::PulseActive
+                    } else {
+                        AnimHint::DropIn
+                    },
+                    inspect: Some(InspectInfo {
+                        title: format!("Scheduled Task · {}", task.title),
+                        badge: if just_fired {
+                            "FIRED".into()
+                        } else if task.enabled {
+                            kind_tag
+                        } else {
+                            "COMPLETED".into()
+                        },
+                        accent: if just_fired {
+                            "#ea580c"
+                        } else if task.target_kind == "run_agent" {
+                            "#7e22ce"
+                        } else {
+                            "#1d4ed8"
+                        }
+                        .into(),
+                        subtitle: Some(format!("→ project `{}`", task.project_id)),
+                        body: Some(task.prompt.clone()),
+                        fields: tfields,
+                    }),
+                });
+
+                // Wire to the matching shared agent bay if this task wakes a RunAgent specialist
+                if task.target_kind == "run_agent"
+                    && let Some(ref aid) = task.target_agent_id
+                    && let Some(bidx) = agent_hall_ids.iter().position(|id| id == aid)
+                {
+                    let bx = agent_hall_cell.x
+                        + 0.8
+                        + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_sched_to_agent_{}", task.task_id),
+                        from: IsoCoord::new(tx + 5.55, ty + 0.98, 1.15),
+                        to: IsoCoord::new(bx + 2.1, agent_hall_cell.y + 1.85, 1.4),
+                        color: if just_fired { "#ea580c" } else { "#7e22ce" }.into(),
+                        dashed: !just_fired,
+                        animated: just_fired,
+                    });
+                }
+            }
+        }
+
+        // If no live courier missions have fired yet, park one standby Courier Bot at the
+        // Global Scheduler dispatch apron so the animated courier is visibly ready on the floor.
+        if courier_missions.is_empty() {
+            let standby = sched_cell.add(6.5, sched_d + 0.6, 0.0);
+            courier_missions.push(CourierMissionViz {
+                id: "courier_standby_scheduler".into(),
+                project_id: String::new(),
+                source_kind: "scheduler".into(),
+                source_id: "scheduler".into(),
+                label: "Anvil Packet Courier".into(),
+                trigger_reason: "standby".into(),
+                origin: standby,
+                dock_stand: standby,
+                dock_target: sched_cell.add(6.5, sched_d - 0.8, 0.8),
+                event_tick: 0,
+                current_tick: self.event_count,
+                phase: "idle".into(),
+                required_harness: None,
+                required_model: None,
+            });
+        }
+    }
+
+    /// Emit the draggable Shared Read-Only Agent Hall (`agent_hall`) hosting all reusable
+    /// read-only Specialist Agents (`project_id = "*"`). Every agent renders as a full Mini LLM
+    /// Factory (housing + dark compute plinth + green LLM model box + `ModelTag`) with trigger
+    /// intake, read-only Context Reader, narrow tool deck, and truthful cross-floor context-read
+    /// wires reaching down to whichever target project it is currently inspecting.
+    fn emit_shared_agent_hall(
+        &self,
+        hall_cell: IsoCoord,
+        agent_ids: &[String],
         nodes: &mut Vec<DraggableNodeInfo>,
         primitives: &mut Vec<RenderPrimitive>,
     ) {
-        let ag_node_id = format!("agents:{}", proj.id);
-        let ag_cell = self.agents_floor_anchor_for(pidx, &proj.id);
-        let (floor_w, floor_d) = agents_floor_dimensions(proj);
+        let (floor_w, floor_d) = agent_hall_dimensions(agent_ids.len());
         if floor_w <= 0.0 {
             return;
         }
+        let hall_node_id = "agent_hall".to_string();
 
-        // Merge configured triggers + active/recent specialist runs into a stable sorted list.
-        let mut profile_ids: Vec<String> = proj
-            .configured_triggers
-            .keys()
-            .chain(proj.specialist_agents.keys())
-            .cloned()
-            .collect();
-        profile_ids.sort();
-        profile_ids.dedup();
-        profile_ids.truncate(4);
-        if profile_ids.is_empty() {
-            return;
-        }
+        let matches_factory = |c: &FactoryCapabilityCallViz, pid: &str| -> bool {
+            c.factory_id == format!("agent_hall:{pid}")
+                || (c.factory_id.starts_with("specialist:")
+                    && c.factory_id.ends_with(&format!(":{pid}")))
+        };
 
-        let any_running = profile_ids.iter().any(|pid| {
-            let fid = format!("specialist:{}:{pid}", proj.id);
-            proj.specialist_agents
+        let any_running = agent_ids.iter().any(|pid| {
+            self.global_agents
                 .get(pid)
-                .is_some_and(|s| s.status == "running")
+                .is_some_and(|a| a.status == "running")
                 || self
                     .factory_capability_calls
                     .iter()
-                    .any(|c| c.factory_id == fid && c.status == "calling")
+                    .any(|c| matches_factory(c, pid) && c.status == "calling")
         });
-        let any_findings = profile_ids.iter().any(|pid| {
-            proj.specialist_agents
+        let any_findings = agent_ids.iter().any(|pid| {
+            self.global_agents
                 .get(pid)
-                .is_some_and(|s| matches!(s.status.as_str(), "findings" | "escalate"))
+                .is_some_and(|a| matches!(a.status.as_str(), "findings" | "escalate"))
         });
 
         let floor_accent = if any_running {
@@ -6931,27 +7259,20 @@ impl IsoSceneEngine {
         };
 
         nodes.push(DraggableNodeInfo {
-            node_id: ag_node_id.clone(),
-            label: format!("Agents · {}", proj.id),
-            anchor: ag_cell,
+            node_id: hall_node_id.clone(),
+            label: "SHARED AGENT HALL".into(),
+            anchor: hall_cell,
             width: floor_w,
             depth: floor_d,
-            bounds: IsoBounds::from_box(ag_cell.x, ag_cell.y, ag_cell.z, floor_w, floor_d, 5.2),
+            bounds: IsoBounds::from_box(hall_cell.x, hall_cell.y, hall_cell.z, floor_w, floor_d, 5.2),
             accent: floor_accent.into(),
         });
 
-        let completed_items: Vec<&crate::scene::WorkItemViz> = proj
-            .recent_terminal
-            .iter()
-            .filter(|w| w.status == "completed")
-            .collect();
-
-        // Dedicated Hook & Timer Agents Floor Base Slab
         primitives.push(RenderPrimitive::Box {
-            id: format!("agents_pad_{}", proj.id),
-            node_id: ag_node_id.clone(),
-            x: ag_cell.x,
-            y: ag_cell.y,
+            id: "agent_hall_pad".into(),
+            node_id: hall_node_id.clone(),
+            x: hall_cell.x,
+            y: hall_cell.y,
             z: 0.0,
             w: floor_w,
             d: floor_d,
@@ -6961,64 +7282,53 @@ impl IsoSceneEngine {
             } else {
                 IsoPalette::Cyan
             },
-            opacity: 0.24,
+            opacity: 0.28,
             dashed: false,
             struck: false,
             face_label: None,
             anim: AnimHint::Static,
             inspect: Some(InspectInfo {
-                title: format!("Hook & Timer Agents Floor — {}", proj.name),
+                title: "Shared Read-Only Agent Hall".into(),
                 badge: format!(
-                    "{} {}",
-                    profile_ids.len(),
-                    if profile_ids.len() == 1 { "AGENT" } else { "AGENTS" }
+                    "{} REUSABLE {}",
+                    agent_ids.len(),
+                    if agent_ids.len() == 1 { "AGENT" } else { "AGENTS" }
                 ),
                 accent: floor_accent.into(),
                 subtitle: Some(
-                    "Dedicated side floor hosting hook-based and timer-based Mini LLM Factories with isolated context reads and narrow tools".into(),
+                    "Global reusable read-only Specialist Mini LLM Factories shared across all projects".into(),
                 ),
                 body: Some(
-                    "Each bay is an isolated harness-core LLM factory that reads project history/workspace context and feeds proposals or findings back to the Project Manager.".into(),
+                    "Each agent runs strictly read-only sandboxed to one target project per invocation, then dispatches a Packet Courier Bot with its message/proposal to that project's Docking Pad.".into(),
                 ),
                 fields: vec![
-                    ("Project".into(), proj.id.clone()),
-                    ("Completed History".into(), format!("{} item(s)", completed_items.len())),
-                    ("Configured Bays".into(), profile_ids.join(", ")),
+                    ("Scope".into(), "Global (`*`) — read-only".into()),
+                    ("Registered Bays".into(), agent_ids.join(", ")),
                 ],
             }),
         });
 
         primitives.push(RenderPrimitive::FloorCaption {
-            id: format!("agents_caption_{}", proj.id),
-            node_id: ag_node_id.clone(),
-            at: ag_cell.add(floor_w * 0.5, floor_d + 0.55, 0.0),
-            title: format!("HOOK & TIMER AGENTS · {}", proj.name.to_ascii_uppercase()),
+            id: "agent_hall_caption".into(),
+            node_id: hall_node_id.clone(),
+            at: hall_cell.add(floor_w * 0.5, floor_d + 0.55, 0.0),
+            title: "SHARED AGENT HALL · READ-ONLY".into(),
             metric: Some(format!(
                 "{} mini LLM {}",
-                profile_ids.len(),
-                if profile_ids.len() == 1 { "factory" } else { "factories" }
+                agent_ids.len(),
+                if agent_ids.len() == 1 { "factory" } else { "factories" }
             )),
             color: floor_accent.into(),
         });
 
-        let pm_default_model = self
-            .project_calls
-            .get(&proj.id)
-            .and_then(|c| c.model.clone())
-            .or_else(|| self.categorizer_call.model.clone());
-        let fs_cell = self.fs_anchor_for(pidx, &proj.id);
-        let latest_sig = proj.recent_signals.last();
-        let sig_is_fresh = latest_sig
-            .is_some_and(|s| self.event_count.saturating_sub(s.tick) <= 6);
-
-        for (bidx, profile_id) in profile_ids.iter().enumerate() {
-            let trig = proj.configured_triggers.get(profile_id);
-            let spec = proj.specialist_agents.get(profile_id);
-            let factory_key = format!("specialist:{}:{profile_id}", proj.id);
+        for (bidx, profile_id) in agent_ids.iter().enumerate() {
+            let Some(agent) = self.global_agents.get(profile_id) else {
+                continue;
+            };
             let cap_history: Vec<&FactoryCapabilityCallViz> = self
                 .factory_capability_calls
                 .iter()
-                .filter(|c| c.factory_id == factory_key)
+                .filter(|c| matches_factory(c, profile_id))
                 .collect();
 
             let active_cap = cap_history
@@ -7026,56 +7336,28 @@ impl IsoSceneEngine {
                 .rev()
                 .find(|c| c.status == "calling")
                 .copied();
-            let is_running = spec.is_some_and(|s| s.status == "running") || active_cap.is_some();
-            let is_findings = spec
-                .is_some_and(|s| matches!(s.status.as_str(), "findings" | "escalate"));
-            let is_err = spec.is_some_and(|s| s.status == "error");
-            let is_pass = spec.is_some_and(|s| s.status == "pass");
-            let is_enabled = trig.map(|t| t.enabled).unwrap_or(true);
+            let is_running = agent.status == "running" || active_cap.is_some();
+            let is_findings = matches!(agent.status.as_str(), "findings" | "escalate");
+            let is_err = agent.status == "error";
+            let is_pass = agent.status == "pass";
+            let is_enabled = agent.enabled;
 
-            let has_drain = trig.is_some_and(|t| t.has_stack_drained_listener)
-                || spec.is_some_and(|s| s.trigger.contains("stack_drained"));
-            let has_settled = trig.is_some_and(|t| t.has_agent_settled_listener)
-                || spec.is_some_and(|s| s.trigger.contains("agent_settled"));
-            let timer_secs = trig.and_then(|t| t.timer_interval_secs);
+            let target_proj = agent.active_project_id.as_deref().and_then(|pid| {
+                self.projects
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.id == pid)
+            });
 
-            let profile_name = spec
-                .map(|s| s.profile_name.clone())
-                .or_else(|| trig.map(|t| t.profile_name.clone()))
-                .unwrap_or_else(|| profile_id.clone());
-            let access = spec
-                .map(|s| s.access.clone())
-                .or_else(|| trig.map(|t| t.access.clone()))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "read_only".to_string());
-            let skills: Vec<String> = {
-                let mut s = spec.map(|x| x.skills.clone()).unwrap_or_default();
-                if s.is_empty()
-                    && let Some(t) = trig
-                {
-                    s = t.skills.clone();
-                }
-                s
-            };
-            let description = trig
-                .map(|t| t.description.clone())
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if has_drain {
-                        "Hook-triggered specialist watching OnStackDrained".into()
-                    } else if let Some(secs) = timer_secs {
-                        format!("Scheduled timer specialist (every {secs}s)")
-                    } else if has_settled {
-                        "Hook-triggered specialist watching OnAgentSettled".into()
-                    } else {
-                        "Isolated low-pollution specialist Mini LLM Factory".into()
-                    }
-                });
+            let this_sig_fresh = target_proj.is_some_and(|(_, p)| {
+                p.recent_signals.last().is_some_and(|s| {
+                    s.source_id == *profile_id && self.event_count.saturating_sub(s.tick) <= 6
+                })
+            });
 
-            let bx = ag_cell.x + 0.8 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
-            let by = ag_cell.y + 0.6;
+            let bx = hall_cell.x + 0.8 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+            let by = hall_cell.y + 0.6;
 
-            // 1. Bay Foundation Plinth
             let (bay_pal, bay_accent) = if is_running {
                 (IsoPalette::Orange, "#ea580c")
             } else if is_err {
@@ -7084,7 +7366,10 @@ impl IsoSceneEngine {
                 (IsoPalette::Purple, "#7e22ce")
             } else if is_pass {
                 (IsoPalette::Green, "#15803d")
-            } else if timer_secs.is_some() && !has_drain && !has_settled {
+            } else if agent.timer_interval_secs.is_some()
+                && !agent.has_stack_drained_listener
+                && !agent.has_agent_settled_listener
+            {
                 (IsoPalette::Blue, "#1d4ed8")
             } else if is_enabled {
                 (IsoPalette::Cyan, "#0e7490")
@@ -7092,47 +7377,57 @@ impl IsoSceneEngine {
                 (IsoPalette::Grey, "#64748b")
             };
 
-            let trigger_summary = if has_drain {
+            let trigger_summary = if agent.has_stack_drained_listener {
                 "hook: on_stack_drained".to_string()
-            } else if let Some(secs) = timer_secs {
+            } else if let Some(secs) = agent.timer_interval_secs {
                 if secs >= 60 && secs % 60 == 0 {
                     format!("timer: every {}m", secs / 60)
                 } else {
                     format!("timer: every {secs}s")
                 }
-            } else if has_settled {
+            } else if agent.has_agent_settled_listener {
                 "hook: on_agent_settled".to_string()
+            } else if !agent.last_trigger.is_empty() {
+                format!("trigger: {}", agent.last_trigger)
             } else {
-                spec.map(|s| format!("trigger: {}", s.trigger))
-                    .unwrap_or_else(|| "on-demand (PM)".to_string())
+                "scheduler / PM callable".to_string()
+            };
+
+            let description = if !agent.description.trim().is_empty() {
+                agent.description.clone()
+            } else {
+                "Reusable read-only Specialist Mini LLM Factory returning findings via Packet Courier Bot".into()
             };
 
             let mut bay_fields = vec![
                 ("Profile ID".into(), profile_id.clone()),
+                ("Scope".into(), "Global (`*`) · Read-Only".into()),
                 ("Trigger".into(), trigger_summary.clone()),
-                ("Access".into(), access.clone()),
+                (
+                    "Active / Last Project".into(),
+                    agent
+                        .active_project_id
+                        .clone()
+                        .unwrap_or_else(|| "(any project)".into()),
+                ),
                 (
                     "Skills".into(),
-                    if skills.is_empty() {
+                    if agent.skills.is_empty() {
                         "(none)".into()
                     } else {
-                        skills.join(", ")
+                        agent.skills.join(", ")
                     },
                 ),
-                (
-                    "Runs".into(),
-                    spec.map(|s| s.run_count).unwrap_or(0).to_string(),
-                ),
+                ("Runs".into(), agent.run_count.to_string()),
             ];
-            if let Some(s) = spec {
-                for (fidx, f) in s.findings.iter().take(5).enumerate() {
-                    bay_fields.push((format!("Finding #{}", fidx + 1), f.clone()));
-                }
+            for (fidx, f) in agent.findings.iter().take(5).enumerate() {
+                bay_fields.push((format!("Finding #{}", fidx + 1), f.clone()));
             }
 
+            // 1. Bay Foundation Plinth
             primitives.push(RenderPrimitive::Box {
-                id: format!("spec_bay_{}_{}", proj.id, profile_id),
-                node_id: ag_node_id.clone(),
+                id: format!("spec_bay_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
                 x: bx,
                 y: by,
                 z: 0.38,
@@ -7146,55 +7441,40 @@ impl IsoSceneEngine {
                 face_label: None,
                 anim: AnimHint::Static,
                 inspect: Some(InspectInfo {
-                    title: format!("Agent Bay: {profile_name}"),
+                    title: format!("Shared Agent Bay: {}", agent.profile_name),
                     badge: if is_running {
                         "RUNNING…".into()
                     } else if is_findings {
-                        format!("FINDINGS ({})", spec.map(|s| s.findings.len()).unwrap_or(1).max(1))
+                        format!("FINDINGS ({})", agent.findings.len().max(1))
                     } else if is_pass {
                         "PASS ✓".into()
                     } else if is_err {
                         "ERROR".into()
                     } else if is_enabled {
-                        "ARMED".into()
+                        "READY · RO".into()
                     } else {
                         "DISABLED".into()
                     },
                     accent: bay_accent.into(),
-                    subtitle: Some(format!("{trigger_summary} · {access}")),
-                    body: Some(
-                        spec.map(|s| s.summary.clone())
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| description.clone()),
-                    ),
-                    fields: bay_fields.clone(),
+                    subtitle: Some(format!("{trigger_summary} · read_only")),
+                    body: Some(if !agent.summary.trim().is_empty() {
+                        agent.summary.clone()
+                    } else {
+                        description.clone()
+                    }),
+                    fields: bay_fields,
                 }),
             });
 
-            // 2. Trigger Intake Port (`HOOK·DRAIN`, `HOOK·SETTLE`, `TMR·30m`, or `PM·CALL`)
-            let this_sig_fresh = sig_is_fresh
-                && latest_sig.is_some_and(|s| s.source_id == *profile_id);
-            let (trig_label, trig_badge_txt, trig_pal, trig_bg) = if has_drain {
+            // 2. Trigger Intake Module
+            let (trig_label, trig_badge_txt, trig_pal, trig_bg) = if agent.has_stack_drained_listener {
                 (
-                    if is_running || this_sig_fresh {
-                        "HOOK!"
-                    } else {
-                        "HOOK"
-                    }
-                    .to_string(),
+                    if is_running || this_sig_fresh { "HOOK!" } else { "HOOK" }.to_string(),
                     "⚡ DRAIN".to_string(),
-                    if is_running || this_sig_fresh {
-                        IsoPalette::Orange
-                    } else {
-                        IsoPalette::Cyan
-                    },
-                    if is_running || this_sig_fresh {
-                        "#ea580c"
-                    } else {
-                        "#0e7490"
-                    },
+                    if is_running || this_sig_fresh { IsoPalette::Orange } else { IsoPalette::Cyan },
+                    if is_running || this_sig_fresh { "#ea580c" } else { "#0e7490" },
                 )
-            } else if let Some(secs) = timer_secs {
+            } else if let Some(secs) = agent.timer_interval_secs {
                 let dur = if secs >= 60 && secs % 60 == 0 {
                     format!("{}m", secs / 60)
                 } else {
@@ -7203,48 +7483,28 @@ impl IsoSceneEngine {
                 (
                     format!("TMR·{dur}"),
                     format!("⏱ {dur}"),
-                    if is_running || this_sig_fresh {
-                        IsoPalette::Orange
-                    } else {
-                        IsoPalette::Blue
-                    },
-                    if is_running || this_sig_fresh {
-                        "#ea580c"
-                    } else {
-                        "#1d4ed8"
-                    },
+                    if is_running || this_sig_fresh { IsoPalette::Orange } else { IsoPalette::Blue },
+                    if is_running || this_sig_fresh { "#ea580c" } else { "#1d4ed8" },
                 )
-            } else if has_settled {
+            } else if agent.has_agent_settled_listener {
                 (
                     "SETTLE".to_string(),
                     "⚡ SETTLE".to_string(),
-                    if is_running || this_sig_fresh {
-                        IsoPalette::Orange
-                    } else {
-                        IsoPalette::Cyan
-                    },
-                    if is_running || this_sig_fresh {
-                        "#ea580c"
-                    } else {
-                        "#0e7490"
-                    },
+                    if is_running || this_sig_fresh { IsoPalette::Orange } else { IsoPalette::Cyan },
+                    if is_running || this_sig_fresh { "#ea580c" } else { "#0e7490" },
                 )
             } else {
                 (
-                    "PM".to_string(),
-                    "ON-DEMAND".to_string(),
-                    if is_running {
-                        IsoPalette::Orange
-                    } else {
-                        IsoPalette::Purple
-                    },
-                    if is_running { "#ea580c" } else { "#7e22ce" },
+                    "SCHED".to_string(),
+                    "📅 SHARED".to_string(),
+                    if is_running || this_sig_fresh { IsoPalette::Orange } else { IsoPalette::Purple },
+                    if is_running || this_sig_fresh { "#ea580c" } else { "#7e22ce" },
                 )
             };
 
             primitives.push(RenderPrimitive::Box {
-                id: format!("spec_trig_{}_{}", proj.id, profile_id),
-                node_id: ag_node_id.clone(),
+                id: format!("spec_trig_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
                 x: bx + 0.45,
                 y: by + 0.45,
                 z: 0.66,
@@ -7262,27 +7522,32 @@ impl IsoSceneEngine {
                     AnimHint::Static
                 },
                 inspect: Some(InspectInfo {
-                    title: format!("Trigger Intake · {profile_name}"),
+                    title: format!("Trigger Intake · {}", agent.profile_name),
                     badge: trig_badge_txt.clone(),
                     accent: trig_bg.into(),
                     subtitle: Some(trigger_summary.clone()),
                     body: Some(description.clone()),
                     fields: vec![
-                        ("Project".into(), proj.id.clone()),
                         ("Profile".into(), profile_id.clone()),
                         ("Enabled".into(), is_enabled.to_string()),
                     ],
                 }),
             });
 
+            let target_suffix = agent
+                .active_project_id
+                .as_deref()
+                .map(|p| format!(" → {}", shorten_wt_label(p, 10)))
+                .unwrap_or_default();
             primitives.push(RenderPrimitive::IsoBadge {
-                id: format!("spec_trig_badge_{}_{}", proj.id, profile_id),
-                node_id: ag_node_id.clone(),
+                id: format!("spec_trig_badge_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
                 at: IsoCoord::new(bx + 2.1, by + 1.25, 1.95),
                 text: format!(
-                    "{} · {}",
+                    "{} · {}{}",
                     trig_badge_txt,
-                    shorten_wt_label(&profile_name, 14)
+                    shorten_wt_label(&agent.profile_name, 12),
+                    target_suffix
                 ),
                 bg: trig_bg.into(),
                 fg: "#ffffff".into(),
@@ -7290,7 +7555,7 @@ impl IsoSceneEngine {
                 inspect: None,
             });
 
-            // 3. Context Reader Port (`READ·CTX`) — shows live context read (Work History, Skills, Workspace)
+            // 3. Context Reader Port (`READ·ONLY`)
             let ctx_cap = cap_history
                 .iter()
                 .rev()
@@ -7304,31 +7569,19 @@ impl IsoSceneEngine {
                         "read_file" | "git_diff" | "grep" | "list_files"
                     )
                 });
-            let ctx_label = if !skills.is_empty() {
-                format!("CTX·{}", shorten_wt_label(&skills[0], 7))
+            let ctx_label = if !agent.skills.is_empty() {
+                format!("RO·{}", shorten_wt_label(&agent.skills[0], 7))
             } else {
-                "READ·CTX".to_string()
+                "READ·ONLY".to_string()
             };
             let mut ctx_fields = vec![
-                ("Isolation".into(), format!("{access} · low-pollution")),
+                ("Access".into(), "read_only (strict)".into()),
                 (
                     "Skills Loaded".into(),
-                    if skills.is_empty() {
+                    if agent.skills.is_empty() {
                         "(none)".into()
                     } else {
-                        skills.join(", ")
-                    },
-                ),
-                (
-                    "Completed History".into(),
-                    if completed_items.is_empty() {
-                        "(none yet)".into()
-                    } else {
-                        completed_items
-                            .iter()
-                            .map(|w| format!("{}: {}", w.id, w.title))
-                            .collect::<Vec<_>>()
-                            .join(" | ")
+                        agent.skills.join(", ")
                     },
                 ),
             ];
@@ -7339,8 +7592,8 @@ impl IsoSceneEngine {
                 }
             }
             primitives.push(RenderPrimitive::Box {
-                id: format!("spec_ctx_{}_{}", proj.id, profile_id),
-                node_id: ag_node_id.clone(),
+                id: format!("spec_ctx_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
                 x: bx + 4.1,
                 y: by + 0.45,
                 z: 0.66,
@@ -7349,13 +7602,13 @@ impl IsoSceneEngine {
                 h: if ctx_active { 0.96 } else { 0.68 },
                 palette: if ctx_active {
                     IsoPalette::Orange
-                } else if ctx_cap.is_some() || !skills.is_empty() {
+                } else if ctx_cap.is_some() || !agent.skills.is_empty() {
                     IsoPalette::Cyan
                 } else {
                     IsoPalette::Grey
                 },
                 opacity: 0.95,
-                dashed: access == "read_only" && !ctx_active,
+                dashed: !ctx_active,
                 struck: false,
                 face_label: Some(ctx_label),
                 anim: if ctx_active {
@@ -7364,33 +7617,40 @@ impl IsoSceneEngine {
                     AnimHint::Static
                 },
                 inspect: Some(InspectInfo {
-                    title: format!("Context Reader · {profile_name}"),
+                    title: format!("Read-Only Context Reader · {}", agent.profile_name),
                     badge: if ctx_active {
                         "READING…".into()
                     } else if ctx_cap.is_some() {
                         "READ ✓".into()
                     } else {
-                        access.to_ascii_uppercase()
+                        "READ_ONLY".into()
                     },
                     accent: if ctx_active { "#ea580c" } else { "#0e7490" }.into(),
                     subtitle: Some(
-                        "Reads Completed Work Stack History, curated repo skills, and read-only workspace files".into(),
+                        "Sandboxed read-only view of target project history, skills, and workspace files".into(),
                     ),
                     body: ctx_cap
                         .and_then(|c| c.result_summary.clone())
-                        .or_else(|| Some("Isolated context envelope (no host global skill pollution).".into())),
+                        .or_else(|| Some("Strictly read-only; returns message/proposal to PM via Courier Bot.".into())),
                     fields: ctx_fields,
                 }),
             });
 
-            // 4. Real Mini LLM Factory Building (Housing + Dark Pedestal + Green Model Box + ModelTag!)
+            // 4. Full Mini LLM Factory Building
             let llm_turn_cap = cap_history
                 .iter()
                 .rev()
                 .find(|c| c.capability_name == "llm_turn")
                 .copied();
-            let resolved_model = trig
-                .and_then(|t| t.model.clone())
+            let pm_fallback_model = agent
+                .active_project_id
+                .as_deref()
+                .and_then(|pid| self.project_calls.get(pid))
+                .and_then(|c| c.model.clone())
+                .or_else(|| self.categorizer_call.model.clone());
+            let resolved_model = agent
+                .model
+                .clone()
                 .filter(|m| !m.trim().is_empty())
                 .or_else(|| {
                     llm_turn_cap
@@ -7400,13 +7660,13 @@ impl IsoSceneEngine {
                         .filter(|s| !s.is_empty() && *s != "model")
                         .map(str::to_string)
                 })
-                .or_else(|| pm_default_model.clone());
+                .or(pm_fallback_model);
 
             let llm_status = if is_running {
                 "calling"
             } else if is_err {
                 "failed"
-            } else if spec.is_some() {
+            } else if agent.run_count > 0 {
                 "completed"
             } else {
                 "idle"
@@ -7416,16 +7676,13 @@ impl IsoSceneEngine {
                     .map(|c| format!("{}…", c.capability_name))
                     .unwrap_or_else(|| "running…".to_string())
             } else if is_findings {
-                format!(
-                    "findings ({})",
-                    spec.map(|s| s.findings.len()).unwrap_or(1).max(1)
-                )
+                format!("findings ({})", agent.findings.len().max(1))
             } else if is_pass {
                 "pass ✓".to_string()
             } else if is_err {
                 "error".to_string()
             } else if is_enabled {
-                "armed".to_string()
+                "ready".to_string()
             } else {
                 "disabled".to_string()
             };
@@ -7441,47 +7698,33 @@ impl IsoSceneEngine {
                     .iter()
                     .filter(|c| c.capability_name == "llm_turn")
                     .count()
-                    .max(spec.map(|s| s.run_count).unwrap_or(0)),
+                    .max(agent.run_count),
                 input_preview: ctx_cap.map(|c| c.arguments_summary.clone()),
-                output_preview: spec
-                    .map(|s| s.summary.clone())
-                    .filter(|s| !s.trim().is_empty()),
+                output_preview: (!agent.summary.trim().is_empty()).then(|| agent.summary.clone()),
                 context_preview: Some(format!(
-                    "Profile: {profile_name} ({profile_id})\nTrigger: {trigger_summary}\nAccess: {access}\nSkills: {}\nCompleted History: {} item(s)",
-                    if skills.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        skills.join(", ")
-                    },
-                    completed_items.len()
+                    "Shared Agent: {} ({profile_id})
+Scope: global (*) · read_only
+Target: {}
+Trigger: {trigger_summary}",
+                    agent.profile_name,
+                    agent.active_project_id.as_deref().unwrap_or("(any project)")
                 )),
-                error: if is_err {
-                    spec.map(|s| s.summary.clone())
-                } else {
-                    None
-                },
+                error: is_err.then(|| agent.summary.clone()),
             };
 
             let llm_origin = IsoCoord::new(bx + 2.8, by + 2.45, 0.66);
             emit_llm_building(
                 primitives,
                 LlmBuildingSpec {
-                    prefix: &format!("spec_llm_{}_{}", proj.id, profile_id),
-                    node_id: &ag_node_id,
+                    prefix: &format!("spec_llm_global_{profile_id}"),
+                    node_id: &hall_node_id,
                     origin: llm_origin,
                     w: 4.6,
                     d: 4.2,
                     housing_h: 1.3,
-                    building_title: &format!("{} (Mini LLM Factory)", profile_name),
+                    building_title: &format!("{} (Shared Read-Only Mini LLM Factory)", agent.profile_name),
                     building_subtitle: &format!(
-                        "{} · {} · {}",
-                        trigger_summary,
-                        access,
-                        if skills.is_empty() {
-                            "isolated context".to_string()
-                        } else {
-                            format!("skills: {}", skills.join(", "))
-                        }
+                        "global (*) · {trigger_summary} · read_only"
                     ),
                     accent: bay_accent,
                     state: &spec_llm_state,
@@ -7490,10 +7733,9 @@ impl IsoSceneEngine {
                 },
             );
 
-            // Internal feed wires inside the bay: Trigger Intake -> LLM & Context Reader -> LLM
             let llm_center = IsoCoord::new(bx + 5.1, by + 4.55, 3.3);
             primitives.push(RenderPrimitive::Connector {
-                id: format!("conn_spec_trig_llm_{}_{}", proj.id, profile_id),
+                id: format!("conn_spec_trig_llm_global_{profile_id}"),
                 from: IsoCoord::new(bx + 2.1, by + 2.1, 1.4),
                 to: IsoCoord::new(bx + 3.4, by + 3.3, 2.3),
                 color: trig_bg.into(),
@@ -7501,7 +7743,7 @@ impl IsoSceneEngine {
                 animated: is_running || this_sig_fresh,
             });
             primitives.push(RenderPrimitive::Connector {
-                id: format!("conn_spec_ctx_llm_{}_{}", proj.id, profile_id),
+                id: format!("conn_spec_ctx_llm_global_{profile_id}"),
                 from: IsoCoord::new(bx + 6.9, by + 2.1, 1.4),
                 to: IsoCoord::new(bx + 6.3, by + 3.3, 2.3),
                 color: if ctx_active { "#ea580c" } else { "#0e7490" }.into(),
@@ -7509,10 +7751,8 @@ impl IsoSceneEngine {
                 animated: ctx_active,
             });
 
-            // 5. Per-Agent Mini Tool Deck (`read_file`, `grep`, `git_diff`, `propose_work_item`, `submit_report`)
-            let mut tool_names: Vec<String> = trig
-                .map(|t| t.allowed_tools.clone())
-                .unwrap_or_default();
+            // 5. Narrow Read-Only Tool Deck
+            let mut tool_names: Vec<String> = agent.allowed_tools.clone();
             if tool_names.is_empty() {
                 tool_names = vec![
                     "git_diff".into(),
@@ -7521,7 +7761,6 @@ impl IsoSceneEngine {
                     "propose_work_item".into(),
                 ];
             }
-            // Include any additional tools observed in live telemetry + always `submit_report`
             for c in &cap_history {
                 if c.capability_kind == "tool"
                     && !tool_names.iter().any(|t| t == &c.capability_name)
@@ -7540,16 +7779,12 @@ impl IsoSceneEngine {
             let tdeck_d = 4.45;
             let called_tools_count = tool_names
                 .iter()
-                .filter(|name| {
-                    cap_history
-                        .iter()
-                        .any(|c| c.capability_name == **name)
-                })
+                .filter(|name| cap_history.iter().any(|c| c.capability_name == **name))
                 .count();
 
             primitives.push(RenderPrimitive::Box {
-                id: format!("spec_tdeck_{}_{}", proj.id, profile_id),
-                node_id: ag_node_id.clone(),
+                id: format!("spec_tdeck_global_{profile_id}"),
+                node_id: hall_node_id.clone(),
                 x: tdeck_x,
                 y: tdeck_y,
                 z: 0.66,
@@ -7569,11 +7804,11 @@ impl IsoSceneEngine {
                 face_label: None,
                 anim: AnimHint::Static,
                 inspect: Some(InspectInfo {
-                    title: format!("Narrow Tool Deck — {profile_name}"),
+                    title: format!("Read-Only Tool Deck — {}", agent.profile_name),
                     badge: format!("{called_tools_count}/{} USED", tool_names.len()),
                     accent: bay_accent.into(),
                     subtitle: Some(
-                        "Strictly allowlisted low-pollution tools for this specialist factory".into(),
+                        "Strictly read-only allowlisted tools + Courier message handoff".into(),
                     ),
                     body: None,
                     fields: vec![
@@ -7603,13 +7838,7 @@ impl IsoSceneEngine {
                 let is_calling = latest.is_some_and(|c| c.status == "calling");
                 let is_failed = latest.is_some_and(|c| c.status == "failed");
                 let was_called = !matching.is_empty()
-                    || (tname == "propose_work_item"
-                        && proj
-                            .recent_signals
-                            .iter()
-                            .any(|s| s.source_id == *profile_id && s.source_kind == "agent"))
-                    || (tname == "submit_report"
-                        && spec.is_some_and(|s| s.status != "running"));
+                    || (tname == "submit_report" && agent.run_count > 0 && !is_running);
 
                 let short_tlabel = match tname.as_str() {
                     "git_diff" => "git diff",
@@ -7656,8 +7885,8 @@ impl IsoSceneEngine {
                 }
 
                 primitives.push(RenderPrimitive::Box {
-                    id: format!("spec_tool_{}_{}_{}", proj.id, profile_id, tname),
-                    node_id: ag_node_id.clone(),
+                    id: format!("spec_tool_global_{profile_id}_{tname}"),
+                    node_id: hall_node_id.clone(),
                     x: tx,
                     y: ty,
                     z: 0.9,
@@ -7683,7 +7912,7 @@ impl IsoSceneEngine {
                         AnimHint::Static
                     },
                     inspect: Some(InspectInfo {
-                        title: format!("{profile_name} · `{tname}`"),
+                        title: format!("{} · `{tname}`", agent.profile_name),
                         badge: if is_calling {
                             "CALLING…".into()
                         } else if is_failed {
@@ -7694,7 +7923,7 @@ impl IsoSceneEngine {
                             "READY".into()
                         },
                         accent: if is_calling { "#ea580c" } else { bay_accent }.into(),
-                        subtitle: Some(format!("Specialist tool on `{profile_id}`")),
+                        subtitle: Some(format!("Read-only tool on `{profile_id}`")),
                         body: latest.and_then(|c| c.result_summary.clone()),
                         fields: tfields,
                     }),
@@ -7702,7 +7931,7 @@ impl IsoSceneEngine {
 
                 if is_calling {
                     primitives.push(RenderPrimitive::Connector {
-                        id: format!("conn_spec_llm_tool_{}_{}_{}", proj.id, profile_id, tname),
+                        id: format!("conn_spec_llm_tool_global_{profile_id}_{tname}"),
                         from: llm_center,
                         to: IsoCoord::new(tx + cell_w * 0.5, ty + cell_d * 0.5, 0.9 + tool_h),
                         color: "#ea580c".into(),
@@ -7712,86 +7941,60 @@ impl IsoSceneEngine {
                 }
             }
 
-            // 6. Cross-Floor Context-Read Wires (TRUTHFUL!)
-            //    (a) Project Completed Work Stack History (`✓N`) -> Specialist Context Reader Port
-            if has_drain || !completed_items.is_empty() {
-                let hist_src = pcell.add(11.1, 7.0, 1.35);
-                let ctx_dst = IsoCoord::new(bx + 6.9, by + 1.25, 1.45);
-                let reading_hist = is_running || this_sig_fresh;
-                primitives.push(RenderPrimitive::Connector {
-                    id: format!("conn_hist_to_spec_{}_{}", proj.id, profile_id),
-                    from: hist_src,
-                    to: ctx_dst,
-                    color: if reading_hist {
-                        "#ea580c"
-                    } else if !completed_items.is_empty() {
-                        "#15803d"
-                    } else {
-                        "#0e7490"
-                    }
-                    .into(),
-                    dashed: !reading_hist,
-                    animated: reading_hist,
-                });
-            }
+            // 6. Truthful Cross-Floor Context-Read Wires to the currently targeted project!
+            if let Some((pidx, proj)) = target_proj {
+                let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
+                let has_completed = proj
+                    .recent_terminal
+                    .iter()
+                    .any(|w| w.status == "completed");
+                if is_running || this_sig_fresh || has_completed {
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_hist_to_global_agent_{}_{}", proj.id, profile_id),
+                        from: pcell.add(11.1, 7.0, 1.35),
+                        to: IsoCoord::new(bx + 6.9, by + 1.25, 1.45),
+                        color: if is_running || this_sig_fresh {
+                            "#ea580c"
+                        } else {
+                            "#15803d"
+                        }
+                        .into(),
+                        dashed: !is_running && !this_sig_fresh,
+                        animated: is_running || this_sig_fresh,
+                    });
+                }
 
-            //    (b) Project FS Island (`fs:<project_id>`) -> Specialist Tool Deck (read_file / git_diff / grep)
-            let ws_tool_active = active_cap.is_some_and(|c| {
-                matches!(
-                    c.capability_name.as_str(),
-                    "git_diff" | "read_file" | "grep" | "list_files"
-                )
-            });
-            let ws_tool_used = cap_history.iter().any(|c| {
-                matches!(
-                    c.capability_name.as_str(),
-                    "git_diff" | "read_file" | "grep" | "list_files"
-                )
-            });
-            if self.show_fs_tree && builder_bound && (is_running || ws_tool_active || ws_tool_used || bidx == 0) {
-                primitives.push(RenderPrimitive::Connector {
-                    id: format!("conn_fs_to_spec_{}_{}", proj.id, profile_id),
-                    from: fs_cell.add(4.5 + (bidx as f64) * 3.0, 0.3, 0.8),
-                    to: IsoCoord::new(bx + 4.8, by + 11.4, 1.1),
-                    color: if ws_tool_active || is_running {
-                        "#ea580c"
-                    } else if ws_tool_used {
-                        "#0f766e"
-                    } else {
-                        "#64748b"
-                    }
-                    .into(),
-                    dashed: !ws_tool_active && !is_running,
-                    animated: ws_tool_active || is_running,
+                let ws_tool_active = active_cap.is_some_and(|c| {
+                    matches!(
+                        c.capability_name.as_str(),
+                        "git_diff" | "read_file" | "grep" | "list_files"
+                    )
                 });
-            }
-
-            //    (c) Output Return Wire: Specialist Findings / Proposals -> Project `SIG` Port or PM Hub
-            let has_proposed = proj
-                .recent_signals
-                .iter()
-                .any(|s| s.source_id == *profile_id && s.source_kind == "agent");
-            if is_findings || has_proposed || is_pass {
-                let target_pt = if has_proposed {
-                    pcell.add(-1.1, 8.88, 1.55)
-                } else {
-                    pcell.add(7.6, 5.4, 2.8)
-                };
-                primitives.push(RenderPrimitive::Connector {
-                    id: format!("conn_spec_out_{}_{}", proj.id, profile_id),
-                    from: IsoCoord::new(bx + 2.8, by + 4.6, 2.6),
-                    to: target_pt,
-                    color: if this_sig_fresh {
-                        "#ea580c"
-                    } else if has_proposed || is_findings {
-                        "#7e22ce"
-                    } else {
-                        "#15803d"
-                    }
-                    .into(),
-                    dashed: !this_sig_fresh,
-                    animated: this_sig_fresh || is_running,
+                let ws_tool_used = cap_history.iter().any(|c| {
+                    matches!(
+                        c.capability_name.as_str(),
+                        "git_diff" | "read_file" | "grep" | "list_files"
+                    )
                 });
+                if self.show_fs_tree
+                    && proj.workspace_path.is_some()
+                    && (is_running || ws_tool_active || ws_tool_used)
+                {
+                    let fs_cell = self.fs_anchor_for(pidx, &proj.id);
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_fs_to_global_agent_{}_{}", proj.id, profile_id),
+                        from: fs_cell.add(4.5 + (bidx as f64) * 3.0, 0.3, 0.8),
+                        to: IsoCoord::new(bx + 4.8, by + 11.4, 1.1),
+                        color: if ws_tool_active || is_running {
+                            "#ea580c"
+                        } else {
+                            "#0f766e"
+                        }
+                        .into(),
+                        dashed: !ws_tool_active && !is_running,
+                        animated: ws_tool_active || is_running,
+                    });
+                }
             }
         }
     }

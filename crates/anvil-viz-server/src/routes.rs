@@ -70,6 +70,10 @@ pub fn build_router(bridge: LiveBridge) -> Router {
         .route("/api/projects/agents/upsert", post(upsert_project_agent))
         .route("/api/projects/agents/delete", post(delete_project_agent))
         .route("/api/projects/signals/fire", post(fire_project_signal))
+        .route("/api/schedules", get(list_schedules))
+        .route("/api/schedules/upsert", post(upsert_schedule))
+        .route("/api/schedules/delete", post(delete_schedule))
+        .route("/api/schedules/fire", post(fire_schedule))
         .route("/api/projects/fs-tree", get(project_fs_tree))
         .route("/api/projects/file-diff", get(project_file_diff))
         .route("/api/projects/open-in-editor", post(project_open_in_editor))
@@ -914,6 +918,60 @@ async fn fire_project_signal(
         .await
     {
         Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "signal": res }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListSchedulesQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn list_schedules(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ListSchedulesQuery>,
+) -> impl IntoResponse {
+    match bridge.list_scheduled_tasks(q.project_id).await {
+        Ok(tasks) => (StatusCode::OK, Json(json!({ "ok": true, "tasks": tasks }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn upsert_schedule(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    match bridge.upsert_scheduled_task(body).await {
+        Ok(task) => (StatusCode::OK, Json(json!({ "ok": true, "task": task }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskIdReq {
+    task_id: String,
+}
+
+async fn delete_schedule(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<TaskIdReq>,
+) -> impl IntoResponse {
+    match bridge.delete_scheduled_task(req.task_id).await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": deleted })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn fire_schedule(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<TaskIdReq>,
+) -> impl IntoResponse {
+    match bridge.fire_scheduled_task(req.task_id).await {
+        Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

@@ -1,0 +1,2555 @@
+{
+  "schemaVersion": "anvil-courier-atlas/v1",
+  "character": {
+    "id": "anvil-courier-v1",
+    "name": "Anvil Packet Courier Bot",
+    "provenance": "100% original local procedural 3D-projected isometric pixel art (Python + Pillow), inspired by Scenario Iso Cycles pipeline"
+  },
+  "atlas": {
+    "url": "/courier/anvil-courier-atlas.png",
+    "atlas4DirUrl": "/courier/anvil-courier-atlas-4dir.png",
+    "contactSheetUrl": "/courier/anvil-courier-contact-sheet.png",
+    "width": 512,
+    "height": 2048,
+    "cellWidth": 64,
+    "cellHeight": 64,
+    "footAnchor": {
+      "x": 32,
+      "y": 54
+    },
+    "pixelArt": true,
+    "framesPerCycle": 8,
+    "totalFrames": 256
+  },
+  "stages": {
+    "stage1_4dir": {
+      "authored": [
+        "SE",
+        "NE"
+      ],
+      "mirrored": {
+        "SW": "SE",
+        "NW": "NE"
+      },
+      "directions": [
+        "SE",
+        "NE",
+        "NW",
+        "SW"
+      ]
+    },
+    "stage2_8dir": {
+      "authored": [
+        "S",
+        "SE",
+        "E",
+        "NE",
+        "N"
+      ],
+      "mirrored": {
+        "NW": "NE",
+        "W": "E",
+        "SW": "SE"
+      },
+      "directions": [
+        "S",
+        "SE",
+        "E",
+        "NE",
+        "N",
+        "NW",
+        "W",
+        "SW"
+      ]
+    }
+  },
+  "directions": [
+    {
+      "id": "S",
+      "source": "authored",
+      "mirrorOf": null,
+      "yawDeg": 45.0,
+      "iso": [
+        1,
+        1
+      ],
+      "screen": [
+        0.0,
+        1.0
+      ],
+      "in4Dir": false,
+      "symmetric": true
+    },
+    {
+      "id": "SE",
+      "source": "authored",
+      "mirrorOf": null,
+      "yawDeg": 0.0,
+      "iso": [
+        1,
+        0
+      ],
+      "screen": [
+        0.866,
+        0.5
+      ],
+      "in4Dir": true,
+      "symmetric": false
+    },
+    {
+      "id": "E",
+      "source": "authored",
+      "mirrorOf": null,
+      "yawDeg": -45.0,
+      "iso": [
+        1,
+        -1
+      ],
+      "screen": [
+        1.0,
+        0.0
+      ],
+      "in4Dir": false,
+      "symmetric": false
+    },
+    {
+      "id": "NE",
+      "source": "authored",
+      "mirrorOf": null,
+      "yawDeg": -90.0,
+      "iso": [
+        0,
+        -1
+      ],
+      "screen": [
+        0.866,
+        -0.5
+      ],
+      "in4Dir": true,
+      "symmetric": false
+    },
+    {
+      "id": "N",
+      "source": "authored",
+      "mirrorOf": null,
+      "yawDeg": -135.0,
+      "iso": [
+        -1,
+        -1
+      ],
+      "screen": [
+        0.0,
+        -1.0
+      ],
+      "in4Dir": false,
+      "symmetric": true
+    },
+    {
+      "id": "NW",
+      "source": "mirrored",
+      "mirrorOf": "NE",
+      "yawDeg": 180.0,
+      "iso": [
+        -1,
+        0
+      ],
+      "screen": [
+        -0.866,
+        -0.5
+      ],
+      "in4Dir": true,
+      "symmetric": false
+    },
+    {
+      "id": "W",
+      "source": "mirrored",
+      "mirrorOf": "E",
+      "yawDeg": 135.0,
+      "iso": [
+        -1,
+        1
+      ],
+      "screen": [
+        -1.0,
+        0.0
+      ],
+      "in4Dir": false,
+      "symmetric": false
+    },
+    {
+      "id": "SW",
+      "source": "mirrored",
+      "mirrorOf": "SE",
+      "yawDeg": 90.0,
+      "iso": [
+        0,
+        1
+      ],
+      "screen": [
+        -0.866,
+        0.5
+      ],
+      "in4Dir": true,
+      "symmetric": false
+    }
+  ],
+  "palette": {
+    "count": 24,
+    "colors": {
+      "ink": "#0f172a",
+      "graphite_dk": "#1e293b",
+      "graphite": "#334155",
+      "steel_dk": "#475569",
+      "steel": "#64748b",
+      "slate_sh": "#94a3b8",
+      "slate": "#cbd5e1",
+      "slate_hi": "#e2e8f0",
+      "alabaster": "#f8fafc",
+      "orange_dk": "#9a3412",
+      "orange": "#ea580c",
+      "orange_lt": "#fb923c",
+      "amber_hi": "#fed7aa",
+      "gold_spark": "#fbbf24",
+      "cobalt_dk": "#1e40af",
+      "cobalt": "#2563eb",
+      "blue_lt": "#60a5fa",
+      "blue_hi": "#bfdbfe",
+      "cyan": "#22d3ee",
+      "cyan_hi": "#a5f3fc",
+      "green_dk": "#15803d",
+      "green": "#4ade80",
+      "purple_dk": "#7e22ce",
+      "purple_lt": "#c084fc"
+    }
+  },
+  "cycles": {
+    "walk": {
+      "id": "walk",
+      "label": "Walk (Batch)",
+      "description": "Walks in carrying a 3-packet Anvil batch stack",
+      "sheetUrl": "/courier/sheets/walk.png",
+      "frameCount": 8,
+      "baseFps": 10.0,
+      "loop": true,
+      "returnTo": null,
+      "rows": {
+        "S": {
+          "atlasRow": 0,
+          "sheetRow": 0,
+          "y": 0,
+          "sheetY": 0,
+          "fps": 11.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 0,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SE": {
+          "atlasRow": 1,
+          "sheetRow": 1,
+          "y": 64,
+          "sheetY": 64,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 64,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "E": {
+          "atlasRow": 2,
+          "sheetRow": 2,
+          "y": 128,
+          "sheetY": 128,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 128,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NE": {
+          "atlasRow": 3,
+          "sheetRow": 3,
+          "y": 192,
+          "sheetY": 192,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 192,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "N": {
+          "atlasRow": 4,
+          "sheetRow": 4,
+          "y": 256,
+          "sheetY": 256,
+          "fps": 11.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 256,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NW": {
+          "atlasRow": 5,
+          "sheetRow": 5,
+          "y": 320,
+          "sheetY": 320,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 320,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "W": {
+          "atlasRow": 6,
+          "sheetRow": 6,
+          "y": 384,
+          "sheetY": 384,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 384,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SW": {
+          "atlasRow": 7,
+          "sheetRow": 7,
+          "y": 448,
+          "sheetY": 448,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 448,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        }
+      }
+    },
+    "handoff": {
+      "id": "handoff",
+      "label": "Splitter Handoff",
+      "description": "Extends lifter tray, releases batch into splitter with confirm flash, returns to idle rest pose",
+      "sheetUrl": "/courier/sheets/handoff.png",
+      "frameCount": 8,
+      "baseFps": 10.0,
+      "loop": false,
+      "returnTo": "idle",
+      "rows": {
+        "S": {
+          "atlasRow": 8,
+          "sheetRow": 0,
+          "y": 512,
+          "sheetY": 0,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 512,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SE": {
+          "atlasRow": 9,
+          "sheetRow": 1,
+          "y": 576,
+          "sheetY": 64,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 576,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "E": {
+          "atlasRow": 10,
+          "sheetRow": 2,
+          "y": 640,
+          "sheetY": 128,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 640,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NE": {
+          "atlasRow": 11,
+          "sheetRow": 3,
+          "y": 704,
+          "sheetY": 192,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 704,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "N": {
+          "atlasRow": 12,
+          "sheetRow": 4,
+          "y": 768,
+          "sheetY": 256,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 768,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NW": {
+          "atlasRow": 13,
+          "sheetRow": 5,
+          "y": 832,
+          "sheetY": 320,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 832,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "W": {
+          "atlasRow": 14,
+          "sheetRow": 6,
+          "y": 896,
+          "sheetY": 384,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 896,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SW": {
+          "atlasRow": 15,
+          "sheetRow": 7,
+          "y": 960,
+          "sheetY": 448,
+          "fps": 10.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 960,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        }
+      }
+    },
+    "idle": {
+      "id": "idle",
+      "label": "Ready Idle",
+      "description": "Grounded ready stance beside splitter with gentle breathing bob and visor telemetry scan",
+      "sheetUrl": "/courier/sheets/idle.png",
+      "frameCount": 8,
+      "baseFps": 6.0,
+      "loop": true,
+      "returnTo": null,
+      "rows": {
+        "S": {
+          "atlasRow": 16,
+          "sheetRow": 0,
+          "y": 1024,
+          "sheetY": 0,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1024,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SE": {
+          "atlasRow": 17,
+          "sheetRow": 1,
+          "y": 1088,
+          "sheetY": 64,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1088,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "E": {
+          "atlasRow": 18,
+          "sheetRow": 2,
+          "y": 1152,
+          "sheetY": 128,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1152,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NE": {
+          "atlasRow": 19,
+          "sheetRow": 3,
+          "y": 1216,
+          "sheetY": 192,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1216,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "N": {
+          "atlasRow": 20,
+          "sheetRow": 4,
+          "y": 1280,
+          "sheetY": 256,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1280,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NW": {
+          "atlasRow": 21,
+          "sheetRow": 5,
+          "y": 1344,
+          "sheetY": 320,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1344,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "W": {
+          "atlasRow": 22,
+          "sheetRow": 6,
+          "y": 1408,
+          "sheetY": 384,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1408,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SW": {
+          "atlasRow": 23,
+          "sheetRow": 7,
+          "y": 1472,
+          "sheetY": 448,
+          "fps": 6.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1472,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        }
+      }
+    },
+    "patrol": {
+      "id": "patrol",
+      "label": "Walk (Empty)",
+      "description": "Unloaded bipedal walk cycle with natural counter-swinging arms after handoff",
+      "sheetUrl": "/courier/sheets/patrol.png",
+      "frameCount": 8,
+      "baseFps": 10.5,
+      "loop": true,
+      "returnTo": null,
+      "rows": {
+        "S": {
+          "atlasRow": 24,
+          "sheetRow": 0,
+          "y": 1536,
+          "sheetY": 0,
+          "fps": 12.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1536,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SE": {
+          "atlasRow": 25,
+          "sheetRow": 1,
+          "y": 1600,
+          "sheetY": 64,
+          "fps": 10.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1600,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "E": {
+          "atlasRow": 26,
+          "sheetRow": 2,
+          "y": 1664,
+          "sheetY": 128,
+          "fps": 10.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1664,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NE": {
+          "atlasRow": 27,
+          "sheetRow": 3,
+          "y": 1728,
+          "sheetY": 192,
+          "fps": 10.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1728,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "N": {
+          "atlasRow": 28,
+          "sheetRow": 4,
+          "y": 1792,
+          "sheetY": 256,
+          "fps": 12.0,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1792,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "NW": {
+          "atlasRow": 29,
+          "sheetRow": 5,
+          "y": 1856,
+          "sheetY": 320,
+          "fps": 10.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1856,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "W": {
+          "atlasRow": 30,
+          "sheetRow": 6,
+          "y": 1920,
+          "sheetY": 384,
+          "fps": 10.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1920,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        },
+        "SW": {
+          "atlasRow": 31,
+          "sheetRow": 7,
+          "y": 1984,
+          "sheetY": 448,
+          "fps": 10.5,
+          "frames": [
+            {
+              "index": 0,
+              "x": 0,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 1,
+              "x": 64,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 2,
+              "x": 128,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 3,
+              "x": 192,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 4,
+              "x": 256,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 5,
+              "x": 320,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 6,
+              "x": 384,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            },
+            {
+              "index": 7,
+              "x": 448,
+              "y": 1984,
+              "w": 64,
+              "h": 64
+            }
+          ]
+        }
+      }
+    }
+  },
+  "qa": {
+    "cleanBinaryAlpha": true,
+    "badAlphaPixels": 0,
+    "lockedPalettePass": true,
+    "offPalettePixels": 0,
+    "usedPaletteColors": 24,
+    "totalPaletteColors": 24,
+    "noBorderClipping": true,
+    "borderClipPixels": 0,
+    "idleFootYRange": [
+      53,
+      56
+    ],
+    "idleHeightPxRange": [
+      39,
+      45
+    ],
+    "cardinalSymmetry": {
+      "S": 1.0,
+      "N": 1.0
+    }
+  },
+  "seamChecks": {
+    "formula": "seamRatio = L1_RGBA(frame[N-1], frame[0]) / mean(L1_RGBA(frame[i], frame[i+1]))",
+    "maxAcceptableLoopSeamRatio": 1.25,
+    "worstLoopSeamRatio": 0.963,
+    "loopSeamPass": true,
+    "maxHandoffToIdleDelta": 0.0,
+    "handoffReturnToIdlePass": true,
+    "loops": {
+      "walk": {
+        "SE": {
+          "meanInternalMotion": 28.036,
+          "seamDelta": 27.0,
+          "seamRatio": 0.963
+        },
+        "NE": {
+          "meanInternalMotion": 30.223,
+          "seamDelta": 27.966,
+          "seamRatio": 0.925
+        },
+        "SW": {
+          "meanInternalMotion": 28.036,
+          "seamDelta": 27.0,
+          "seamRatio": 0.963
+        },
+        "NW": {
+          "meanInternalMotion": 30.223,
+          "seamDelta": 27.966,
+          "seamRatio": 0.925
+        },
+        "S": {
+          "meanInternalMotion": 21.442,
+          "seamDelta": 18.434,
+          "seamRatio": 0.86
+        },
+        "E": {
+          "meanInternalMotion": 30.358,
+          "seamDelta": 27.297,
+          "seamRatio": 0.899
+        },
+        "N": {
+          "meanInternalMotion": 25.042,
+          "seamDelta": 19.168,
+          "seamRatio": 0.765
+        },
+        "W": {
+          "meanInternalMotion": 30.358,
+          "seamDelta": 27.297,
+          "seamRatio": 0.899
+        }
+      },
+      "idle": {
+        "SE": {
+          "meanInternalMotion": 7.608,
+          "seamDelta": 5.692,
+          "seamRatio": 0.748
+        },
+        "NE": {
+          "meanInternalMotion": 8.203,
+          "seamDelta": 4.418,
+          "seamRatio": 0.539
+        },
+        "SW": {
+          "meanInternalMotion": 7.608,
+          "seamDelta": 5.692,
+          "seamRatio": 0.748
+        },
+        "NW": {
+          "meanInternalMotion": 8.203,
+          "seamDelta": 4.418,
+          "seamRatio": 0.539
+        },
+        "S": {
+          "meanInternalMotion": 7.533,
+          "seamDelta": 2.205,
+          "seamRatio": 0.293
+        },
+        "E": {
+          "meanInternalMotion": 9.203,
+          "seamDelta": 2.869,
+          "seamRatio": 0.312
+        },
+        "N": {
+          "meanInternalMotion": 6.905,
+          "seamDelta": 1.284,
+          "seamRatio": 0.186
+        },
+        "W": {
+          "meanInternalMotion": 9.203,
+          "seamDelta": 2.869,
+          "seamRatio": 0.312
+        }
+      },
+      "patrol": {
+        "SE": {
+          "meanInternalMotion": 29.023,
+          "seamDelta": 27.373,
+          "seamRatio": 0.943
+        },
+        "NE": {
+          "meanInternalMotion": 29.192,
+          "seamDelta": 22.357,
+          "seamRatio": 0.766
+        },
+        "SW": {
+          "meanInternalMotion": 29.023,
+          "seamDelta": 27.373,
+          "seamRatio": 0.943
+        },
+        "NW": {
+          "meanInternalMotion": 29.192,
+          "seamDelta": 22.357,
+          "seamRatio": 0.766
+        },
+        "S": {
+          "meanInternalMotion": 22.624,
+          "seamDelta": 19.964,
+          "seamRatio": 0.882
+        },
+        "E": {
+          "meanInternalMotion": 27.935,
+          "seamDelta": 22.12,
+          "seamRatio": 0.792
+        },
+        "N": {
+          "meanInternalMotion": 24.941,
+          "seamDelta": 21.264,
+          "seamRatio": 0.853
+        },
+        "W": {
+          "meanInternalMotion": 27.935,
+          "seamDelta": 22.12,
+          "seamRatio": 0.792
+        }
+      }
+    },
+    "handoffReturnToIdle": {
+      "SE": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      },
+      "NE": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      },
+      "SW": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      },
+      "NW": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      },
+      "S": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      },
+      "E": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      },
+      "N": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      },
+      "W": {
+        "handoffEndToIdleStartDelta": 0.0,
+        "handoffEndToIdleRatio": 0.0,
+        "exactIdleRestMatch": true
+      }
+    }
+  }
+}

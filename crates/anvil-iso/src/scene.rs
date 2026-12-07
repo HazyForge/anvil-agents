@@ -194,6 +194,67 @@ pub struct ConfiguredTriggerViz {
     pub model: Option<String>,
 }
 
+/// Shared reusable read-only Specialist Agent hosted on the Global Agent Hall (`agent_hall`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalAgentViz {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub enabled: bool,
+    pub has_stack_drained_listener: bool,
+    pub has_agent_settled_listener: bool,
+    pub timer_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_read_only_access")]
+    pub access: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// `"idle"`, `"running"`, `"pass"`, `"findings"`, `"escalate"`, or `"error"`.
+    #[serde(default = "default_idle_status")]
+    pub status: String,
+    #[serde(default)]
+    pub active_project_id: Option<String>,
+    #[serde(default)]
+    pub last_trigger: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<String>,
+    #[serde(default)]
+    pub run_count: usize,
+    #[serde(default)]
+    pub last_updated_tick: u64,
+}
+
+fn default_idle_status() -> String {
+    "idle".to_string()
+}
+
+/// Durable one-shot or recurring task tracked on the Global Scheduler (`scheduler`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledTaskViz {
+    pub task_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub prompt: String,
+    /// `"one_shot"` or `"interval"`.
+    pub schedule_kind: String,
+    pub interval_secs: Option<u64>,
+    pub next_run_at: String,
+    /// `"ping_project"` or `"run_agent"`.
+    pub target_kind: String,
+    pub target_agent_id: Option<String>,
+    pub required_harness: Option<String>,
+    pub required_model: Option<String>,
+    pub enabled: bool,
+    pub fire_count: u64,
+    pub last_updated_tick: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSignalViz {
     pub signal_id: String,
@@ -541,6 +602,8 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "router_splitter" @ ( 35,   6, 0),
         node "outbound_bus"    @ ( 19, -28, 0),
         node "global"          @ ( 48, -17, 0),
+        node "scheduler"       @ ( 68, -17, 0),
+        node "agent_hall"      @ ( 84, -17, 0),
         node "fluff_bin"       @ ( -6,  16, 0),
         node "lane_q"          @ ( 10,  21, 0),
         node "lane_unsure"     @ ( -6,  33, 0),
@@ -624,6 +687,8 @@ pub struct IsoSceneEngine {
     /// Project IDs seen in `ClauseRouted` before `ProjectUpserted` arrives (fixes async channel ordering race).
     pub(crate) pending_project_slots: Vec<String>,
     pub(crate) projects: Vec<ProjectVizState>,
+    pub(crate) global_agents: BTreeMap<String, GlobalAgentViz>,
+    pub(crate) scheduled_tasks: BTreeMap<String, ScheduledTaskViz>,
     pub(crate) bin_entries: Vec<BinEntryViz>,
     pub(crate) last_event_kind: Option<VizEventKind>,
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
@@ -678,6 +743,8 @@ impl IsoSceneEngine {
             next_route_seq: 0,
             pending_project_slots: Vec::new(),
             projects: Vec::new(),
+            global_agents: BTreeMap::new(),
+            scheduled_tasks: BTreeMap::new(),
             bin_entries: Vec::new(),
             last_event_kind: None,
             daemon_topology: None,
@@ -844,12 +911,13 @@ impl IsoSceneEngine {
         let mut placer = crate::floor_layout::FloorPlacer::new();
 
         // 1. Always-present core stations (base pad + attached wings + docks + tool decks)
-        const CORE_IDS: [&str; 8] = [
+        const CORE_IDS: [&str; 9] = [
             "history",
             "belt",
             "router_splitter",
             "outbound_bus",
             "global",
+            "scheduler",
             "fluff_bin",
             "lane_q",
             "lane_unsure",
@@ -867,6 +935,17 @@ impl IsoSceneEngine {
                 .unwrap_or_else(|| IsoCoord::new(0.0, 0.0, 0.0));
             let bounds = crate::floor_layout::core_group_local_bounds(cid).at_anchor(anchor);
             placer.add_occupied(cid, bounds);
+        }
+        if !self.global_agents.is_empty() && exclude_node_id != Some("agent_hall") {
+            let anchor = self
+                .node_anchors
+                .get("agent_hall")
+                .copied()
+                .or_else(|| defaults.get("agent_hall").copied())
+                .unwrap_or_else(|| IsoCoord::new(84.0, -17.0, 0.0));
+            let (w, d) = crate::floor_layout::agent_hall_dimensions(self.global_agents.len());
+            let bounds = crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, w, d, 5.2).at_anchor(anchor);
+            placer.add_occupied("agent_hall", bounds);
         }
 
         // 2. Active registered projects + pending reserved slots
@@ -910,20 +989,6 @@ impl IsoSceneEngine {
             let local = crate::floor_layout::fs_island_local_bounds(proj, folded);
             let anchor = self.fs_anchor_for(slot_idx, &proj.id);
             placer.add_occupied(fs_key, local.at_anchor(anchor));
-        }
-
-        // 4. Dedicated Hook & Timer Agents Floors (`agents:{project_id}`)
-        for (slot_idx, proj) in self.projects.iter().enumerate() {
-            if crate::floor_layout::agents_floor_bay_count(proj) == 0 {
-                continue;
-            }
-            let ag_key = format!("agents:{}", proj.id);
-            if exclude_node_id == Some(ag_key.as_str()) {
-                continue;
-            }
-            let local = crate::floor_layout::agents_floor_local_bounds(proj);
-            let anchor = self.agents_floor_anchor_for(slot_idx, &proj.id);
-            placer.add_occupied(ag_key, local.at_anchor(anchor));
         }
 
         placer
@@ -1034,79 +1099,6 @@ impl IsoSceneEngine {
         IsoCoord::new(pcell.x + 18.0, pcell.y + 15.0, 0.0)
     }
 
-    /// Ensure `agents:{project_id}` has a persisted, non-overlapping anchor on the side of its parent
-    /// project (east-north of the Project Floor, directly above `fs:{project_id}`).
-    pub(crate) fn ensure_agents_floor_anchor(
-        &mut self,
-        slot_idx: usize,
-        project_id: &str,
-    ) -> IsoCoord {
-        let ag_key = format!("agents:{project_id}");
-        let parent_key = format!("project:{slot_idx}");
-        let local = self
-            .projects
-            .get(slot_idx)
-            .map(crate::floor_layout::agents_floor_local_bounds)
-            .unwrap_or_else(|| {
-                crate::render_ir::IsoBounds::new(
-                    0.0,
-                    0.0,
-                    0.0,
-                    crate::floor_layout::AGENT_BAY_W + 1.6,
-                    crate::floor_layout::AGENT_FLOOR_D,
-                    5.2,
-                )
-            });
-
-        if let Some(existing) = self.node_anchors.get(&ag_key).copied() {
-            if self.manually_dragged_nodes.contains(&ag_key) {
-                return existing;
-            }
-            let placer = self.build_floor_placer(Some(&ag_key), Some(&parent_key));
-            if placer.is_free(existing, local, 0.5) {
-                return existing;
-            }
-            let chosen = placer.place(
-                existing,
-                local,
-                2.0,
-                self.snap_step,
-                crate::floor_layout::PlacementBias::NearestRadial,
-            );
-            self.node_anchors.insert(ag_key, chosen);
-            return chosen;
-        }
-
-        let pcell = self.anchor(
-            &parent_key,
-            crate::floor_layout::preferred_project_slot(slot_idx),
-        );
-        let preferred = IsoCoord::new(pcell.x + 18.0, pcell.y - 0.5, 0.0);
-        let placer = self.build_floor_placer(Some(&ag_key), Some(&parent_key));
-        let chosen = placer.place(
-            preferred,
-            local,
-            2.0,
-            self.snap_step,
-            crate::floor_layout::PlacementBias::NearestRadial,
-        );
-        self.node_anchors.insert(ag_key, chosen);
-        chosen
-    }
-
-    pub(crate) fn agents_floor_anchor_for(&self, slot_idx: usize, project_id: &str) -> IsoCoord {
-        let ag_key = format!("agents:{project_id}");
-        if let Some(coord) = self.node_anchors.get(&ag_key) {
-            return *coord;
-        }
-        let proj_node_key = format!("project:{slot_idx}");
-        let pcell = self.anchor(
-            &proj_node_key,
-            crate::floor_layout::preferred_project_slot(slot_idx),
-        );
-        IsoCoord::new(pcell.x + 18.0, pcell.y - 0.5, 0.0)
-    }
-
     pub fn snap_step(&self) -> f64 {
         self.snap_step
     }
@@ -1140,16 +1132,6 @@ impl IsoSceneEngine {
         for (slot_idx, pid) in fs_targets {
             self.ensure_fs_anchor(slot_idx, &pid);
         }
-        let ag_targets: Vec<(usize, String)> = self
-            .projects
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| crate::floor_layout::agents_floor_bay_count(p) > 0)
-            .map(|(idx, p)| (idx, p.id.clone()))
-            .collect();
-        for (slot_idx, pid) in ag_targets {
-            self.ensure_agents_floor_anchor(slot_idx, &pid);
-        }
     }
 
     /// Snap a dragged node onto the exact isometric lattice after Excalidraw drag end!
@@ -1166,9 +1148,6 @@ impl IsoSceneEngine {
         } else if let Some(pid) = node_id.strip_prefix("fs:") {
             let slot_idx = self.projects.iter().position(|p| p.id == pid)?;
             self.fs_anchor_for(slot_idx, pid)
-        } else if let Some(pid) = node_id.strip_prefix("agents:") {
-            let slot_idx = self.projects.iter().position(|p| p.id == pid)?;
-            self.agents_floor_anchor_for(slot_idx, pid)
         } else if let Some(idx_str) = node_id.strip_prefix("project:") {
             let slot_idx: usize = idx_str.parse().ok()?;
             crate::floor_layout::preferred_project_slot(slot_idx)
@@ -1228,18 +1207,18 @@ impl IsoSceneEngine {
         self.next_route_seq = 0;
         self.pending_project_slots.clear();
         self.projects.clear();
+        self.global_agents.clear();
+        self.scheduled_tasks.clear();
         self.bin_entries.clear();
         self.last_event_kind = None;
         self.fs_folded_by_project.clear();
         self.worktree_scroll_by_project.clear();
         // Clear dynamic anchors for projects & FS islands so fresh replays place cleanly against
         // current core station bounds (while preserving any user-dragged core station positions).
-        self.node_anchors.retain(|k, _| {
-            !k.starts_with("project:") && !k.starts_with("fs:") && !k.starts_with("agents:")
-        });
-        self.manually_dragged_nodes.retain(|k| {
-            !k.starts_with("project:") && !k.starts_with("fs:") && !k.starts_with("agents:")
-        });
+        self.node_anchors
+            .retain(|k, _| !k.starts_with("project:") && !k.starts_with("fs:"));
+        self.manually_dragged_nodes
+            .retain(|k| !k.starts_with("project:") && !k.starts_with("fs:"));
     }
 
     pub fn telemetry(&self) -> SceneTelemetry {
@@ -2747,12 +2726,12 @@ impl IsoSceneEngine {
                 summary,
                 findings,
             } => {
-                let proj = self.ensure_project(&project_id, tick);
-                let prev_count = proj
-                    .specialist_agents
+                let prev_count = self
+                    .global_agents
                     .get(&profile_id)
                     .map(|s| s.run_count)
                     .unwrap_or(0);
+                let proj = self.ensure_project(&project_id, tick);
                 let run_count = if status == "running" {
                     prev_count + 1
                 } else {
@@ -2767,22 +2746,54 @@ impl IsoSceneEngine {
                         access: if access.trim().is_empty() {
                             default_read_only_access()
                         } else {
-                            access
+                            access.clone()
                         },
                         status: status.clone(),
                         target_harness,
-                        skills,
+                        skills: skills.clone(),
                         summary: summary.clone(),
-                        findings,
+                        findings: findings.clone(),
                         run_count,
                         last_updated_tick: tick,
                     },
                 );
                 proj.last_event_note = Some(format!("agent {profile_id}: {status}"));
                 proj.last_touched_tick = tick;
-                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
-                    self.ensure_agents_floor_anchor(slot_idx, &project_id);
+
+                let entry = self
+                    .global_agents
+                    .entry(profile_id.clone())
+                    .or_insert_with(|| GlobalAgentViz {
+                        profile_id: profile_id.clone(),
+                        profile_name: profile_name.clone(),
+                        enabled: true,
+                        has_stack_drained_listener: trigger.contains("stack_drained"),
+                        has_agent_settled_listener: trigger.contains("agent_settled"),
+                        timer_interval_secs: None,
+                        description: String::new(),
+                        access: "read_only".to_string(),
+                        skills: skills.clone(),
+                        allowed_tools: Vec::new(),
+                        model: None,
+                        status: status.clone(),
+                        active_project_id: Some(project_id.clone()),
+                        last_trigger: trigger.clone(),
+                        summary: summary.clone(),
+                        findings: findings.clone(),
+                        run_count,
+                        last_updated_tick: tick,
+                    });
+                entry.profile_name = profile_name;
+                entry.status = status;
+                entry.active_project_id = Some(project_id);
+                entry.last_trigger = trigger;
+                if !skills.is_empty() {
+                    entry.skills = skills;
                 }
+                entry.summary = summary;
+                entry.findings = findings;
+                entry.run_count = run_count;
+                entry.last_updated_tick = tick;
             }
             VizEvent::ProjectSignalEmitted {
                 signal_id,
@@ -2830,34 +2841,106 @@ impl IsoSceneEngine {
                 allowed_tools,
                 model,
             } => {
-                let proj = self.ensure_project(&project_id, tick);
                 if action == "deleted" {
-                    proj.configured_triggers.remove(&profile_id);
+                    self.global_agents.remove(&profile_id);
+                    if project_id != "*"
+                        && let Some(proj) = self.projects.iter_mut().find(|p| p.id == project_id)
+                    {
+                        proj.configured_triggers.remove(&profile_id);
+                    }
                 } else {
-                    proj.configured_triggers.insert(
+                    let prev = self.global_agents.get(&profile_id).cloned();
+                    self.global_agents.insert(
                         profile_id.clone(),
-                        ConfiguredTriggerViz {
+                        GlobalAgentViz {
                             profile_id: profile_id.clone(),
-                            profile_name,
+                            profile_name: profile_name.clone(),
                             enabled,
                             has_stack_drained_listener,
                             has_agent_settled_listener,
                             timer_interval_secs,
-                            description,
+                            description: description.clone(),
                             access: if access.is_empty() {
                                 "read_only".to_string()
                             } else {
-                                access
+                                access.clone()
                             },
-                            skills,
-                            allowed_tools,
-                            model,
+                            skills: skills.clone(),
+                            allowed_tools: allowed_tools.clone(),
+                            model: model.clone(),
+                            status: prev.as_ref().map(|p| p.status.clone()).unwrap_or_else(|| "idle".to_string()),
+                            active_project_id: prev.as_ref().and_then(|p| p.active_project_id.clone()),
+                            last_trigger: prev.as_ref().map(|p| p.last_trigger.clone()).unwrap_or_default(),
+                            summary: prev.as_ref().map(|p| p.summary.clone()).unwrap_or_default(),
+                            findings: prev.as_ref().map(|p| p.findings.clone()).unwrap_or_default(),
+                            run_count: prev.as_ref().map(|p| p.run_count).unwrap_or(0),
+                            last_updated_tick: tick,
                         },
                     );
+                    if project_id != "*" && !project_id.trim().is_empty() {
+                        let proj = self.ensure_project(&project_id, tick);
+                        proj.configured_triggers.insert(
+                            profile_id.clone(),
+                            ConfiguredTriggerViz {
+                                profile_id,
+                                profile_name,
+                                enabled,
+                                has_stack_drained_listener,
+                                has_agent_settled_listener,
+                                timer_interval_secs,
+                                description,
+                                access: if access.is_empty() {
+                                    "read_only".to_string()
+                                } else {
+                                    access
+                                },
+                                skills,
+                                allowed_tools,
+                                model,
+                            },
+                        );
+                        proj.last_touched_tick = tick;
+                    }
                 }
-                proj.last_touched_tick = tick;
-                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
-                    self.ensure_agents_floor_anchor(slot_idx, &project_id);
+            }
+            VizEvent::ScheduledTaskChanged {
+                task_id,
+                project_id,
+                title,
+                prompt,
+                schedule_kind,
+                interval_secs,
+                next_run_at,
+                target_kind,
+                target_agent_id,
+                required_harness,
+                required_model,
+                enabled,
+                fire_count,
+                action,
+            } => {
+                if action == "deleted" {
+                    self.scheduled_tasks.remove(&task_id);
+                } else {
+                    self.scheduled_tasks.insert(
+                        task_id.clone(),
+                        ScheduledTaskViz {
+                            task_id,
+                            project_id,
+                            title,
+                            prompt,
+                            schedule_kind,
+                            interval_secs,
+                            next_run_at,
+                            target_kind,
+                            target_agent_id,
+                            required_harness,
+                            required_model,
+                            enabled,
+                            fire_count,
+                            last_updated_tick: tick,
+                        },
+                    );
                 }
             }
             VizEvent::WorkspaceTreeSnapshot {

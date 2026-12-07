@@ -69,6 +69,7 @@ pub enum VizEventKind {
     SpecialistAgentUpdated,
     ProjectSignalEmitted,
     AgentProfileChanged,
+    ScheduledTaskChanged,
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
@@ -118,6 +119,7 @@ impl VizEventKind {
             Self::SpecialistAgentUpdated => "specialist_agent_updated",
             Self::ProjectSignalEmitted => "project_signal_emitted",
             Self::AgentProfileChanged => "agent_profile_changed",
+            Self::ScheduledTaskChanged => "scheduled_task_changed",
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
@@ -737,6 +739,29 @@ pub enum VizEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    /// Global Scheduler durable task created, updated, fired, or deleted.
+    ScheduledTaskChanged {
+        task_id: String,
+        project_id: String,
+        title: String,
+        prompt: String,
+        /// `"one_shot"` or `"interval"`.
+        schedule_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_secs: Option<u64>,
+        next_run_at: String,
+        /// `"ping_project"` or `"run_agent"`.
+        target_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_model: Option<String>,
+        enabled: bool,
+        fire_count: u64,
+        action: String,
+    },
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {
         project_id: String,
@@ -817,6 +842,7 @@ impl VizEvent {
             Self::SpecialistAgentUpdated { .. } => VizEventKind::SpecialistAgentUpdated,
             Self::ProjectSignalEmitted { .. } => VizEventKind::ProjectSignalEmitted,
             Self::AgentProfileChanged { .. } => VizEventKind::AgentProfileChanged,
+            Self::ScheduledTaskChanged { .. } => VizEventKind::ScheduledTaskChanged,
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,

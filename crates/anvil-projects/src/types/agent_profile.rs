@@ -1,8 +1,12 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::id::ProjectId;
 use super::worker::{ContextPolicy, LeaseAccess, lease_scope_paths_overlap};
+
+/// Canonical `project_id` sentinel for shared reusable Specialist Agents hosted on the Global Agent Hall.
+pub const GLOBAL_AGENT_SCOPE: &str = "*";
 
 /// When a specialized Floor Agent profile can be invoked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,9 +44,11 @@ pub enum AgentTrigger {
 pub enum ProjectSignalSourceKind {
     /// Event listener attached to project stack/lifecycle transitions (e.g. `on_stack_drained`).
     Listener,
-    /// Periodic or scheduled timer attached directly to the project.
+    /// Periodic or scheduled timer attached directly to an agent profile.
     Timer,
-    /// Floor Specialist Agent proposing follow-up work to the Project Manager.
+    /// Global Scheduler waking up on a durable one-shot or interval schedule.
+    Scheduler,
+    /// Shared Read-Only Specialist Agent delivering findings or work proposals to a project's Docking Pad.
     Agent,
 }
 
@@ -51,12 +57,159 @@ impl ProjectSignalSourceKind {
         match self {
             Self::Listener => "listener",
             Self::Timer => "timer",
+            Self::Scheduler => "scheduler",
             Self::Agent => "agent",
         }
     }
 }
 
-/// Concrete follow-up work item proposed by a Specialist Agent, Listener, or Timer for the
+/// Timing cadence for a durable task registered on the Global Scheduler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleKind {
+    /// Fires once at or after `run_at`, then automatically marks itself completed/disabled.
+    OneShot { run_at: DateTime<Utc> },
+    /// Fires repeatedly every `interval_secs` seconds, advancing `next_run_at` durably on each fire.
+    Interval {
+        interval_secs: u64,
+        next_run_at: DateTime<Utc>,
+    },
+}
+
+/// What the Global Scheduler wakes when a [`ScheduledTask`] becomes due.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleTarget {
+    /// Send a Courier directly to the project's Docking Pad so the Project Manager evaluates the prompt.
+    PingProject,
+    /// Wake a reusable read-only Specialist Agent scoped strictly to this `project_id`, then have
+    /// it deliver its message/proposal via Courier to the project's Docking Pad.
+    RunAgent { profile_id: String },
+}
+
+/// Durable scheduled task managed by the Global Scheduler across all tracked projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    pub id: String,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub prompt: String,
+    pub schedule: ScheduleKind,
+    pub target: ScheduleTarget,
+    /// Hard harness constraint requested for this scheduled task (PM MUST oblige if set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_harness: Option<String>,
+    /// Hard model constraint requested for this scheduled task (PM MUST oblige if set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<LeaseAccess>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fired_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub fire_count: u64,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ScheduledTask {
+    pub fn new_one_shot(
+        project_id: impl Into<ProjectId>,
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+        after_secs: u64,
+        target: ScheduleTarget,
+    ) -> Self {
+        let now = Utc::now();
+        let run_at = now + Duration::seconds(after_secs.max(1) as i64);
+        Self {
+            id: format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            project_id: project_id.into(),
+            title: title.into(),
+            prompt: prompt.into(),
+            schedule: ScheduleKind::OneShot { run_at },
+            target,
+            required_harness: None,
+            required_model: None,
+            skills: Vec::new(),
+            access: None,
+            enabled: true,
+            last_fired_at: None,
+            fire_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn new_interval(
+        project_id: impl Into<ProjectId>,
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+        interval_secs: u64,
+        target: ScheduleTarget,
+    ) -> Self {
+        let now = Utc::now();
+        let secs = interval_secs.max(5);
+        let next_run_at = now + Duration::seconds(secs as i64);
+        Self {
+            id: format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            project_id: project_id.into(),
+            title: title.into(),
+            prompt: prompt.into(),
+            schedule: ScheduleKind::Interval {
+                interval_secs: secs,
+                next_run_at,
+            },
+            target,
+            required_harness: None,
+            required_model: None,
+            skills: Vec::new(),
+            access: None,
+            enabled: true,
+            last_fired_at: None,
+            fire_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn next_run_at(&self) -> DateTime<Utc> {
+        match self.schedule {
+            ScheduleKind::OneShot { run_at } => run_at,
+            ScheduleKind::Interval { next_run_at, .. } => next_run_at,
+        }
+    }
+
+    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+        self.enabled && now >= self.next_run_at()
+    }
+
+    pub fn advance_after_fire(&mut self, now: DateTime<Utc>) {
+        self.last_fired_at = Some(now);
+        self.fire_count = self.fire_count.saturating_add(1);
+        self.updated_at = now;
+        match &mut self.schedule {
+            ScheduleKind::OneShot { .. } => {
+                self.enabled = false;
+            }
+            ScheduleKind::Interval {
+                interval_secs,
+                next_run_at,
+            } => {
+                let step = Duration::seconds((*interval_secs).max(5) as i64);
+                *next_run_at = now + step;
+            }
+        }
+    }
+}
+
+/// Concrete follow-up work item proposed by a Specialist Agent, Listener, or Scheduler for the
 /// Project Manager to evaluate and enqueue/dispatch using its normal stack & builder tools.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposedWorkItem {
@@ -66,6 +219,9 @@ pub struct ProposedWorkItem {
     pub priority: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_harness: Option<String>,
+    /// Hard model constraint requested alongside `target_harness` (PM MUST oblige if set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<LeaseAccess>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -76,18 +232,18 @@ pub struct ProposedWorkItem {
     pub role: Option<String>,
 }
 
-/// Typed internal packet delivered directly into a project's Internal Signal Input Port
+/// Typed internal packet delivered directly into a project's Docking Pad (`DOCK`)
 /// (bypassing the Chat Burst / Splitter) so the Project Manager decides how to act on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSignalPacket {
     pub signal_id: String,
     pub project_id: ProjectId,
     pub source_kind: ProjectSignalSourceKind,
-    /// Stable ID of the firing listener, timer, or specialist profile (e.g. `"post-batch-griller"`).
+    /// Stable ID of the firing scheduler task, listener, timer, or specialist profile.
     pub source_id: String,
     /// Human-readable label shown in PM prompts and Iso Studio.
     pub source_label: String,
-    /// Concrete trigger reason (e.g. `"stack_drained"`, `"timer_tick"`, `"manual_fire"`).
+    /// Concrete trigger reason (e.g. `"stack_drained"`, `"scheduled_one_shot"`, `"scheduled_interval"`, `"agent_handoff"`).
     pub trigger_reason: String,
     /// Concise summary / directive delivered into the Project Manager.
     pub summary: String,
@@ -97,6 +253,12 @@ pub struct ProjectSignalPacket {
     /// Optional specialist profile ID to run before handing proposals to the PM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    /// Optional hard harness constraint carried by a scheduled ping or proposal (PM MUST oblige).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_harness: Option<String>,
+    /// Optional hard model constraint carried by a scheduled ping or proposal (PM MUST oblige).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
     /// Optional concrete work items proposed for the PM to queue/dispatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposed_work_items: Vec<ProposedWorkItem>,
@@ -124,6 +286,8 @@ impl ProjectSignalPacket {
             summary: summary.into(),
             completed_work_ids: Vec::new(),
             profile_id: None,
+            required_harness: None,
+            required_model: None,
             proposed_work_items: Vec::new(),
             created_at: Utc::now(),
         }
@@ -140,9 +304,14 @@ impl ProjectSignalPacket {
 /// back to the Project Manager so the PM decides how to steer or update builders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProfile {
-    /// Stable slug within the project (e.g. `"lean-verifier"`, `"spec-enforcer"`, `"rules-auditor"`).
+    /// Stable slug (`"post-batch-griller"`, `"lean-verifier"`, `"drift-watch"`).
     pub id: String,
+    /// Owning scope (`"*"` = shared global read-only agent on the Agent Hall; legacy per-project IDs still deserialize cleanly).
+    #[serde(default = "default_global_project_id")]
     pub project_id: ProjectId,
+    /// Optional subset of project IDs this global agent applies to (empty = reusable across ALL projects).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_projects: Vec<String>,
     /// Human-readable display name shown in the PM prompt and Iso Studio.
     pub name: String,
     /// Concise 1-2 line description of the agent's job so the PM knows when to invoke it.
@@ -179,6 +348,10 @@ pub struct AgentProfile {
     pub updated_at: DateTime<Utc>,
 }
 
+fn default_global_project_id() -> ProjectId {
+    ProjectId::new(GLOBAL_AGENT_SCOPE)
+}
+
 fn default_profile_access() -> LeaseAccess {
     LeaseAccess::ReadOnly
 }
@@ -207,6 +380,7 @@ impl AgentProfile {
         Self {
             id: sanitize_profile_id(&id.into()),
             project_id: project_id.into(),
+            bound_projects: Vec::new(),
             name: name.into().trim().to_string(),
             description: description.into().trim().to_string(),
             job_instructions: job_instructions.into().trim().to_string(),
@@ -221,6 +395,44 @@ impl AgentProfile {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Create a shared global reusable read-only Specialist Agent hosted on the Global Agent Hall.
+    pub fn new_global(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        job_instructions: impl Into<String>,
+    ) -> Self {
+        Self::new(GLOBAL_AGENT_SCOPE, id, name, description, job_instructions)
+    }
+
+    pub fn is_global(&self) -> bool {
+        self.project_id.as_str() == GLOBAL_AGENT_SCOPE
+    }
+
+    pub fn applies_to_project(&self, project_id: &str) -> bool {
+        if !self.is_global() {
+            return self.project_id.as_str() == project_id;
+        }
+        self.bound_projects.is_empty()
+            || self
+                .bound_projects
+                .iter()
+                .any(|p| p.trim().eq_ignore_ascii_case(project_id))
+    }
+
+    pub fn with_bound_projects<I, S>(mut self, projects: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.bound_projects = projects
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
     }
 
     pub fn with_access(mut self, access: LeaseAccess) -> Self {

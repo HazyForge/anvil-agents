@@ -356,6 +356,23 @@ export interface RouteDecisionViz {
   short_badge: string;
 }
 
+export interface CourierMissionViz {
+  id: string;
+  project_id: string;
+  source_kind: string;
+  source_id: string;
+  label: string;
+  trigger_reason: string;
+  origin: IsoCoord;
+  dock_stand: IsoCoord;
+  dock_target: IsoCoord;
+  event_tick: number;
+  current_tick: number;
+  phase: "handoff" | "returning" | "idle" | string;
+  required_harness?: string | null;
+  required_model?: string | null;
+}
+
 export interface RenderScene {
   show_grid: boolean;
   show_fs_tree?: boolean;
@@ -364,6 +381,7 @@ export interface RenderScene {
   primitives: RenderPrimitive[];
   routes?: RouteDecisionViz[];
   active_route_id?: string | null;
+  courier_missions?: CourierMissionViz[];
 }
 
 export interface FsTreeEntryViz {

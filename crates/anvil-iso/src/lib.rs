@@ -41,8 +41,7 @@ pub use events::{
 };
 pub use floor_layout::{
     AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, FloorPlacer, OccupiedGroup, PlacementBias,
-    WT_BOARD_GAP, WT_BOARD_W, agents_floor_bay_count, agents_floor_dimensions,
-    agents_floor_local_bounds, core_group_local_bounds, fs_island_dimensions,
+    WT_BOARD_GAP, WT_BOARD_W, agent_hall_dimensions, core_group_local_bounds, fs_island_dimensions,
     fs_island_local_bounds, fs_tree_plinth_dimensions, preferred_project_slot,
     project_group_local_bounds, structural_primitive_bounds, sync_node_group_bounds,
     worktree_board_dimensions,
@@ -51,14 +50,15 @@ pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};
 pub use parts::{IsoPart, PartCatalogEntry};
 pub use render_ir::{
-    AnimHint, BeltChevronStyle, BeltRailStyle, DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir,
-    IsoInteraction, ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
+    AnimHint, BeltChevronStyle, BeltRailStyle, CourierMissionViz, DraggableNodeInfo, InspectInfo,
+    IsoBounds, IsoDir, IsoInteraction, ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz,
+    SplitterExit,
 };
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};
 pub use scene::{
-    BuilderSlotViz, ConfiguredTriggerViz, DaemonPeerViz, DaemonTopologyViz, IsoSceneEngine,
-    ProjectSignalViz, SceneMode, SceneTelemetry, SpecialistAgentViz, WORLD_ORIGIN,
-    default_node_anchors,
+    BuilderSlotViz, ConfiguredTriggerViz, DaemonPeerViz, DaemonTopologyViz, GlobalAgentViz,
+    IsoSceneEngine, ProjectSignalViz, SceneMode, SceneTelemetry, ScheduledTaskViz,
+    SpecialistAgentViz, WORLD_ORIGIN, default_node_anchors,
 };
 pub use sop::{IsoPalette, IsoSopBuilder, NodeTag};
 #[cfg(feature = "wasm")]

@@ -9,10 +9,11 @@ use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
 use crate::store::memory::build_stack;
 use crate::types::{
-    AgentProfile, ContextPolicy, GlobalProjectContext, HarnessEventRecord, HarnessKind,
-    LeaseAccess, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectId, ProjectProperties,
-    ProjectSnapshot, ProjectStack, PropertyState, StackLease, ThreadOwnership, ThreadStatus,
-    TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
+    AgentProfile, ContextPolicy, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord,
+    HarnessKind, LeaseAccess, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectId,
+    ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, ScheduledTask, StackLease,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkerId,
+    WorkspaceBinding,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -111,6 +112,8 @@ CREATE TABLE IF NOT EXISTS work_items (
     priority INTEGER NOT NULL,
     agent_name TEXT NOT NULL,
     origin TEXT NOT NULL DEFAULT 'user',
+    required_harness TEXT,
+    required_model TEXT,
     source_message_ids_json TEXT NOT NULL DEFAULT '[]',
     steering_notes_json TEXT NOT NULL DEFAULT '[]',
     progress_note TEXT,
@@ -118,6 +121,19 @@ CREATE TABLE IF NOT EXISTS work_items (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    task_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_watermarks (
+    project_id TEXT PRIMARY KEY,
+    last_drained_work_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_work_items_stack
@@ -189,6 +205,8 @@ impl SqliteProjectStore {
             "ALTER TABLE work_items ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'",
             [],
         );
+        let _ = conn.execute("ALTER TABLE work_items ADD COLUMN required_harness TEXT", []);
+        let _ = conn.execute("ALTER TABLE work_items ADD COLUMN required_model TEXT", []);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -564,16 +582,18 @@ impl ProjectStore for SqliteProjectStore {
     async fn upsert_agent_profile(&self, profile: &AgentProfile) -> Result<()> {
         let profile = profile.clone();
         self.with_conn(move |conn| {
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM projects WHERE id = ?1",
-                    params![profile.project_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            if exists.is_none() {
-                return Err(ProjectError::ProjectNotFound(profile.project_id.to_string()));
+            if profile.project_id.as_str() != GLOBAL_AGENT_SCOPE {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE id = ?1",
+                        params![profile.project_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if exists.is_none() {
+                    return Err(ProjectError::ProjectNotFound(profile.project_id.to_string()));
+                }
             }
             let profile_json = serde_json::to_string(&profile)?;
             conn.execute(
@@ -655,6 +675,168 @@ impl ProjectStore for SqliteProjectStore {
                 )
                 .map_err(sqlite_err)?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn list_all_agent_profiles(&self) -> Result<Vec<AgentProfile>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT profile_json FROM project_agent_profiles
+                     ORDER BY project_id ASC, profile_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                out.push(serde_json::from_str(&raw)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
+        let task = task.clone();
+        self.with_conn(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    params![task.project_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(task.project_id.to_string()));
+            }
+            let task_json = serde_json::to_string(&task)?;
+            conn.execute(
+                "INSERT INTO scheduled_tasks (id, project_id, task_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                   project_id = excluded.project_id,
+                   task_json = excluded.task_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    &task.id,
+                    task.project_id.as_str(),
+                    task_json,
+                    format_ts(&task.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>> {
+        let tid = task_id.to_string();
+        self.with_conn(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT task_json FROM scheduled_tasks WHERE id = ?1",
+                    params![&tid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match raw {
+                Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn list_scheduled_tasks(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> Result<Vec<ScheduledTask>> {
+        let pid_opt = project_id.map(|p| p.as_str().to_string());
+        self.with_conn(move |conn| {
+            let mut out = Vec::new();
+            if let Some(pid) = pid_opt {
+                let mut stmt = conn
+                    .prepare("SELECT task_json FROM scheduled_tasks WHERE project_id = ?1")
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![&pid], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    let raw = row.map_err(sqlite_err)?;
+                    out.push(serde_json::from_str::<ScheduledTask>(&raw)?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare("SELECT task_json FROM scheduled_tasks")
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    let raw = row.map_err(sqlite_err)?;
+                    out.push(serde_json::from_str::<ScheduledTask>(&raw)?);
+                }
+            }
+            out.sort_by(|a, b| {
+                a.next_run_at()
+                    .cmp(&b.next_run_at())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn delete_scheduled_task(&self, task_id: &str) -> Result<bool> {
+        let tid = task_id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![&tid])
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn get_stack_drain_watermark(&self, project_id: &ProjectId) -> Result<Option<String>> {
+        let pid = project_id.as_str().to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT last_drained_work_id FROM project_watermarks WHERE project_id = ?1",
+                params![&pid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)
+        })
+        .await
+    }
+
+    async fn set_stack_drain_watermark(
+        &self,
+        project_id: &ProjectId,
+        work_item_id: &str,
+    ) -> Result<()> {
+        let pid = project_id.as_str().to_string();
+        let wid = work_item_id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO project_watermarks (project_id, last_drained_work_id, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                   last_drained_work_id = excluded.last_drained_work_id,
+                   updated_at = excluded.updated_at",
+                params![&pid, &wid, format_ts(&Utc::now())],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
         })
         .await
     }
@@ -801,6 +983,8 @@ impl ProjectStore for SqliteProjectStore {
                     .origin
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "user".to_string()),
+                required_harness: input.required_harness,
+                required_model: input.required_model,
                 source_message_ids: input.source_message_ids,
                 steering_notes: Vec::new(),
                 progress_note: None,
@@ -816,8 +1000,8 @@ impl ProjectStore for SqliteProjectStore {
                 "INSERT INTO work_items (
                     project_id, id, seq, title, prompt, status, priority, agent_name,
                     source_message_ids_json, steering_notes_json, progress_note, result_summary,
-                    created_at, updated_at, origin
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    created_at, updated_at, origin, required_harness, required_model
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     item.project_id.as_str(),
                     item.id.as_str(),
@@ -834,6 +1018,8 @@ impl ProjectStore for SqliteProjectStore {
                     &now_str,
                     &now_str,
                     &item.origin,
+                    &item.required_harness,
+                    &item.required_model,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -911,7 +1097,8 @@ impl ProjectStore for SqliteProjectStore {
                 .query_row(
                     "SELECT project_id, id, title, prompt, status, priority, agent_name,
                             source_message_ids_json, steering_notes_json, progress_note,
-                            result_summary, created_at, updated_at, origin
+                            result_summary, created_at, updated_at, origin,
+                            required_harness, required_model
                      FROM work_items WHERE project_id = ?1 AND id = ?2",
                     params![pid.as_str(), &wi_id],
                     map_work_item_row,
@@ -936,7 +1123,8 @@ impl ProjectStore for SqliteProjectStore {
                 .prepare(
                     "SELECT project_id, id, title, prompt, status, priority, agent_name,
                             source_message_ids_json, steering_notes_json, progress_note,
-                            result_summary, created_at, updated_at, origin
+                            result_summary, created_at, updated_at, origin,
+                            required_harness, required_model
                      FROM work_items WHERE project_id = ?1 AND id = ?2",
                 )
                 .map_err(sqlite_err)?;
@@ -965,7 +1153,9 @@ impl ProjectStore for SqliteProjectStore {
                          steering_notes_json = ?9,
                          progress_note = ?10,
                          result_summary = ?11,
-                         updated_at = ?12
+                         updated_at = ?12,
+                         required_harness = ?13,
+                         required_model = ?14
                      WHERE project_id = ?1 AND id = ?2",
                     params![
                         item.project_id.as_str(),
@@ -980,6 +1170,8 @@ impl ProjectStore for SqliteProjectStore {
                         &item.progress_note,
                         &item.result_summary,
                         format_ts(&item.updated_at),
+                        &item.required_harness,
+                        &item.required_model,
                     ],
                 )
                 .map_err(sqlite_err)?;
@@ -1030,8 +1222,8 @@ impl ProjectStore for SqliteProjectStore {
                 "INSERT INTO work_items (
                     project_id, id, seq, title, prompt, status, priority, agent_name,
                     source_message_ids_json, steering_notes_json, progress_note, result_summary,
-                    created_at, updated_at, origin
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    created_at, updated_at, origin, required_harness, required_model
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(project_id, id) DO UPDATE SET
                     title = excluded.title,
                     prompt = excluded.prompt,
@@ -1043,7 +1235,9 @@ impl ProjectStore for SqliteProjectStore {
                     progress_note = excluded.progress_note,
                     result_summary = excluded.result_summary,
                     updated_at = excluded.updated_at,
-                    origin = excluded.origin",
+                    origin = excluded.origin,
+                    required_harness = excluded.required_harness,
+                    required_model = excluded.required_model",
                 params![
                     item.project_id.as_str(),
                     item.id.as_str(),
@@ -1060,6 +1254,8 @@ impl ProjectStore for SqliteProjectStore {
                     format_ts(&item.created_at),
                     format_ts(&item.updated_at),
                     &item.origin,
+                    &item.required_harness,
+                    &item.required_model,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -1167,7 +1363,8 @@ fn list_work_items_sync(conn: &Connection, project_id: &str) -> Result<Vec<WorkI
         .prepare(
             "SELECT project_id, id, title, prompt, status, priority, agent_name,
                     source_message_ids_json, steering_notes_json, progress_note,
-                    result_summary, created_at, updated_at, origin
+                    result_summary, created_at, updated_at, origin,
+                    required_harness, required_model
              FROM work_items
              WHERE project_id = ?1
              ORDER BY
@@ -1365,6 +1562,8 @@ fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkIte
     let created_at: String = row.get(11)?;
     let updated_at: String = row.get(12)?;
     let origin: String = row.get(13).unwrap_or_else(|_| "user".to_string());
+    let required_harness: Option<String> = row.get(14).unwrap_or(None);
+    let required_model: Option<String> = row.get(15).unwrap_or(None);
 
     Ok((|| -> Result<WorkItem> {
         Ok(WorkItem {
@@ -1380,6 +1579,8 @@ fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkIte
             } else {
                 origin
             },
+            required_harness,
+            required_model,
             source_message_ids: serde_json::from_str(&src_json)?,
             steering_notes: serde_json::from_str(&steer_json)?,
             progress_note,

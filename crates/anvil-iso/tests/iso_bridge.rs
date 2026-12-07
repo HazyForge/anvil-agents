@@ -2741,21 +2741,29 @@ fn specialist_agent_pods_readonly_bay_and_composed_skills_render_cleanly() {
 
     let scene = engine.render_scene();
 
-    // 1. Specialist Agent Mini LLM Factory rendered on dedicated `agents:pulse-flags` side floor with findings badge + return connector!
+    // 1. Specialist Agent Mini LLM Factory rendered on the Shared Read-Only Agent Hall (`agent_hall`), with zero per-project `agents:*` nodes!
+    assert!(
+        scene.nodes.iter().any(|n| n.node_id == "agent_hall"),
+        "shared agent_hall node must exist"
+    );
+    assert!(
+        !scene.nodes.iter().any(|n| n.node_id.starts_with("agents:")),
+        "per-project agents:* side floors must not be emitted"
+    );
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, inspect: Some(info), .. }
-            if id == "spec_bay_pulse-flags_spec-auditor" && info.badge.contains("FINDINGS")
+            if id == "spec_bay_global_spec-auditor" && info.badge.contains("FINDINGS")
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, .. }
-            if id == "spec_llm_pulse-flags_spec-auditor_model"
+            if id == "spec_llm_global_spec-auditor_model"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Connector { id, .. }
-            if id == "conn_spec_out_pulse-flags_spec-auditor"
+        anvil_iso::RenderPrimitive::Box { id, .. }
+            if id == "ptool_pulse-flags_schedule_task"
     )));
 
     // 2. Composed Skills cartridge (`2sk`) and `[RO]` bay badge rendered cleanly!
@@ -2905,19 +2913,19 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
-        summary: "Test listener, timer, internal signal port, and completed history stack".into(),
+        summary: "Test global scheduler, shared agent hall, north docking pad, and courier missions".into(),
         default_agent: "codex".into(),
     });
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
-        project_id: "pulse-flags".into(),
+        project_id: "*".into(),
         profile_id: "post-batch-griller".into(),
         profile_name: "Post-Batch Griller".into(),
         enabled: true,
         action: "upserted".into(),
         has_stack_drained_listener: true,
         has_agent_settled_listener: false,
-        timer_interval_secs: Some(300),
-        description: "Watches stack drain and proposes AGY grill-me review".into(),
+        timer_interval_secs: None,
+        description: "Reusable read-only agent watching stack drain and proposing AGY grill-me".into(),
         access: "read_only".into(),
         skills: vec!["grill-me".into()],
         allowed_tools: vec![
@@ -2926,6 +2934,22 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
             "propose_work_item".into(),
         ],
         model: Some("gpt-6.2-sol".into()),
+    });
+    engine.apply(anvil_iso::VizEvent::ScheduledTaskChanged {
+        task_id: "sch-grill-1".into(),
+        project_id: "pulse-flags".into(),
+        title: "One-shot AGY Grill-Me Check".into(),
+        prompt: "Run grill-me review with AGY.".into(),
+        schedule_kind: "one_shot".into(),
+        interval_secs: None,
+        next_run_at: "2026-12-07T00:45:00Z".into(),
+        target_kind: "ping_project".into(),
+        target_agent_id: None,
+        required_harness: Some("agy".into()),
+        required_model: Some("gemini-4-neon-high".into()),
+        enabled: true,
+        fire_count: 0,
+        action: "upserted".into(),
     });
     engine.apply(anvil_iso::VizEvent::WorkCompleted {
         project_id: "pulse-flags".into(),
@@ -2952,28 +2976,37 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
     });
 
     let scene = engine.render_scene();
-    // 1. Listener (EVT!), Timer (5m), Internal Signal Port (SIG), and Internal Packet (DRAIN) all render!
+    // 1. Global Scheduler (`scheduler`) + armed task slab render!
+    assert!(scene.nodes.iter().any(|n| n.node_id == "scheduler"));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "plistener_pulse-flags" && lbl == "EVT!"
+        anvil_iso::RenderPrimitive::Box { id, .. } if id == "sched_task_sch-grill-1"
     )));
-    assert!(scene.primitives.iter().any(|p| matches!(
-        p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "ptimer_pulse-flags" && lbl == "5m"
-    )));
+    // 2. North Courier Docking Pad (`DOCK`), Hook sensor (`HOOK!`), landed parcel (`DRAIN`), and live CourierMissionViz!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::PortDock { id, stencil, .. }
-            if id == "p_sig_in_pulse-flags" && stencil == "SIG"
+            if id == "p_dock_pulse-flags" && stencil == "DOCK"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "psig_pkt_pulse-flags" && lbl == "DRAIN"
+            if id == "pdock_hook_pulse-flags" && lbl == "HOOK!"
     )));
-    // 2. Completed Work Stack History renders stacked green slabs (`✓2`) + wire to listener!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pdock_pkt_pulse-flags" && lbl == "DRAIN"
+    )));
+    assert!(
+        scene.courier_missions.iter().any(|m| {
+            m.project_id == "pulse-flags"
+                && m.source_id == "post-batch-griller"
+                && m.phase == "handoff"
+        }),
+        "expected live courier mission in handoff phase for pulse-flags"
+    );
+    // 3. Completed Work Stack History renders stacked green slabs (`✓2`) + wire to hook sensor!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
@@ -2982,7 +3015,7 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Connector { id, .. }
-            if id == "conn_history_to_listener_pulse-flags"
+            if id == "conn_history_to_hook_pulse-flags"
     )));
 }
 
@@ -3008,7 +3041,7 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         }],
     });
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
-        project_id: "pulse-flags".into(),
+        project_id: "*".into(),
         profile_id: "post-batch-griller".into(),
         profile_name: "Post-Batch Griller".into(),
         enabled: true,
@@ -3027,7 +3060,7 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         model: Some("gpt-6.2-sol".into()),
     });
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
-        project_id: "pulse-flags".into(),
+        project_id: "*".into(),
         profile_id: "periodic-drift-timer".into(),
         profile_name: "Periodic Drift Watch".into(),
         enabled: true,
@@ -3054,7 +3087,7 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         findings: Vec::new(),
     });
     engine.apply(anvil_iso::VizEvent::FactoryCapabilityStarted {
-        factory_id: "specialist:pulse-flags:post-batch-griller".into(),
+        factory_id: "agent_hall:post-batch-griller".into(),
         call_id: "spec-call-1".into(),
         invocation_id: "tc-1".into(),
         capability_name: "git_diff".into(),
@@ -3064,12 +3097,21 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
 
     let scene = engine.render_scene();
 
-    // 1. Dedicated draggable side floor exists (`agents:pulse-flags`) and does NOT overlap project:0 or fs:pulse-flags!
-    let ag_node = scene
+    // 1. Global Scheduler + Shared Read-Only Agent Hall exist, ZERO per-project `agents:*` floors, and zero overlaps!
+    let sched_node = scene
         .nodes
         .iter()
-        .find(|n| n.node_id == "agents:pulse-flags")
-        .expect("dedicated agents side floor node must exist");
+        .find(|n| n.node_id == "scheduler")
+        .expect("global scheduler node must exist");
+    let hall_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "agent_hall")
+        .expect("shared agent_hall node must exist");
+    assert!(
+        !scene.nodes.iter().any(|n| n.node_id.starts_with("agents:")),
+        "per-project agents:* side floors must be removed"
+    );
     let proj_node = scene
         .nodes
         .iter()
@@ -3081,15 +3123,21 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         .find(|n| n.node_id == "fs:pulse-flags")
         .expect("fs:pulse-flags node");
     assert!(
-        !ag_node.bounds.intersects_xy(&proj_node.bounds, 0.2),
-        "agents side floor {:?} must not overlap project:0 {:?}",
-        ag_node.bounds,
+        !sched_node.bounds.intersects_xy(&hall_node.bounds, 0.2),
+        "scheduler {:?} must not overlap agent_hall {:?}",
+        sched_node.bounds,
+        hall_node.bounds
+    );
+    assert!(
+        !hall_node.bounds.intersects_xy(&proj_node.bounds, 0.2),
+        "agent_hall {:?} must not overlap project:0 {:?}",
+        hall_node.bounds,
         proj_node.bounds
     );
     assert!(
-        !ag_node.bounds.intersects_xy(&fs_node.bounds, 0.2),
-        "agents side floor {:?} must not overlap fs:pulse-flags {:?}",
-        ag_node.bounds,
+        !hall_node.bounds.intersects_xy(&fs_node.bounds, 0.2),
+        "agent_hall {:?} must not overlap fs:pulse-flags {:?}",
+        hall_node.bounds,
         fs_node.bounds
     );
 
@@ -3102,43 +3150,43 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         "old hovering pspec_* cubes must not appear on main project floor"
     );
 
-    // 3. Both Hook and Timer agents render as full Mini LLM Factories with ModelTag, Context Reader, and Tool Deck!
+    // 3. Both Shared Read-Only agents render as full Mini LLM Factories on `agent_hall`!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "spec_llm_pulse-flags_post-batch-griller_model" && lbl == "LLM…"
+            if id == "spec_llm_global_post-batch-griller_model" && lbl == "LLM…"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "spec_llm_pulse-flags_periodic-drift-timer_model" && lbl == "LLM"
+            if id == "spec_llm_global_periodic-drift-timer_model" && lbl == "LLM"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "spec_trig_pulse-flags_periodic-drift-timer" && lbl == "TMR·30m"
+            if id == "spec_trig_global_periodic-drift-timer" && lbl == "TMR·30m"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, .. }
-            if id == "spec_ctx_pulse-flags_post-batch-griller"
+            if id == "spec_ctx_global_post-batch-griller"
     )));
 
-    // 4. Live calling tool (`git_diff`) pops with active wire from Mini LLM + context wires from Work History & FS Island!
+    // 4. Live calling tool (`git_diff`) pops with active wire from Mini LLM + context wires from target project's Work History & FS Island!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
-            if id == "conn_spec_llm_tool_pulse-flags_post-batch-griller_git_diff"
+            if id == "conn_spec_llm_tool_global_post-batch-griller_git_diff"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
-            if id == "conn_hist_to_spec_pulse-flags_post-batch-griller"
+            if id == "conn_hist_to_global_agent_pulse-flags_post-batch-griller"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
-            if id == "conn_fs_to_spec_pulse-flags_post-batch-griller"
+            if id == "conn_fs_to_global_agent_pulse-flags_post-batch-griller"
     )));
 }
 

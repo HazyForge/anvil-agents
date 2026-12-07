@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::types::{
     AgentProfile, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, KbDoc,
     NewHarnessEvent, NewWorkItem, Project, ProjectId, ProjectProperties, ProjectSnapshot,
-    ProjectStack, StackLease, TrackedThread, WorkItem, WorkItemId,
+    ProjectStack, ScheduledTask, StackLease, TrackedThread, WorkItem, WorkItemId,
 };
 
 /// Swappable database adapter for projects and per-project job stacks.
@@ -66,12 +66,40 @@ pub trait ProjectStore: Send + Sync {
     /// List all [`AgentProfile`]s registered on a project (ordered by `id ASC`).
     async fn list_agent_profiles(&self, project_id: &ProjectId) -> Result<Vec<AgentProfile>>;
 
-    /// Remove an [`AgentProfile`] from a project (returns `true` if one existed).
+    /// List all [`AgentProfile`]s registered across all scopes (including global `"*"` profiles).
+    async fn list_all_agent_profiles(&self) -> Result<Vec<AgentProfile>>;
+
+    /// Remove an [`AgentProfile`] from a scope/project (returns `true` if one existed).
     async fn delete_agent_profile(
         &self,
         project_id: &ProjectId,
         profile_id: &str,
     ) -> Result<bool>;
+
+    /// Insert or update a durable [`ScheduledTask`] on the Global Scheduler.
+    async fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()>;
+
+    /// Fetch one [`ScheduledTask`] by ID.
+    async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>>;
+
+    /// List [`ScheduledTask`]s globally (`project_id = None`) or filtered to one project.
+    async fn list_scheduled_tasks(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> Result<Vec<ScheduledTask>>;
+
+    /// Delete a [`ScheduledTask`] by ID (returns `true` if one existed).
+    async fn delete_scheduled_task(&self, task_id: &str) -> Result<bool>;
+
+    /// Durable stack-drain watermark (`last_drained_work_id`) per project so daemon restarts never re-fire old batches.
+    async fn get_stack_drain_watermark(&self, project_id: &ProjectId) -> Result<Option<String>>;
+
+    /// Persist stack-drain watermark (`last_drained_work_id`) for a project.
+    async fn set_stack_drain_watermark(
+        &self,
+        project_id: &ProjectId,
+        work_item_id: &str,
+    ) -> Result<()>;
 
     /// Durably append one verbatim event record emitted by a builder harness.
     async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord>;

@@ -666,13 +666,19 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         ? (ev.completed_work_ids as string[])
         : [];
       const badge =
-        kind === "timer"
-          ? "TIMER → SIG"
-          : kind === "agent"
-            ? "PROPOSAL → SIG"
-            : "LISTENER → SIG";
+        kind === "scheduler"
+          ? "SCHEDULER → DOCK"
+          : kind === "timer"
+            ? "TIMER → DOCK"
+            : kind === "agent"
+              ? "AGENT → DOCK"
+              : "HOOK → DOCK";
       const color =
-        kind === "timer" ? "#1d4ed8" : kind === "agent" ? "#7e22ce" : "#0e7490";
+        kind === "scheduler" || kind === "timer"
+          ? "#1d4ed8"
+          : kind === "agent"
+            ? "#7e22ce"
+            : "#0e7490";
       const tail =
         proposed.length > 0
           ? `proposes: ${proposed.join(", ")}`
@@ -681,8 +687,29 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
             : s("summary");
       return {
         badge,
-        detail: `${pid} · ${label} (${reason}) → SIG${tail ? ` · ${tail.slice(0, 96)}` : ""}`,
+        detail: `${pid} · ${label} (${reason}) → DOCK${tail ? ` · ${tail.slice(0, 96)}` : ""}`,
         color,
+      };
+    }
+    case "scheduled_task_changed": {
+      const pid = s("project_id");
+      const title = s("title") || s("task_id");
+      const action = s("action") || "upserted";
+      const kind = s("schedule_kind") === "interval"
+        ? `↻ ${ev.interval_secs ?? 0}s`
+        : "1× one-shot";
+      const reqH = s("required_harness");
+      const reqM = s("required_model");
+      const req = [reqH, reqM].filter(Boolean).join(" · ");
+      return {
+        badge:
+          action === "deleted"
+            ? "SCHEDULE REMOVED"
+            : action === "fired"
+              ? "SCHEDULER FIRED"
+              : "SCHEDULE ARMED",
+        detail: `${pid} · ${title} (${kind})${req ? ` [${req}]` : ""}`,
+        color: action === "fired" ? "#ea580c" : action === "deleted" ? "#64748b" : "#1d4ed8",
       };
     }
     case "agent_profile_changed": {
@@ -1747,6 +1774,7 @@ export default function App() {
         ev.type === "specialist_agent_updated" ||
         ev.type === "project_signal_emitted" ||
         ev.type === "agent_profile_changed" ||
+        ev.type === "scheduled_task_changed" ||
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
@@ -2978,7 +3006,8 @@ export default function App() {
         t === "lease_updated" ||
         t === "specialist_agent_updated" ||
         t === "project_signal_emitted" ||
-        t === "agent_profile_changed"
+        t === "agent_profile_changed" ||
+        t === "scheduled_task_changed"
       ) {
         count++;
       }
@@ -5167,6 +5196,7 @@ export default function App() {
                     "specialist_agent_updated",
                     "project_signal_emitted",
                     "agent_profile_changed",
+                    "scheduled_task_changed",
                     "work_activated",
                     "work_completed",
                   ]);

@@ -6,10 +6,11 @@ use tokio::sync::broadcast;
 use crate::error::{ProjectError, Result};
 use crate::ports::{GitLogReader, KnowledgeBase, ProjectStore};
 use crate::types::{
-    AgentProfile, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc,
-    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectPlinthContext,
-    ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, StackLease, SteeringNote,
-    TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkspaceBinding,
+    AgentProfile, GLOBAL_AGENT_SCOPE, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord,
+    HarnessKind, KbDoc, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
+    ProjectPlinthContext, ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState,
+    ScheduledTask, StackLease, SteeringNote, TrackedThread, WorkItem, WorkItemId, WorkItemStatus,
+    WorkspaceBinding,
 };
 
 /// Globally accessible project & job-stack registry.
@@ -351,27 +352,67 @@ impl ProjectRegistry {
         self.store.list_leases(project_id, limit).await
     }
 
-    /// Upsert a per-project Floor / Specialist [`AgentProfile`] (hub-and-spoke via Project Manager).
+    /// Upsert a shared global (or legacy project-scoped) read-only Specialist [`AgentProfile`].
     pub async fn upsert_agent_profile(&self, profile: AgentProfile) -> Result<AgentProfile> {
         self.store.upsert_agent_profile(&profile).await?;
         Ok(profile)
     }
 
-    /// Fetch a single [`AgentProfile`] by ID on `project_id`.
+    /// Fetch a single [`AgentProfile`] by ID, checking `project_id` first and falling back to global `"*"` profiles.
     pub async fn get_agent_profile(
         &self,
         project_id: &ProjectId,
         profile_id: &str,
     ) -> Result<Option<AgentProfile>> {
-        self.store.get_agent_profile(project_id, profile_id).await
+        if let Some(local) = self.store.get_agent_profile(project_id, profile_id).await? {
+            return Ok(Some(local));
+        }
+        let global_scope = ProjectId::new(GLOBAL_AGENT_SCOPE);
+        if project_id != &global_scope
+            && let Some(global) = self.store.get_agent_profile(&global_scope, profile_id).await?
+            && global.applies_to_project(project_id.as_str())
+        {
+            return Ok(Some(global));
+        }
+        Ok(None)
     }
 
-    /// List all [`AgentProfile`]s registered on `project_id`.
+    /// List all [`AgentProfile`]s applicable to `project_id` (shared global profiles bound to all/this project, plus any legacy project-local ones).
     pub async fn list_agent_profiles(&self, project_id: &ProjectId) -> Result<Vec<AgentProfile>> {
-        self.store.list_agent_profiles(project_id).await
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let global_scope = ProjectId::new(GLOBAL_AGENT_SCOPE);
+        if project_id != &global_scope {
+            for p in self.store.list_agent_profiles(project_id).await? {
+                if seen.insert(p.id.clone()) {
+                    out.push(p);
+                }
+            }
+        }
+        for p in self.store.list_agent_profiles(&global_scope).await? {
+            if (project_id == &global_scope || p.applies_to_project(project_id.as_str()))
+                && seen.insert(p.id.clone())
+            {
+                out.push(p);
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
-    /// Delete an [`AgentProfile`] from `project_id`.
+    /// List ALL shared global [`AgentProfile`]s hosted on the Global Agent Hall (`project_id == "*"`).
+    pub async fn list_global_agent_profiles(&self) -> Result<Vec<AgentProfile>> {
+        self.store
+            .list_agent_profiles(&ProjectId::new(GLOBAL_AGENT_SCOPE))
+            .await
+    }
+
+    /// List ALL [`AgentProfile`]s across all scopes.
+    pub async fn list_all_agent_profiles(&self) -> Result<Vec<AgentProfile>> {
+        self.store.list_all_agent_profiles().await
+    }
+
+    /// Delete an [`AgentProfile`] from `project_id` (or `"*"` for global profiles).
     pub async fn delete_agent_profile(
         &self,
         project_id: &ProjectId,
@@ -379,6 +420,59 @@ impl ProjectRegistry {
     ) -> Result<bool> {
         self.store
             .delete_agent_profile(project_id, profile_id)
+            .await
+    }
+
+    /// Insert or update a durable [`ScheduledTask`] on the Global Scheduler and broadcast `ScheduledTaskChanged`.
+    pub async fn upsert_scheduled_task(&self, task: ScheduledTask) -> Result<ScheduledTask> {
+        self.store.upsert_scheduled_task(&task).await?;
+        let _ = self.events.send(ProjectEvent::ScheduledTaskChanged {
+            task: task.clone(),
+            action: "upserted".to_string(),
+        });
+        Ok(task)
+    }
+
+    /// Fetch a single [`ScheduledTask`] by ID.
+    pub async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>> {
+        self.store.get_scheduled_task(task_id).await
+    }
+
+    /// List durable [`ScheduledTask`]s globally (`None`) or for one project (`Some(&pid)`).
+    pub async fn list_scheduled_tasks(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> Result<Vec<ScheduledTask>> {
+        self.store.list_scheduled_tasks(project_id).await
+    }
+
+    /// Delete a durable [`ScheduledTask`] by ID and broadcast `ScheduledTaskChanged`.
+    pub async fn delete_scheduled_task(&self, task_id: &str) -> Result<bool> {
+        let existing = self.store.get_scheduled_task(task_id).await?;
+        let deleted = self.store.delete_scheduled_task(task_id).await?;
+        if deleted && let Some(mut task) = existing {
+            task.enabled = false;
+            let _ = self.events.send(ProjectEvent::ScheduledTaskChanged {
+                task,
+                action: "deleted".to_string(),
+            });
+        }
+        Ok(deleted)
+    }
+
+    /// Read durable stack-drain watermark (`last_drained_work_id`) for `project_id`.
+    pub async fn get_stack_drain_watermark(&self, project_id: &ProjectId) -> Result<Option<String>> {
+        self.store.get_stack_drain_watermark(project_id).await
+    }
+
+    /// Persist durable stack-drain watermark (`last_drained_work_id`) for `project_id`.
+    pub async fn set_stack_drain_watermark(
+        &self,
+        project_id: &ProjectId,
+        work_item_id: &str,
+    ) -> Result<()> {
+        self.store
+            .set_stack_drain_watermark(project_id, work_item_id)
             .await
     }
 

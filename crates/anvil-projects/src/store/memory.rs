@@ -10,9 +10,10 @@ use tokio::sync::RwLock;
 use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
 use crate::types::{
-    AgentProfile, GlobalProjectContext, HarnessEventRecord, NewHarnessEvent, NewWorkItem, Project,
-    ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack, StackLease, ThreadOwnership,
-    TrackedThread, WorkItem, WorkItemId, WorkItemStatus,
+    AgentProfile, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord, NewHarnessEvent,
+    NewWorkItem, Project, ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack,
+    ScheduledTask, StackLease, ThreadOwnership, TrackedThread, WorkItem, WorkItemId,
+    WorkItemStatus,
 };
 
 #[derive(Default)]
@@ -23,6 +24,8 @@ struct Inner {
     threads: HashMap<ProjectId, Vec<TrackedThread>>,
     leases: HashMap<ProjectId, Vec<StackLease>>,
     agent_profiles: HashMap<ProjectId, Vec<AgentProfile>>,
+    scheduled_tasks: HashMap<String, ScheduledTask>,
+    stack_drain_watermarks: HashMap<ProjectId, String>,
     harness_events: HashMap<ProjectId, Vec<HarnessEventRecord>>,
     harness_event_seq: HashMap<ProjectId, u64>,
 }
@@ -189,7 +192,9 @@ impl ProjectStore for InMemoryProjectStore {
 
     async fn upsert_agent_profile(&self, profile: &AgentProfile) -> Result<()> {
         let mut guard = self.inner.write().await;
-        if !guard.projects.contains_key(&profile.project_id) {
+        if profile.project_id.as_str() != GLOBAL_AGENT_SCOPE
+            && !guard.projects.contains_key(&profile.project_id)
+        {
             return Err(ProjectError::ProjectNotFound(profile.project_id.to_string()));
         }
         let entry = guard
@@ -227,6 +232,22 @@ impl ProjectStore for InMemoryProjectStore {
         Ok(list)
     }
 
+    async fn list_all_agent_profiles(&self) -> Result<Vec<AgentProfile>> {
+        let guard = self.inner.read().await;
+        let mut list: Vec<AgentProfile> = guard
+            .agent_profiles
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        list.sort_by(|a, b| {
+            a.project_id
+                .as_str()
+                .cmp(b.project_id.as_str())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(list)
+    }
+
     async fn delete_agent_profile(
         &self,
         project_id: &ProjectId,
@@ -239,6 +260,59 @@ impl ProjectStore for InMemoryProjectStore {
             return Ok(list.len() != before);
         }
         Ok(false)
+    }
+
+    async fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(&task.project_id) {
+            return Err(ProjectError::ProjectNotFound(task.project_id.to_string()));
+        }
+        guard
+            .scheduled_tasks
+            .insert(task.id.clone(), task.clone());
+        Ok(())
+    }
+
+    async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>> {
+        let guard = self.inner.read().await;
+        Ok(guard.scheduled_tasks.get(task_id).cloned())
+    }
+
+    async fn list_scheduled_tasks(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> Result<Vec<ScheduledTask>> {
+        let guard = self.inner.read().await;
+        let mut list: Vec<ScheduledTask> = guard
+            .scheduled_tasks
+            .values()
+            .filter(|t| project_id.is_none_or(|pid| &t.project_id == pid))
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.next_run_at().cmp(&b.next_run_at()).then_with(|| a.id.cmp(&b.id)));
+        Ok(list)
+    }
+
+    async fn delete_scheduled_task(&self, task_id: &str) -> Result<bool> {
+        let mut guard = self.inner.write().await;
+        Ok(guard.scheduled_tasks.remove(task_id).is_some())
+    }
+
+    async fn get_stack_drain_watermark(&self, project_id: &ProjectId) -> Result<Option<String>> {
+        let guard = self.inner.read().await;
+        Ok(guard.stack_drain_watermarks.get(project_id).cloned())
+    }
+
+    async fn set_stack_drain_watermark(
+        &self,
+        project_id: &ProjectId,
+        work_item_id: &str,
+    ) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        guard
+            .stack_drain_watermarks
+            .insert(project_id.clone(), work_item_id.to_string());
+        Ok(())
     }
 
     async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord> {
@@ -328,6 +402,8 @@ impl ProjectStore for InMemoryProjectStore {
                 .origin
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "user".to_string()),
+            required_harness: input.required_harness,
+            required_model: input.required_model,
             source_message_ids: input.source_message_ids,
             steering_notes: Vec::new(),
             progress_note: None,

@@ -27,10 +27,11 @@ use anvil_messages::{
 };
 use anvil_project_manager::HarnessProjectOrganizer;
 use anvil_projects::{
-    AgentProfile, AgentTrigger, HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore,
-    KnowledgeBase, LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project,
-    ProjectEvent, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
-    ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
+    AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, HarnessKind, InMemoryKnowledgeBase,
+    InMemoryProjectStore, KnowledgeBase, LeaseAccess, LocalGitLogReader, MarkdownKb,
+    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
+    ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ScheduleKind, ScheduleTarget,
+    ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
     WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
 };
 use anvil_protocol::{
@@ -1472,6 +1473,22 @@ impl AnvilRuntime {
                     }
                 };
                 parsed.id = sanitize_profile_id(&parsed.id);
+                // Shared read-only agents live on the Global Agent Hall (`project_id = "*"`).
+                // Project-private agents are intentionally disabled for now so agents stay reusable
+                // across projects while each execution stays strictly single-project read-only.
+                if parsed.project_id.as_str().trim().is_empty()
+                    || parsed.project_id.as_str() != GLOBAL_AGENT_SCOPE
+                {
+                    let orig = parsed.project_id.as_str().trim().to_string();
+                    if !orig.is_empty()
+                        && orig != GLOBAL_AGENT_SCOPE
+                        && !parsed.bound_projects.iter().any(|p| p == &orig)
+                    {
+                        parsed.bound_projects.push(orig);
+                    }
+                    parsed.project_id = ProjectId::new(GLOBAL_AGENT_SCOPE);
+                }
+                parsed.access = LeaseAccess::ReadOnly;
                 parsed.name = parsed.name.trim().to_string();
                 parsed.description = parsed.description.trim().to_string();
                 parsed.job_instructions = parsed.job_instructions.trim().to_string();
@@ -1571,6 +1588,7 @@ impl AnvilRuntime {
                 let pid = ProjectId::new(project_id);
                 let kind = match source_kind.trim().to_ascii_lowercase().as_str() {
                     "timer" => ProjectSignalSourceKind::Timer,
+                    "scheduler" => ProjectSignalSourceKind::Scheduler,
                     "agent" => ProjectSignalSourceKind::Agent,
                     _ => ProjectSignalSourceKind::Listener,
                 };
@@ -1616,6 +1634,8 @@ impl AnvilRuntime {
                         .unwrap_or_else(|| format!("Manual {} trigger for `{source_id}`", kind.as_str())),
                     completed_work_ids: completed_ids,
                     profile_id: resolved_profile_id,
+                    required_harness: None,
+                    required_model: None,
                     proposed_work_items: Vec::new(),
                     created_at: Utc::now(),
                 };
@@ -1632,6 +1652,90 @@ impl AnvilRuntime {
                         "source_id": source_id,
                     })),
                 )
+            }
+            ClientRequest::ListScheduledTasks { project_id } => {
+                let pid = project_id.map(ProjectId::new);
+                match self.registry().list_scheduled_tasks(pid.as_ref()).await {
+                    Ok(tasks) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "tasks": tasks })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::UpsertScheduledTask { task } => {
+                let parsed: ScheduledTask = match serde_json::from_value(task) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!("invalid scheduled task JSON: {err}"),
+                            ),
+                        );
+                    }
+                };
+                match self.registry().upsert_scheduled_task(parsed).await {
+                    Ok(saved) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "task": saved })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::DeleteScheduledTask { task_id } => {
+                match self.registry().delete_scheduled_task(&task_id).await {
+                    Ok(deleted) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "deleted": deleted, "task_id": task_id })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::FireScheduledTask { task_id } => {
+                match self.registry().get_scheduled_task(&task_id).await {
+                    Ok(Some(mut task)) => {
+                        let now = Utc::now();
+                        let packet = self.build_scheduled_signal_packet(&task, "manual_fire").await;
+                        task.advance_after_fire(now);
+                        let _ = self.registry().upsert_scheduled_task(task.clone()).await;
+                        let signal_id = packet.signal_id.clone();
+                        let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                            project_id: task.project_id.clone(),
+                            signal: Box::new(packet),
+                        });
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "fired": true,
+                                "task_id": task.id,
+                                "signal_id": signal_id,
+                                "project_id": task.project_id.as_str(),
+                            })),
+                        )
+                    }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            format!("scheduled task `{task_id}` not found"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
             }
             ClientRequest::CreatePairingCode {
                 label,
@@ -2074,6 +2178,8 @@ impl AnvilRuntime {
                                 agent_name.clone()
                             },
                             origin: "user".to_string(),
+                            required_harness: None,
+                            required_model: None,
                             source_message_ids: Vec::new(),
                             steering_notes: Vec::new(),
                             progress_note: None,
@@ -2559,18 +2665,47 @@ impl AnvilRuntime {
             }));
         }
 
-        // 6. Project Timer Scheduler: checks configured `AgentTrigger::Timer { interval_secs }` profiles
-        //    and sends direct `ProjectFloorTrigger::InternalSignal` packets into the project's SIG port!
+        // 6. Global Scheduler: drives ALL durable `ScheduledTask`s (one-shot delays + recurring
+        //    intervals) AND any legacy `AgentTrigger::Timer` profiles across all tracked projects,
+        //    dispatching Courier packets to target Project Docking Pads or Shared Agent Hall runs!
         {
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
                     if !rt.leadership.is_leader() {
                         continue;
                     }
+                    let now_utc = Utc::now();
+                    if let Ok(scheduled) = rt.registry().list_scheduled_tasks(None).await {
+                        for mut task in scheduled {
+                            if !task.is_due(now_utc) {
+                                continue;
+                            }
+                            if let Ok(Some(proj)) = rt.registry().get_project(&task.project_id).await
+                                && proj.properties.builder_paused
+                            {
+                                continue;
+                            }
+                            let reason = match task.schedule {
+                                ScheduleKind::OneShot { .. } => "scheduled_one_shot".to_string(),
+                                ScheduleKind::Interval { interval_secs, .. } => {
+                                    format!("scheduled_interval:{interval_secs}s")
+                                }
+                            };
+                            let packet = rt.build_scheduled_signal_packet(&task, &reason).await;
+                            task.advance_after_fire(now_utc);
+                            let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
+                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                project_id: task.project_id.clone(),
+                                signal: Box::new(packet),
+                            });
+                        }
+                    }
+
+                    // Also support legacy `AgentTrigger::Timer { interval_secs }` profiles on Agent Hall.
                     let Ok(projects) = rt.registry().list_projects().await else {
                         continue;
                     };
@@ -2635,6 +2770,8 @@ impl AnvilRuntime {
                                     }),
                                 completed_work_ids: completed_ids,
                                 profile_id: Some(profile.id.clone()),
+                                required_harness: None,
+                                required_model: None,
                                 proposed_work_items: Vec::new(),
                                 created_at: Utc::now(),
                             };
@@ -3114,6 +3251,96 @@ impl AnvilRuntime {
                     });
                 }
             }
+            ProjectEvent::ScheduledTaskChanged { task, action } => {
+                let (schedule_kind, interval_secs, next_run_at) = match task.schedule {
+                    ScheduleKind::OneShot { run_at } => {
+                        ("one_shot".to_string(), None, run_at.to_rfc3339())
+                    }
+                    ScheduleKind::Interval {
+                        interval_secs,
+                        next_run_at,
+                    } => (
+                        "interval".to_string(),
+                        Some(interval_secs),
+                        next_run_at.to_rfc3339(),
+                    ),
+                };
+                let (target_kind, target_agent_id) = match task.target {
+                    ScheduleTarget::PingProject => ("ping_project".to_string(), None),
+                    ScheduleTarget::RunAgent { profile_id } => {
+                        ("run_agent".to_string(), Some(profile_id))
+                    }
+                };
+                let _ = self.emit_event(DaemonEvent::ScheduledTaskChanged {
+                    task_id: task.id,
+                    project_id: task.project_id.to_string(),
+                    title: task.title,
+                    prompt: task.prompt,
+                    schedule_kind,
+                    interval_secs,
+                    next_run_at,
+                    target_kind,
+                    target_agent_id,
+                    required_harness: task.required_harness,
+                    required_model: task.required_model,
+                    enabled: task.enabled,
+                    fire_count: task.fire_count,
+                    action,
+                });
+            }
+        }
+    }
+
+    async fn build_scheduled_signal_packet(
+        &self,
+        task: &ScheduledTask,
+        trigger_reason: &str,
+    ) -> ProjectSignalPacket {
+        let completed_ids: Vec<String> = self
+            .registry()
+            .completed_work_history(&task.project_id, 10)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id.to_string())
+            .collect();
+        let profile_id = match &task.target {
+            ScheduleTarget::PingProject => None,
+            ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
+        };
+        let mut proposed_work_items = Vec::new();
+        if profile_id.is_none()
+            && (task.required_harness.is_some()
+                || task.required_model.is_some()
+                || !task.skills.is_empty()
+                || task.access.is_some())
+        {
+            proposed_work_items.push(anvil_projects::ProposedWorkItem {
+                title: task.title.clone(),
+                prompt: task.prompt.clone(),
+                priority: 0,
+                target_harness: task.required_harness.clone(),
+                required_model: task.required_model.clone(),
+                access: task.access,
+                skills: task.skills.clone(),
+                owned_paths: Vec::new(),
+                role: Some("scheduled-task".to_string()),
+            });
+        }
+        ProjectSignalPacket {
+            signal_id: format!("sig-sch-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            project_id: task.project_id.clone(),
+            source_kind: ProjectSignalSourceKind::Scheduler,
+            source_id: task.id.clone(),
+            source_label: task.title.clone(),
+            trigger_reason: trigger_reason.to_string(),
+            summary: task.prompt.clone(),
+            completed_work_ids: completed_ids,
+            profile_id,
+            required_harness: task.required_harness.clone(),
+            required_model: task.required_model.clone(),
+            proposed_work_items,
+            created_at: Utc::now(),
         }
     }
 
@@ -3171,14 +3398,27 @@ impl AnvilRuntime {
                 continue;
             }
             let batch_sig = eligible.join(",");
+            let durable_wm = self
+                .registry()
+                .get_stack_drain_watermark(project_id)
+                .await
+                .ok()
+                .flatten();
             let key = (project_id.clone(), profile.id.clone());
             {
                 let mut watermarks = self.stack_drained_watermarks.lock().await;
-                if watermarks.get(&key).map(String::as_str) == Some(batch_sig.as_str()) {
+                let mem_match = watermarks.get(&key).map(String::as_str) == Some(batch_sig.as_str());
+                let db_match = durable_wm.as_deref() == Some(batch_sig.as_str());
+                if mem_match || db_match {
+                    watermarks.insert(key, batch_sig);
                     continue;
                 }
-                watermarks.insert(key, batch_sig);
+                watermarks.insert(key, batch_sig.clone());
             }
+            let _ = self
+                .registry()
+                .set_stack_drain_watermark(project_id, &batch_sig)
+                .await;
             let packet = ProjectSignalPacket {
                 signal_id: format!(
                     "sig-lst-{}",
@@ -3195,6 +3435,8 @@ impl AnvilRuntime {
                 ),
                 completed_work_ids: eligible,
                 profile_id: Some(profile.id.clone()),
+                required_harness: None,
+                required_model: None,
                 proposed_work_items: Vec::new(),
                 created_at: Utc::now(),
             };
@@ -3567,6 +3809,9 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::UpsertAgentProfile { .. }
             | ClientRequest::DeleteAgentProfile { .. }
             | ClientRequest::FireProjectSignal { .. }
+            | ClientRequest::UpsertScheduledTask { .. }
+            | ClientRequest::DeleteScheduledTask { .. }
+            | ClientRequest::FireScheduledTask { .. }
     )
 }
 

@@ -74,6 +74,12 @@ pub struct NewWorkItem {
     /// Where this item originated (`"user"` for chat/splitter directives, or `"internal:<source>"` for listeners/timers/specialists).
     #[serde(default)]
     pub origin: Option<String>,
+    /// Hard harness constraint explicitly requested by the user/scheduler/proposal (PM MUST oblige).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_harness: Option<String>,
+    /// Hard model constraint explicitly requested by the user/scheduler/proposal (PM MUST oblige).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
 }
 
 impl NewWorkItem {
@@ -85,6 +91,8 @@ impl NewWorkItem {
             agent_name: None,
             source_message_ids: Vec::new(),
             origin: None,
+            required_harness: None,
+            required_model: None,
         }
     }
 
@@ -102,6 +110,20 @@ impl NewWorkItem {
         let o = origin.into();
         let trimmed = o.trim();
         self.origin = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub fn with_required_harness(mut self, harness: impl Into<String>) -> Self {
+        let h = harness.into();
+        let trimmed = h.trim().to_ascii_lowercase();
+        self.required_harness = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_required_model(mut self, model: impl Into<String>) -> Self {
+        let m = model.into();
+        let trimmed = m.trim().to_string();
+        self.required_model = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
 
@@ -127,6 +149,12 @@ pub struct WorkItem {
     pub agent_name: String,
     #[serde(default = "default_user_origin")]
     pub origin: String,
+    /// Hard harness constraint explicitly requested by the user/scheduler/proposal (PM MUST oblige).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_harness: Option<String>,
+    /// Hard model constraint explicitly requested by the user/scheduler/proposal (PM MUST oblige).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_message_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

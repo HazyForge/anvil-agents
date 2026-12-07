@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use anvil_categorizer::CategorizerEvent;
 use anvil_projects::{
-    AgentProfile, LeaseAccess, ProposedWorkItem, SpecialistAgentReport, SpecialistCommandOutcome,
+    AgentProfile, LeaseAccess, ProjectId, ProposedWorkItem, SpecialistAgentReport,
+    SpecialistCommandOutcome,
 };
 use anvil_workers::{render_composed_skills_markdown, resolve_skill_sources};
 use async_trait::async_trait;
@@ -40,13 +41,12 @@ struct SpecialistToolVizHook {
 
 impl SpecialistToolVizHook {
     fn new(
-        project_id: &str,
-        profile_id: &str,
+        factory_id: String,
         call_id: String,
         events_tx: broadcast::Sender<CategorizerEvent>,
     ) -> Self {
         Self {
-            factory_id: format!("specialist:{project_id}:{profile_id}"),
+            factory_id,
             call_id,
             events_tx,
             turn_seq: AtomicU64::new(0),
@@ -265,10 +265,13 @@ fn profile_allows_tool(profile: &AgentProfile, name: &str) -> bool {
         .any(|t| t.trim().eq_ignore_ascii_case(name))
 }
 
-/// Execute a configured Floor / Specialist [`AgentProfile`] inside an isolated `harness-core` loop
-/// and return its structured [`SpecialistAgentReport`] back to the Project Manager.
+/// Execute a shared read-only Specialist [`AgentProfile`] inside an isolated `harness-core` loop
+/// strictly scoped to `target_project_id` and return its structured [`SpecialistAgentReport`] back
+/// to that project's Project Manager (never editing code directly).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_specialist_agent<M>(
     model: M,
+    target_project_id: &ProjectId,
     profile: &AgentProfile,
     workspace_path: Option<&Path>,
     trigger: &str,
@@ -283,16 +286,19 @@ where
     let loaded_skill_names: Vec<String> = resolved_skills.iter().map(|s| s.name.clone()).collect();
     let skills_md = render_composed_skills_markdown(&resolved_skills);
 
+    // Enforce strict read-only execution for reusable Specialist Agents: they inspect one target
+    // project and send a message/proposal back to its Project Manager (never editing code directly).
+    let effective_access = LeaseAccess::ReadOnly;
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-        project_id: profile.project_id.to_string(),
+        project_id: target_project_id.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
         trigger: trigger.to_string(),
-        access: profile.access.as_str().to_string(),
+        access: effective_access.as_str().to_string(),
         status: "running".to_string(),
         target_harness: target_harness.clone(),
         skills: loaded_skill_names.clone(),
-        summary: format!("Running {} ({trigger})…", profile.name),
+        summary: format!("Running {} on {} ({trigger})…", profile.name, target_project_id),
         findings: Vec::new(),
     });
 
@@ -334,7 +340,7 @@ where
         profile.id,
         &Uuid::new_v4().simple().to_string()[..8]
     );
-    let factory_id = format!("specialist:{}:{}", profile.project_id, profile.id);
+    let factory_id = format!("agent_hall:{}", profile.id);
     let ctx_inv_id = format!("{call_id}:context_read");
     let _ = events_tx.send(CategorizerEvent::FactoryCapabilityStarted {
         factory_id: factory_id.clone(),
@@ -343,23 +349,23 @@ where
         capability_name: "context_read".to_string(),
         capability_kind: "contract".to_string(),
         arguments_summary: format!(
-            "trigger={trigger} · {} skill(s) · {} chars context",
+            "project={target_project_id} · trigger={trigger} · {} skill(s) · {} chars context",
             loaded_skill_names.len(),
             task_context.len()
         ),
     });
     let _ = events_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-        factory_id,
+        factory_id: factory_id.clone(),
         call_id: call_id.clone(),
         invocation_id: ctx_inv_id,
         capability_name: "context_read".to_string(),
         capability_kind: "contract".to_string(),
         success: true,
         result_summary: if loaded_skill_names.is_empty() {
-            format!("loaded project context ({} chars)", task_context.len())
+            format!("loaded `{target_project_id}` context ({} chars)", task_context.len())
         } else {
             format!(
-                "loaded skills [{}] + context ({} chars)",
+                "loaded `{target_project_id}` skills [{}] + context ({} chars)",
                 loaded_skill_names.join(", "),
                 task_context.len()
             )
@@ -369,8 +375,7 @@ where
     let mut builder = Harness::builder(model)
         .system_prompt(system_prompt)
         .hook(SpecialistToolVizHook::new(
-            profile.project_id.as_str(),
-            &profile.id,
+            factory_id,
             call_id,
             events_tx.clone(),
         ))
@@ -679,7 +684,8 @@ where
                         "title": { "type": "string", "description": "Concise title for the proposed work item" },
                         "prompt": { "type": "string", "description": "Complete self-contained directive for the target builder harness (referencing completed work history/files)" },
                         "priority": { "type": ["integer", "null"], "description": "Optional integer priority (default 0)" },
-                        "target_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Recommended coding builder harness (e.g. 'agy', 'codex', 'claude')" },
+                        "target_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Required or recommended coding builder harness (e.g. 'agy', 'codex', 'claude')" },
+                        "required_model": { "type": ["string", "null"], "description": "Optional specific model that the Project Manager MUST oblige when dispatching (e.g. 'gemini-4-neon-high', 'claude-opus-5-5', 'gpt-6.2-sol')" },
                         "access": { "type": ["string", "null"], "enum": ["read_write", "read_only", null], "description": "Recommended lease access ('read_only' for reviews/grilling, 'read_write' for code changes)" },
                         "skills": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Explicit skill names to compose onto the target builder (e.g. ['grill-me'])" },
                         "owned_paths": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional owned_paths when access is read_write" },
@@ -701,6 +707,11 @@ where
                     }
                     let priority = args["priority"].as_i64().unwrap_or(0) as i32;
                     let target_harness = args["target_harness"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let required_model = args["required_model"]
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -736,6 +747,7 @@ where
                         prompt,
                         priority,
                         target_harness: target_harness.clone(),
+                        required_model: required_model.clone(),
                         access,
                         skills: skills.clone(),
                         owned_paths,
@@ -743,8 +755,9 @@ where
                     };
                     proposed_ref.lock().unwrap().push(item);
                     Ok(ToolOutput::text(format!(
-                        "Queued proposed work packet for Project Manager: \"{title}\" (harness={}, skills=[{}]). Remember to call `submit_report` when done.",
+                        "Queued proposed work packet for Project Manager: \"{title}\" (harness={}, model={}, skills=[{}]). Remember to call `submit_report` when done.",
                         target_harness.as_deref().unwrap_or("default"),
+                        required_model.as_deref().unwrap_or("default"),
                         skills.join(", ")
                     )))
                 }
@@ -817,10 +830,9 @@ where
 
     let user_prompt = format!(
         "## Trigger: {trigger}\n\
-         Project: `{}`\n\
+         Project: `{target_project_id}`\n\
          Target builder harness: {}\n\n\
          ## Context / Request From Project Manager\n{}\n",
-        profile.project_id,
         target_harness.as_deref().unwrap_or("(unspecified)"),
         task_context.trim()
     );
@@ -842,9 +854,9 @@ where
                         SpecialistAgentReport {
                             profile_id: profile.id.clone(),
                             profile_name: profile.name.clone(),
-                            project_id: profile.project_id.clone(),
+                            project_id: target_project_id.clone(),
                             trigger: trigger.to_string(),
-                            access: profile.access,
+                            access: effective_access,
                             target_harness: target_harness.clone(),
                             outcome,
                             summary: if v.summary.is_empty() {
@@ -862,9 +874,9 @@ where
                     None => SpecialistAgentReport {
                         profile_id: profile.id.clone(),
                         profile_name: profile.name.clone(),
-                        project_id: profile.project_id.clone(),
+                        project_id: target_project_id.clone(),
                         trigger: trigger.to_string(),
-                        access: profile.access,
+                        access: effective_access,
                         target_harness: target_harness.clone(),
                         outcome: if any_cmd_failed || !proposed.is_empty() {
                             "findings".to_string()
@@ -887,9 +899,9 @@ where
             Err(err) => SpecialistAgentReport {
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
-                project_id: profile.project_id.clone(),
+                project_id: target_project_id.clone(),
                 trigger: trigger.to_string(),
-                access: profile.access,
+                access: effective_access,
                 target_harness: target_harness.clone(),
                 outcome: "error".to_string(),
                 summary: format!("Specialist agent run failed: {err}"),
@@ -903,9 +915,9 @@ where
         Err(err) => SpecialistAgentReport {
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
-            project_id: profile.project_id.clone(),
+            project_id: target_project_id.clone(),
             trigger: trigger.to_string(),
-            access: profile.access,
+            access: effective_access,
             target_harness: target_harness.clone(),
             outcome: "error".to_string(),
             summary: format!("Failed to build specialist harness: {err}"),
@@ -918,11 +930,11 @@ where
     };
 
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-        project_id: profile.project_id.to_string(),
+        project_id: target_project_id.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
         trigger: trigger.to_string(),
-        access: profile.access.as_str().to_string(),
+        access: effective_access.as_str().to_string(),
         status: report.outcome.clone(),
         target_harness: report.target_harness.clone(),
         skills: report.skills_loaded.clone(),

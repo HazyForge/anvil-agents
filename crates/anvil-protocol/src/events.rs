@@ -233,6 +233,28 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    ScheduledTaskChanged {
+        task_id: String,
+        project_id: String,
+        title: String,
+        prompt: String,
+        /// `"one_shot"` or `"interval"`.
+        schedule_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_secs: Option<u64>,
+        next_run_at: String,
+        /// `"ping_project"` or `"run_agent"`.
+        target_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_model: Option<String>,
+        enabled: bool,
+        fire_count: u64,
+        action: String,
+    },
     WorkspaceHostStatusChanged {
         project_id: String,
         host_id: NodeId,
@@ -318,6 +340,7 @@ impl DaemonEvent {
             | Self::SpecialistAgentUpdated { .. }
             | Self::ProjectSignalEmitted { .. }
             | Self::AgentProfileChanged { .. }
+            | Self::ScheduledTaskChanged { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
 

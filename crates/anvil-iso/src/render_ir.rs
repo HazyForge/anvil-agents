@@ -587,6 +587,35 @@ fn default_true() -> bool {
     true
 }
 
+/// Live or recent animated Courier Bot delivery mission across the isometric floor
+/// (e.g. Global Scheduler -> Project Docking Pad, or Shared Read-Only Agent Hall -> Project Docking Pad).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CourierMissionViz {
+    pub id: String,
+    pub project_id: String,
+    /// `"scheduler"`, `"agent"`, `"timer"`, or `"listener"`.
+    pub source_kind: String,
+    pub source_id: String,
+    pub label: String,
+    pub trigger_reason: String,
+    /// Floor world departure coordinate (Global Scheduler or Shared Agent Hall bay).
+    pub origin: IsoCoord,
+    /// Floor world stand coordinate beside the target project's Docking Pad (`DOCK`).
+    pub dock_stand: IsoCoord,
+    /// Exact Docking Pad drop target coordinate (for the handoff transfer arc & ring).
+    pub dock_target: IsoCoord,
+    /// Monotonic event tick when this delivery fired (`event_count` at arrival).
+    pub event_tick: u64,
+    /// Current `IsoSceneEngine::event_count` for deterministic scrubbing & live playback.
+    pub current_tick: u64,
+    /// `"handoff"`, `"returning"`, or `"idle"`.
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
+}
+
 /// Complete scene frame emitted by `IsoSceneEngine::render_scene()` for our custom 60fps viewport.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderScene {
@@ -601,4 +630,7 @@ pub struct RenderScene {
     /// Chronologically active route ID for the current event step (`None` grays out all past arcs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_route_id: Option<String>,
+    /// Active & parked Packet Courier Bot delivery missions driven directly by live scheduler/hook/agent events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub courier_missions: Vec<CourierMissionViz>,
 }
