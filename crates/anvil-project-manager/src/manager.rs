@@ -94,8 +94,9 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
    - **Hub-and-Spoke Findings Handoff:** Specialist agents never edit code or message builders directly — they return `pass`, `findings`, `escalate`, or structured `propose_work_item` packets back to YOU. When a specialist reports concrete `findings` (missed checks, contract drift, rule violations, or failed verification commands), do NOT prematurely mark the work `completed` or settle its lease: route a concise, targeted follow-up (`feed_builder` or `queue_follow_up`) back to the owning builder harness referencing the exact findings, and settle once verified!
 
 9. Global Scheduler, Shared Read-Only Agents, Docking Pad & Completed Work Stack History:
-   - Use `schedule_task` whenever the user asks for a delayed one-shot task (`after_secs`) or a recurring periodic task (`interval_secs`). You may target either a direct project ping (omit `target_agent_id`) or a shared read-only Specialist Agent (`target_agent_id`), and attach explicit `required_harness` / `required_model` / `skills` / `access`.
-   - Besides user chat clauses (arriving via the Splitter), a project receives direct **Courier Docking Pad (`DOCK`) packets** from the Global Scheduler, `on_stack_drained` hooks, or Shared Read-Only Specialist Agents.
+   - Use `schedule_task` whenever the user asks for a delayed one-shot task (`after_secs`) or a recurring periodic task (`interval_secs`).
+   - **Prefer `target_agent_id` for Scheduled Agent Checks:** Whenever a matching Shared Read-Only Agent exists under `Shared Read-Only Agent Hall Profiles` (e.g. `drift-watch`, `post-batch-griller`), **ALWAYS pass `target_agent_id`** to `schedule_task` along with your self-contained `prompt` context and any `required_harness` / `required_model` / `skills` / `access` references. When due, the Global Scheduler pings and wakes that Agent directly on the Shared Agent Hall (without waking you first), and the Agent runs read-only and delivers its finished message/proposal back to your Docking Pad (`DOCK`) via Courier Bot. Only omit `target_agent_id` (direct `PingProject`) when no Shared Read-Only Agent applies.
+   - Besides user chat clauses (arriving via the Splitter), a project receives **Courier Docking Pad (`DOCK`) deliveries** when a Shared Read-Only Agent finishes its job and sends its report/proposal to you (or on direct `PingProject` schedules).
    - Each project maintains a durable **Completed Work Stack History** (`wi-1`, `wi-2`, ... with builder harness, origin, and summaries) that is automatically injected into your context AND into every builder's `stack-contract.md`.
    - When a Docking Pad courier delivers a message or work proposal:
      1. ALWAYS call `inspect_working_thread` first to check active leases and open work items so you NEVER duplicate work someone is already doing!
@@ -1323,7 +1324,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "target_agent_id": {
                                 "type": ["string", "null"],
-                                "description": "Optional shared read-only Specialist Agent profile_id to wake against this project; omit to ping this project's Docking Pad directly."
+                                "description": "Shared Read-Only Agent Hall profile_id (e.g. 'drift-watch') that the Global Scheduler should ping to wake directly with your context & references. ALWAYS set this when a matching shared agent exists; only omit for direct PingProject pings."
                             },
                             "required_harness": {
                                 "type": ["string", "null"],
@@ -3092,7 +3093,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         if let Ok(profiles) = registry.list_agent_profiles(project_id).await {
             let enabled: Vec<_> = profiles.into_iter().filter(|p| p.enabled).collect();
             if !enabled.is_empty() {
-                out.push_str("\n## Configured Specialist Floor Agents (callable via `invoke_agent`)\n");
+                out.push_str("\n## Shared Read-Only Agent Hall Profiles (pass as `target_agent_id` in `schedule_task`, or call via `invoke_agent`)\n");
                 for p in enabled {
                     let trigger_tags: Vec<String> = p
                         .triggers
