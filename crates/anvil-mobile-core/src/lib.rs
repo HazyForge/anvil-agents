@@ -18,5 +18,5 @@ pub use types::{
     MobileChatActivity, MobileChatMessage, MobileChatObserver, MobileChatSnapshot,
     MobileClientError, MobileClusterSummary, MobileConnectionPhase, MobileCredentials,
     MobileDeliveryState, MobilePendingReply, MobileQueueReceipt, MobileReceiptItem,
-    MobileSenderKind,
+    MobileSenderKind, MobileWorkerHost,
 };

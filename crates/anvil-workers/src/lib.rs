@@ -52,7 +52,7 @@ pub use pi_sessions::{
     summarize_pi_session_file,
 };
 pub use ports::WorkerHarnessAdapter;
-pub use registry::WorkerRegistry;
+pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerHostEntry, WorkerRegistry};
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState};
 pub use skills::{
     BuilderLaunchScope, ResolvedSkill, render_composed_skills_markdown, resolve_skill_sources,

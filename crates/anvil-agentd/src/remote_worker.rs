@@ -12,8 +12,8 @@ use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceB
 use anvil_runtime::AnvilRuntime;
 use anvil_workers::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
-    RawHarnessEmit, Result as WorkerResult, ThreadSnapshot, WorkerError, WorkerHarnessAdapter,
-    WorkspaceCheckResult, WorkspaceEvidence,
+    REMOTE_SCRATCH_PREFIX, RawHarnessEmit, Result as WorkerResult, ThreadSnapshot, WorkerError,
+    WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
 };
 use async_trait::async_trait;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket as AxumWebSocket};
@@ -183,7 +183,18 @@ pub async fn execute_peer_worker_rpc(
             }
         }
         PeerWorkerRpcRequest::InitGitWorkspace { harness, path } => {
-            match workers.init_git_workspace(&local_wid, harness, &path).await {
+            let trimmed = path.trim();
+            let resolved_path = if trimmed.is_empty() {
+                workers.scratch_workspace_path(&ProjectId::new("scratch"))
+            } else if let Some(slug) = trimmed.strip_prefix(REMOTE_SCRATCH_PREFIX) {
+                workers.scratch_workspace_path(&ProjectId::new(slug.trim()))
+            } else {
+                trimmed.to_string()
+            };
+            match workers
+                .init_git_workspace(&local_wid, harness, &resolved_path)
+                .await
+            {
                 Ok(mut binding) => {
                     binding.worker_id = self_wid;
                     PeerWorkerRpcResponse::ok_val(binding)

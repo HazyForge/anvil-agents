@@ -331,3 +331,181 @@ async fn mobile_core_pairs_and_chats_via_archlinux_follower_with_wsl_leader() {
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn dynamic_archlinux_join_target_worker_picker_and_remote_scratch_path() {
+    let dir_wsl = temp_dir("dyn-wsl-leader");
+    let dir_arch = temp_dir("dyn-arch-worker");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let cluster_token = "dyn-join-token".to_string();
+
+    // 1. Start Ubuntu WSL Leader standalone with ZERO preconfigured peers!
+    let cfg_wsl = node_config(
+        dir_wsl.clone(),
+        "node-wsl-dyn",
+        "ubuntu-wsl",
+        port_wsl,
+        vec![], // dynamic join!
+        cluster_token.clone(),
+        true,
+    );
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start standalone wsl leader");
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+
+    // 2. Arch Linux joins dynamically pointing ONLY at Ubuntu WSL Leader!
+    let cfg_arch = node_config(
+        dir_arch.clone(),
+        "node-arch-dyn",
+        "archlinux",
+        port_arch,
+        vec![addr_wsl.clone()],
+        cluster_token,
+        false,
+    );
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch peer");
+
+    // Wait for Arch Linux to auto-join as Follower and register as remote worker on WSL Leader!
+    let mut joined = false;
+    for _ in 0..80 {
+        let wsl_leader = daemon_wsl.runtime.leadership().is_leader();
+        let arch_follower = matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        );
+        let hosts = daemon_wsl.runtime.workers().list_worker_hosts().await;
+        let has_arch_worker = hosts.iter().any(|h| !h.is_local && h.label == "archlinux");
+        if wsl_leader && arch_follower && has_arch_worker {
+            joined = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        joined,
+        "archlinux must dynamically join standalone ubuntu-wsl leader and register as remote worker"
+    );
+
+    // 3. Pair iPhone against Ubuntu Leader, verify `archlinux` shows up in `available_workers`,
+    // select `archlinux`, and verify `target_worker` metadata lands on Leader's HistoryStore.
+    let wsl_uds = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let pairing = wsl_uds
+        .create_pairing_code("iPhone", ClientSurface::Mobile, 300)
+        .await
+        .expect("mint pairing code on wsl leader");
+
+    let client = AnvilMobileClient::new(None);
+    let c_pair = Arc::clone(&client);
+    let wsl_url = addr_wsl.clone();
+    let code = pairing.code.clone();
+    let creds = tokio::task::spawn_blocking(move || {
+        c_pair.pair_with_code(wsl_url, code, "iPhone".into())
+    })
+    .await
+    .unwrap()
+    .expect("pair with wsl leader");
+
+    client
+        .connect(
+            creds.base_url.clone(),
+            creds.bearer_token.clone(),
+            Some(creds.device_label.clone()),
+        )
+        .expect("connect to wsl leader");
+
+    let mut saw_arch_chip = false;
+    for _ in 0..60 {
+        let snap = client.current_snapshot();
+        if snap.connection_phase == MobileConnectionPhase::Connected
+            && snap
+                .available_workers
+                .iter()
+                .any(|w| w.label == "archlinux" && w.online)
+        {
+            saw_arch_chip = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        saw_arch_chip,
+        "mobile snapshot must expose online archlinux host in available_workers: {:?}",
+        client.current_snapshot().available_workers
+    );
+
+    client.set_target_worker(Some("archlinux".into()));
+    assert_eq!(
+        client.current_snapshot().selected_worker.as_deref(),
+        Some("archlinux")
+    );
+    client.send_message("build a rust cli tool in arch-demo".into());
+
+    let mut metadata_ok = false;
+    for _ in 0..60 {
+        let recent = daemon_wsl.runtime.history().recent(5).await.unwrap();
+        if recent.iter().any(|m| {
+            m.content == "build a rust cli tool in arch-demo"
+                && m.metadata.get("target_worker").and_then(|v| v.as_str()) == Some("archlinux")
+        }) {
+            metadata_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        metadata_ok,
+        "selected target_worker='archlinux' must be preserved on Leader HistoryStore without polluting bubble text"
+    );
+
+    // 4. Register project & call InitScratchWorkspace(path=None, worker_id="archlinux"):
+    // MUST create the git repo inside Arch Linux's OWN data_dir (NOT WSL's data_dir)!
+    let _ = wsl_uds
+        .call(
+            ClientRequest::RegisterProject {
+                id: "arch-demo".into(),
+                name: Some("Arch Demo".into()),
+                summary: Some("Live remote build test".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("register arch-demo");
+    let init_resp = wsl_uds
+        .call(
+            ClientRequest::InitScratchWorkspace {
+                project_id: "arch-demo".into(),
+                path: None,
+                worker_id: Some("archlinux".into()),
+            },
+            None,
+        )
+        .await
+        .expect("init remote scratch on archlinux");
+    assert!(
+        matches!(init_resp, anvil_protocol::DaemonWireFrame::Response { ok: true, .. }),
+        "expected ok InitScratchWorkspace on archlinux, got {init_resp:?}"
+    );
+
+    let expected_arch_repo = dir_arch.join("workspaces").join("arch-demo");
+    let wrong_wsl_repo = dir_wsl.join("workspaces").join("arch-demo");
+    assert!(
+        expected_arch_repo.join(".git").is_dir(),
+        "remote scratch git repo must be created inside Arch Linux's data dir ({})",
+        expected_arch_repo.display()
+    );
+    assert!(
+        !wrong_wsl_repo.exists(),
+        "remote scratch repo must NOT be created on WSL leader disk"
+    );
+
+    client.disconnect();
+    tokio::task::spawn_blocking(move || drop(client))
+        .await
+        .unwrap();
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

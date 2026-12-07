@@ -83,10 +83,23 @@ pub fn build_categorizer_user_prompt(
         burst.messages.len()
     ));
     for m in &burst.messages {
-        out.push_str(&format!(
-            "- [seq={} id={} sender={}] {}\n",
-            m.seq, m.id, m.sender, m.content
-        ));
+        let host_hint = m
+            .metadata
+            .get("target_worker")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(host) = host_hint {
+            out.push_str(&format!(
+                "- [seq={} id={} sender={} target_worker={}] {}\n",
+                m.seq, m.id, m.sender, host, m.content
+            ));
+        } else {
+            out.push_str(&format!(
+                "- [seq={} id={} sender={}] {}\n",
+                m.seq, m.id, m.sender, m.content
+            ));
+        }
     }
 
     out

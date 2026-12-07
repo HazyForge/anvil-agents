@@ -70,6 +70,16 @@ struct ChatView: View {
 
                 ActivityPillView(activity: store.activity)
 
+                if !store.availableWorkers.isEmpty {
+                    WorkerTargetBarView(
+                        workers: store.availableWorkers,
+                        selectedWorker: store.selectedWorker,
+                        onSelect: { label in
+                            store.selectWorker(label)
+                        }
+                    )
+                }
+
                 ComposerBarView(
                     text: $draftText,
                     isFocused: $composerFocused,
@@ -376,6 +386,76 @@ private struct ActivityPillView: View {
         case .composing:
             return "Composing reply…"
         }
+    }
+}
+
+private struct WorkerTargetBarView: View {
+    let workers: [MobileWorkerHost]
+    let selectedWorker: String?
+    let onSelect: (String?) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Text("Work on:")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                WorkerChipButton(
+                    title: "Auto",
+                    isOnline: nil,
+                    isSelected: selectedWorker == nil,
+                    onTap: { onSelect(nil) }
+                )
+
+                ForEach(workers, id: \.nodeId) { worker in
+                    let suffix = worker.role == "leader" ? " (leader)" : ""
+                    WorkerChipButton(
+                        title: "\(worker.label)\(suffix)",
+                        isOnline: worker.online,
+                        isSelected: selectedWorker == worker.label,
+                        onTap: { onSelect(worker.label) }
+                    )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+        .background(Color(red: 0.075, green: 0.095, blue: 0.14))
+    }
+}
+
+private struct WorkerChipButton: View {
+    let title: String
+    let isOnline: Bool?
+    let isSelected: Bool
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                if let online = isOnline {
+                    Circle()
+                        .fill(online ? Color.green : Color.gray)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(.caption.weight(.semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                isSelected ? Color.orange.opacity(0.2) : Color.white.opacity(0.06),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke(isSelected ? Color.orange.opacity(0.65) : Color.white.opacity(0.1), lineWidth: 1)
+            )
+            .foregroundStyle(isSelected ? Color.orange : Color.secondary)
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -27,6 +27,19 @@ use crate::workspace::{
 type AdapterKey = (WorkerId, HarnessKind);
 type AdapterMap = HashMap<AdapterKey, Arc<dyn WorkerHarnessAdapter>>;
 
+/// Sentinel path prefix passed to a remote worker's `InitGitWorkspace` RPC when no explicit
+/// path was specified, instructing the remote host to resolve its own local scratch workspace path.
+pub const REMOTE_SCRATCH_PREFIX: &str = "scratch:";
+
+/// Metadata describing one registered worker host (either the local leader or a connected peer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerHostEntry {
+    pub worker_id: WorkerId,
+    pub label: String,
+    pub is_local: bool,
+    pub harnesses: Vec<HarnessKind>,
+}
+
 /// Multi-worker, multi-harness router (`(WorkerId, HarnessKind) -> WorkerHarnessAdapter`).
 ///
 /// Today registers `("local", HarnessKind::Pi)` (`PiLocalAdapter`); future remote workers
@@ -34,6 +47,8 @@ type AdapterMap = HashMap<AdapterKey, Arc<dyn WorkerHarnessAdapter>>;
 #[derive(Clone)]
 pub struct WorkerRegistry {
     adapters: Arc<RwLock<AdapterMap>>,
+    worker_hosts: Arc<RwLock<HashMap<WorkerId, (String, bool)>>>,
+    local_worker_ids: Arc<RwLock<std::collections::HashSet<WorkerId>>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     local_events_tx: broadcast::Sender<CanonicalThreadEvent>,
@@ -47,8 +62,12 @@ impl WorkerRegistry {
         let (raw_events_tx, _) = broadcast::channel(1024);
         let (local_events_tx, _) = broadcast::channel(512);
         let (local_raw_events_tx, _) = broadcast::channel(1024);
+        let mut local_ids = std::collections::HashSet::new();
+        local_ids.insert(WorkerId::local());
         Self {
             adapters: Arc::new(RwLock::new(HashMap::new())),
+            worker_hosts: Arc::new(RwLock::new(HashMap::new())),
+            local_worker_ids: Arc::new(RwLock::new(local_ids)),
             events_tx,
             raw_events_tx,
             local_events_tx,
@@ -106,7 +125,65 @@ impl WorkerRegistry {
         if node_id.is_local() {
             return;
         }
+        self.local_worker_ids.write().await.insert(node_id.clone());
         self.alias_worker(&WorkerId::local(), &node_id).await;
+    }
+
+    /// Record a human-readable host label for a local or remote worker machine so the Project
+    /// Manager and UI can enumerate all connected worker targets (e.g. `ubuntu-wsl`, `archlinux`).
+    pub async fn register_worker_host(&self, worker_id: WorkerId, label: String, is_local: bool) {
+        let clean = label.trim().to_string();
+        if is_local {
+            let mut local_ids = self.local_worker_ids.write().await;
+            local_ids.insert(worker_id.clone());
+            if !clean.is_empty() {
+                local_ids.insert(WorkerId::new(clean.clone()));
+            }
+        }
+        self.worker_hosts
+            .write()
+            .await
+            .insert(worker_id, (clean, is_local));
+    }
+
+    /// True if `worker_id` resolves to this local daemon host (`"local"`, local `NodeId`, or local label).
+    pub async fn is_local_worker(&self, worker_id: &WorkerId) -> bool {
+        if worker_id.is_local() {
+            return true;
+        }
+        self.local_worker_ids.read().await.contains(worker_id)
+    }
+
+    /// List all registered worker machines (local first, then connected remote peers sorted by label).
+    pub async fn list_worker_hosts(&self) -> Vec<WorkerHostEntry> {
+        let hosts = self.worker_hosts.read().await.clone();
+        let adapters = self.adapters.read().await;
+        let mut out = Vec::with_capacity(hosts.len());
+        for (wid, (label, is_local)) in hosts {
+            let mut harnesses: Vec<HarnessKind> = adapters
+                .keys()
+                .filter(|(k_wid, _)| k_wid == &wid || (is_local && k_wid.is_local()))
+                .map(|(_, h)| *h)
+                .collect();
+            harnesses.sort_by_key(|h| h.as_str());
+            harnesses.dedup();
+            out.push(WorkerHostEntry {
+                label: if label.is_empty() {
+                    wid.to_string()
+                } else {
+                    label
+                },
+                worker_id: wid,
+                is_local,
+                harnesses,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.is_local
+                .cmp(&a.is_local)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        out
     }
 
     /// Alias all adapters registered under `source_worker` to also resolve under `alias_worker`

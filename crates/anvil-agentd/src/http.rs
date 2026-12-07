@@ -501,6 +501,13 @@ async fn peer_vote(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    if !req.candidate_addr.trim().is_empty() {
+        state
+            .mesh
+            .runtime()
+            .leadership()
+            .merge_discovered_peer_addrs(vec![req.candidate_addr.clone()]);
+    }
     let my_cursor = state.mesh.runtime().head_cursor();
     let resp = state
         .mesh

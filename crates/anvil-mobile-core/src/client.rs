@@ -172,6 +172,16 @@ impl AnvilMobileClient {
         self.emit_snapshot();
     }
 
+    /// Select which connected cluster host (`archlinux`, `ubuntu-wsl`, or `None` for auto)
+    /// new messages should target for workspace creation and builds.
+    pub fn set_target_worker(&self, worker_label: Option<String>) {
+        {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.set_selected_worker(worker_label);
+        }
+        self.emit_snapshot();
+    }
+
     /// Optimistically append a user chat message and deliver it with a stable `idempotency_key`.
     /// Works identically whether targeting a Follower (Arch Linux) or Leader (WSL).
     pub fn send_message(&self, content: String) {
@@ -183,13 +193,23 @@ impl AnvilMobileClient {
             return;
         };
 
-        let (local_id, idem) = {
+        let (local_id, idem, target_worker) = {
             let mut st = self.store.lock().expect("mobile store lock");
-            st.begin_optimistic_send(trimmed.clone())
+            let tw = st.selected_worker.clone();
+            let (lid, id) = st.begin_optimistic_send(trimmed.clone());
+            (lid, id, tw)
         };
         self.emit_snapshot();
 
-        self.spawn_send_task(base_url, token, destination, local_id, idem, trimmed);
+        self.spawn_send_task(
+            base_url,
+            token,
+            destination,
+            local_id,
+            idem,
+            trimmed,
+            target_worker,
+        );
     }
 
     /// Retry a previously failed optimistic send using its original `idempotency_key`.
@@ -197,15 +217,23 @@ impl AnvilMobileClient {
         let Some((base_url, token, destination)) = self.active_target() else {
             return;
         };
-        let prepared = {
+        let (prepared, target_worker) = {
             let mut st = self.store.lock().expect("mobile store lock");
-            st.prepare_retry(&local_id)
+            (st.prepare_retry(&local_id), st.selected_worker.clone())
         };
         let Some((lid, idem, content)) = prepared else {
             return;
         };
         self.emit_snapshot();
-        self.spawn_send_task(base_url, token, destination, lid, idem, content);
+        self.spawn_send_task(
+            base_url,
+            token,
+            destination,
+            lid,
+            idem,
+            content,
+            target_worker,
+        );
     }
 
     /// Reply to a pending question/blocker choice and mark that pending item resolved.
@@ -218,14 +246,24 @@ impl AnvilMobileClient {
             return;
         };
 
-        let (local_id, idem) = {
+        let (local_id, idem, target_worker) = {
             let mut st = self.store.lock().expect("mobile store lock");
             st.resolve_pending_local(&pending_message_id);
-            st.begin_optimistic_send(trimmed.clone())
+            let tw = st.selected_worker.clone();
+            let (lid, id) = st.begin_optimistic_send(trimmed.clone());
+            (lid, id, tw)
         };
         self.emit_snapshot();
 
-        self.spawn_send_task(base_url.clone(), token.clone(), destination, local_id, idem, trimmed);
+        self.spawn_send_task(
+            base_url.clone(),
+            token.clone(),
+            destination,
+            local_id,
+            idem,
+            trimmed,
+            target_worker,
+        );
 
         let http = self.http.clone();
         self.rt.spawn(async move {
@@ -343,6 +381,7 @@ impl AnvilMobileClient {
         notify_observer(&self.observer, snap);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_send_task(
         &self,
         base_url: String,
@@ -351,6 +390,7 @@ impl AnvilMobileClient {
         local_id: String,
         idem: String,
         content: String,
+        target_worker: Option<String>,
     ) {
         let http = self.http.clone();
         let store = Arc::clone(&self.store);
@@ -365,6 +405,7 @@ impl AnvilMobileClient {
                     sender: None,
                     destination: Some(destination),
                     source_surface: Some(ClientSurface::Mobile),
+                    target_worker,
                 },
                 Some(idem.clone()),
             )

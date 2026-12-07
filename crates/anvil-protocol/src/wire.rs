@@ -125,6 +125,8 @@ pub enum ClientRequest {
         destination: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_surface: Option<ClientSurface>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_worker: Option<String>,
     },
     FlushBurst,
     UpdateBurstConfig {

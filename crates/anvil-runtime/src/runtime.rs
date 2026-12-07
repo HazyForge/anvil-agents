@@ -43,7 +43,7 @@ use anvil_protocol::{
     ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode,
     WorkspaceHostStatus,
 };
-use anvil_workers::{CanonicalThreadEvent, WorkerRegistry};
+use anvil_workers::{CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::json;
@@ -201,6 +201,21 @@ impl AnvilRuntime {
             WorkerId::new(identity.node_id.as_str()),
         )
         .await;
+        workers
+            .register_worker_host(
+                WorkerId::new(identity.node_id.as_str()),
+                identity.label.clone(),
+                true,
+            )
+            .await;
+        if !identity.label.trim().is_empty()
+            && !identity.label.eq_ignore_ascii_case("local")
+            && identity.label != identity.node_id.as_str()
+        {
+            workers
+                .alias_local_node(WorkerId::new(identity.label.trim().to_string()))
+                .await;
+        }
 
         // Restore persisted Codex external session visibility preference (default: true).
         if let Ok(Some(saved)) = daemon_store.get_meta("harness:codex:persist_external_sessions")
@@ -882,6 +897,7 @@ impl AnvilRuntime {
                 sender,
                 destination,
                 source_surface,
+                target_worker,
             } => {
                 let trimmed = content.trim();
                 if trimmed.is_empty() {
@@ -910,6 +926,13 @@ impl AnvilRuntime {
                 }
                 if let Some(ref surface) = source_surface {
                     inbound = inbound.with_metadata("source_surface", json!(surface));
+                }
+                if let Some(host) = target_worker
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    inbound = inbound.with_metadata("target_worker", json!(host));
                 }
 
                 match self.ingress().ingest(inbound).await {
@@ -1248,16 +1271,25 @@ impl AnvilRuntime {
                     );
                 };
                 let resolved_wid = self.leadership.resolve_worker_id(worker_id.as_deref());
-                let target_path = path
+                let explicit_path = path
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| workers.scratch_workspace_path(&pid));
+                    .filter(|s| !s.is_empty());
+                let target_path = match explicit_path {
+                    Some(p) => p,
+                    None if workers.is_local_worker(&resolved_wid).await => {
+                        workers.scratch_workspace_path(&pid)
+                    }
+                    None => format!("{REMOTE_SCRATCH_PREFIX}{}", pid.as_str()),
+                };
                 match workers
                     .init_git_workspace(&resolved_wid, proj.properties.preferred_harness, &target_path)
                     .await
                 {
                     Ok(mut binding) => {
-                        binding.worker_id = resolved_wid;
+                        if binding.worker_id.is_local() {
+                            binding.worker_id = resolved_wid;
+                        }
+                        let bound_path_display = binding.path.clone();
                         match reg.bind_workspace(&pid, binding).await {
                             Ok(saved) => {
                                 let _ = reg.set_builder_paused(&pid, false).await;
@@ -1266,7 +1298,7 @@ impl AnvilRuntime {
                                     ProjectFloorTrigger::OutsideStackChanged {
                                         project_id: pid,
                                         reason: format!(
-                                            "initialized scratch git workspace ({target_path})"
+                                            "initialized scratch git workspace ({bound_path_display})"
                                         ),
                                     },
                                 );

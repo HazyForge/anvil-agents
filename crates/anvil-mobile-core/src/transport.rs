@@ -336,7 +336,7 @@ pub async fn connect_ws_chat_stream(
         request_id: "sub-1".to_string(),
         idempotency_key: None,
         request: ClientRequest::Subscribe {
-            topics: SubscriptionTopic::chat_only(),
+            topics: vec![SubscriptionTopic::Chat, SubscriptionTopic::Cluster],
             since: Some(since),
             destination: Some(destination.to_string()),
         },

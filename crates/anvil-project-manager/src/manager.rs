@@ -17,8 +17,8 @@ use anvil_projects::{
 };
 use anvil_tools::ProjectManagerTool;
 use anvil_workers::{
-    BuilderLaunchScope, DispatchMode, WorkerRegistry, WorktreeInfo, inspect_local_worktrees,
-    render_composed_skills_markdown, resolve_skill_sources,
+    BuilderLaunchScope, DispatchMode, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorktreeInfo,
+    inspect_local_worktrees, render_composed_skills_markdown, resolve_skill_sources,
 };
 use async_trait::async_trait;
 use harness::openai::response_model;
@@ -52,9 +52,11 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
    - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update leases (`broker_lease`), Anvil automatically syncs EACH builder's tailored `stack-contract.md` showing `YOUR ACTIVE BROKERED LEASE`, `YOUR OWNED PATHS`, `DO NOT TOUCH (Peer-Owned Paths)`, `PEER ACTIVE BUILDERS`, any composed `skills`, and the complete Outside Stack (zero extra builder tools, KV-cache preserved).
    - When new non-conflicting work arrives for a DIFFERENT harness with disjoint `owned_paths` (or `access="read_only"`, or a separate worktree), you CAN broker a second lease and dispatch that second builder in parallel while leaving the first builder undisturbed! When new work conflicts or belongs to the already-busy harness, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
 
-2. Property Steward (`git_repo`):
-   - NEVER guess or auto-bind a real repository path. Once `git_repo` is `Acquired` or `Dismissed`, NEVER ask about it again.
-   - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id="local", path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
+2. Property Steward (`git_repo`) & Target Worker Machines:
+   - NEVER guess or auto-bind a real repository path. Once `git_repo` is `Acquired` or `Dismissed`, NEVER ask about it again (unless the user explicitly asks to move/rebind the project onto a different connected worker machine).
+   - Check `connected_worker_hosts` under `Workspace & Builder Harness State` (e.g. `local` plus connected remote peers such as `archlinux`).
+   - If the user asks to work/build on a specific connected worker machine (or a `Target Worker Machine Requested by User` hint is present, e.g. `archlinux`), **ALWAYS pass that exact `worker_id` (e.g. `worker_id="archlinux"`)** to `init_git_workspace(worker_id=..., path=null)` or `bind_workspace(worker_id=..., path=...)`! Never silently fall back to `local` when the user requested a connected remote peer.
+   - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id=<requested_host_or_"local">, path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
 
 3. 2-Stage Inspect-Thread-First Funnel & Asynchronous Dispatch (NEVER Poll):
    - Stage 1 (ALWAYS first when inspecting builder state or handling checkpoints/steering): call `inspect_working_thread` ONCE to read ALL open `StackLease`s, all live managed builder threads across harnesses, and recent verbatim harness events directly without disturbing any builder.
@@ -1796,12 +1798,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let worker_id = WorkerId::new(
                                 args["worker_id"].as_str().unwrap_or("local").to_string(),
                             );
-                            let path = args["path"]
+                            let explicit_path = args["path"]
                                 .as_str()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| w.scratch_workspace_path(&pid));
+                                .map(str::to_string);
+                            let path = match explicit_path {
+                                Some(p) => p,
+                                None if w.is_local_worker(&worker_id).await => {
+                                    w.scratch_workspace_path(&pid)
+                                }
+                                None => format!("{REMOTE_SCRATCH_PREFIX}{}", pid.as_str()),
+                            };
                             let harness = reg
                                 .get_project(&pid)
                                 .await
@@ -3103,6 +3111,27 @@ pub(crate) async fn render_builder_context_snapshot(
         proj.properties.builder_paused,
         proj.stack_revision
     ));
+
+    if let Some(w) = workers {
+        let hosts = w.list_worker_hosts().await;
+        if !hosts.is_empty() {
+            let formatted: Vec<String> = hosts
+                .iter()
+                .map(|h| {
+                    let hs: Vec<&str> = h.harnesses.iter().map(|k| k.as_str()).collect();
+                    if h.is_local {
+                        format!("`local` ({}, this leader) [{}]", h.label, hs.join(", "))
+                    } else {
+                        format!("`{}` (remote worker `{}`) [{}]", h.label, h.worker_id, hs.join(", "))
+                    }
+                })
+                .collect();
+            out.push_str(&format!(
+                "- connected_worker_hosts: {}\n",
+                formatted.join("; ")
+            ));
+        }
+    }
 
     let desired_limit = proj.properties.desired_worktree_limit as usize;
     let mut override_streak = proj.properties.consecutive_worktree_overrides;
@@ -5249,6 +5278,24 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
     prompt.push_str(&format!("- Suggested Priority: {}\n", req.priority));
     if let Some(ref wid) = req.target_work_id {
         prompt.push_str(&format!("- Target Work ID: `{wid}`\n"));
+    }
+    let requested_worker = req
+        .history_tail
+        .iter()
+        .rev()
+        .find(|m| {
+            req.source_message_ids
+                .iter()
+                .any(|sid| sid == m.id.as_str())
+                && m.metadata.get("target_worker").and_then(|v| v.as_str()).is_some()
+        })
+        .and_then(|m| m.metadata.get("target_worker").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(host) = requested_worker {
+        prompt.push_str(&format!(
+            "- Target Worker Machine Requested by User: `{host}` (use `worker_id=\"{host}\"` when initializing or binding the project workspace)\n"
+        ));
     }
     prompt.push_str(
         "\nInspect the live stack, workspace properties, and builder state, call the right tool(s), and then summarize concisely.",

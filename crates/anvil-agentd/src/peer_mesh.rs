@@ -144,18 +144,17 @@ impl PeerMeshManager {
 
     /// Spawn background peer cluster loops (heartbeats, follower replication, election timer,
     /// and mesh peer discovery).
+    ///
+    /// Always runs the lightweight heartbeat/replication watcher so remote peers (e.g. an Arch
+    /// Linux workstation joining a running WSL Leader) can connect dynamically via `/v1/peer/vote`
+    /// without requiring two-way static `--peer` configuration on startup.
     pub fn spawn_background_loops(&self) -> Vec<JoinHandle<()>> {
         let mut tasks = Vec::new();
 
-        // Only run cluster election/heartbeat loops if peers exist OR a dynamic mesh provider is active.
-        let has_peers = !self.runtime.leadership().configured_peer_addrs().is_empty();
         let dynamic_mesh = !matches!(
             self.runtime.mesh().provider_kind(),
             anvil_protocol::MeshProviderKind::Static
         );
-        if !has_peers && !dynamic_mesh {
-            return tasks;
-        }
 
         // 1. Periodic mesh peer discovery (NetBird / Tailscale).
         if dynamic_mesh {
@@ -418,6 +417,15 @@ impl PeerMeshManager {
         }
 
         let clean_label = peer_label.trim();
+        let display_label = if !clean_label.is_empty() && !clean_label.eq_ignore_ascii_case("local")
+        {
+            clean_label.to_string()
+        } else {
+            peer_node_id.to_string()
+        };
+        workers
+            .register_worker_host(wid.clone(), display_label, false)
+            .await;
         if registered_any
             && !clean_label.is_empty()
             && !clean_label.eq_ignore_ascii_case("local")

@@ -17,6 +17,8 @@ final class ChatStore {
     var deviceLabel: String = "iPhone"
     var connectionPhase: MobileConnectionPhase = .disconnected
     var cluster: MobileClusterSummary? = nil
+    var availableWorkers: [MobileWorkerHost] = []
+    var selectedWorker: String? = nil
     var activity: MobileChatActivity = .idle
     var messages: [MobileChatMessage] = []
     var pendingReplies: [MobilePendingReply] = []
@@ -119,6 +121,10 @@ final class ChatStore {
         }
     }
 
+    func selectWorker(_ label: String?) {
+        core.setTargetWorker(workerLabel: label)
+    }
+
     func sendMessage(_ content: String) {
         core.sendMessage(content: content)
     }
@@ -164,6 +170,8 @@ final class ChatStore {
             deviceLabel = label
         }
         cluster = snapshot.cluster
+        availableWorkers = snapshot.availableWorkers
+        selectedWorker = snapshot.selectedWorker
         activity = snapshot.activity
         messages = snapshot.messages
         pendingReplies = snapshot.pendingReplies

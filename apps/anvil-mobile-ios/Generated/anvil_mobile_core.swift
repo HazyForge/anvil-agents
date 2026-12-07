@@ -684,6 +684,12 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      */
     func setObserver(observer: MobileChatObserver) 
     
+    /**
+     * Select which connected cluster host (`archlinux`, `ubuntu-wsl`, or `None` for auto)
+     * new messages should target for workspace creation and builds.
+     */
+    func setTargetWorker(workerLabel: String?) 
+    
 }
 /**
  * Canonical Rust controller for iOS/Android mobile chat clients.
@@ -906,6 +912,19 @@ open func setObserver(observer: MobileChatObserver)  {try! rustCall() {
 }
 }
     
+    /**
+     * Select which connected cluster host (`archlinux`, `ubuntu-wsl`, or `None` for auto)
+     * new messages should target for workspace creation and builds.
+     */
+open func setTargetWorker(workerLabel: String?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_set_target_worker(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(workerLabel),uniffiCallStatus
+    )
+}
+}
+    
 
     
 }
@@ -1060,6 +1079,8 @@ public struct MobileChatSnapshot: Equatable, Hashable {
     public var destination: String
     public var deviceLabel: String?
     public var cluster: MobileClusterSummary?
+    public var availableWorkers: [MobileWorkerHost]
+    public var selectedWorker: String?
     public var activity: MobileChatActivity
     public var messages: [MobileChatMessage]
     public var pendingReplies: [MobilePendingReply]
@@ -1069,12 +1090,14 @@ public struct MobileChatSnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(connectionPhase: MobileConnectionPhase, serverUrl: String, destination: String, deviceLabel: String?, cluster: MobileClusterSummary?, activity: MobileChatActivity, messages: [MobileChatMessage], pendingReplies: [MobilePendingReply], hasMoreHistory: Bool, isLoadingHistory: Bool, lastError: String?) {
+    public init(connectionPhase: MobileConnectionPhase, serverUrl: String, destination: String, deviceLabel: String?, cluster: MobileClusterSummary?, availableWorkers: [MobileWorkerHost], selectedWorker: String?, activity: MobileChatActivity, messages: [MobileChatMessage], pendingReplies: [MobilePendingReply], hasMoreHistory: Bool, isLoadingHistory: Bool, lastError: String?) {
         self.connectionPhase = connectionPhase
         self.serverUrl = serverUrl
         self.destination = destination
         self.deviceLabel = deviceLabel
         self.cluster = cluster
+        self.availableWorkers = availableWorkers
+        self.selectedWorker = selectedWorker
         self.activity = activity
         self.messages = messages
         self.pendingReplies = pendingReplies
@@ -1104,6 +1127,8 @@ public struct FfiConverterTypeMobileChatSnapshot: FfiConverterRustBuffer {
                 destination: FfiConverterString.read(from: &buf), 
                 deviceLabel: FfiConverterOptionString.read(from: &buf), 
                 cluster: FfiConverterOptionTypeMobileClusterSummary.read(from: &buf), 
+                availableWorkers: FfiConverterSequenceTypeMobileWorkerHost.read(from: &buf), 
+                selectedWorker: FfiConverterOptionString.read(from: &buf), 
                 activity: FfiConverterTypeMobileChatActivity.read(from: &buf), 
                 messages: FfiConverterSequenceTypeMobileChatMessage.read(from: &buf), 
                 pendingReplies: FfiConverterSequenceTypeMobilePendingReply.read(from: &buf), 
@@ -1119,6 +1144,8 @@ public struct FfiConverterTypeMobileChatSnapshot: FfiConverterRustBuffer {
         FfiConverterString.write(value.destination, into: &buf)
         FfiConverterOptionString.write(value.deviceLabel, into: &buf)
         FfiConverterOptionTypeMobileClusterSummary.write(value.cluster, into: &buf)
+        FfiConverterSequenceTypeMobileWorkerHost.write(value.availableWorkers, into: &buf)
+        FfiConverterOptionString.write(value.selectedWorker, into: &buf)
         FfiConverterTypeMobileChatActivity.write(value.activity, into: &buf)
         FfiConverterSequenceTypeMobileChatMessage.write(value.messages, into: &buf)
         FfiConverterSequenceTypeMobilePendingReply.write(value.pendingReplies, into: &buf)
@@ -1547,6 +1574,79 @@ public func FfiConverterTypeMobileReceiptItem_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeMobileReceiptItem_lower(_ value: MobileReceiptItem) -> RustBuffer {
     return FfiConverterTypeMobileReceiptItem.lower(value)
+}
+
+
+/**
+ * One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`).
+ */
+public struct MobileWorkerHost: Equatable, Hashable {
+    public var nodeId: String
+    public var label: String
+    public var role: String
+    public var online: Bool
+    public var isSelf: Bool
+    public var harnesses: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(nodeId: String, label: String, role: String, online: Bool, isSelf: Bool, harnesses: [String]) {
+        self.nodeId = nodeId
+        self.label = label
+        self.role = role
+        self.online = online
+        self.isSelf = isSelf
+        self.harnesses = harnesses
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileWorkerHost: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileWorkerHost: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileWorkerHost {
+        return
+            try MobileWorkerHost(
+                nodeId: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                role: FfiConverterString.read(from: &buf), 
+                online: FfiConverterBool.read(from: &buf), 
+                isSelf: FfiConverterBool.read(from: &buf), 
+                harnesses: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileWorkerHost, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.nodeId, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.role, into: &buf)
+        FfiConverterBool.write(value.online, into: &buf)
+        FfiConverterBool.write(value.isSelf, into: &buf)
+        FfiConverterSequenceString.write(value.harnesses, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileWorkerHost_lift(_ buf: RustBuffer) throws -> MobileWorkerHost {
+    return try FfiConverterTypeMobileWorkerHost.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileWorkerHost_lower(_ value: MobileWorkerHost) -> RustBuffer {
+    return FfiConverterTypeMobileWorkerHost.lower(value)
 }
 
 
@@ -2304,6 +2404,31 @@ fileprivate struct FfiConverterSequenceTypeMobileReceiptItem: FfiConverterRustBu
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileWorkerHost: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileWorkerHost]
+
+    public static func write(_ value: [MobileWorkerHost], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileWorkerHost.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileWorkerHost] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileWorkerHost]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileWorkerHost.read(from: &buf))
+        }
+        return seq
+    }
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -2353,6 +2478,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_set_observer() != 30188) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_set_target_worker() != 56384) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_constructor_anvilmobileclient_new() != 23496) {

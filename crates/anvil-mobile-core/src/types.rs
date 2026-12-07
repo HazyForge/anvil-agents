@@ -134,6 +134,17 @@ pub struct MobileCredentials {
     pub device_label: String,
 }
 
+/// One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileWorkerHost {
+    pub node_id: String,
+    pub label: String,
+    pub role: String,
+    pub online: bool,
+    pub is_self: bool,
+    pub harnesses: Vec<String>,
+}
+
 /// Complete, immutable UI snapshot pushed from Rust to SwiftUI on every state change.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileChatSnapshot {
@@ -142,6 +153,8 @@ pub struct MobileChatSnapshot {
     pub destination: String,
     pub device_label: Option<String>,
     pub cluster: Option<MobileClusterSummary>,
+    pub available_workers: Vec<MobileWorkerHost>,
+    pub selected_worker: Option<String>,
     pub activity: MobileChatActivity,
     pub messages: Vec<MobileChatMessage>,
     pub pending_replies: Vec<MobilePendingReply>,

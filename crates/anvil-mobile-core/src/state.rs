@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::types::{
     MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
     MobileConnectionPhase, MobileDeliveryState, MobilePendingReply, MobileQueueReceipt,
-    MobileReceiptItem, MobileSenderKind,
+    MobileReceiptItem, MobileSenderKind, MobileWorkerHost,
 };
 
 pub const DEFAULT_DESTINATION: &str = "local_chat";
@@ -30,6 +30,7 @@ pub struct MobileChatStore {
     pub last_error: Option<String>,
     pub health: Option<DaemonHealthDto>,
     pub cluster: Option<ClusterStatus>,
+    pub selected_worker: Option<String>,
     pub activity: MobileChatActivity,
     messages_by_id: HashMap<String, MobileChatMessage>,
     idempotency_to_id: HashMap<String, String>,
@@ -56,6 +57,7 @@ impl MobileChatStore {
             last_error: None,
             health: None,
             cluster: None,
+            selected_worker: None,
             activity: MobileChatActivity::Idle,
             messages_by_id: HashMap::new(),
             idempotency_to_id: HashMap::new(),
@@ -92,6 +94,14 @@ impl MobileChatStore {
     pub fn set_phase(&mut self, phase: MobileConnectionPhase, error: Option<String>) {
         self.connection_phase = phase;
         self.last_error = error;
+    }
+
+    pub fn set_selected_worker(&mut self, worker: Option<String>) {
+        self.selected_worker = worker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
     }
 
     pub fn set_health_and_cluster(
@@ -359,6 +369,22 @@ impl MobileChatStore {
                 }
                 true
             }
+            DaemonEvent::PeerStatusChanged { peer } => {
+                if let Some(ref mut cluster) = self.cluster {
+                    if let Some(existing) = cluster
+                        .peers
+                        .iter_mut()
+                        .find(|p| p.node_id == peer.node_id)
+                    {
+                        *existing = peer.clone();
+                    } else {
+                        cluster.peers.push(peer.clone());
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             DaemonEvent::RuntimeReset => {
                 self.head_cursor = EventCursor::ZERO;
                 self.oldest_seq = None;
@@ -397,6 +423,8 @@ impl MobileChatStore {
             destination: self.destination.clone(),
             device_label: self.device_label.clone(),
             cluster: self.build_cluster_summary(),
+            available_workers: self.build_available_workers(),
+            selected_worker: self.selected_worker.clone(),
             activity: self.activity.clone(),
             messages,
             pending_replies: pending,
@@ -404,6 +432,48 @@ impl MobileChatStore {
             is_loading_history: self.is_loading_history,
             last_error: self.last_error.clone(),
         }
+    }
+
+    fn build_available_workers(&self) -> Vec<MobileWorkerHost> {
+        let mut out = Vec::new();
+        if let Some(ref c) = self.cluster {
+            out.push(MobileWorkerHost {
+                node_id: c.self_node.node_id.to_string(),
+                label: c.self_node.label.clone(),
+                role: c.role.as_str().to_string(),
+                online: true,
+                is_self: true,
+                harnesses: Vec::new(),
+            });
+            for p in &c.peers {
+                if p.node_id == c.self_node.node_id {
+                    continue;
+                }
+                out.push(MobileWorkerHost {
+                    node_id: p.node_id.to_string(),
+                    label: p.label.clone(),
+                    role: p.role.clone(),
+                    online: p.online,
+                    is_self: false,
+                    harnesses: p.harnesses.clone(),
+                });
+            }
+        } else if let Some(ref h) = self.health {
+            out.push(MobileWorkerHost {
+                node_id: h.node.node_id.to_string(),
+                label: h.node.label.clone(),
+                role: h.role.as_str().to_string(),
+                online: true,
+                is_self: true,
+                harnesses: Vec::new(),
+            });
+        }
+        out.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        out
     }
 
     fn upsert_timeline_entry(&mut self, entry: ChatTimelineEntry) {

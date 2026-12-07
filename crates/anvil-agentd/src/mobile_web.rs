@@ -254,6 +254,29 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     }
     @keyframes pulse { 0%,100% { opacity: 0.35; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.15); } }
 
+    /* Target worker host selector bar */
+    #worker-bar {
+      display: flex; align-items: center; gap: 6px;
+      padding: 6px 12px; overflow-x: auto; flex-shrink: 0;
+      background: rgba(19, 24, 35, 0.85); border-top: 1px solid var(--border);
+      scrollbar-width: none;
+    }
+    #worker-bar::-webkit-scrollbar { display: none; }
+    .worker-label { font-size: 11.5px; color: var(--muted); font-weight: 600; flex-shrink: 0; }
+    .worker-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      background: var(--surface-2); color: var(--muted);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 4px 10px; font-size: 12px; font-weight: 600;
+      cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    }
+    .worker-chip.active {
+      background: var(--accent-soft); color: #ffd4b8;
+      border-color: rgba(255,122,47,0.6);
+    }
+    .worker-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+    .worker-dot.online { background: var(--ok); }
+
     /* Composer */
     #composer {
       padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
@@ -350,6 +373,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       <div id="empty-state" class="empty-state">Connected. Send a message below to chat with your Anvil leader daemon.</div>
     </div>
     <div id="activity-bar"><span class="pulse"></span><span id="activity-text">Thinking…</span></div>
+    <div id="worker-bar"><span class="worker-label">Work on:</span></div>
     <form id="composer" autocomplete="off">
       <textarea id="msg-input" rows="1" placeholder="Message Anvil…"></textarea>
       <button id="send-btn" type="submit" aria-label="Send">↑</button>
@@ -395,6 +419,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     pendingReplies: [],
     cluster: null,
     health: null,
+    targetWorker: null,
     phase: "disconnected",
   };
 
@@ -412,6 +437,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         if (parsed.baseUrl) state.baseUrl = parsed.baseUrl;
         if (parsed.token) state.token = parsed.token;
         if (parsed.deviceLabel) state.deviceLabel = parsed.deviceLabel;
+        if (parsed.targetWorker) state.targetWorker = parsed.targetWorker;
       }
     } catch {}
     // Support pre-filled pairing code via URL fragment `#code=XXXX-XXXX`
@@ -435,6 +461,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       baseUrl: state.baseUrl,
       token: state.token,
       deviceLabel: state.deviceLabel,
+      targetWorker: state.targetWorker,
     }));
   }
 
@@ -492,6 +519,57 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     $("info-cursor").textContent = `t${state.headCursor.term}:s${state.headCursor.seq}`;
     $("info-llm").textContent = state.health ? `${state.health.llm_provider} / ${state.health.llm_model}` : "-";
     $("info-device").textContent = state.deviceLabel || "-";
+    renderWorkerBar();
+  }
+
+  function renderWorkerBar() {
+    const bar = $("worker-bar");
+    if (!bar) return;
+    bar.innerHTML = `<span class="worker-label">Work on:</span>`;
+    const hosts = [];
+    if (state.cluster?.self_node) {
+      const r = typeof state.cluster.role === "string" ? state.cluster.role : (state.cluster.role?.role || "node");
+      hosts.push({
+        label: state.cluster.self_node.label || state.cluster.self_node.node_id,
+        role: r,
+        online: true,
+      });
+    }
+    for (const p of state.cluster?.peers || []) {
+      if (state.cluster?.self_node && p.node_id === state.cluster.self_node.node_id) continue;
+      hosts.push({ label: p.label || p.node_id, role: p.role || "peer", online: !!p.online });
+    }
+
+    const mkChip = (label, display, online, active, onClick) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "worker-chip" + (active ? " active" : "");
+      if (online !== null) {
+        const dot = document.createElement("span");
+        dot.className = "worker-dot" + (online ? " online" : "");
+        btn.appendChild(dot);
+      }
+      const txt = document.createElement("span");
+      txt.textContent = display;
+      btn.appendChild(txt);
+      btn.onclick = onClick;
+      return btn;
+    };
+
+    bar.appendChild(mkChip(null, "Auto", null, !state.targetWorker, () => {
+      state.targetWorker = null;
+      saveCreds();
+      renderWorkerBar();
+    }));
+
+    for (const h of hosts) {
+      const suffix = h.role === "leader" ? " (leader)" : "";
+      bar.appendChild(mkChip(h.label, `${h.label}${suffix}`, h.online, state.targetWorker === h.label, () => {
+        state.targetWorker = h.label;
+        saveCreds();
+        renderWorkerBar();
+      }));
+    }
   }
 
   function authHeaders() {
@@ -751,6 +829,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     } else if (ev.event === "pending_reply_resolved") {
       state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== ev.message_id);
       renderPending();
+    } else if (ev.event === "peer_status_changed" || ev.event === "leadership_changed") {
+      apiGet("/v1/cluster").then((c) => { state.cluster = c; renderTopology(); }).catch(() => {});
     } else if (ev.event === "runtime_reset") {
       state.entries.clear();
       state.pendingReplies = [];
@@ -832,7 +912,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         ws.send(JSON.stringify({
           request_id: "sub-1",
           op: "subscribe",
-          topics: ["chat"],
+          topics: ["chat", "cluster"],
           since: state.headCursor,
           destination: DEST,
         }));
@@ -894,6 +974,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         content: trimmed,
         destination: DEST,
         source_surface: "mobile",
+        ...(state.targetWorker ? { target_worker: state.targetWorker } : {}),
       }, idem);
       if (resp.ok && resp.payload?.kind === "message_accepted") {
         state.entries.delete(localId);

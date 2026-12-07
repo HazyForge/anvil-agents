@@ -74,6 +74,12 @@ impl LeadershipController {
         let mut online_nodes = HashSet::new();
         online_nodes.insert(self_node.node_id.clone());
 
+        let initial_voted_for = if single_node {
+            Some(self_node.node_id.clone())
+        } else {
+            persisted_vote
+        };
+
         Self {
             self_node,
             self_advertise_addr,
@@ -82,7 +88,7 @@ impl LeadershipController {
             state: Arc::new(RwLock::new(LeadershipState {
                 role,
                 term: if single_node { initial_term } else { persisted_term },
-                voted_for: if single_node { None } else { persisted_vote },
+                voted_for: initial_voted_for,
                 last_leader_contact: Instant::now(),
                 peers_by_id: HashMap::new(),
                 peers_by_addr: HashMap::new(),
@@ -296,10 +302,11 @@ impl LeadershipController {
             guard.role = NodeRole::Electing { term: req.term };
         }
 
-        let can_vote = guard
-            .voted_for
-            .as_ref()
-            .is_none_or(|v| v == &req.candidate_id);
+        let can_vote = !guard.role.is_leader()
+            && guard
+                .voted_for
+                .as_ref()
+                .is_none_or(|v| v == &req.candidate_id);
         let candidate_up_to_date =
             req.last_cursor.seq > my_cursor.seq
                 || (req.last_cursor.seq == my_cursor.seq

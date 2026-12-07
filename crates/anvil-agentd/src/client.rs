@@ -309,6 +309,7 @@ impl DaemonClient {
                     sender: None,
                     destination,
                     source_surface: Some(surface),
+                    target_worker: None,
                 },
                 idempotency_key,
             )
