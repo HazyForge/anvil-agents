@@ -16,6 +16,7 @@ members = [
     "crates/anvil-protocol",
     "crates/anvil-runtime",
     "crates/anvil-agentd",
+    "crates/anvil-mobile-core",
     "crates/anvil-viz-server",
 ]
 

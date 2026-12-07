@@ -26,8 +26,9 @@ pub use node::{
     MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodeRole, PROTOCOL_VERSION, PeerInfo,
 };
 pub use peer::{
-    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatRequest,
-    PeerHeartbeatResponse, PeerRuntimeSnapshot, PeerVoteRequest, PeerVoteResponse, ReplicatedKbDoc,
+    PeerChatActivity, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
+    PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRuntimeSnapshot, PeerVoteRequest,
+    PeerVoteResponse, ReplicatedKbDoc,
 };
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,

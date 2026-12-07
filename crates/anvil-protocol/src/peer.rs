@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::chat::PendingReplyItem;
+use crate::chat::{ChatActivityState, PendingReplyItem};
 use crate::cursor::EventCursor;
 use crate::events::DaemonEventEnvelope;
 use crate::node::{MeshProviderKind, NodeId, PeerInfo};
@@ -63,6 +63,16 @@ pub struct PeerHeartbeatResponse {
     pub mesh_provider: Option<MeshProviderKind>,
 }
 
+/// Ephemeral live chat activity state mirrored from Leader to Followers so mobile clients
+/// attached to a Follower peer see live `Buffering`/`Thinking`/`Composing` indicators.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerChatActivity {
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub activity: ChatActivityState,
+}
+
 /// Incremental replicated event batch pulled by a follower peer (`GET /v1/peer/events?after_seq=...`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerEventsResponse {
@@ -72,6 +82,8 @@ pub struct PeerEventsResponse {
     pub head_cursor: EventCursor,
     #[serde(default)]
     pub snapshot_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_activities: Vec<PeerChatActivity>,
 }
 
 /// Markdown KB document carried in full state replication snapshots.

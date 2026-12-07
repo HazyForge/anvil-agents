@@ -1,0 +1,36 @@
+[package]
+name = "anvil-mobile-core"
+description = "Canonical Rust business-logic, transport, state machine, and UniFFI Swift/Kotlin bindings for Anvil Agents mobile chat clients."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "anvil_mobile_core"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+anvil-protocol = { path = "../anvil-protocol" }
+chrono.workspace = true
+futures-util = "0.3"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+uniffi = "0.33"
+uuid.workspace = true
+
+[dev-dependencies]
+anvil-agentd = { path = "../anvil-agentd" }
+anvil-runtime = { path = "../anvil-runtime" }

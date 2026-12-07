@@ -62,7 +62,7 @@ impl Default for DaemonConfig {
             allow_unauthenticated_loopback: true,
             heartbeat_interval: Duration::from_millis(1500),
             election_timeout: Duration::from_millis(5000),
-            replication_interval: Duration::from_millis(1000),
+            replication_interval: Duration::from_millis(500),
             mesh_discovery_interval: Duration::from_secs(30),
             burst_config: BurstConfig {
                 quiet_window: Duration::from_millis(1800),

@@ -1,0 +1,731 @@
+//! Pure, deterministic mobile chat state reducer (zero network/IO coupling).
+
+use std::collections::HashMap;
+
+use anvil_protocol::{
+    ChatActivityState, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClusterStatus,
+    DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor, NodeRole, PendingReplyItem,
+};
+use chrono::Utc;
+use uuid::Uuid;
+
+use crate::types::{
+    MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
+    MobileConnectionPhase, MobileDeliveryState, MobilePendingReply, MobileQueueReceipt,
+    MobileReceiptItem, MobileSenderKind,
+};
+
+pub const DEFAULT_DESTINATION: &str = "local_chat";
+
+#[derive(Debug)]
+pub struct MobileChatStore {
+    pub server_url: String,
+    pub destination: String,
+    pub device_label: Option<String>,
+    pub connection_phase: MobileConnectionPhase,
+    pub head_cursor: EventCursor,
+    pub oldest_seq: Option<u64>,
+    pub has_more_history: bool,
+    pub is_loading_history: bool,
+    pub last_error: Option<String>,
+    pub health: Option<DaemonHealthDto>,
+    pub cluster: Option<ClusterStatus>,
+    pub activity: MobileChatActivity,
+    messages_by_id: HashMap<String, MobileChatMessage>,
+    idempotency_to_id: HashMap<String, String>,
+    pending_replies: HashMap<String, MobilePendingReply>,
+}
+
+impl MobileChatStore {
+    pub fn new(destination: Option<String>) -> Self {
+        let dest = destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_DESTINATION)
+            .to_string();
+        Self {
+            server_url: String::new(),
+            destination: dest,
+            device_label: None,
+            connection_phase: MobileConnectionPhase::Disconnected,
+            head_cursor: EventCursor::ZERO,
+            oldest_seq: None,
+            has_more_history: false,
+            is_loading_history: false,
+            last_error: None,
+            health: None,
+            cluster: None,
+            activity: MobileChatActivity::Idle,
+            messages_by_id: HashMap::new(),
+            idempotency_to_id: HashMap::new(),
+            pending_replies: HashMap::new(),
+        }
+    }
+
+    pub fn reset_for_connection(&mut self, server_url: String, device_label: Option<String>) {
+        let server_changed = self.server_url != server_url;
+        self.server_url = server_url;
+        if device_label.is_some() {
+            self.device_label = device_label;
+        }
+        self.last_error = None;
+        self.connection_phase = MobileConnectionPhase::Connecting;
+        if server_changed {
+            self.clear_session_data();
+        }
+    }
+
+    pub fn clear_session_data(&mut self) {
+        self.head_cursor = EventCursor::ZERO;
+        self.oldest_seq = None;
+        self.has_more_history = false;
+        self.is_loading_history = false;
+        self.health = None;
+        self.cluster = None;
+        self.activity = MobileChatActivity::Idle;
+        self.messages_by_id.clear();
+        self.idempotency_to_id.clear();
+        self.pending_replies.clear();
+    }
+
+    pub fn set_phase(&mut self, phase: MobileConnectionPhase, error: Option<String>) {
+        self.connection_phase = phase;
+        self.last_error = error;
+    }
+
+    pub fn set_health_and_cluster(
+        &mut self,
+        health: Option<DaemonHealthDto>,
+        cluster: Option<ClusterStatus>,
+    ) {
+        if let Some(ref h) = health {
+            self.advance_cursor(h.head_cursor);
+        }
+        if let Some(ref c) = cluster {
+            self.advance_cursor(c.head_cursor);
+        }
+        if health.is_some() {
+            self.health = health;
+        }
+        if cluster.is_some() {
+            self.cluster = cluster;
+        }
+    }
+
+    pub fn apply_timeline_page(&mut self, page: ChatTimelinePage, is_older_page: bool) {
+        self.advance_cursor(page.head_cursor);
+        self.has_more_history = page.has_more;
+        if let Some(oldest) = page.oldest_seq {
+            self.oldest_seq = Some(match (self.oldest_seq, is_older_page) {
+                (Some(prev), true) => prev.min(oldest),
+                (Some(prev), false) => prev.min(oldest),
+                (None, _) => oldest,
+            });
+        }
+        for entry in page.entries {
+            self.upsert_timeline_entry(entry);
+        }
+        self.is_loading_history = false;
+    }
+
+    pub fn set_pending_replies(&mut self, items: Vec<PendingReplyItem>) {
+        self.pending_replies.clear();
+        for item in items {
+            if !item.resolved {
+                self.pending_replies
+                    .insert(item.message_id.clone(), map_pending_reply(item));
+            }
+        }
+    }
+
+    pub fn resolve_pending_local(&mut self, message_id: &str) {
+        self.pending_replies.remove(message_id);
+    }
+
+    pub fn begin_optimistic_send(&mut self, content: String) -> (String, String) {
+        let local_id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let idem = format!("mob-{}", Uuid::new_v4());
+        let msg = MobileChatMessage {
+            id: local_id.clone(),
+            seq: 0,
+            sender_kind: MobileSenderKind::User,
+            sender_label: self
+                .device_label
+                .clone()
+                .unwrap_or_else(|| "You".to_string()),
+            content,
+            project_id: None,
+            lane: None,
+            receipts: Vec::new(),
+            requires_reply: false,
+            delivery_state: MobileDeliveryState::Sending,
+            idempotency_key: Some(idem.clone()),
+            created_at_epoch_ms: Utc::now().timestamp_millis(),
+        };
+        self.idempotency_to_id.insert(idem.clone(), local_id.clone());
+        self.messages_by_id.insert(local_id.clone(), msg);
+        (local_id, idem)
+    }
+
+    pub fn mark_send_accepted(
+        &mut self,
+        local_id: &str,
+        idem: &str,
+        message_id: String,
+        cursor: EventCursor,
+    ) {
+        self.advance_cursor(cursor);
+        let existing_canonical = self.messages_by_id.get_mut(&message_id);
+        if let Some(canon) = existing_canonical {
+            canon.seq = canon.seq.max(cursor.seq);
+            canon.delivery_state = MobileDeliveryState::Sent;
+            if local_id != message_id {
+                self.messages_by_id.remove(local_id);
+            }
+            self.idempotency_to_id.insert(idem.to_string(), message_id);
+            return;
+        }
+        if let Some(mut local) = self.messages_by_id.remove(local_id) {
+            local.id = message_id.clone();
+            local.seq = cursor.seq;
+            local.delivery_state = MobileDeliveryState::Sent;
+            self.messages_by_id.insert(message_id.clone(), local);
+            self.idempotency_to_id.insert(idem.to_string(), message_id);
+        }
+    }
+
+    pub fn mark_send_failed(&mut self, local_id: &str, reason: String) {
+        if let Some(msg) = self.messages_by_id.get_mut(local_id)
+            && matches!(msg.delivery_state, MobileDeliveryState::Sending)
+        {
+            msg.delivery_state = MobileDeliveryState::Failed { reason };
+        }
+    }
+
+    pub fn prepare_retry(&mut self, local_id: &str) -> Option<(String, String, String)> {
+        let msg = self.messages_by_id.get_mut(local_id)?;
+        if !matches!(msg.delivery_state, MobileDeliveryState::Failed { .. }) {
+            return None;
+        }
+        let idem = msg
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(|| format!("mob-{}", Uuid::new_v4()));
+        msg.idempotency_key = Some(idem.clone());
+        msg.delivery_state = MobileDeliveryState::Sending;
+        self.idempotency_to_id
+            .insert(idem.clone(), local_id.to_string());
+        Some((local_id.to_string(), idem, msg.content.clone()))
+    }
+
+    /// Apply one live or replayed daemon event envelope. Returns `true` if the snapshot changed.
+    pub fn apply_event(&mut self, env: &DaemonEventEnvelope) -> bool {
+        if env.event.is_durable() {
+            self.advance_cursor(env.cursor);
+        }
+        match &env.event {
+            DaemonEvent::UserMessageAccepted {
+                message_id,
+                sender,
+                destination,
+                content,
+                idempotency_key,
+                ..
+            } => {
+                if destination != &self.destination {
+                    return false;
+                }
+                if let Some(idem) = idempotency_key.as_deref()
+                    && let Some(prev_id) = self.idempotency_to_id.insert(idem.to_string(), message_id.clone())
+                    && prev_id != *message_id
+                {
+                    self.messages_by_id.remove(&prev_id);
+                }
+                let sender_kind = parse_sender_kind(sender);
+                let msg = MobileChatMessage {
+                    id: message_id.clone(),
+                    seq: env.cursor.seq,
+                    sender_kind,
+                    sender_label: sender.clone(),
+                    content: content.clone(),
+                    project_id: None,
+                    lane: None,
+                    receipts: Vec::new(),
+                    requires_reply: false,
+                    delivery_state: MobileDeliveryState::Sent,
+                    idempotency_key: idempotency_key.clone(),
+                    created_at_epoch_ms: env.timestamp.timestamp_millis(),
+                };
+                self.messages_by_id.insert(message_id.clone(), msg);
+                self.update_oldest_seq(env.cursor.seq);
+                true
+            }
+            DaemonEvent::OutboundDelivered {
+                message_id,
+                destination,
+                project_id,
+                lane,
+                content,
+                widgets,
+                items,
+                requires_reply,
+                ..
+            } => {
+                if destination != &self.destination {
+                    return false;
+                }
+                let receipts = widgets.iter().map(map_widget).collect();
+                let msg = MobileChatMessage {
+                    id: message_id.clone(),
+                    seq: env.cursor.seq,
+                    sender_kind: MobileSenderKind::Assistant,
+                    sender_label: "assistant".to_string(),
+                    content: content.clone(),
+                    project_id: project_id.clone(),
+                    lane: Some(lane.clone()),
+                    receipts,
+                    requires_reply: *requires_reply,
+                    delivery_state: MobileDeliveryState::Sent,
+                    idempotency_key: None,
+                    created_at_epoch_ms: env.timestamp.timestamp_millis(),
+                };
+                self.messages_by_id.insert(message_id.clone(), msg);
+                self.update_oldest_seq(env.cursor.seq);
+                self.activity = MobileChatActivity::Idle;
+
+                if *requires_reply {
+                    let primary = items
+                        .iter()
+                        .find(|i| i.requires_reply)
+                        .or_else(|| items.first());
+                    let pending = MobilePendingReply {
+                        message_id: message_id.clone(),
+                        seq: env.cursor.seq,
+                        project_id: project_id.clone(),
+                        kind: primary
+                            .map(|i| i.kind.clone())
+                            .unwrap_or_else(|| "question".to_string()),
+                        title: primary.and_then(|i| i.title.clone()),
+                        content: content.clone(),
+                        question: primary.and_then(|i| i.question.clone()),
+                        choices: primary.map(|i| i.choices.clone()).unwrap_or_default(),
+                        created_at_epoch_ms: env.timestamp.timestamp_millis(),
+                    };
+                    self.pending_replies.insert(message_id.clone(), pending);
+                }
+                true
+            }
+            DaemonEvent::ChatActivityChanged {
+                destination,
+                activity,
+                ..
+            } => {
+                if destination != &self.destination {
+                    return false;
+                }
+                let mapped = map_activity(activity);
+                if self.activity != mapped {
+                    self.activity = mapped;
+                    true
+                } else {
+                    false
+                }
+            }
+            DaemonEvent::PendingReplyResolved {
+                message_id,
+                destination,
+                ..
+            } => {
+                if destination != &self.destination {
+                    return false;
+                }
+                self.pending_replies.remove(message_id).is_some()
+            }
+            DaemonEvent::LeadershipChanged {
+                term,
+                role,
+                leader_id,
+                leader_addr,
+            } => {
+                if let Some(ref mut cluster) = self.cluster {
+                    cluster.term = *term;
+                    cluster.role = role.clone();
+                    cluster.leader_id = leader_id.clone();
+                    cluster.leader_addr = leader_addr.clone();
+                }
+                if let Some(ref mut health) = self.health {
+                    health.role = role.clone();
+                }
+                true
+            }
+            DaemonEvent::RuntimeReset => {
+                self.head_cursor = EventCursor::ZERO;
+                self.oldest_seq = None;
+                self.has_more_history = false;
+                self.activity = MobileChatActivity::Idle;
+                self.messages_by_id.clear();
+                self.idempotency_to_id.clear();
+                self.pending_replies.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn snapshot(&self) -> MobileChatSnapshot {
+        let mut messages: Vec<MobileChatMessage> = self.messages_by_id.values().cloned().collect();
+        messages.sort_by(|a, b| {
+            let a_key = if a.seq > 0 { a.seq } else { u64::MAX };
+            let b_key = if b.seq > 0 { b.seq } else { u64::MAX };
+            a_key
+                .cmp(&b_key)
+                .then_with(|| a.created_at_epoch_ms.cmp(&b.created_at_epoch_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut pending: Vec<MobilePendingReply> = self.pending_replies.values().cloned().collect();
+        pending.sort_by(|a, b| {
+            a.seq
+                .cmp(&b.seq)
+                .then_with(|| a.created_at_epoch_ms.cmp(&b.created_at_epoch_ms))
+        });
+
+        MobileChatSnapshot {
+            connection_phase: self.connection_phase,
+            server_url: self.server_url.clone(),
+            destination: self.destination.clone(),
+            device_label: self.device_label.clone(),
+            cluster: self.build_cluster_summary(),
+            activity: self.activity.clone(),
+            messages,
+            pending_replies: pending,
+            has_more_history: self.has_more_history,
+            is_loading_history: self.is_loading_history,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn upsert_timeline_entry(&mut self, entry: ChatTimelineEntry) {
+        let receipts = entry.widgets.iter().map(map_widget).collect();
+        let msg = MobileChatMessage {
+            id: entry.message_id.clone(),
+            seq: entry.seq,
+            sender_kind: parse_sender_kind(&entry.sender),
+            sender_label: entry.sender,
+            content: entry.content,
+            project_id: entry.project_id,
+            lane: entry.lane,
+            receipts,
+            requires_reply: entry.requires_reply,
+            delivery_state: MobileDeliveryState::Sent,
+            idempotency_key: None,
+            created_at_epoch_ms: entry.created_at.timestamp_millis(),
+        };
+        self.messages_by_id.insert(entry.message_id, msg);
+    }
+
+    fn advance_cursor(&mut self, cursor: EventCursor) {
+        if cursor.term > self.head_cursor.term
+            || (cursor.term == self.head_cursor.term && cursor.seq > self.head_cursor.seq)
+            || cursor.seq > self.head_cursor.seq
+        {
+            self.head_cursor = EventCursor::new(
+                self.head_cursor.term.max(cursor.term),
+                self.head_cursor.seq.max(cursor.seq),
+            );
+        }
+    }
+
+    fn update_oldest_seq(&mut self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        self.oldest_seq = Some(match self.oldest_seq {
+            Some(prev) => prev.min(seq),
+            None => seq,
+        });
+    }
+
+    fn build_cluster_summary(&self) -> Option<MobileClusterSummary> {
+        let health = self.health.as_ref();
+        let cluster = self.cluster.as_ref();
+        if health.is_none() && cluster.is_none() {
+            return None;
+        }
+
+        let node = cluster
+            .map(|c| &c.self_node)
+            .or_else(|| health.map(|h| &h.node))?;
+        let role = cluster
+            .map(|c| &c.role)
+            .or_else(|| health.map(|h| &h.role))?;
+
+        let (leader_id, leader_addr, role_leader_label) = match role {
+            NodeRole::Leader { .. } => (Some(node.node_id.to_string()), None, Some(node.label.clone())),
+            NodeRole::Follower {
+                leader_id,
+                leader_label,
+                leader_addr,
+                ..
+            } => (
+                Some(leader_id.to_string()),
+                leader_addr.clone(),
+                (!leader_label.trim().is_empty()).then(|| leader_label.clone()),
+            ),
+            NodeRole::Electing { .. } => (None, None, None),
+        };
+        let (leader_id, leader_addr) = match cluster {
+            Some(c) => (
+                c.leader_id.as_ref().map(|id| id.to_string()).or(leader_id),
+                c.leader_addr.clone().or(leader_addr),
+            ),
+            None => (leader_id, leader_addr),
+        };
+
+        let leader_label = if role.is_leader() {
+            Some(node.label.clone())
+        } else if let Some(lbl) = role_leader_label {
+            Some(lbl)
+        } else if let Some(c) = cluster {
+            leader_id
+                .as_deref()
+                .and_then(|lid| c.peers.iter().find(|p| p.node_id.as_str() == lid))
+                .map(|p| p.label.clone())
+                .or_else(|| {
+                    leader_addr
+                        .as_deref()
+                        .and_then(|addr| {
+                            c.peers.iter().find(|p| {
+                                p.advertise_addr.trim_end_matches('/')
+                                    == addr.trim_end_matches('/')
+                            })
+                        })
+                        .map(|p| p.label.clone())
+                })
+                .or_else(|| leader_id.clone())
+        } else {
+            leader_id.clone()
+        };
+
+        let online_peer_count = cluster
+            .map(|c| c.peers.iter().filter(|p| p.online).count() as u32)
+            .unwrap_or(0);
+
+        Some(MobileClusterSummary {
+            target_url: self.server_url.clone(),
+            node_id: node.node_id.to_string(),
+            node_label: node.label.clone(),
+            role: role.as_str().to_string(),
+            term: cluster.map(|c| c.term).unwrap_or_else(|| role.term()),
+            leader_id,
+            leader_label,
+            leader_addr,
+            head_seq: self.head_cursor.seq,
+            llm_provider: health.map(|h| h.llm_provider.clone()).unwrap_or_default(),
+            llm_model: health.map(|h| h.llm_model.clone()).unwrap_or_default(),
+            llm_configured: health.map(|h| h.llm_configured).unwrap_or(false),
+            mesh_provider: health
+                .map(|h| h.mesh_provider.clone())
+                .or_else(|| cluster.map(|c| c.mesh.provider.to_string()))
+                .unwrap_or_default(),
+            mesh_online: health
+                .map(|h| h.mesh_online)
+                .or_else(|| cluster.map(|c| c.mesh.online))
+                .unwrap_or(false),
+            online_peer_count,
+        })
+    }
+}
+
+fn parse_sender_kind(sender: &str) -> MobileSenderKind {
+    match sender.trim().to_ascii_lowercase().as_str() {
+        "assistant" => MobileSenderKind::Assistant,
+        "system" => MobileSenderKind::System,
+        _ => MobileSenderKind::User,
+    }
+}
+
+fn map_widget(widget: &ChatWidgetDto) -> MobileQueueReceipt {
+    match widget {
+        ChatWidgetDto::QueueReceipt(r) => MobileQueueReceipt {
+            receipt_key: r.receipt_key.clone(),
+            supersedes_key: r.supersedes_key.clone(),
+            project_id: r.project_id.clone(),
+            project_name: r.project_name.clone(),
+            goal: r.goal.clone(),
+            understood: r.understood.clone(),
+            status: r.status.clone(),
+            next_step: r.next_step.clone(),
+            stack_revision: r.stack_revision,
+            items: r
+                .items
+                .iter()
+                .map(|it| MobileReceiptItem {
+                    title: it.title.clone(),
+                    status: it.status.clone(),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn map_activity(activity: &ChatActivityState) -> MobileChatActivity {
+    match activity {
+        ChatActivityState::Idle => MobileChatActivity::Idle,
+        ChatActivityState::Buffering { count } => MobileChatActivity::Buffering {
+            count: (*count).min(u32::MAX as usize) as u32,
+        },
+        ChatActivityState::Thinking { summary } => MobileChatActivity::Thinking {
+            summary: summary.clone(),
+        },
+        ChatActivityState::Composing => MobileChatActivity::Composing,
+    }
+}
+
+fn map_pending_reply(item: PendingReplyItem) -> MobilePendingReply {
+    MobilePendingReply {
+        message_id: item.message_id,
+        seq: item.seq,
+        project_id: item.project_id,
+        kind: item.kind,
+        title: item.title,
+        content: item.content,
+        question: item.question,
+        choices: item.choices,
+        created_at_epoch_ms: item.created_at.timestamp_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_protocol::{
+        ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ClientSurface, NodeId,
+        SubscriptionTopic,
+    };
+
+    #[test]
+    fn optimistic_send_reconciles_without_duplicates_regardless_of_order() {
+        let mut store = MobileChatStore::new(None);
+        let (local_id, idem) = store.begin_optimistic_send("deploy check".to_string());
+        let snap1 = store.snapshot();
+        assert_eq!(snap1.messages.len(), 1);
+        assert_eq!(snap1.messages[0].delivery_state, MobileDeliveryState::Sending);
+
+        // WS echo arrives BEFORE HTTP RPC returns!
+        let ws_env = DaemonEventEnvelope {
+            cursor: EventCursor::new(1, 10),
+            origin_node: NodeId::new("wsl-leader"),
+            timestamp: Utc::now(),
+            topic: SubscriptionTopic::Chat,
+            destination: Some("local_chat".into()),
+            event: DaemonEvent::UserMessageAccepted {
+                message_id: "msg-10".into(),
+                history_seq: 1,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "deploy check".into(),
+                idempotency_key: Some(idem.clone()),
+                source_surface: Some(ClientSurface::Mobile),
+            },
+        };
+        assert!(store.apply_event(&ws_env));
+        // Now HTTP RPC accept arrives late
+        store.mark_send_accepted(&local_id, &idem, "msg-10".into(), EventCursor::new(1, 10));
+
+        let snap2 = store.snapshot();
+        assert_eq!(snap2.messages.len(), 1, "must deduplicate optimistic send");
+        assert_eq!(snap2.messages[0].id, "msg-10");
+        assert_eq!(snap2.messages[0].seq, 10);
+        assert_eq!(snap2.messages[0].delivery_state, MobileDeliveryState::Sent);
+    }
+
+    #[test]
+    fn outbound_delivered_extracts_queue_receipt_and_pending_reply_and_clears_activity() {
+        let mut store = MobileChatStore::new(None);
+        store.activity = MobileChatActivity::Composing;
+
+        let env = DaemonEventEnvelope {
+            cursor: EventCursor::new(2, 15),
+            origin_node: NodeId::new("wsl-leader"),
+            timestamp: Utc::now(),
+            topic: SubscriptionTopic::Chat,
+            destination: Some("local_chat".into()),
+            event: DaemonEvent::OutboundDelivered {
+                delivery_id: "del-1".into(),
+                message_id: "msg-15".into(),
+                history_seq: 2,
+                destination: "local_chat".into(),
+                project_id: Some("hazy-trade".into()),
+                lane: "project".into(),
+                content: "Queued your checks. Should we also restart paper mode?".into(),
+                widgets: vec![ChatWidgetDto::QueueReceipt(ChatReceiptDto {
+                    receipt_key: "rcpt-1".into(),
+                    supersedes_key: None,
+                    project_id: "hazy-trade".into(),
+                    project_name: "Hazy Trade".into(),
+                    goal: "Verify fills".into(),
+                    understood: "Check order fills on arch node".into(),
+                    status: "in_progress".into(),
+                    work_item_ids: vec!["wi-1".into()],
+                    active_work_item_id: Some("wi-1".into()),
+                    next_step: Some("Report discrepancies".into()),
+                    stack_revision: 3,
+                    items: vec![
+                        ChatReceiptItemDto {
+                            title: "Audit fills".into(),
+                            status: "in_progress".into(),
+                        },
+                        ChatReceiptItemDto {
+                            title: "Summarize PnL".into(),
+                            status: "queued".into(),
+                        },
+                    ],
+                })],
+                items: vec![ChatDeliveryItemDto {
+                    id: "it-1".into(),
+                    source: "project:hazy-trade".into(),
+                    kind: "question".into(),
+                    title: Some("Restart paper mode?".into()),
+                    project_id: Some("hazy-trade".into()),
+                    lane: "project".into(),
+                    requires_reply: true,
+                    question: Some("Restart paper trader after audit?".into()),
+                    choices: vec!["yes".into(), "no".into()],
+                }],
+                requires_reply: true,
+                composed: true,
+                fallback_used: false,
+                model: Some("gpt-5".into()),
+                input_tokens: 100,
+                output_tokens: 50,
+            },
+        };
+
+        assert!(store.apply_event(&env));
+        let snap = store.snapshot();
+        assert_eq!(snap.activity, MobileChatActivity::Idle);
+        assert_eq!(snap.messages.len(), 1);
+        assert_eq!(snap.messages[0].receipts.len(), 1);
+        assert_eq!(snap.messages[0].receipts[0].items.len(), 2);
+        assert_eq!(snap.pending_replies.len(), 1);
+        assert_eq!(snap.pending_replies[0].choices, vec!["yes", "no"]);
+
+        // Resolving pending reply removes it
+        let res_env = DaemonEventEnvelope {
+            cursor: EventCursor::new(2, 16),
+            origin_node: NodeId::new("wsl-leader"),
+            timestamp: Utc::now(),
+            topic: SubscriptionTopic::Chat,
+            destination: Some("local_chat".into()),
+            event: DaemonEvent::PendingReplyResolved {
+                message_id: "msg-15".into(),
+                destination: "local_chat".into(),
+                resolved_by_seq: 16,
+            },
+        };
+        assert!(store.apply_event(&res_env));
+        assert!(store.snapshot().pending_replies.is_empty());
+    }
+}

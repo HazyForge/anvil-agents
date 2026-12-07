@@ -267,6 +267,7 @@ async fn cmd_run(args: Vec<String>) -> Result<(), String> {
     }
     if let Some(addr) = daemon.http_addr {
         println!("  http: http://{addr}  (ws://{addr}/v1/ws)");
+        println!("  chat: http://{addr}/mobile");
     }
     println!(
         "  mesh: {} (online={} ip={})",
@@ -726,7 +727,9 @@ async fn cmd_pair(args: Vec<String>) -> Result<(), String> {
     println!("Label:        {}", code.label);
     println!("Expires at:   {}", code.expires_at);
     if let Some(ep) = code.endpoint_hint {
-        println!("Endpoint:     {ep}/v1/pair/claim");
+        let base = ep.trim_end_matches('/');
+        println!("Endpoint:     {base}/v1/pair/claim");
+        println!("Mobile PWA:   {base}/mobile#code={}", code.code);
     }
     Ok(())
 }

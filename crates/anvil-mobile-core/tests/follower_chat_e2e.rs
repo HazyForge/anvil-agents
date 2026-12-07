@@ -1,0 +1,333 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anvil_agentd::{DaemonClient, DaemonConfig, DaemonServer};
+use anvil_mobile_core::{
+    AnvilMobileClient, MobileChatActivity, MobileChatObserver, MobileChatSnapshot,
+    MobileConnectionPhase, MobileDeliveryState, MobileSenderKind,
+};
+use anvil_protocol::{
+    ChatActivityState, ClientRequest, ClientSurface, DaemonEvent, FailoverPolicy, MeshProviderKind,
+};
+use uuid::Uuid;
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-mobile-e2e-{prefix}-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn free_local_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+fn node_config(
+    data_dir: PathBuf,
+    node_id: &str,
+    node_label: &str,
+    port: u16,
+    peers: Vec<String>,
+    cluster_token: String,
+    strict_auth: bool,
+) -> DaemonConfig {
+    let sock = data_dir.join("daemon.sock");
+    DaemonConfig {
+        data_dir: Some(data_dir),
+        socket_path: Some(sock),
+        http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
+        advertise_addr: Some(format!("http://127.0.0.1:{port}")),
+        bind_mesh_ip: false,
+        node_id: Some(node_id.to_string()),
+        node_label: Some(node_label.to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        mesh_tag_or_group: None,
+        peers,
+        failover_policy: FailoverPolicy::Availability,
+        cluster_token: Some(cluster_token),
+        admin_token: None,
+        allow_unauthenticated_loopback: !strict_auth,
+        heartbeat_interval: Duration::from_millis(120),
+        election_timeout: Duration::from_millis(450),
+        replication_interval: Duration::from_millis(100),
+        mesh_discovery_interval: Duration::from_secs(60),
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    }
+}
+
+struct RecordingObserver {
+    snapshots: Arc<Mutex<Vec<MobileChatSnapshot>>>,
+}
+
+impl MobileChatObserver for RecordingObserver {
+    fn on_state_changed(&self, snapshot: MobileChatSnapshot) {
+        self.snapshots.lock().unwrap().push(snapshot);
+    }
+}
+
+#[tokio::test]
+async fn mobile_core_pairs_and_chats_via_archlinux_follower_with_wsl_leader() {
+    let dir_wsl = temp_dir("wsl-leader");
+    let dir_arch = temp_dir("arch-follower");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+    let cluster_token = "mobile-e2e-cluster-token".to_string();
+
+    // Start WSL first so it becomes Leader (term 1), then join Arch Linux as Follower.
+    let cfg_wsl = node_config(
+        dir_wsl.clone(),
+        "node-wsl",
+        "ubuntu-wsl",
+        port_wsl,
+        vec![addr_arch.clone()],
+        cluster_token.clone(),
+        false,
+    );
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+
+    // Wait until WSL elects itself leader (availability policy with unreachable peer).
+    for _ in 0..40 {
+        if daemon_wsl.runtime.leadership().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        daemon_wsl.runtime.leadership().is_leader(),
+        "wsl should start as leader"
+    );
+
+    let cfg_arch = node_config(
+        dir_arch.clone(),
+        "node-arch",
+        "archlinux",
+        port_arch,
+        vec![addr_wsl.clone()],
+        cluster_token,
+        true, // strict bearer token auth on archlinux follower!
+    );
+    let daemon_arch = DaemonServer::start(cfg_arch)
+        .await
+        .expect("start arch follower");
+
+    // Wait until Arch Linux receives Leader heartbeats and becomes Follower pointing at ubuntu-wsl.
+    let mut arch_is_follower = false;
+    for _ in 0..60 {
+        if matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        ) && daemon_wsl.runtime.leadership().is_leader()
+        {
+            arch_is_follower = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        arch_is_follower,
+        "archlinux must attach as follower to wsl leader"
+    );
+
+    // Verify embedded mobile PWA endpoints are served directly by the archlinux daemon.
+    let http = reqwest::Client::new();
+    let pwa_html = http
+        .get(format!("{addr_arch}/mobile"))
+        .send()
+        .await
+        .expect("GET /mobile");
+    assert!(pwa_html.status().is_success());
+    assert!(
+        pwa_html.text().await.unwrap().contains("Anvil Chat"),
+        "/mobile must serve Anvil Chat PWA"
+    );
+    let pwa_manifest = http
+        .get(format!("{addr_arch}/mobile/manifest.json"))
+        .send()
+        .await
+        .expect("GET /mobile/manifest.json");
+    assert!(pwa_manifest.status().is_success());
+
+    // 1. Mint one-time pairing code over trusted local UDS on Arch Linux follower.
+    let arch_uds = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+    let pairing = arch_uds
+        .create_pairing_code("iPhone 17 Pro", ClientSurface::Mobile, 300)
+        .await
+        .expect("mint pairing code on archlinux");
+
+    // 2. Pair and connect AnvilMobileClient directly against Arch Linux follower.
+    // Note: AnvilMobileClient owns its own Tokio runtime, so run blocking UniFFI entrypoints on spawn_blocking.
+    let client = AnvilMobileClient::new(None);
+    let snapshots = Arc::new(Mutex::new(Vec::<MobileChatSnapshot>::new()));
+    client.set_observer(Box::new(RecordingObserver {
+        snapshots: Arc::clone(&snapshots),
+    }));
+
+    let c_pair = Arc::clone(&client);
+    let arch_url = addr_arch.clone();
+    let code = pairing.code.clone();
+    let creds = tokio::task::spawn_blocking(move || {
+        c_pair.pair_with_code(arch_url, code, "iPhone 17 Pro".into())
+    })
+    .await
+    .unwrap()
+    .expect("pair mobile core with archlinux follower");
+    assert!(creds.bearer_token.starts_with("anv_"));
+
+    client
+        .connect(
+            creds.base_url.clone(),
+            creds.bearer_token.clone(),
+            Some(creds.device_label.clone()),
+        )
+        .expect("connect to archlinux follower");
+
+    // Wait for Connected phase and verify Follower -> Leader topology resolution!
+    let mut connected_snap = None;
+    for _ in 0..60 {
+        let snap = client.current_snapshot();
+        if snap.connection_phase == MobileConnectionPhase::Connected && snap.cluster.is_some() {
+            connected_snap = Some(snap);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let connected_snap = connected_snap.expect("mobile client must reach Connected phase");
+    let cluster = connected_snap.cluster.expect("cluster summary populated");
+    assert_eq!(cluster.node_label, "archlinux");
+    assert_eq!(cluster.role, "follower");
+    assert_eq!(cluster.leader_label.as_deref(), Some("ubuntu-wsl"));
+
+    // 3. Send user message via Arch Linux follower -> forwarded to WSL leader -> echoed back cleanly.
+    client.send_message("check hazy-trade from iphone".into());
+
+    let mut sent_ok = false;
+    for _ in 0..60 {
+        let snap = client.current_snapshot();
+        if snap.messages.len() == 1
+            && snap.messages[0].content == "check hazy-trade from iphone"
+            && snap.messages[0].delivery_state == MobileDeliveryState::Sent
+            && snap.messages[0].seq > 0
+        {
+            sent_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        sent_ok,
+        "optimistic message must forward to WSL leader and reconcile as Sent without duplicates: {:?}",
+        client.current_snapshot().messages
+    );
+
+    // 4. Emit live ChatActivityChanged on WSL Leader -> replicated to Arch Follower -> seen by phone!
+    daemon_wsl
+        .runtime
+        .emit_event(DaemonEvent::ChatActivityChanged {
+            destination: "local_chat".into(),
+            project_id: Some("hazy-trade".into()),
+            activity: ChatActivityState::Thinking {
+                summary: "Inspecting order fills".into(),
+            },
+        })
+        .expect("emit thinking activity on leader");
+
+    let mut saw_thinking = false;
+    for _ in 0..50 {
+        if client.current_snapshot().activity
+            == (MobileChatActivity::Thinking {
+                summary: "Inspecting order fills".into(),
+            })
+        {
+            saw_thinking = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        saw_thinking,
+        "follower must mirror Leader ChatActivityChanged to connected mobile clients: {:?}",
+        client.current_snapshot().activity
+    );
+
+    // 5. Publish outbound question with choices on WSL Leader -> arrives on phone with PendingReply & clears activity.
+    let wsl_uds = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let _ = wsl_uds
+        .call(
+            ClientRequest::PublishOutbound {
+                source: "project:hazy-trade".into(),
+                kind: "question".into(),
+                content: "Ready to deploy latest fill monitor?".into(),
+                title: Some("Deploy Confirmation".into()),
+                project_id: Some("hazy-trade".into()),
+                lane: Some("project".into()),
+                destination: Some("local_chat".into()),
+                requires_reply: true,
+                question: Some("Deploy fill monitor now?".into()),
+                choices: vec!["yes".into(), "hold".into()],
+            },
+            None,
+        )
+        .await
+        .expect("publish outbound on wsl leader");
+    let _ = wsl_uds
+        .call(ClientRequest::FlushOutbound, None)
+        .await
+        .expect("flush outbound on wsl leader");
+
+    let mut pending_id = None;
+    for _ in 0..60 {
+        let snap = client.current_snapshot();
+        let has_assistant = snap.messages.iter().any(|m| {
+            m.sender_kind == MobileSenderKind::Assistant
+                && m.content.contains("Ready to deploy")
+        });
+        if has_assistant && !snap.pending_replies.is_empty() {
+            assert_eq!(snap.activity, MobileChatActivity::Idle);
+            assert_eq!(snap.pending_replies[0].choices, vec!["yes", "hold"]);
+            pending_id = Some(snap.pending_replies[0].message_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let pending_id = pending_id.expect("outbound reply and pending choices must reach mobile client");
+
+    // 6. User taps "yes" choice chip -> sends reply + resolves pending item on Leader.
+    client.reply_to_pending(pending_id, "yes".into());
+    let mut resolved_ok = false;
+    for _ in 0..60 {
+        let snap = client.current_snapshot();
+        let has_yes = snap
+            .messages
+            .iter()
+            .any(|m| m.sender_kind == MobileSenderKind::User && m.content == "yes" && m.seq > 0);
+        let leader_pending = wsl_uds.pending_replies(Some("local_chat".into())).await.unwrap();
+        if has_yes && snap.pending_replies.is_empty() && leader_pending.is_empty() {
+            resolved_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        resolved_ok,
+        "reply_to_pending must deliver choice message and resolve pending reply on leader"
+    );
+
+    client.disconnect();
+    // Drop client on blocking pool so its internal Tokio runtime shuts down outside async context.
+    tokio::task::spawn_blocking(move || drop(client))
+        .await
+        .unwrap();
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

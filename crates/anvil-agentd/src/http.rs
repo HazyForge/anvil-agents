@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::mobile_web::{mobile_chat_html, mobile_manifest_json};
 use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
 use crate::remote_worker::{
     PeerWorkerRpcRequest, execute_peer_worker_rpc, serve_peer_worker_events_ws,
@@ -45,6 +46,10 @@ pub fn build_http_router(state: HttpState) -> Router {
         .allow_headers(Any);
 
     Router::new()
+        // Embedded mobile-first PWA chat surface (speaks `/v1/*` directly for instant phone testing)
+        .route("/mobile", get(mobile_chat_html))
+        .route("/mobile/", get(mobile_chat_html))
+        .route("/mobile/manifest.json", get(mobile_manifest_json))
         // Public health & one-time pairing claim
         .route("/v1/health", get(health))
         .route("/v1/pair/claim", post(claim_pairing_code))
@@ -566,14 +571,18 @@ async fn peer_events(
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
     let rt = state.mesh.runtime();
+    let head_cursor = rt.head_cursor();
+    let snapshot_required = q.after_seq > head_cursor.seq;
+    let chat_activities = rt.active_chat_activities();
     match rt.store().all_events_after(q.after_seq, q.limit) {
         Ok(events) => {
             let body = PeerEventsResponse {
                 term: rt.leadership().current_term(),
                 leader_id: rt.identity().node_id.clone(),
                 events,
-                head_cursor: rt.head_cursor(),
-                snapshot_required: false,
+                head_cursor,
+                snapshot_required,
+                chat_activities,
             };
             (
                 StatusCode::OK,

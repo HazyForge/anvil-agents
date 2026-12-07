@@ -1,0 +1,597 @@
+//! UniFFI-exported `AnvilMobileClient` controller owning the Tokio runtime,
+//! self-healing WebSocket reconnect loop, optimistic send queue, and state emission.
+
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anvil_protocol::{ClientRequest, ClientResponsePayload, ClientSurface, DaemonWireFrame};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use crate::state::MobileChatStore;
+use crate::transport::{
+    build_http_client, connect_ws_chat_stream, fetch_cluster, fetch_health, fetch_pending,
+    fetch_timeline, normalize_base_url, pair_with_code_http, rpc_call,
+};
+use crate::types::{
+    MobileChatObserver, MobileChatSnapshot, MobileClientError, MobileConnectionPhase,
+    MobileCredentials,
+};
+
+struct ActiveSession {
+    base_url: String,
+    bearer_token: String,
+    shutdown_tx: watch::Sender<bool>,
+    worker: JoinHandle<()>,
+}
+
+/// Canonical Rust controller for iOS/Android mobile chat clients.
+///
+/// SwiftUI / Jetpack Compose shells hold one `Arc<AnvilMobileClient>`, register a
+/// [`MobileChatObserver`], and render immutable [`MobileChatSnapshot`]s — keeping 100% of
+/// networking, auth, reconnection, cursor catch-up, and optimistic send logic inside Rust.
+#[derive(uniffi::Object)]
+pub struct AnvilMobileClient {
+    rt: tokio::runtime::Runtime,
+    http: reqwest::Client,
+    store: Arc<Mutex<MobileChatStore>>,
+    observer: Arc<RwLock<Option<Arc<dyn MobileChatObserver>>>>,
+    session: Arc<Mutex<Option<ActiveSession>>>,
+}
+
+#[uniffi::export]
+impl AnvilMobileClient {
+    /// Create a new mobile client bound to a chat destination (defaults to `"local_chat"`).
+    #[uniffi::constructor]
+    pub fn new(destination: Option<String>) -> Arc<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("anvil-mobile-core")
+            .build()
+            .expect("failed creating tokio runtime for anvil-mobile-core");
+
+        Arc::new(Self {
+            rt,
+            http: build_http_client(),
+            store: Arc::new(Mutex::new(MobileChatStore::new(destination))),
+            observer: Arc::new(RwLock::new(None)),
+            session: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Attach a visual-shell observer and immediately push the current state snapshot.
+    pub fn set_observer(&self, observer: Box<dyn MobileChatObserver>) {
+        let arc_obs: Arc<dyn MobileChatObserver> = Arc::from(observer);
+        if let Ok(mut slot) = self.observer.write() {
+            *slot = Some(Arc::clone(&arc_obs));
+        }
+        let snap = self.current_snapshot();
+        arc_obs.on_state_changed(snap);
+    }
+
+    /// Detach the current observer (e.g. during teardown).
+    pub fn clear_observer(&self) {
+        if let Ok(mut slot) = self.observer.write() {
+            *slot = None;
+        }
+    }
+
+    /// Read the latest immutable UI snapshot synchronously.
+    pub fn current_snapshot(&self) -> MobileChatSnapshot {
+        self.store
+            .lock()
+            .expect("mobile chat store mutex poisoned")
+            .snapshot()
+    }
+
+    /// Exchange a one-time pairing code (`anvil-agentd pair`) for a persistent bearer token.
+    ///
+    /// Runs on Rust's owned Tokio runtime; call from a background task / `Task.detached` in Swift.
+    pub fn pair_with_code(
+        &self,
+        base_url: String,
+        code: String,
+        device_label: String,
+    ) -> Result<MobileCredentials, MobileClientError> {
+        let http = self.http.clone();
+        self.rt
+            .block_on(async move { pair_with_code_http(&http, &base_url, &code, &device_label).await })
+    }
+
+    /// Connect to a target daemon (Leader OR Follower — e.g. Arch Linux follower with WSL leader)
+    /// and maintain a self-healing chat-only WebSocket stream with gapless cursor catch-up.
+    pub fn connect(
+        &self,
+        base_url: String,
+        bearer_token: String,
+        device_label: Option<String>,
+    ) -> Result<(), MobileClientError> {
+        let normalized_url = normalize_base_url(&base_url)?;
+        self.stop_active_session();
+
+        {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.reset_for_connection(normalized_url.clone(), device_label.clone());
+        }
+        self.emit_snapshot();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        let url_clone = normalized_url.clone();
+        let tok_clone = bearer_token.clone();
+        let label_clone = device_label.clone();
+
+        let worker = self.rt.spawn(async move {
+            run_connection_loop(
+                http,
+                store,
+                observer,
+                url_clone,
+                tok_clone,
+                label_clone,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        let mut sess = self.session.lock().expect("session lock");
+        *sess = Some(ActiveSession {
+            base_url: normalized_url,
+            bearer_token,
+            shutdown_tx,
+            worker,
+        });
+        Ok(())
+    }
+
+    /// Disconnect from the daemon and stop background reconnection.
+    pub fn disconnect(&self) {
+        self.stop_active_session();
+        {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.set_phase(MobileConnectionPhase::Disconnected, None);
+        }
+        self.emit_snapshot();
+    }
+
+    /// Disconnect and wipe in-memory timeline/session state (used when unpairing a device).
+    pub fn clear_and_disconnect(&self) {
+        self.stop_active_session();
+        {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.clear_session_data();
+            st.server_url.clear();
+            st.device_label = None;
+            st.set_phase(MobileConnectionPhase::Disconnected, None);
+        }
+        self.emit_snapshot();
+    }
+
+    /// Optimistically append a user chat message and deliver it with a stable `idempotency_key`.
+    /// Works identically whether targeting a Follower (Arch Linux) or Leader (WSL).
+    pub fn send_message(&self, content: String) {
+        let trimmed = content.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return;
+        };
+
+        let (local_id, idem) = {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.begin_optimistic_send(trimmed.clone())
+        };
+        self.emit_snapshot();
+
+        self.spawn_send_task(base_url, token, destination, local_id, idem, trimmed);
+    }
+
+    /// Retry a previously failed optimistic send using its original `idempotency_key`.
+    pub fn retry_failed_message(&self, local_id: String) {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return;
+        };
+        let prepared = {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.prepare_retry(&local_id)
+        };
+        let Some((lid, idem, content)) = prepared else {
+            return;
+        };
+        self.emit_snapshot();
+        self.spawn_send_task(base_url, token, destination, lid, idem, content);
+    }
+
+    /// Reply to a pending question/blocker choice and mark that pending item resolved.
+    pub fn reply_to_pending(&self, pending_message_id: String, reply_text: String) {
+        let trimmed = reply_text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return;
+        };
+
+        let (local_id, idem) = {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.resolve_pending_local(&pending_message_id);
+            st.begin_optimistic_send(trimmed.clone())
+        };
+        self.emit_snapshot();
+
+        self.spawn_send_task(base_url.clone(), token.clone(), destination, local_id, idem, trimmed);
+
+        let http = self.http.clone();
+        self.rt.spawn(async move {
+            let _ = rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::ResolvePendingReply {
+                    message_id: pending_message_id,
+                },
+                None,
+            )
+            .await;
+        });
+    }
+
+    /// Paginate older durable chat history strictly before the oldest loaded `seq`.
+    pub fn load_older_messages(&self) {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return;
+        };
+        let before_seq = {
+            let mut st = self.store.lock().expect("mobile store lock");
+            if st.is_loading_history || !st.has_more_history {
+                return;
+            }
+            let Some(oldest) = st.oldest_seq else {
+                return;
+            };
+            st.is_loading_history = true;
+            oldest
+        };
+        self.emit_snapshot();
+
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.spawn(async move {
+            match fetch_timeline(&http, &base_url, &token, &destination, Some(before_seq), 50).await {
+                Ok(page) => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.apply_timeline_page(page, true);
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+                Err(err) => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.is_loading_history = false;
+                        st.last_error = Some(err.to_string());
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+            }
+        });
+    }
+
+    /// Refresh health, cluster topology (leader/follower state), and unresolved pending replies.
+    pub fn refresh_status(&self) {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return;
+        };
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.spawn(async move {
+            let health = fetch_health(&http, &base_url).await.ok();
+            let cluster = fetch_cluster(&http, &base_url, &token).await.ok();
+            let pending = fetch_pending(&http, &base_url, &token, &destination)
+                .await
+                .ok();
+            let snap = {
+                let mut st = store.lock().expect("mobile store lock");
+                st.set_health_and_cluster(health, cluster);
+                if let Some(items) = pending {
+                    st.set_pending_replies(items);
+                }
+                st.snapshot()
+            };
+            notify_observer(&observer, snap);
+        });
+    }
+}
+
+impl AnvilMobileClient {
+    fn stop_active_session(&self) {
+        let prev = self.session.lock().expect("session lock").take();
+        if let Some(sess) = prev {
+            let _ = sess.shutdown_tx.send(true);
+            sess.worker.abort();
+        }
+    }
+
+    fn active_target(&self) -> Option<(String, String, String)> {
+        let sess = self.session.lock().expect("session lock");
+        let active = sess.as_ref()?;
+        let destination = self
+            .store
+            .lock()
+            .expect("mobile store lock")
+            .destination
+            .clone();
+        Some((
+            active.base_url.clone(),
+            active.bearer_token.clone(),
+            destination,
+        ))
+    }
+
+    fn emit_snapshot(&self) {
+        let snap = self.current_snapshot();
+        notify_observer(&self.observer, snap);
+    }
+
+    fn spawn_send_task(
+        &self,
+        base_url: String,
+        token: String,
+        destination: String,
+        local_id: String,
+        idem: String,
+        content: String,
+    ) {
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.spawn(async move {
+            let result = rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::SendMessage {
+                    content,
+                    sender: None,
+                    destination: Some(destination),
+                    source_surface: Some(ClientSurface::Mobile),
+                },
+                Some(idem.clone()),
+            )
+            .await;
+
+            let snap = {
+                let mut st = store.lock().expect("mobile store lock");
+                match result {
+                    Ok(DaemonWireFrame::Response {
+                        ok: true,
+                        payload:
+                            Some(ClientResponsePayload::MessageAccepted {
+                                message_id,
+                                cursor,
+                                ..
+                            }),
+                        ..
+                    }) => {
+                        st.mark_send_accepted(&local_id, &idem, message_id, cursor);
+                    }
+                    Ok(DaemonWireFrame::Response {
+                        ok: false,
+                        error: Some(err),
+                        ..
+                    }) => {
+                        st.mark_send_failed(&local_id, err.message);
+                    }
+                    Ok(other) => {
+                        st.mark_send_failed(&local_id, format!("unexpected reply: {other:?}"));
+                    }
+                    Err(MobileClientError::Unauthorized { message }) => {
+                        st.mark_send_failed(&local_id, message.clone());
+                        st.set_phase(MobileConnectionPhase::AuthFailed, Some(message));
+                    }
+                    Err(err) => {
+                        st.mark_send_failed(&local_id, err.to_string());
+                    }
+                }
+                st.snapshot()
+            };
+            notify_observer(&observer, snap);
+        });
+    }
+}
+
+impl Drop for AnvilMobileClient {
+    fn drop(&mut self) {
+        self.stop_active_session();
+    }
+}
+
+fn notify_observer(
+    observer: &Arc<RwLock<Option<Arc<dyn MobileChatObserver>>>>,
+    snapshot: MobileChatSnapshot,
+) {
+    let target = observer.read().ok().and_then(|slot| slot.clone());
+    if let Some(obs) = target {
+        obs.on_state_changed(snapshot);
+    }
+}
+
+async fn run_connection_loop(
+    http: reqwest::Client,
+    store: Arc<Mutex<MobileChatStore>>,
+    observer: Arc<RwLock<Option<Arc<dyn MobileChatObserver>>>>,
+    base_url: String,
+    token: String,
+    device_label: Option<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut backoff_ms: u64 = 1000;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let destination = store.lock().expect("mobile store lock").destination.clone();
+
+        // 1. Hydrate health, cluster status, recent timeline, and pending replies.
+        let health = fetch_health(&http, &base_url).await;
+        let cluster = fetch_cluster(&http, &base_url, &token).await;
+        if let Err(MobileClientError::Unauthorized { message }) = &cluster {
+            let snap = {
+                let mut st = store.lock().expect("mobile store lock");
+                st.set_phase(MobileConnectionPhase::AuthFailed, Some(message.clone()));
+                st.snapshot()
+            };
+            notify_observer(&observer, snap);
+            break;
+        }
+
+        let timeline = fetch_timeline(&http, &base_url, &token, &destination, None, 50).await;
+        if let Err(MobileClientError::Unauthorized { message }) = &timeline {
+            let snap = {
+                let mut st = store.lock().expect("mobile store lock");
+                st.set_phase(MobileConnectionPhase::AuthFailed, Some(message.clone()));
+                st.snapshot()
+            };
+            notify_observer(&observer, snap);
+            break;
+        }
+
+        let pending = fetch_pending(&http, &base_url, &token, &destination).await;
+
+        let since_cursor = {
+            let mut st = store.lock().expect("mobile store lock");
+            st.set_health_and_cluster(health.ok(), cluster.ok());
+            if let Ok(page) = timeline {
+                st.apply_timeline_page(page, false);
+            }
+            if let Ok(items) = pending {
+                st.set_pending_replies(items);
+            }
+            st.head_cursor
+        };
+        notify_observer(&observer, store.lock().expect("mobile store lock").snapshot());
+
+        // 2. Open topic-filtered Chat WebSocket from our exact `(term, seq)` cursor.
+        match connect_ws_chat_stream(
+            &base_url,
+            &token,
+            device_label.as_deref(),
+            &destination,
+            since_cursor,
+        )
+        .await
+        {
+            Ok(mut ws) => {
+                backoff_ms = 1000;
+                {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.set_phase(MobileConnectionPhase::Connected, None);
+                }
+                notify_observer(&observer, store.lock().expect("mobile store lock").snapshot());
+
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+                ping_interval.tick().await;
+
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            let _ = ws.close(None).await;
+                            return;
+                        }
+                        _ = ping_interval.tick() => {
+                            if ws.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = ws.next() => {
+                            match incoming {
+                                Some(Ok(WsMessage::Text(raw))) => {
+                                    if let Ok(frame) = serde_json::from_str::<DaemonWireFrame>(&raw) {
+                                        let mut changed = false;
+                                        match frame {
+                                            DaemonWireFrame::Event { envelope } => {
+                                                let mut st = store.lock().expect("mobile store lock");
+                                                changed = st.apply_event(&envelope);
+                                            }
+                                            DaemonWireFrame::ReplayComplete { head_cursor, .. } => {
+                                                let mut st = store.lock().expect("mobile store lock");
+                                                if head_cursor.seq > st.head_cursor.seq {
+                                                    st.head_cursor = head_cursor;
+                                                    changed = true;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        if changed {
+                                            let snap = store.lock().expect("mobile store lock").snapshot();
+                                            notify_observer(&observer, snap);
+                                        }
+                                    }
+                                }
+                                Some(Ok(WsMessage::Ping(payload))) => {
+                                    if ws.send(WsMessage::Pong(payload)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Err(MobileClientError::Unauthorized { message }) => {
+                let snap = {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.set_phase(MobileConnectionPhase::AuthFailed, Some(message));
+                    st.snapshot()
+                };
+                notify_observer(&observer, snap);
+                break;
+            }
+            Err(err) => {
+                let snap = {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.set_phase(MobileConnectionPhase::Reconnecting, Some(err.to_string()));
+                    st.snapshot()
+                };
+                notify_observer(&observer, snap);
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        {
+            let mut st = store.lock().expect("mobile store lock");
+            if !matches!(
+                st.connection_phase,
+                MobileConnectionPhase::Reconnecting | MobileConnectionPhase::AuthFailed
+            ) {
+                st.set_phase(MobileConnectionPhase::Reconnecting, None);
+            }
+        }
+        notify_observer(&observer, store.lock().expect("mobile store lock").snapshot());
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+        }
+        backoff_ms = ((backoff_ms as f64) * 1.7).min(15_000.0) as u64;
+    }
+}

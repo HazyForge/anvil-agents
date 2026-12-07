@@ -1,0 +1,1034 @@
+//! Embedded mobile-first PWA chat interface served directly by `anvil-agentd` at `/mobile`.
+//!
+//! Speaks the canonical `/v1/*` mobile chat slice (`/v1/pair/claim`, `/v1/health`, `/v1/cluster`,
+//! `/v1/chat/timeline`, `/v1/chat/pending`, `/v1/rpc`, `/v1/ws`) with zero build steps so an
+//! iPhone or Android browser can connect immediately to any peer daemon (Leader or Follower)
+//! for manual chat testing alongside the native UniFFI + SwiftUI iOS client.
+
+use axum::http::header;
+use axum::response::IntoResponse;
+
+pub async fn mobile_chat_html() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        MOBILE_CHAT_HTML,
+    )
+}
+
+pub async fn mobile_manifest_json() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        MOBILE_MANIFEST_JSON,
+    )
+}
+
+const MOBILE_MANIFEST_JSON: &str = r##"{
+  "name": "Anvil Chat",
+  "short_name": "Anvil",
+  "start_url": "/mobile",
+  "scope": "/mobile",
+  "display": "standalone",
+  "background_color": "#0b0e14",
+  "theme_color": "#0b0e14"
+}"##;
+
+const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Anvil Chat" />
+  <meta name="theme-color" content="#0b0e14" />
+  <link rel="manifest" href="/mobile/manifest.json" />
+  <title>Anvil Chat</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #131823;
+      --surface-2: #1b2232;
+      --border: rgba(255,255,255,0.09);
+      --text: #eef2f8;
+      --muted: #8f9bb3;
+      --accent: #ff7a2f;
+      --accent-soft: rgba(255,122,47,0.16);
+      --user-bg: #2563eb;
+      --assistant-bg: #161c2a;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; width: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      font-size: 15px; line-height: 1.45;
+      overscroll-behavior: none;
+    }
+    #app {
+      display: flex; flex-direction: column;
+      height: 100dvh; max-width: 780px; margin: 0 auto;
+      background: var(--bg);
+    }
+    header {
+      padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+      background: rgba(19, 24, 35, 0.92);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      flex-shrink: 0;
+    }
+    .brand { display: flex; flex-direction: column; min-width: 0; }
+    .brand-top { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,0.6); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    .topology {
+      font-size: 12px; color: var(--muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .icon-btn {
+      background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 7px 11px; font-size: 13px; font-weight: 600;
+      cursor: pointer; flex-shrink: 0;
+    }
+    .icon-btn:active { opacity: 0.75; }
+
+    /* Pairing screen */
+    #pair-view {
+      flex: 1; overflow-y: auto; padding: 24px 18px calc(24px + env(safe-area-inset-bottom));
+      display: none; flex-direction: column; justify-content: center; gap: 16px;
+    }
+    #pair-view.active { display: flex; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 18px; padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card h2 { margin: 0; font-size: 19px; }
+    .card p { margin: 0; color: var(--muted); font-size: 13.5px; }
+    label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); font-weight: 600; }
+    input[type="text"], input[type="url"], input[type="password"] {
+      width: 100%; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 11px;
+      padding: 11px 12px; font-size: 16px; outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+    .primary-btn {
+      background: var(--accent); color: #111; border: none; border-radius: 12px;
+      padding: 12px 16px; font-size: 15px; font-weight: 700; cursor: pointer;
+    }
+    .primary-btn:disabled { opacity: 0.5; }
+    .error-banner {
+      background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.4);
+      color: #fecaca; border-radius: 11px; padding: 10px 12px; font-size: 13px; display: none;
+    }
+    .error-banner.show { display: block; }
+    .hint-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
+      padding: 8px 10px; color: #cbd5e1; overflow-x: auto;
+    }
+
+    /* Chat screen */
+    #chat-view { display: none; flex: 1; flex-direction: column; min-height: 0; }
+    #chat-view.active { display: flex; }
+
+    #pending-bar {
+      display: none; flex-direction: column; gap: 8px;
+      padding: 10px 12px; background: rgba(245, 158, 11, 0.1);
+      border-bottom: 1px solid rgba(245, 158, 11, 0.28); flex-shrink: 0;
+      max-height: 32vh; overflow-y: auto;
+    }
+    #pending-bar.show { display: flex; }
+    .pending-card {
+      background: var(--surface); border: 1px solid rgba(245,158,11,0.35);
+      border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .pending-title { font-size: 12.5px; font-weight: 700; color: #fcd34d; }
+    .pending-q { font-size: 13.5px; color: var(--text); }
+    .choice-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+    .choice-btn {
+      background: var(--accent-soft); color: #ffd4b8;
+      border: 1px solid rgba(255,122,47,0.45); border-radius: 999px;
+      padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+
+    #timeline {
+      flex: 1; overflow-y: auto; padding: 12px 12px 16px;
+      display: flex; flex-direction: column; gap: 10px;
+      -webkit-overflow-scrolling: touch;
+    }
+    #load-older {
+      align-self: center; display: none;
+      background: var(--surface-2); color: var(--muted);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 6px 14px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }
+    #load-older.show { display: inline-block; }
+    .empty-state {
+      margin: auto; text-align: center; color: var(--muted); max-width: 300px;
+      padding: 24px 12px; font-size: 14px;
+    }
+    .msg-row { display: flex; flex-direction: column; max-width: 88%; gap: 4px; }
+    .msg-row.user { align-self: flex-end; align-items: flex-end; }
+    .msg-row.assistant { align-self: flex-start; align-items: flex-start; max-width: 94%; }
+    .bubble {
+      padding: 10px 13px; border-radius: var(--radius);
+      word-break: break-word; overflow-wrap: anywhere;
+    }
+    .msg-row.user .bubble {
+      background: var(--user-bg); color: #fff; border-bottom-right-radius: 5px;
+      white-space: pre-wrap;
+    }
+    .msg-row.assistant .bubble {
+      background: var(--assistant-bg); border: 1px solid var(--border);
+      border-bottom-left-radius: 5px;
+    }
+    .msg-meta {
+      font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px;
+      padding: 0 4px;
+    }
+    .retry-btn {
+      background: none; border: none; color: #fca5a5; text-decoration: underline;
+      font-size: 11.5px; padding: 0; cursor: pointer;
+    }
+
+    /* Markdown inside assistant bubbles */
+    .md p { margin: 0 0 8px; }
+    .md p:last-child { margin-bottom: 0; }
+    .md code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+      background: rgba(255,255,255,0.08); padding: 1px 5px; border-radius: 5px;
+    }
+    .md pre {
+      background: #090c12; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; overflow-x: auto; margin: 8px 0; font-size: 12.5px;
+    }
+    .md pre code { background: none; padding: 0; }
+    .md ul, .md ol { margin: 4px 0 8px; padding-left: 20px; }
+    .md a { color: #93c5fd; }
+
+    /* Queue receipt cards */
+    .receipt {
+      margin-top: 6px; width: 100%;
+      background: #101624; border: 1px solid rgba(255,122,47,0.34);
+      border-radius: 13px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .receipt-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .receipt-proj { font-weight: 700; font-size: 13px; color: #ffad7a; }
+    .receipt-badge {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em;
+      padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: #ffd4b8;
+    }
+    .receipt-goal { font-weight: 600; font-size: 13.5px; }
+    .receipt-understood { font-size: 12.5px; color: var(--muted); }
+    .receipt-items { list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+    .receipt-items li {
+      display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px;
+      padding: 4px 8px; background: rgba(255,255,255,0.03); border-radius: 8px;
+    }
+    .receipt-next { font-size: 12px; color: #93c5fd; }
+
+    /* Activity pill */
+    #activity-bar {
+      display: none; align-items: center; gap: 8px;
+      padding: 6px 14px; font-size: 12.5px; color: #ffd4b8;
+      background: rgba(255,122,47,0.09); border-top: 1px solid rgba(255,122,47,0.22);
+      flex-shrink: 0;
+    }
+    #activity-bar.show { display: flex; }
+    .pulse {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+      animation: pulse 1.2s infinite ease-in-out;
+    }
+    @keyframes pulse { 0%,100% { opacity: 0.35; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.15); } }
+
+    /* Composer */
+    #composer {
+      padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
+      background: var(--surface); border-top: 1px solid var(--border);
+      display: flex; align-items: flex-end; gap: 8px; flex-shrink: 0;
+    }
+    #composer textarea {
+      flex: 1; resize: none; max-height: 130px; min-height: 40px;
+      background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 20px;
+      padding: 9px 14px; font-family: inherit; font-size: 16px; line-height: 1.35;
+      outline: none;
+    }
+    #composer textarea:focus { border-color: var(--accent); }
+    #send-btn {
+      background: var(--accent); color: #111; border: none; border-radius: 50%;
+      width: 40px; height: 40px; font-size: 18px; font-weight: 800;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; flex-shrink: 0;
+    }
+    #send-btn:disabled { opacity: 0.4; }
+
+    /* Settings sheet */
+    #sheet-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.62);
+      display: none; align-items: flex-end; justify-content: center; z-index: 50;
+    }
+    #sheet-backdrop.show { display: flex; }
+    .sheet {
+      width: 100%; max-width: 780px; background: var(--surface);
+      border-top-left-radius: 20px; border-top-right-radius: 20px;
+      border-top: 1px solid var(--border);
+      padding: 18px 16px calc(22px + env(safe-area-inset-bottom));
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .kv { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+    .kv span:first-child { color: var(--muted); }
+    .kv span:last-child { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; word-break: break-all; }
+    .danger-btn {
+      background: rgba(239,68,68,0.16); color: #fecaca;
+      border: 1px solid rgba(239,68,68,0.42); border-radius: 12px;
+      padding: 11px; font-weight: 700; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">
+      <div class="brand-top">
+        <span id="status-dot" class="dot"></span>
+        <span>Anvil Chat</span>
+      </div>
+      <div id="topology" class="topology">Not connected</div>
+    </div>
+    <button id="settings-btn" class="icon-btn" type="button">Info</button>
+  </header>
+
+  <section id="pair-view">
+    <div class="card">
+      <h2>Pair This Phone</h2>
+      <p>Connect to your Arch Linux (or any peer) <code>anvil-agentd</code> daemon. Writes automatically forward to the elected leader (e.g. WSL).</p>
+      <div id="pair-error" class="error-banner"></div>
+      <label>
+        Daemon URL
+        <input id="input-url" type="url" autocomplete="off" autocapitalize="none" spellcheck="false" />
+      </label>
+      <label>
+        One-Time Pairing Code
+        <input id="input-code" type="text" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" />
+      </label>
+      <label>
+        Device Name
+        <input id="input-label" type="text" value="iPhone" autocomplete="off" />
+      </label>
+      <button id="pair-btn" class="primary-btn" type="button">Pair &amp; Connect</button>
+      <div class="hint-code">anvil-agentd pair --label "iPhone" --surface mobile</div>
+    </div>
+
+    <div class="card">
+      <h2 style="font-size:15px;">Or Use Existing Bearer Token</h2>
+      <label>
+        Bearer Token
+        <input id="input-token" type="password" placeholder="anv_..." autocomplete="off" />
+      </label>
+      <button id="token-btn" class="icon-btn" type="button" style="padding:11px;">Connect with Token</button>
+    </div>
+  </section>
+
+  <section id="chat-view">
+    <div id="pending-bar"></div>
+    <div id="timeline">
+      <button id="load-older" type="button">Load earlier messages</button>
+      <div id="empty-state" class="empty-state">Connected. Send a message below to chat with your Anvil leader daemon.</div>
+    </div>
+    <div id="activity-bar"><span class="pulse"></span><span id="activity-text">Thinking…</span></div>
+    <form id="composer" autocomplete="off">
+      <textarea id="msg-input" rows="1" placeholder="Message Anvil…"></textarea>
+      <button id="send-btn" type="submit" aria-label="Send">↑</button>
+    </form>
+  </section>
+</div>
+
+<div id="sheet-backdrop">
+  <div class="sheet">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong>Daemon &amp; Cluster Info</strong>
+      <button id="close-sheet" class="icon-btn" type="button">Done</button>
+    </div>
+    <div class="kv"><span>Target Daemon</span><span id="info-url">-</span></div>
+    <div class="kv"><span>Node / Role</span><span id="info-node">-</span></div>
+    <div class="kv"><span>Elected Leader</span><span id="info-leader">-</span></div>
+    <div class="kv"><span>Head Cursor</span><span id="info-cursor">-</span></div>
+    <div class="kv"><span>LLM Model</span><span id="info-llm">-</span></div>
+    <div class="kv"><span>Device</span><span id="info-device">-</span></div>
+    <button id="reconnect-btn" class="icon-btn" type="button" style="padding:11px;">Reconnect &amp; Sync</button>
+    <button id="unpair-btn" class="danger-btn" type="button">Disconnect &amp; Clear Credentials</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const STORAGE_KEY = "anvil_mobile_chat_v1";
+  const DEST = "local_chat";
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    baseUrl: window.location.origin,
+    token: "",
+    deviceLabel: "iPhone",
+    ws: null,
+    reconnectTimer: null,
+    reconnectDelay: 1000,
+    headCursor: { term: 0, seq: 0 },
+    oldestSeq: null,
+    hasMore: false,
+    loadingOlder: false,
+    entries: new Map(), // key -> normalized message
+    pendingReplies: [],
+    cluster: null,
+    health: null,
+    phase: "disconnected",
+  };
+
+  function uuid() {
+    if (crypto && crypto.randomUUID) return crypto.randomUUID();
+    return "m-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  }
+
+  function loadCreds() {
+    let hasCodeInHash = false;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed.baseUrl) state.baseUrl = parsed.baseUrl;
+        if (parsed.token) state.token = parsed.token;
+        if (parsed.deviceLabel) state.deviceLabel = parsed.deviceLabel;
+      }
+    } catch {}
+    // Support pre-filled pairing code via URL fragment `#code=XXXX-XXXX`
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const code = hash.get("code");
+    if (code) {
+      hasCodeInHash = true;
+      state.baseUrl = window.location.origin;
+      $("input-code").value = code.toUpperCase();
+      history.replaceState(null, "", window.location.pathname);
+    } else if (!state.token) {
+      state.baseUrl = window.location.origin;
+    }
+    $("input-url").value = state.baseUrl;
+    $("input-label").value = state.deviceLabel;
+    return hasCodeInHash;
+  }
+
+  function saveCreds() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      baseUrl: state.baseUrl,
+      token: state.token,
+      deviceLabel: state.deviceLabel,
+    }));
+  }
+
+  function clearCreds() {
+    localStorage.removeItem(STORAGE_KEY);
+    state.token = "";
+  }
+
+  function showError(msg) {
+    const el = $("pair-error");
+    if (!msg) { el.classList.remove("show"); el.textContent = ""; return; }
+    el.textContent = msg;
+    el.classList.add("show");
+  }
+
+  function setView(mode) {
+    $("pair-view").classList.toggle("active", mode === "pair");
+    $("chat-view").classList.toggle("active", mode === "chat");
+  }
+
+  function setPhase(phase) {
+    state.phase = phase;
+    const dot = $("status-dot");
+    dot.className = "dot " + (phase === "connected" ? "ok" : phase === "reconnecting" || phase === "connecting" ? "warn" : "err");
+    renderTopology();
+  }
+
+  function renderTopology() {
+    const topo = $("topology");
+    if (!state.token) {
+      topo.textContent = "Pair to connect";
+      return;
+    }
+    const selfLabel = state.cluster?.self_node?.label || state.health?.node?.label || "daemon";
+    const roleObj = state.cluster?.role || state.health?.role;
+    const roleName = typeof roleObj === "string" ? roleObj : (roleObj?.role || "node");
+    let leaderLabel = "";
+    if (roleName === "follower") {
+      const lid = state.cluster?.leader_id || roleObj?.leader_id;
+      const peer = (state.cluster?.peers || []).find((p) => p.node_id === lid);
+      leaderLabel = roleObj?.leader_label || peer?.label || state.cluster?.leader_addr || lid || "leader";
+    }
+    const prefix = state.phase === "connected" ? "" : `[${state.phase}] `;
+    if (roleName === "follower" && leaderLabel) {
+      topo.textContent = `${prefix}${selfLabel} (follower) → leader ${leaderLabel}`;
+    } else if (roleName === "leader") {
+      topo.textContent = `${prefix}${selfLabel} (leader)`;
+    } else {
+      topo.textContent = `${prefix}${selfLabel}`;
+    }
+
+    $("info-url").textContent = state.baseUrl;
+    $("info-node").textContent = `${selfLabel} (${roleName})`;
+    $("info-leader").textContent = roleName === "leader" ? `${selfLabel} (this node)` : (leaderLabel || state.cluster?.leader_addr || "-");
+    $("info-cursor").textContent = `t${state.headCursor.term}:s${state.headCursor.seq}`;
+    $("info-llm").textContent = state.health ? `${state.health.llm_provider} / ${state.health.llm_model}` : "-";
+    $("info-device").textContent = state.deviceLabel || "-";
+  }
+
+  function authHeaders() {
+    const h = { "Content-Type": "application/json" };
+    if (state.token) h["Authorization"] = "Bearer " + state.token;
+    return h;
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(state.baseUrl.replace(/\/$/, "") + path, { headers: authHeaders() });
+    if (res.status === 401) throw new Error("UNAUTHORIZED");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async function apiRpc(requestObj, idempotencyKey) {
+    const frame = {
+      request_id: "mob-" + uuid().slice(0, 10),
+      ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      ...requestObj,
+    };
+    const res = await fetch(state.baseUrl.replace(/\/$/, "") + "/v1/rpc", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify(frame),
+    });
+    if (res.status === 401) throw new Error("UNAUTHORIZED");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function renderMarkdown(raw) {
+    const text = String(raw || "").replace(/\r\n?/g, "\n");
+    const blocks = [];
+    const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let m;
+    while ((m = fenceRe.exec(text)) !== null) {
+      if (m.index > lastIdx) blocks.push({ kind: "text", body: text.slice(lastIdx, m.index) });
+      blocks.push({ kind: "code", lang: m[1], body: m[2] });
+      lastIdx = fenceRe.lastIndex;
+    }
+    if (lastIdx < text.length) blocks.push({ kind: "text", body: text.slice(lastIdx) });
+
+    return blocks.map((b) => {
+      if (b.kind === "code") {
+        return `<pre><code>${escapeHtml(b.body.replace(/\n$/, ""))}</code></pre>`;
+      }
+      return b.body.split(/\n{2,}/).filter((p) => p.trim()).map((para) => {
+        const lines = para.split("\n");
+        if (lines.every((l) => /^\s*[-*•]\s+/.test(l))) {
+          return "<ul>" + lines.map((l) => `<li>${inlineMd(l.replace(/^\s*[-*•]\s+/, ""))}</li>`).join("") + "</ul>";
+        }
+        return `<p>${lines.map(inlineMd).join("<br/>")}</p>`;
+      }).join("");
+    }).join("");
+  }
+
+  function inlineMd(line) {
+    let s = escapeHtml(line);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    return s;
+  }
+
+  function renderWidget(w) {
+    if (!w || w.widget !== "queue_receipt") return "";
+    const items = Array.isArray(w.items) && w.items.length >= 2
+      ? `<ul class="receipt-items">${w.items.map((it) => `<li><span>${escapeHtml(it.title)}</span><span style="color:var(--muted)">${escapeHtml(it.status)}</span></li>`).join("")}</ul>`
+      : "";
+    const next = w.next_step ? `<div class="receipt-next">Next: ${escapeHtml(w.next_step)}</div>` : "";
+    return `<div class="receipt">
+      <div class="receipt-head">
+        <span class="receipt-proj">${escapeHtml(w.project_name || w.project_id)}</span>
+        <span class="receipt-badge">${escapeHtml(w.status)}</span>
+      </div>
+      <div class="receipt-goal">${escapeHtml(w.goal)}</div>
+      <div class="receipt-understood">${escapeHtml(w.understood)}</div>
+      ${items}
+      ${next}
+    </div>`;
+  }
+
+  function upsertEntry(entry) {
+    // Reconcile optimistic send by idempotency_key or message_id
+    if (entry.idempotency_key) {
+      for (const [k, existing] of state.entries.entries()) {
+        if (existing.idempotency_key === entry.idempotency_key && k !== entry.message_id) {
+          state.entries.delete(k);
+        }
+      }
+    }
+    const key = entry.message_id || entry.localId;
+    state.entries.set(key, entry);
+  }
+
+  function sortedEntries() {
+    return Array.from(state.entries.values()).sort((a, b) => {
+      const sa = a.seq > 0 ? a.seq : Number.MAX_SAFE_INTEGER;
+      const sb = b.seq > 0 ? b.seq : Number.MAX_SAFE_INTEGER;
+      if (sa !== sb) return sa - sb;
+      return (a.createdMs || 0) - (b.createdMs || 0);
+    });
+  }
+
+  function renderTimeline(stickToBottom) {
+    const container = $("timeline");
+    const wasNearBottom = stickToBottom || (container.scrollHeight - container.scrollTop - container.clientHeight < 110);
+    const list = sortedEntries();
+    $("load-older").classList.toggle("show", state.hasMore && list.length > 0);
+    $("empty-state").style.display = list.length === 0 ? "block" : "none";
+
+    // Rebuild message nodes cleanly while preserving load-older and empty-state
+    Array.from(container.querySelectorAll(".msg-row")).forEach((n) => n.remove());
+
+    for (const m of list) {
+      const isUser = m.sender !== "assistant" && m.sender !== "system";
+      const row = document.createElement("div");
+      row.className = "msg-row " + (isUser ? "user" : "assistant");
+
+      const bubble = document.createElement("div");
+      bubble.className = "bubble" + (isUser ? "" : " md");
+      if (isUser) {
+        bubble.textContent = m.content;
+      } else {
+        bubble.innerHTML = renderMarkdown(m.content) + (m.widgets || []).map(renderWidget).join("");
+      }
+      row.appendChild(bubble);
+
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      const timeStr = m.created_at ? new Date(m.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+      if (m.delivery === "sending") {
+        meta.textContent = "Sending…";
+      } else if (m.delivery === "failed") {
+        meta.innerHTML = `<span>Failed</span>`;
+        const retry = document.createElement("button");
+        retry.className = "retry-btn";
+        retry.type = "button";
+        retry.textContent = "Retry";
+        retry.onclick = () => sendOptimistic(m.content, m.localId, m.idempotency_key);
+        meta.appendChild(retry);
+      } else {
+        const badges = [timeStr];
+        if (!isUser && m.project_id) badges.push(m.project_id);
+        if (m.requires_reply) badges.push("awaiting reply");
+        meta.textContent = badges.filter(Boolean).join(" · ");
+      }
+      row.appendChild(meta);
+      container.appendChild(row);
+    }
+
+    if (wasNearBottom) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }
+
+  function renderPending() {
+    const bar = $("pending-bar");
+    bar.innerHTML = "";
+    const open = state.pendingReplies.filter((p) => !p.resolved);
+    bar.classList.toggle("show", open.length > 0);
+    for (const p of open) {
+      const card = document.createElement("div");
+      card.className = "pending-card";
+      const title = document.createElement("div");
+      title.className = "pending-title";
+      title.textContent = (p.project_id ? `[${p.project_id}] ` : "") + (p.title || p.kind || "Needs reply");
+      card.appendChild(title);
+
+      const q = document.createElement("div");
+      q.className = "pending-q";
+      q.textContent = p.question || p.content;
+      card.appendChild(q);
+
+      if (Array.isArray(p.choices) && p.choices.length > 0) {
+        const row = document.createElement("div");
+        row.className = "choice-row";
+        for (const ch of p.choices) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "choice-btn";
+          btn.textContent = ch;
+          btn.onclick = () => replyPending(p.message_id, ch);
+          row.appendChild(btn);
+        }
+        card.appendChild(row);
+      }
+      bar.appendChild(card);
+    }
+  }
+
+  function setActivity(activity) {
+    const bar = $("activity-bar");
+    const txt = $("activity-text");
+    if (!activity || activity.state === "idle") {
+      bar.classList.remove("show");
+      return;
+    }
+    if (activity.state === "buffering") {
+      txt.textContent = `Buffering burst (${activity.count || 1})…`;
+    } else if (activity.state === "thinking") {
+      txt.textContent = activity.summary ? `Thinking: ${activity.summary}` : "Thinking…";
+    } else if (activity.state === "composing") {
+      txt.textContent = "Composing reply…";
+    } else {
+      txt.textContent = "Working…";
+    }
+    bar.classList.add("show");
+  }
+
+  function handleEnvelope(env) {
+    if (!env || !env.event) return;
+    if (env.cursor && env.cursor.seq > state.headCursor.seq) {
+      state.headCursor = env.cursor;
+      renderTopology();
+    }
+    const ev = env.event;
+    if (ev.event === "user_message_accepted") {
+      upsertEntry({
+        seq: env.cursor.seq,
+        message_id: ev.message_id,
+        idempotency_key: ev.idempotency_key || null,
+        sender: ev.sender || "user",
+        content: ev.content,
+        widgets: [],
+        requires_reply: false,
+        created_at: env.timestamp,
+        createdMs: Date.parse(env.timestamp) || Date.now(),
+        delivery: "sent",
+      });
+      renderTimeline(true);
+    } else if (ev.event === "outbound_delivered") {
+      upsertEntry({
+        seq: env.cursor.seq,
+        message_id: ev.message_id,
+        sender: "assistant",
+        project_id: ev.project_id || null,
+        content: ev.content,
+        widgets: ev.widgets || [],
+        requires_reply: !!ev.requires_reply,
+        created_at: env.timestamp,
+        createdMs: Date.parse(env.timestamp) || Date.now(),
+        delivery: "sent",
+      });
+      setActivity({ state: "idle" });
+      renderTimeline(true);
+      if (ev.requires_reply) refreshPending();
+    } else if (ev.event === "chat_activity_changed") {
+      setActivity(ev.activity);
+    } else if (ev.event === "pending_reply_resolved") {
+      state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== ev.message_id);
+      renderPending();
+    } else if (ev.event === "runtime_reset") {
+      state.entries.clear();
+      state.pendingReplies = [];
+      state.headCursor = { term: 0, seq: 0 };
+      state.oldestSeq = null;
+      state.hasMore = false;
+      renderPending();
+      renderTimeline(true);
+    }
+  }
+
+  async function refreshPending() {
+    try {
+      const data = await apiGet(`/v1/chat/pending?destination=${encodeURIComponent(DEST)}`);
+      state.pendingReplies = data.items || [];
+      renderPending();
+    } catch {}
+  }
+
+  async function hydrateAndConnect() {
+    clearTimeout(state.reconnectTimer);
+    if (state.ws) { try { state.ws.close(); } catch {} state.ws = null; }
+    setView("chat");
+    setPhase("connecting");
+
+    try {
+      const [health, cluster, page, pending] = await Promise.all([
+        apiGet("/v1/health"),
+        apiGet("/v1/cluster"),
+        apiGet(`/v1/chat/timeline?destination=${encodeURIComponent(DEST)}&limit=50`),
+        apiGet(`/v1/chat/pending?destination=${encodeURIComponent(DEST)}`),
+      ]);
+      state.health = health;
+      state.cluster = cluster;
+      state.headCursor = page.head_cursor || health.head_cursor || { term: 0, seq: 0 };
+      state.hasMore = !!page.has_more;
+      state.oldestSeq = page.oldest_seq || null;
+      for (const e of page.entries || []) {
+        upsertEntry({ ...e, createdMs: Date.parse(e.created_at) || 0, delivery: "sent" });
+      }
+      state.pendingReplies = pending.items || [];
+      renderTopology();
+      renderPending();
+      renderTimeline(true);
+      openWebSocket();
+    } catch (err) {
+      if (String(err.message) === "UNAUTHORIZED") {
+        setPhase("disconnected");
+        showError("Saved token was rejected (401). Please pair again.");
+        setView("pair");
+        return;
+      }
+      setPhase("reconnecting");
+      scheduleReconnect();
+    }
+  }
+
+  function openWebSocket() {
+    const wsBase = state.baseUrl.replace(/\/$/, "").replace(/^https:/, "wss:").replace(/^http:/, "ws:");
+    const ws = new WebSocket(`${wsBase}/v1/ws?token=${encodeURIComponent(state.token)}`);
+    state.ws = ws;
+
+    ws.onopen = () => {
+      state.reconnectDelay = 1000;
+      ws.send(JSON.stringify({
+        request_id: "hello-1",
+        op: "hello",
+        protocol_version: 1,
+        client: { client_id: "pwa-" + uuid().slice(0, 8), surface: "mobile", label: state.deviceLabel },
+        token: state.token,
+      }));
+    };
+
+    ws.onmessage = (ev) => {
+      let frame;
+      try { frame = JSON.parse(ev.data); } catch { return; }
+      if (frame.frame === "hello_ack") {
+        setPhase("connected");
+        ws.send(JSON.stringify({
+          request_id: "sub-1",
+          op: "subscribe",
+          topics: ["chat"],
+          since: state.headCursor,
+          destination: DEST,
+        }));
+      } else if (frame.frame === "event") {
+        handleEnvelope(frame.envelope);
+      } else if (frame.frame === "replay_complete" && frame.head_cursor) {
+        if (frame.head_cursor.seq > state.headCursor.seq) state.headCursor = frame.head_cursor;
+        renderTopology();
+      } else if (frame.frame === "response" && frame.ok === false && frame.error?.code === "unauthorized") {
+        setPhase("disconnected");
+        showError("Device token revoked or unauthorized.");
+        setView("pair");
+      }
+    };
+
+    ws.onclose = () => {
+      if (state.ws !== ws) return;
+      state.ws = null;
+      if (state.token) {
+        setPhase("reconnecting");
+        scheduleReconnect();
+      }
+    };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  }
+
+  function scheduleReconnect() {
+    clearTimeout(state.reconnectTimer);
+    const delay = state.reconnectDelay;
+    state.reconnectDelay = Math.min(delay * 1.7, 15000);
+    state.reconnectTimer = setTimeout(() => {
+      if (state.token) hydrateAndConnect();
+    }, delay);
+  }
+
+  async function sendOptimistic(content, existingLocalId, existingIdem) {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const localId = existingLocalId || ("local-" + uuid().slice(0, 10));
+    const idem = existingIdem || ("mob-" + uuid());
+    upsertEntry({
+      seq: 0,
+      localId,
+      message_id: localId,
+      idempotency_key: idem,
+      sender: "user",
+      content: trimmed,
+      widgets: [],
+      requires_reply: false,
+      created_at: new Date().toISOString(),
+      createdMs: Date.now(),
+      delivery: "sending",
+    });
+    renderTimeline(true);
+
+    try {
+      const resp = await apiRpc({
+        op: "send_message",
+        content: trimmed,
+        destination: DEST,
+        source_surface: "mobile",
+      }, idem);
+      if (resp.ok && resp.payload?.kind === "message_accepted") {
+        state.entries.delete(localId);
+        upsertEntry({
+          seq: resp.payload.cursor?.seq || 0,
+          message_id: resp.payload.message_id,
+          idempotency_key: idem,
+          sender: "user",
+          content: trimmed,
+          widgets: [],
+          requires_reply: false,
+          created_at: new Date().toISOString(),
+          createdMs: Date.now(),
+          delivery: "sent",
+        });
+        renderTimeline(true);
+      } else {
+        throw new Error(resp.error?.message || "send rejected");
+      }
+    } catch {
+      const cur = state.entries.get(localId);
+      if (cur) { cur.delivery = "failed"; renderTimeline(false); }
+    }
+  }
+
+  async function replyPending(pendingMessageId, choiceText) {
+    await sendOptimistic(choiceText);
+    try {
+      await apiRpc({ op: "resolve_pending_reply", message_id: pendingMessageId });
+      state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== pendingMessageId);
+      renderPending();
+    } catch {}
+  }
+
+  // Event bindings
+  $("pair-btn").onclick = async () => {
+    showError("");
+    const baseUrl = $("input-url").value.trim().replace(/\/$/, "");
+    const code = $("input-code").value.trim().toUpperCase();
+    const label = $("input-label").value.trim() || "iPhone";
+    if (!baseUrl || !code) { showError("Enter both Daemon URL and Pairing Code."); return; }
+    $("pair-btn").disabled = true;
+    try {
+      const res = await fetch(baseUrl + "/v1/pair/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, label, surface: "mobile" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.token) {
+        throw new Error(data.error || `Pairing failed (HTTP ${res.status})`);
+      }
+      state.baseUrl = baseUrl;
+      state.token = data.token;
+      state.deviceLabel = data.device?.label || label;
+      saveCreds();
+      await hydrateAndConnect();
+    } catch (err) {
+      showError(err.message || "Could not reach daemon");
+    } finally {
+      $("pair-btn").disabled = false;
+    }
+  };
+
+  $("token-btn").onclick = async () => {
+    showError("");
+    const baseUrl = $("input-url").value.trim().replace(/\/$/, "");
+    const tok = $("input-token").value.trim();
+    const label = $("input-label").value.trim() || "iPhone";
+    if (!baseUrl || !tok) { showError("Enter both Daemon URL and Bearer Token."); return; }
+    state.baseUrl = baseUrl;
+    state.token = tok;
+    state.deviceLabel = label;
+    saveCreds();
+    await hydrateAndConnect();
+  };
+
+  $("composer").onsubmit = (e) => {
+    e.preventDefault();
+    const input = $("msg-input");
+    const text = input.value;
+    if (!text.trim()) return;
+    input.value = "";
+    input.style.height = "auto";
+    sendOptimistic(text);
+  };
+
+  $("msg-input").addEventListener("input", (e) => {
+    const el = e.target;
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 130) + "px";
+  });
+
+  $("load-older").onclick = async () => {
+    if (state.loadingOlder || !state.oldestSeq) return;
+    state.loadingOlder = true;
+    $("load-older").textContent = "Loading…";
+    try {
+      const page = await apiGet(`/v1/chat/timeline?destination=${encodeURIComponent(DEST)}&before_seq=${state.oldestSeq}&limit=50`);
+      state.hasMore = !!page.has_more;
+      if (page.oldest_seq) state.oldestSeq = page.oldest_seq;
+      for (const e of page.entries || []) {
+        upsertEntry({ ...e, createdMs: Date.parse(e.created_at) || 0, delivery: "sent" });
+      }
+      renderTimeline(false);
+    } finally {
+      state.loadingOlder = false;
+      $("load-older").textContent = "Load earlier messages";
+    }
+  };
+
+  $("settings-btn").onclick = () => { renderTopology(); $("sheet-backdrop").classList.add("show"); };
+  $("close-sheet").onclick = () => $("sheet-backdrop").classList.remove("show");
+  $("sheet-backdrop").onclick = (e) => { if (e.target === $("sheet-backdrop")) $("sheet-backdrop").classList.remove("show"); };
+  $("reconnect-btn").onclick = () => { $("sheet-backdrop").classList.remove("show"); hydrateAndConnect(); };
+  $("unpair-btn").onclick = () => {
+    $("sheet-backdrop").classList.remove("show");
+    clearTimeout(state.reconnectTimer);
+    if (state.ws) { try { state.ws.close(); } catch {} state.ws = null; }
+    clearCreds();
+    state.entries.clear();
+    state.pendingReplies = [];
+    setPhase("disconnected");
+    setView("pair");
+  };
+
+  // Boot
+  const hasCodeInHash = loadCreds();
+  if (state.token && !hasCodeInHash) {
+    hydrateAndConnect();
+  } else {
+    setView("pair");
+  }
+})();
+</script>
+</body>
+</html>
+"##;

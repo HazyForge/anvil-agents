@@ -561,6 +561,8 @@ impl PeerMeshManager {
                 applied += 1;
             }
         }
+        self.runtime
+            .apply_replicated_chat_activities(batch.chat_activities);
         Ok(applied)
     }
 }

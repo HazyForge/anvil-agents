@@ -1,0 +1,157 @@
+//! UniFFI-exported data model, errors, and observer interface for native iOS (SwiftUI)
+//! and Android (Kotlin/Compose) visual shells.
+
+use thiserror::Error;
+
+/// Error surface returned across the UniFFI boundary to Swift/Kotlin callers.
+#[derive(Debug, Clone, PartialEq, Eq, Error, uniffi::Error)]
+pub enum MobileClientError {
+    #[error("invalid input: {message}")]
+    InvalidInput { message: String },
+    #[error("unauthorized: {message}")]
+    Unauthorized { message: String },
+    #[error("network error: {message}")]
+    Network { message: String },
+    #[error("protocol error: {message}")]
+    Protocol { message: String },
+}
+
+/// High-level connection lifecycle state displayed by the thin visual shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileConnectionPhase {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    AuthFailed,
+}
+
+/// Live chat activity indicator mirrored from the Leader (even when connected to a Follower).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileChatActivity {
+    Idle,
+    Buffering { count: u32 },
+    Thinking { summary: String },
+    Composing,
+}
+
+/// Delivery status for user-authored chat messages.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDeliveryState {
+    Sending,
+    Sent,
+    Failed { reason: String },
+}
+
+/// Sender role for message alignment and styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileSenderKind {
+    User,
+    Assistant,
+    System,
+}
+
+/// One row inside an inline project queue receipt card.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileReceiptItem {
+    pub title: String,
+    pub status: String,
+}
+
+/// Structured, read-only inline project queue receipt attached to an assistant reply.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileQueueReceipt {
+    pub receipt_key: String,
+    pub supersedes_key: Option<String>,
+    pub project_id: String,
+    pub project_name: String,
+    pub goal: String,
+    pub understood: String,
+    pub status: String,
+    pub next_step: Option<String>,
+    pub stack_revision: u64,
+    pub items: Vec<MobileReceiptItem>,
+}
+
+/// One unified item in the mobile chat timeline (durable daemon message or optimistic local send).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileChatMessage {
+    pub id: String,
+    pub seq: u64,
+    pub sender_kind: MobileSenderKind,
+    pub sender_label: String,
+    pub content: String,
+    pub project_id: Option<String>,
+    pub lane: Option<String>,
+    pub receipts: Vec<MobileQueueReceipt>,
+    pub requires_reply: bool,
+    pub delivery_state: MobileDeliveryState,
+    pub idempotency_key: Option<String>,
+    pub created_at_epoch_ms: i64,
+}
+
+/// Unresolved actionable question or blocker awaiting a user tap/reply.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePendingReply {
+    pub message_id: String,
+    pub seq: u64,
+    pub project_id: Option<String>,
+    pub kind: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub question: Option<String>,
+    pub choices: Vec<String>,
+    pub created_at_epoch_ms: i64,
+}
+
+/// Cluster & daemon topology summary so the mobile header clearly reflects Follower -> Leader routing.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileClusterSummary {
+    pub target_url: String,
+    pub node_id: String,
+    pub node_label: String,
+    pub role: String,
+    pub term: u64,
+    pub leader_id: Option<String>,
+    pub leader_label: Option<String>,
+    pub leader_addr: Option<String>,
+    pub head_seq: u64,
+    pub llm_provider: String,
+    pub llm_model: String,
+    pub llm_configured: bool,
+    pub mesh_provider: String,
+    pub mesh_online: bool,
+    pub online_peer_count: u32,
+}
+
+/// Paired device credentials returned once after claiming a pairing code.
+/// The thin SwiftUI shell persists these in iOS Keychain and passes them back to `connect()`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileCredentials {
+    pub base_url: String,
+    pub bearer_token: String,
+    pub device_id: String,
+    pub device_label: String,
+}
+
+/// Complete, immutable UI snapshot pushed from Rust to SwiftUI on every state change.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileChatSnapshot {
+    pub connection_phase: MobileConnectionPhase,
+    pub server_url: String,
+    pub destination: String,
+    pub device_label: Option<String>,
+    pub cluster: Option<MobileClusterSummary>,
+    pub activity: MobileChatActivity,
+    pub messages: Vec<MobileChatMessage>,
+    pub pending_replies: Vec<MobilePendingReply>,
+    pub has_more_history: bool,
+    pub is_loading_history: bool,
+    pub last_error: Option<String>,
+}
+
+/// Callback implemented by the thin SwiftUI/Kotlin shell to receive immutable state snapshots.
+#[uniffi::export(callback_interface)]
+pub trait MobileChatObserver: Send + Sync {
+    fn on_state_changed(&self, snapshot: MobileChatSnapshot);
+}

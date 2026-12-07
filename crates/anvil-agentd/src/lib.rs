@@ -10,6 +10,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod http;
+pub mod mobile_web;
 pub mod peer_mesh;
 pub mod remote_worker;
 pub mod server;
