@@ -426,9 +426,14 @@ impl ProjectRegistry {
     /// Insert or update a durable [`ScheduledTask`] on the Global Scheduler and broadcast `ScheduledTaskChanged`.
     pub async fn upsert_scheduled_task(&self, task: ScheduledTask) -> Result<ScheduledTask> {
         self.store.upsert_scheduled_task(&task).await?;
+        let action = if task.fire_count > 0 && task.last_fired_at == Some(task.updated_at) {
+            "fired"
+        } else {
+            "upserted"
+        };
         let _ = self.events.send(ProjectEvent::ScheduledTaskChanged {
             task: task.clone(),
-            action: "upserted".to_string(),
+            action: action.to_string(),
         });
         Ok(task)
     }

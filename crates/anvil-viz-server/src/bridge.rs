@@ -4264,16 +4264,24 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                let saved: AgentProfile = serde_json::from_value(val["profile"].clone())
-                    .map_err(|e| format!("failed to parse saved agent profile: {e}"))?;
-                return Ok(saved);
+            match frame {
+                anvil_protocol::DaemonWireFrame::Response {
+                    payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                    ..
+                } => {
+                    let saved: AgentProfile = serde_json::from_value(val["profile"].clone())
+                        .map_err(|e| format!("failed to parse saved agent profile: {e}"))?;
+                    return Ok(saved);
+                }
+                anvil_protocol::DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => {
+                    return Err(err.message);
+                }
+                _ => {
+                    return Err("unexpected response payload from UpsertAgentProfile".into());
+                }
             }
-            return Err("unexpected response payload from UpsertAgentProfile".into());
         }
         let mut parsed: AgentProfile = serde_json::from_value(profile_json)
             .map_err(|e| format!("invalid agent profile JSON: {e}"))?;

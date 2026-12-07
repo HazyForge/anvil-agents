@@ -444,5 +444,28 @@ async fn readonly_leases_coexist_with_readwrite_and_agent_profiles_persist() {
 
         assert!(reg.delete_agent_profile(&pid, "lean-verifier").await.unwrap());
         assert!(reg.list_agent_profiles(&pid).await.unwrap().is_empty());
+
+        // Global Agent Hall scope (`project_id = "*"`) must preserve `"*"` across `ProjectId::new("*")`
+        // and be visible from every project via `get_agent_profile` and `list_agent_profiles`!
+        assert_eq!(ProjectId::new("*").as_str(), "*");
+        let global_prof = AgentProfile::new_global(
+            "drift-watch",
+            "API & Diff Drift Watch",
+            "Shared read-only auditor across all projects",
+            "Inspect git diff and propose review if needed.",
+        );
+        assert_eq!(global_prof.project_id.as_str(), "*");
+        reg.upsert_agent_profile(global_prof).await.unwrap();
+        let fetched_global = reg
+            .get_agent_profile(&pid, "drift-watch")
+            .await
+            .unwrap()
+            .expect("global '*' profile must resolve when queried by a concrete project_id");
+        assert_eq!(fetched_global.id, "drift-watch");
+        let proj_listed = reg.list_agent_profiles(&pid).await.unwrap();
+        assert!(proj_listed.iter().any(|p| p.id == "drift-watch"));
+        let all_global = reg.list_global_agent_profiles().await.unwrap();
+        assert_eq!(all_global.len(), 1);
+        assert_eq!(all_global[0].id, "drift-watch");
     }
 }
