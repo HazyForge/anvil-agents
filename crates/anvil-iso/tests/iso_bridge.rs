@@ -3460,17 +3460,30 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
             if id == "spec_prop_global_grill-me-scout" && lbl == "SCAN"
     )));
 
-    // 3. Prominent unclipped nameplates + floating name badges for both agents!
+    // 3. Standing 3D roadside billboard banners (twin posts + billboard face) with ZERO stacked badges!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::FloorCaption { id, title, .. }
-            if id == "spec_nameplate_global_grill-me-scout" && title.contains("GRILL-ME SCOUT")
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "spec_sign_board_global_grill-me-scout" && lbl.contains("GRILL-ME SCOUT")
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
-            if id == "spec_name_badge_global_drift-watch" && text.contains("Drift Watch")
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "spec_sign_board_global_drift-watch" && lbl.contains("DRIFT WATCH")
     )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, .. }
+            if id == "spec_sign_post_l_global_grill-me-scout"
+    )));
+    assert!(
+        !scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::IsoBadge { id, .. }
+                if id.starts_with("spec_name_badge_") || id.starts_with("spec_trig_badge_")
+        )),
+        "must not stack floating name/trigger badges on top of the agent factory"
+    );
 
     // 4. Self-tuning dial & animated green feedback wire back to Global Scheduler!
     assert!(scene.primitives.iter().any(|p| matches!(
