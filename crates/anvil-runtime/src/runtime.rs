@@ -5652,6 +5652,7 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
             let ops_agent = Arc::clone(&self.ops_agent);
             let ev_tx = events.clone();
             let pid = req.project_id.clone();
+            let pid_display = pid.to_string();
             let topic = req.topic.clone();
             let target_hint = req.target_node.clone();
             let pkt_id = packet_id.clone();
@@ -5702,8 +5703,7 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
                 packet_id: packet_id.clone(),
                 dispatched_async: true,
                 summary: format!(
-                    "Scheduled internal ops packet `{packet_id}` to System Ops (`lane_ops`). When finished, a return `OPS` packet will automatically dock at `{}`'s PM Inbox Queue to resume work.",
-                    req.project_id
+                    "Scheduled internal ops packet `{packet_id}` to System Ops (`lane_ops`). When finished, a return `OPS` packet will automatically dock at `{pid_display}`'s PM Inbox Queue to resume work."
                 ),
                 model: self.ops_agent.model_name().map(str::to_string),
                 tool_calls_executed: 0,
