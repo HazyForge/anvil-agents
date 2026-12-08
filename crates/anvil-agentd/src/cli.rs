@@ -489,7 +489,7 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
         Some(
             client
                 .subscribe(
-                    SubscriptionTopic::chat_only(),
+                    vec![SubscriptionTopic::Chat, SubscriptionTopic::Cluster],
                     Some(head),
                     destination.clone(),
                     ClientSurface::Cli,
@@ -514,27 +514,67 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(rem, stream.recv()).await {
                 Ok(Some(DaemonWireFrame::Event { envelope })) => {
-                    if let DaemonEvent::OutboundDelivered {
-                        content,
-                        widgets,
-                        requires_reply,
-                        ..
-                    } = envelope.event
-                    {
-                        println!("\n[assistant] {content}");
-                        for w in widgets {
-                            let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
-                            println!("  [receipt: {} | {}] {} — {}", r.project_id, r.status, r.goal, r.understood);
-                            if r.items.len() >= 2 {
-                                for it in &r.items {
-                                    println!("     • {} [{}]", it.title, it.status);
+                    match envelope.event {
+                        DaemonEvent::OpsCodeStarted {
+                            target_node_label,
+                            language,
+                            code_preview,
+                            ..
+                        } => {
+                            println!("\n[ops:{target_node_label} {language}] $ {code_preview}");
+                        }
+                        DaemonEvent::OpsCodeChunk {
+                            target_node_label,
+                            stream: kind,
+                            data,
+                            ..
+                        } => {
+                            for line in data.split_inclusive('\n') {
+                                match kind {
+                                    OpsStreamKind::Stdout => {
+                                        print!("[ops:{target_node_label}] {line}");
+                                        let _ = std::io::stdout().flush();
+                                    }
+                                    OpsStreamKind::Stderr => {
+                                        eprint!("[ops:{target_node_label} stderr] {line}");
+                                        let _ = std::io::stderr().flush();
+                                    }
                                 }
                             }
                         }
-                        if requires_reply {
-                            println!("  [awaiting your reply]");
+                        DaemonEvent::OpsCodeFinished {
+                            target_node_label,
+                            ok,
+                            exit_code,
+                            duration_ms,
+                            ..
+                        } => {
+                            println!(
+                                "[ops:{target_node_label}] done ok={ok} exit={exit_code} ({duration_ms}ms)"
+                            );
                         }
-                        break;
+                        DaemonEvent::OutboundDelivered {
+                            content,
+                            widgets,
+                            requires_reply,
+                            ..
+                        } => {
+                            println!("\n[assistant] {content}");
+                            for w in widgets {
+                                let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
+                                println!("  [receipt: {} | {}] {} — {}", r.project_id, r.status, r.goal, r.understood);
+                                if r.items.len() >= 2 {
+                                    for it in &r.items {
+                                        println!("     • {} [{}]", it.title, it.status);
+                                    }
+                                }
+                            }
+                            if requires_reply {
+                                println!("  [awaiting your reply]");
+                            }
+                            break;
+                        }
+                        _ => {}
                     }
                 }
                 Ok(Some(_)) => continue,
@@ -582,7 +622,7 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
     let mut target_worker: Option<String> = None;
     let mut stream = client
         .subscribe(
-            SubscriptionTopic::chat_only(),
+            vec![SubscriptionTopic::Chat, SubscriptionTopic::Cluster],
             Some(page.head_cursor),
             destination.clone(),
             ClientSurface::Tui,
@@ -632,20 +672,61 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
             maybe_frame = stream.recv() => {
                 match maybe_frame {
                     Some(DaemonWireFrame::Event { envelope }) => {
-                        if let DaemonEvent::OutboundDelivered { content, widgets, requires_reply, .. } = envelope.event {
-                            println!("\n[assistant] {content}");
-                            for w in widgets {
-                                let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
-                                println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
-                                if r.items.len() >= 2 {
-                                    for it in &r.items {
-                                        println!("       • {} [{}]", it.title, it.status);
+                        match envelope.event {
+                            DaemonEvent::OpsCodeStarted {
+                                target_node_label,
+                                language,
+                                code_preview,
+                                ..
+                            } => {
+                                println!("\n[ops:{target_node_label} {language}] $ {code_preview}");
+                            }
+                            DaemonEvent::OpsCodeChunk {
+                                target_node_label,
+                                stream: kind,
+                                data,
+                                ..
+                            } => {
+                                for line in data.split_inclusive('\n') {
+                                    match kind {
+                                        OpsStreamKind::Stdout => {
+                                            print!("[ops:{target_node_label}] {line}");
+                                            let _ = std::io::stdout().flush();
+                                        }
+                                        OpsStreamKind::Stderr => {
+                                            eprint!("[ops:{target_node_label} stderr] {line}");
+                                            let _ = std::io::stderr().flush();
+                                        }
                                     }
                                 }
                             }
-                            if requires_reply {
-                                println!("   └─ [reply requested]");
+                            DaemonEvent::OpsCodeFinished {
+                                target_node_label,
+                                ok,
+                                exit_code,
+                                duration_ms,
+                                ..
+                            } => {
+                                println!(
+                                    "[ops:{target_node_label}] done ok={ok} exit={exit_code} ({duration_ms}ms)"
+                                );
                             }
+                            DaemonEvent::OutboundDelivered { content, widgets, requires_reply, .. } => {
+                                println!("\n[assistant] {content}");
+                                for w in widgets {
+                                    let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
+                                    println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
+                                    if r.items.len() >= 2 {
+                                        for it in &r.items {
+                                            println!("       • {} [{}]", it.title, it.status);
+                                        }
+                                    }
+                                }
+                                if requires_reply {
+                                    println!("   └─ [reply requested]");
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     None => break,

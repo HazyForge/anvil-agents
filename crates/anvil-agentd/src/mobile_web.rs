@@ -254,6 +254,58 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     }
     @keyframes pulse { 0%,100% { opacity: 0.35; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.15); } }
 
+    /* Live Ops Code Stream drawer */
+    #ops-stream-bar {
+      display: none; flex-direction: column; gap: 6px;
+      padding: 8px 10px; background: #090d16;
+      border-top: 1px solid rgba(56, 189, 248, 0.28);
+      max-height: 36vh; overflow-y: auto; flex-shrink: 0;
+    }
+    #ops-stream-bar.show { display: flex; }
+    .ops-bar-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11.5px; font-weight: 700; color: #bae6fd;
+    }
+    .ops-bar-actions { display: flex; align-items: center; gap: 6px; }
+    .ops-mini-btn {
+      background: var(--surface-2); color: var(--muted);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .ops-stop-btn {
+      background: rgba(239,68,68,0.2); color: #fecaca;
+      border: 1px solid rgba(239,68,68,0.5); border-radius: 8px;
+      padding: 2px 8px; font-size: 11px; font-weight: 700; cursor: pointer;
+    }
+    .ops-run-card {
+      background: #0d1322; border: 1px solid rgba(148,163,184,0.2);
+      border-radius: 10px; overflow: hidden;
+    }
+    .ops-run-card.running { border-color: rgba(34,197,94,0.55); }
+    .ops-run-card.failed, .ops-run-card.timed_out { border-color: rgba(239,68,68,0.5); }
+    .ops-run-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 8px; background: #131b2e; border-bottom: 1px solid rgba(148,163,184,0.12);
+      font-size: 11px;
+    }
+    .ops-run-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .ops-run-node { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; color: #38bdf8; }
+    .ops-run-lang { background: rgba(148,163,184,0.16); color: #cbd5e1; border-radius: 999px; padding: 1px 6px; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+    .ops-run-status { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: var(--muted); }
+    .ops-run-status.running { color: #4ade80; font-weight: 700; }
+    .ops-run-status.failed, .ops-run-status.timed_out { color: #f87171; font-weight: 700; }
+    .ops-run-preview {
+      padding: 4px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px; color: #94a3b8; border-bottom: 1px solid rgba(148,163,184,0.08);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .ops-run-out {
+      margin: 0; padding: 7px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px; line-height: 1.4; max-height: 150px; overflow-y: auto;
+      white-space: pre-wrap; word-break: break-word; color: #e2e8f0;
+    }
+    .ops-run-err { color: #fca5a5; }
+
     /* Target worker host selector bar */
     #worker-bar {
       display: flex; align-items: center; gap: 6px;
@@ -372,6 +424,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       <button id="load-older" type="button">Load earlier messages</button>
       <div id="empty-state" class="empty-state">Connected. Send a message below to chat with your Anvil leader daemon.</div>
     </div>
+    <div id="ops-stream-bar"></div>
     <div id="activity-bar"><span class="pulse"></span><span id="activity-text">Thinking…</span></div>
     <div id="worker-bar"><span class="worker-label">Work on:</span></div>
     <form id="composer" autocomplete="off">
@@ -416,6 +469,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     hasMore: false,
     loadingOlder: false,
     entries: new Map(), // key -> normalized message
+    opsRuns: new Map(), // `${exec_id}:${node_id}` -> live ops stream
+    opsDismissedBeforeMs: 0,
     pendingReplies: [],
     cluster: null,
     health: null,
@@ -807,6 +862,95 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     bar.classList.add("show");
   }
 
+  function renderOpsStreams() {
+    const bar = $("ops-stream-bar");
+    if (!bar) return;
+    const all = Array.from(state.opsRuns.values()).filter(
+      (r) => r.status === "running" || (r.updatedMs || 0) > state.opsDismissedBeforeMs
+    );
+    bar.classList.toggle("show", all.length > 0);
+    if (all.length === 0) {
+      bar.innerHTML = "";
+      return;
+    }
+    const recent = all.slice(-4);
+    const activeCount = recent.filter((r) => r.status === "running").length;
+    bar.innerHTML = "";
+
+    const head = document.createElement("div");
+    head.className = "ops-bar-head";
+    head.innerHTML = `<span>${activeCount > 0 ? `Live Ops Code Stream (${activeCount} running)` : `Recent Ops Output (${recent.length})`}</span>`;
+    const actions = document.createElement("div");
+    actions.className = "ops-bar-actions";
+    if (activeCount === 0) {
+      const hide = document.createElement("button");
+      hide.type = "button";
+      hide.className = "ops-mini-btn";
+      hide.textContent = "Hide";
+      hide.onclick = () => { state.opsDismissedBeforeMs = Date.now(); renderOpsStreams(); };
+      actions.appendChild(hide);
+    }
+    head.appendChild(actions);
+    bar.appendChild(head);
+
+    for (const r of recent) {
+      const card = document.createElement("div");
+      card.className = `ops-run-card ${r.status}`;
+
+      const rhead = document.createElement("div");
+      rhead.className = "ops-run-head";
+      const statusText = r.status === "running"
+        ? "LIVE"
+        : r.status === "ok"
+          ? `exit 0${r.durationMs != null ? ` · ${r.durationMs}ms` : ""}`
+          : r.status === "cancelled"
+            ? "CANCELLED"
+            : r.status === "timed_out"
+              ? "TIMEOUT"
+              : `exit ${r.exitCode ?? -1}`;
+      rhead.innerHTML = `<div class="ops-run-meta"><span class="ops-run-node">${escapeHtml(r.nodeLabel)}</span><span class="ops-run-lang">${escapeHtml(r.language)}</span><span class="ops-run-status ${escapeHtml(r.status)}">${escapeHtml(statusText)}</span></div>`;
+      if (r.status === "running") {
+        const stop = document.createElement("button");
+        stop.type = "button";
+        stop.className = "ops-stop-btn";
+        stop.textContent = "Stop";
+        stop.onclick = () => { apiRpc({ op: "cancel_ops_code", exec_id: r.execId }).catch(() => {}); };
+        rhead.appendChild(stop);
+      }
+      card.appendChild(rhead);
+
+      if (r.codePreview) {
+        const prev = document.createElement("div");
+        prev.className = "ops-run-preview";
+        prev.textContent = "$ " + r.codePreview;
+        card.appendChild(prev);
+      }
+
+      const out = document.createElement("pre");
+      out.className = "ops-run-out";
+      if (!r.chunks.length && !r.error) {
+        out.textContent = r.status === "running" ? "Streaming output…" : "(no output)";
+      } else {
+        for (const ch of r.chunks) {
+          const sp = document.createElement("span");
+          if (ch.stream === "stderr") sp.className = "ops-run-err";
+          sp.textContent = ch.data;
+          out.appendChild(sp);
+        }
+        if (r.error) {
+          const errSp = document.createElement("span");
+          errSp.className = "ops-run-err";
+          errSp.textContent = "\n[error] " + r.error;
+          out.appendChild(errSp);
+        }
+      }
+      card.appendChild(out);
+      bar.appendChild(card);
+      out.scrollTop = out.scrollHeight;
+    }
+    bar.scrollTop = bar.scrollHeight;
+  }
+
   function handleEnvelope(env) {
     if (!env || !env.event) return;
     if (env.cursor && env.cursor.seq > state.headCursor.seq) {
@@ -849,14 +993,91 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     } else if (ev.event === "pending_reply_resolved") {
       state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== ev.message_id);
       renderPending();
+    } else if (ev.event === "ops_code_started") {
+      const key = `${ev.exec_id}:${ev.target_node_id}`;
+      state.opsRuns.set(key, {
+        key,
+        execId: ev.exec_id,
+        nodeId: ev.target_node_id,
+        nodeLabel: ev.target_node_label || ev.target_node_id,
+        language: ev.language || "python",
+        codePreview: ev.code_preview || "",
+        status: "running",
+        exitCode: null,
+        durationMs: null,
+        error: null,
+        chunks: [],
+        updatedMs: Date.now(),
+      });
+      if (state.opsRuns.size > 16) {
+        const oldestKey = state.opsRuns.keys().next().value;
+        if (oldestKey) state.opsRuns.delete(oldestKey);
+      }
+      renderOpsStreams();
+    } else if (ev.event === "ops_code_chunk") {
+      const key = `${ev.exec_id}:${ev.target_node_id}`;
+      let run = state.opsRuns.get(key);
+      if (!run) {
+        run = {
+          key,
+          execId: ev.exec_id,
+          nodeId: ev.target_node_id,
+          nodeLabel: ev.target_node_label || ev.target_node_id,
+          language: "python",
+          codePreview: "",
+          status: "running",
+          exitCode: null,
+          durationMs: null,
+          error: null,
+          chunks: [],
+          updatedMs: Date.now(),
+        };
+        state.opsRuns.set(key, run);
+      }
+      if (run.chunks.length < 300) {
+        run.chunks.push({ stream: ev.stream || "stdout", data: ev.data || "" });
+      }
+      run.updatedMs = Date.now();
+      renderOpsStreams();
+    } else if (ev.event === "ops_code_finished") {
+      const key = `${ev.exec_id}:${ev.target_node_id}`;
+      let run = state.opsRuns.get(key);
+      if (!run) {
+        run = {
+          key,
+          execId: ev.exec_id,
+          nodeId: ev.target_node_id,
+          nodeLabel: ev.target_node_label || ev.target_node_id,
+          language: ev.language || "python",
+          codePreview: "",
+          status: "ok",
+          exitCode: null,
+          durationMs: null,
+          error: null,
+          chunks: [],
+          updatedMs: Date.now(),
+        };
+        state.opsRuns.set(key, run);
+      }
+      run.status = ev.cancelled ? "cancelled" : ev.timed_out ? "timed_out" : ev.ok ? "ok" : "failed";
+      run.exitCode = ev.exit_code;
+      run.durationMs = ev.duration_ms;
+      run.error = ev.error || null;
+      if (!run.chunks.length && ev.output_excerpt) {
+        run.chunks.push({ stream: ev.ok ? "stdout" : "stderr", data: ev.output_excerpt + "\n" });
+      }
+      run.updatedMs = Date.now();
+      renderOpsStreams();
     } else if (ev.event === "peer_status_changed" || ev.event === "leadership_changed") {
       apiGet("/v1/cluster").then((c) => { state.cluster = c; renderTopology(); }).catch(() => {});
     } else if (ev.event === "runtime_reset") {
       state.entries.clear();
+      state.opsRuns.clear();
       state.pendingReplies = [];
       state.headCursor = { term: 0, seq: 0 };
       state.oldestSeq = null;
       state.hasMore = false;
+      renderOpsStreams();
       renderPending();
       renderTimeline(true);
     }

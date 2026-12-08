@@ -20,7 +20,51 @@ use anvil_protocol::{
     DaemonEventEnvelope, DaemonWireFrame, EventCursor, SubscriptionTopic, WorkspaceHostStatus,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::bridge::{map_categorizer_event, map_outbound_event};
+
+/// Live Ops code execution stream event relayed from `anvil-agentd` into `anvil-viz-server`
+/// so Studio browsers observe real-time stdout/stderr chunks from any cluster node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OpsCodeStreamEventDto {
+    Started {
+        exec_id: String,
+        node_id: String,
+        node_label: String,
+        language: String,
+        caller: String,
+        code_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        timestamp_ms: i64,
+    },
+    Chunk {
+        exec_id: String,
+        node_id: String,
+        node_label: String,
+        stream: String,
+        seq: u64,
+        data: String,
+    },
+    Finished {
+        exec_id: String,
+        node_id: String,
+        node_label: String,
+        language: String,
+        ok: bool,
+        exit_code: i32,
+        timed_out: bool,
+        cancelled: bool,
+        truncated: bool,
+        duration_ms: u64,
+        output_excerpt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        timestamp_ms: i64,
+    },
+}
 
 /// Environment-driven attachment config for `anvil-viz-server`.
 #[derive(Debug, Clone)]
@@ -631,6 +675,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
 #[derive(Debug, Clone)]
 pub enum DaemonPumpUpdate {
     Viz(VizEvent),
+    OpsCode(OpsCodeStreamEventDto),
     RuntimeReset,
     ClusterChanged,
     BurstConfigUpdated {
@@ -687,6 +732,88 @@ where
                             DaemonEvent::PeerStatusChanged { .. }
                             | DaemonEvent::LeadershipChanged { .. } => {
                                 on_update(DaemonPumpUpdate::ClusterChanged).await;
+                            }
+                            DaemonEvent::OpsCodeStarted {
+                                exec_id,
+                                target_node_id,
+                                target_node_label,
+                                language,
+                                caller,
+                                code_preview,
+                                cwd,
+                            } => {
+                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                    cursor = envelope.cursor;
+                                }
+                                on_update(DaemonPumpUpdate::OpsCode(
+                                    OpsCodeStreamEventDto::Started {
+                                        exec_id: exec_id.clone(),
+                                        node_id: target_node_id.to_string(),
+                                        node_label: target_node_label.clone(),
+                                        language: language.as_str().to_string(),
+                                        caller: caller.clone(),
+                                        code_preview: code_preview.clone(),
+                                        cwd: cwd.clone(),
+                                        timestamp_ms: envelope.timestamp.timestamp_millis(),
+                                    },
+                                ))
+                                .await;
+                            }
+                            DaemonEvent::OpsCodeChunk {
+                                exec_id,
+                                target_node_id,
+                                target_node_label,
+                                stream,
+                                seq,
+                                data,
+                            } => {
+                                on_update(DaemonPumpUpdate::OpsCode(
+                                    OpsCodeStreamEventDto::Chunk {
+                                        exec_id: exec_id.clone(),
+                                        node_id: target_node_id.to_string(),
+                                        node_label: target_node_label.clone(),
+                                        stream: stream.as_str().to_string(),
+                                        seq: *seq,
+                                        data: data.clone(),
+                                    },
+                                ))
+                                .await;
+                            }
+                            DaemonEvent::OpsCodeFinished {
+                                exec_id,
+                                target_node_id,
+                                target_node_label,
+                                language,
+                                ok,
+                                exit_code,
+                                timed_out,
+                                cancelled,
+                                truncated,
+                                duration_ms,
+                                output_excerpt,
+                                error,
+                            } => {
+                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                    cursor = envelope.cursor;
+                                }
+                                on_update(DaemonPumpUpdate::OpsCode(
+                                    OpsCodeStreamEventDto::Finished {
+                                        exec_id: exec_id.clone(),
+                                        node_id: target_node_id.to_string(),
+                                        node_label: target_node_label.clone(),
+                                        language: language.as_str().to_string(),
+                                        ok: *ok,
+                                        exit_code: *exit_code,
+                                        timed_out: *timed_out,
+                                        cancelled: *cancelled,
+                                        truncated: *truncated,
+                                        duration_ms: *duration_ms,
+                                        output_excerpt: output_excerpt.clone(),
+                                        error: error.clone(),
+                                        timestamp_ms: envelope.timestamp.timestamp_millis(),
+                                    },
+                                ))
+                                .await;
                             }
                             DaemonEvent::WorkspaceReplicated { .. } => {
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {

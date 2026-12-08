@@ -905,6 +905,69 @@ export interface DaemonClusterSnapshot {
   }>;
 }
 
+export interface OpsCodeChunkDto {
+  stream: string;
+  seq: number;
+  data: string;
+}
+
+export interface OpsCodeRunDto {
+  key: string;
+  exec_id: string;
+  node_id: string;
+  node_label: string;
+  language: string;
+  caller: string;
+  code_preview: string;
+  cwd?: string;
+  status: "running" | "ok" | "failed" | "timed_out" | "cancelled" | string;
+  exit_code?: number;
+  duration_ms?: number;
+  truncated: boolean;
+  error?: string;
+  started_at_ms: number;
+  finished_at_ms?: number;
+  chunks: OpsCodeChunkDto[];
+}
+
+export type OpsCodeStreamEventDto =
+  | {
+      type: "started";
+      exec_id: string;
+      node_id: string;
+      node_label: string;
+      language: string;
+      caller: string;
+      code_preview: string;
+      cwd?: string;
+      timestamp_ms: number;
+    }
+  | {
+      type: "chunk";
+      exec_id: string;
+      node_id: string;
+      node_label: string;
+      stream: string;
+      seq: number;
+      data: string;
+    }
+  | {
+      type: "finished";
+      exec_id: string;
+      node_id: string;
+      node_label: string;
+      language: string;
+      ok: boolean;
+      exit_code: number;
+      timed_out: boolean;
+      cancelled: boolean;
+      truncated: boolean;
+      duration_ms: number;
+      output_excerpt: string;
+      error?: string;
+      timestamp_ms: number;
+    };
+
 export type ServerWireMsg =
   | {
       kind: "snapshot";
@@ -913,12 +976,17 @@ export type ServerWireMsg =
       global_context_prompt: string;
       global_context: GlobalProjectContextSnapshot;
       llm_status: LlmProviderStatus;
+      ops_runs?: OpsCodeRunDto[];
     }
   | {
       kind: "event";
       event: VizEvent;
       global_context_prompt: string;
       global_context: GlobalProjectContextSnapshot;
+    }
+  | {
+      kind: "ops_code_event";
+      event: OpsCodeStreamEventDto;
     }
   | {
       kind: "config_updated";

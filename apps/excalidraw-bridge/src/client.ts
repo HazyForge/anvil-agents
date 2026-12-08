@@ -9,6 +9,7 @@ import type {
   HarnessEventRecordSnapshot,
   LocalDirBrowseListing,
   OpenInEditorResult,
+  OpsCodeRunDto,
   ProjectPropertiesSnapshot,
   RecordedSimulation,
   SavedRecordingMeta,
@@ -93,6 +94,17 @@ export const bridgeApi = {
     }),
   connectDaemonPeer: (addr: string) =>
     postJson<{ ok: boolean; result: unknown }>("/api/daemon/peers/connect", { addr }),
+  listOpsRuns: () => getJson<{ ok: boolean; runs: OpsCodeRunDto[] }>("/api/ops/runs"),
+  runOpsCode: (opts: {
+    code: string;
+    language?: string;
+    target_node?: string;
+    cwd?: string;
+    timeout_secs?: number;
+    args?: string[];
+  }) => postJson<{ ok: boolean; result: unknown }>("/api/ops/run", opts),
+  cancelOpsCode: (exec_id: string) =>
+    postJson<{ ok: boolean; message: string }>("/api/ops/cancel", { exec_id }),
   flushBurst: () => postJson("/api/messages/flush"),
   updateBurstConfig: (cfg: BurstConfigDto) => postJson("/api/messages/config", cfg),
   seedWorkspace: () => postJson("/api/projects/seed-workspace"),

@@ -72,6 +72,218 @@ impl BurstConfigDto {
     }
 }
 
+/// One streamed output chunk stored on an [`OpsCodeRunDto`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpsCodeChunkDto {
+    pub stream: String,
+    pub seq: u64,
+    pub data: String,
+}
+
+/// Rolling live/recent Ops code execution state included in `/api/state`, `/api/ops/runs`,
+/// and updated incrementally over `/ws` via `ServerWireMsg::OpsCodeEvent`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpsCodeRunDto {
+    pub key: String,
+    pub exec_id: String,
+    pub node_id: String,
+    pub node_label: String,
+    pub language: String,
+    pub caller: String,
+    pub code_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// `"running"`, `"ok"`, `"failed"`, `"timed_out"`, or `"cancelled"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
+    #[serde(default)]
+    pub chunks: Vec<OpsCodeChunkDto>,
+    #[serde(skip)]
+    pub buffered_bytes: usize,
+}
+
+fn apply_ops_code_event(
+    runs: &mut Vec<OpsCodeRunDto>,
+    ev: &crate::daemon_attach::OpsCodeStreamEventDto,
+) {
+    const MAX_RUNS: usize = 24;
+    const MAX_RUN_BYTES: usize = 64 * 1024;
+
+    match ev {
+        crate::daemon_attach::OpsCodeStreamEventDto::Started {
+            exec_id,
+            node_id,
+            node_label,
+            language,
+            caller,
+            code_preview,
+            cwd,
+            timestamp_ms,
+        } => {
+            let key = format!("{exec_id}:{node_id}");
+            if let Some(existing) = runs.iter_mut().find(|r| r.key == key) {
+                existing.status = "running".to_string();
+                existing.language = language.clone();
+                existing.caller = caller.clone();
+                existing.code_preview = code_preview.clone();
+                existing.cwd = cwd.clone();
+            } else {
+                runs.push(OpsCodeRunDto {
+                    key,
+                    exec_id: exec_id.clone(),
+                    node_id: node_id.clone(),
+                    node_label: node_label.clone(),
+                    language: language.clone(),
+                    caller: caller.clone(),
+                    code_preview: code_preview.clone(),
+                    cwd: cwd.clone(),
+                    status: "running".to_string(),
+                    exit_code: None,
+                    duration_ms: None,
+                    truncated: false,
+                    error: None,
+                    started_at_ms: *timestamp_ms,
+                    finished_at_ms: None,
+                    chunks: Vec::new(),
+                    buffered_bytes: 0,
+                });
+                if runs.len() > MAX_RUNS {
+                    let excess = runs.len() - MAX_RUNS;
+                    runs.drain(0..excess);
+                }
+            }
+        }
+        crate::daemon_attach::OpsCodeStreamEventDto::Chunk {
+            exec_id,
+            node_id,
+            node_label,
+            stream,
+            seq,
+            data,
+        } => {
+            let key = format!("{exec_id}:{node_id}");
+            let run = match runs.iter_mut().find(|r| r.key == key) {
+                Some(r) => r,
+                None => {
+                    runs.push(OpsCodeRunDto {
+                        key: key.clone(),
+                        exec_id: exec_id.clone(),
+                        node_id: node_id.clone(),
+                        node_label: node_label.clone(),
+                        language: "python".to_string(),
+                        caller: "ops".to_string(),
+                        code_preview: String::new(),
+                        cwd: None,
+                        status: "running".to_string(),
+                        exit_code: None,
+                        duration_ms: None,
+                        truncated: false,
+                        error: None,
+                        started_at_ms: unix_now_ms() as i64,
+                        finished_at_ms: None,
+                        chunks: Vec::new(),
+                        buffered_bytes: 0,
+                    });
+                    if runs.len() > MAX_RUNS {
+                        let excess = runs.len() - MAX_RUNS;
+                        runs.drain(0..excess);
+                    }
+                    runs.last_mut().expect("just pushed")
+                }
+            };
+            if run.buffered_bytes < MAX_RUN_BYTES {
+                run.buffered_bytes += data.len();
+                run.chunks.push(OpsCodeChunkDto {
+                    stream: stream.clone(),
+                    seq: *seq,
+                    data: data.clone(),
+                });
+            } else {
+                run.truncated = true;
+            }
+        }
+        crate::daemon_attach::OpsCodeStreamEventDto::Finished {
+            exec_id,
+            node_id,
+            node_label,
+            language,
+            ok,
+            exit_code,
+            timed_out,
+            cancelled,
+            truncated,
+            duration_ms,
+            output_excerpt,
+            error,
+            timestamp_ms,
+        } => {
+            let key = format!("{exec_id}:{node_id}");
+            let status = if *cancelled {
+                "cancelled"
+            } else if *timed_out {
+                "timed_out"
+            } else if *ok {
+                "ok"
+            } else {
+                "failed"
+            }
+            .to_string();
+            let run = match runs.iter_mut().find(|r| r.key == key) {
+                Some(r) => r,
+                None => {
+                    runs.push(OpsCodeRunDto {
+                        key: key.clone(),
+                        exec_id: exec_id.clone(),
+                        node_id: node_id.clone(),
+                        node_label: node_label.clone(),
+                        language: language.clone(),
+                        caller: "ops".to_string(),
+                        code_preview: String::new(),
+                        cwd: None,
+                        status: status.clone(),
+                        exit_code: Some(*exit_code),
+                        duration_ms: Some(*duration_ms),
+                        truncated: *truncated,
+                        error: error.clone(),
+                        started_at_ms: *timestamp_ms,
+                        finished_at_ms: Some(*timestamp_ms),
+                        chunks: Vec::new(),
+                        buffered_bytes: 0,
+                    });
+                    if runs.len() > MAX_RUNS {
+                        let excess = runs.len() - MAX_RUNS;
+                        runs.drain(0..excess);
+                    }
+                    runs.last_mut().expect("just pushed")
+                }
+            };
+            run.status = status;
+            run.exit_code = Some(*exit_code);
+            run.duration_ms = Some(*duration_ms);
+            run.truncated = run.truncated || *truncated;
+            run.error = error.clone();
+            run.finished_at_ms = Some(*timestamp_ms);
+            if run.chunks.is_empty() && !output_excerpt.trim().is_empty() {
+                run.chunks.push(OpsCodeChunkDto {
+                    stream: if *ok { "stdout" } else { "stderr" }.to_string(),
+                    seq: 0,
+                    data: format!("{output_excerpt}\n"),
+                });
+            }
+        }
+    }
+}
+
 /// Wire protocol streamed over `/ws` to Anvil Iso Studio.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -82,11 +294,16 @@ pub enum ServerWireMsg {
         global_context_prompt: String,
         global_context: GlobalProjectContext,
         llm_status: LlmProviderStatus,
+        #[serde(default)]
+        ops_runs: Vec<OpsCodeRunDto>,
     },
     Event {
         event: VizEvent,
         global_context_prompt: String,
         global_context: GlobalProjectContext,
+    },
+    OpsCodeEvent {
+        event: crate::daemon_attach::OpsCodeStreamEventDto,
     },
     ConfigUpdated {
         burst_config: BurstConfigDto,
@@ -284,6 +501,7 @@ pub struct LiveBridge {
     fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
     daemon_client: Option<anvil_agentd::DaemonClient>,
     daemon_reset_notify: Arc<tokio::sync::Notify>,
+    ops_runs: Arc<RwLock<Vec<OpsCodeRunDto>>>,
     _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
     recordings: crate::recordings::RecordingStore,
 }
@@ -380,6 +598,7 @@ impl LiveBridge {
             fs_fingerprints,
             daemon_client: None,
             daemon_reset_notify: Arc::new(tokio::sync::Notify::new()),
+            ops_runs: Arc::new(RwLock::new(Vec::new())),
             _daemon_pump: Arc::new(Mutex::new(None)),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
@@ -426,6 +645,7 @@ impl LiveBridge {
 
         let inner_arc = Arc::new(RwLock::new(inner_val));
         let daemon_reset_notify = Arc::new(tokio::sync::Notify::new());
+        let ops_runs = Arc::new(RwLock::new(Vec::<OpsCodeRunDto>::new()));
 
         let daemon_workspaces: Arc<Mutex<std::collections::HashMap<String, String>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -440,6 +660,7 @@ impl LiveBridge {
         let ws_map_bg = Arc::clone(&daemon_workspaces);
         let th_map_bg = Arc::clone(&daemon_thread_harnesses);
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
+        let ops_runs_bg = Arc::clone(&ops_runs);
         let tx_bg = wire_tx.clone();
         let client_bg = client.clone();
         let llm_status_bg = llm_status.clone();
@@ -452,6 +673,7 @@ impl LiveBridge {
             let ws_map = Arc::clone(&ws_map_bg);
             let th_map = Arc::clone(&th_map_bg);
             let reset_notify = Arc::clone(&reset_notify_bg);
+            let ops_runs_live = Arc::clone(&ops_runs_bg);
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
             let llm_st = llm_status_bg.clone();
@@ -650,8 +872,16 @@ impl LiveBridge {
                             }
                         }
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::OpsCode(ops_ev) => {
+                        {
+                            let mut runs = ops_runs_live.write().await;
+                            apply_ops_code_event(&mut runs, &ops_ev);
+                        }
+                        let _ = tx.send(ServerWireMsg::OpsCodeEvent { event: ops_ev });
+                    }
                     crate::daemon_attach::DaemonPumpUpdate::RuntimeReset => {
                         log.write().await.clear();
+                        ops_runs_live.write().await.clear();
                         fs_fp.lock().await.clear();
                         ws_map.lock().await.clear();
                         th_map.lock().await.clear();
@@ -710,6 +940,7 @@ impl LiveBridge {
             fs_fingerprints,
             daemon_client: Some(client),
             daemon_reset_notify,
+            ops_runs,
             _daemon_pump: Arc::new(Mutex::new(Some(pump))),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
@@ -899,13 +1130,36 @@ impl LiveBridge {
         } else {
             read_global(&registry).await
         };
+        let ops_runs = self.ops_runs.read().await.clone();
         ServerWireMsg::Snapshot {
             events,
             burst_config,
             global_context_prompt,
             global_context,
             llm_status: self.llm_status.clone(),
+            ops_runs,
         }
+    }
+
+    pub async fn ops_runs_snapshot(&self) -> Vec<OpsCodeRunDto> {
+        self.ops_runs.read().await.clone()
+    }
+
+    pub async fn run_ops_code(
+        &self,
+        req: anvil_protocol::OpsCodeExecRequest,
+    ) -> Result<anvil_protocol::OpsCodeBatchResult, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.run_ops_code(req).await
+    }
+
+    pub async fn cancel_ops_code(&self, exec_id: &str) -> Result<String, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.cancel_ops_code(exec_id).await
     }
 
     async fn current_daemon_topology(&self) -> Option<anvil_iso::DaemonTopologyViz> {

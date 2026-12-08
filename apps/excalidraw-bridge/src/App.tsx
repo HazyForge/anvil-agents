@@ -9,6 +9,11 @@ import { AdoptRepoModal } from "./AdoptRepoModal";
 import { DeleteWorktreeModal } from "./DeleteWorktreeModal";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
+import {
+  OpsCodeInlineChatStream,
+  OpsCodeTabView,
+  applyOpsCodeStreamEvent,
+} from "./OpsCodeStreamPanel";
 import { IsoMotionOverlay, useIsoMotion } from "./iso-motion";
 import { pickStoryboard } from "./showcase/storyboards";
 import { createStudioHost } from "./showcase/studioHost";
@@ -26,6 +31,7 @@ import type {
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
   LlmProviderStatus,
+  OpsCodeRunDto,
   OutboundDeliveryTelemetry,
   PartCatalogEntry,
   RecordedSimulation,
@@ -42,7 +48,7 @@ import type {
   WorktreeHoverMeta,
 } from "./types";
 
-type StudioTab = "chat" | "stacks" | "builder" | "behaviors" | "events" | "recordings";
+type StudioTab = "chat" | "ops" | "stacks" | "builder" | "behaviors" | "events" | "recordings";
 
 function formatRecordingAge(unixMs: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - unixMs) / 1000));
@@ -1424,6 +1430,7 @@ export default function App() {
   }, [displayTimeline, eventProjectFilter]);
 
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
+  const [opsRuns, setOpsRuns] = useState<OpsCodeRunDto[]>([]);
   const [unreadReplies, setUnreadReplies] = useState(0);
   const [floatingReply, setFloatingReply] = useState<ChatMessageItem | null>(null);
   const [quickReplyInput, setQuickReplyInput] = useState("");
@@ -2212,11 +2219,16 @@ export default function App() {
             setGlobalPrompt(msg.global_context_prompt);
             setGlobalContext(msg.global_context ?? { projects: [] });
             setLlmStatus(msg.llm_status);
+            if (Array.isArray(msg.ops_runs)) {
+              setOpsRuns(msg.ops_runs);
+            }
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
             renderAtCursor(filtered, filtered.length, true);
           } else if (msg.kind === "event") {
             handleIncomingEvent(msg.event, msg.global_context_prompt, msg.global_context);
+          } else if (msg.kind === "ops_code_event") {
+            setOpsRuns((prev) => applyOpsCodeStreamEvent(prev, msg.event));
           } else if (msg.kind === "config_updated") {
             setBurstConfig(msg.burst_config);
           } else if (msg.kind === "cluster_updated") {
@@ -2232,6 +2244,7 @@ export default function App() {
             setLlmStatus(msg.llm_status);
             setEventFeed([]);
             setChatMessages([]);
+            setOpsRuns([]);
             setUnreadReplies(0);
             setFloatingReply(null);
             setGlobalPrompt("(no tracked projects yet)\n");
@@ -2273,6 +2286,9 @@ export default function App() {
             setGlobalPrompt(snap.global_context_prompt);
             setGlobalContext(snap.global_context ?? { projects: [] });
             setLlmStatus(snap.llm_status);
+            if (Array.isArray(snap.ops_runs)) {
+              setOpsRuns(snap.ops_runs);
+            }
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
             renderAtCursor(filtered, filtered.length, true);
@@ -4138,6 +4154,12 @@ export default function App() {
                 Chat ({chatMessages.length})
                 {unreadReplies > 0 && <span className="unread-dot">{unreadReplies}</span>}
               </button>
+              <button className={tab === "ops" ? "active" : ""} onClick={() => setTab("ops")}>
+                Ops ({opsRuns.length})
+                {opsRuns.some((r) => r.status === "running") && (
+                  <span className="ops-live-tab-dot" title="Ops code streaming live" />
+                )}
+              </button>
               <button
                 className={tab === "stacks" ? "active" : ""}
                 onClick={() => setTab("stacks")}
@@ -4684,6 +4706,14 @@ export default function App() {
                       </span>
                     </div>
                   )}
+
+                  <OpsCodeInlineChatStream
+                    runs={opsRuns}
+                    onCancel={(execId) => {
+                      void bridgeApi.cancelOpsCode(execId).catch(() => {});
+                    }}
+                    onOpenOpsTab={() => setTab("ops")}
+                  />
 
                   <div ref={chatEndRef} />
                 </div>
@@ -6876,6 +6906,25 @@ export default function App() {
                       )}
                     </div>
                   </>
+                )}
+
+                {tab === "ops" && (
+                  <OpsCodeTabView
+                    runs={opsRuns}
+                    nodes={availableChatNodes.map((n) => ({
+                      label: n.label,
+                      online: n.online,
+                      role: n.role,
+                    }))}
+                    connected={connectedToRustServer}
+                    onRun={async (opts) => {
+                      await bridgeApi.runOpsCode(opts);
+                    }}
+                    onCancel={(execId) => {
+                      void bridgeApi.cancelOpsCode(execId).catch(() => {});
+                    }}
+                    onClearLocal={() => setOpsRuns([])}
+                  />
                 )}
 
                 {tab === "recordings" && (

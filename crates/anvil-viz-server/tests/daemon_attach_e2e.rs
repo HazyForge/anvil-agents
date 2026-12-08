@@ -226,6 +226,70 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
     assert_eq!(tl_post.entries.len(), 1);
     assert_eq!(tl_post.entries[0].content, "post-reset fresh message");
 
+    // Verify live Ops Code execution streams OpsCodeEvent frames over Studio's WS & updates ops_runs snapshot!
+    let mut ops_rx = bridge.subscribe();
+    let batch = bridge
+        .run_ops_code(anvil_protocol::OpsCodeExecRequest {
+            exec_id: "viz-ops-e2e-1".into(),
+            language: anvil_protocol::OpsCodeLanguage::Python,
+            code: "print('STUDIO_LIVE_LINE_1')\nprint('STUDIO_LIVE_LINE_2')\n".into(),
+            args: vec![],
+            cwd: None,
+            timeout_secs: Some(15),
+            target_node: None,
+            principal: anvil_protocol::OpsCallerPrincipal::local_admin(
+                Some(anvil_protocol::ClientSurface::Studio),
+                None,
+            ),
+        })
+        .await
+        .expect("run_ops_code via LiveBridge");
+    assert!(batch.all_ok, "expected studio ops run ok: {batch:?}");
+
+    let mut saw_ops_start = false;
+    let mut saw_ops_chunk = false;
+    let mut saw_ops_finish = false;
+    let ops_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < ops_deadline
+        && !(saw_ops_start && saw_ops_chunk && saw_ops_finish)
+    {
+        let rem = ops_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, ops_rx.recv()).await {
+            Ok(Ok(ServerWireMsg::OpsCodeEvent { event })) => match event {
+                anvil_viz_server::daemon_attach::OpsCodeStreamEventDto::Started {
+                    exec_id,
+                    ..
+                } if exec_id == "viz-ops-e2e-1" => saw_ops_start = true,
+                anvil_viz_server::daemon_attach::OpsCodeStreamEventDto::Chunk {
+                    exec_id,
+                    data,
+                    ..
+                } if exec_id == "viz-ops-e2e-1" && data.contains("STUDIO_LIVE_LINE_1") => {
+                    saw_ops_chunk = true;
+                }
+                anvil_viz_server::daemon_attach::OpsCodeStreamEventDto::Finished {
+                    exec_id,
+                    ok,
+                    ..
+                } if exec_id == "viz-ops-e2e-1" && ok => saw_ops_finish = true,
+                _ => {}
+            },
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_ops_start, "Studio WS must receive OpsCodeEvent::Started");
+    assert!(saw_ops_chunk, "Studio WS must receive live OpsCodeEvent::Chunk");
+    assert!(saw_ops_finish, "Studio WS must receive OpsCodeEvent::Finished");
+
+    let snap_runs = bridge.ops_runs_snapshot().await;
+    assert!(
+        snap_runs
+            .iter()
+            .any(|r| r.exec_id == "viz-ops-e2e-1" && r.status == "ok" && !r.chunks.is_empty()),
+        "ops_runs snapshot must retain streamed output: {snap_runs:?}"
+    );
+
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

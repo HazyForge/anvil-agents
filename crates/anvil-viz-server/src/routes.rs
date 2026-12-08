@@ -30,6 +30,9 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/daemon/status", get(daemon_status))
         .route("/api/daemon/cluster", get(daemon_cluster))
         .route("/api/daemon/peers/connect", post(connect_daemon_peer))
+        .route("/api/ops/runs", get(list_ops_runs))
+        .route("/api/ops/run", post(run_ops_code))
+        .route("/api/ops/cancel", post(cancel_ops_code))
         .route("/api/harnesses", get(list_harnesses))
         .route("/api/harnesses/persist-sessions", post(set_harness_persist_sessions))
         .route("/api/editors", get(list_editors))
@@ -179,6 +182,82 @@ async fn connect_daemon_peer(
 ) -> impl IntoResponse {
     match bridge.connect_daemon_peer(req.addr).await {
         Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn list_ops_runs(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let runs = bridge.ops_runs_snapshot().await;
+    Json(json!({ "ok": true, "runs": runs }))
+}
+
+#[derive(Deserialize)]
+struct StudioRunOpsCodeReq {
+    code: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    target_node: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+async fn run_ops_code(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<StudioRunOpsCodeReq>,
+) -> impl IntoResponse {
+    if req.code.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "code must not be empty" })),
+        );
+    }
+    let language = match req.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match anvil_protocol::OpsCodeLanguage::parse_loose(raw) {
+            Some(l) => l,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("unsupported language '{raw}'") })),
+                );
+            }
+        },
+        None => anvil_protocol::OpsCodeLanguage::Python,
+    };
+    let exec_req = anvil_protocol::OpsCodeExecRequest {
+        exec_id: format!("ops-{}", uuid::Uuid::new_v4().simple()),
+        language,
+        code: req.code,
+        args: req.args,
+        cwd: req.cwd.filter(|s| !s.trim().is_empty()),
+        timeout_secs: req.timeout_secs,
+        target_node: req.target_node.filter(|s| !s.trim().is_empty()),
+        principal: anvil_protocol::OpsCallerPrincipal::local_admin(
+            Some(anvil_protocol::ClientSurface::Studio),
+            None,
+        ),
+    };
+    match bridge.run_ops_code(exec_req).await {
+        Ok(batch) => (StatusCode::OK, Json(json!({ "ok": true, "result": batch }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct StudioCancelOpsReq {
+    exec_id: String,
+}
+
+async fn cancel_ops_code(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<StudioCancelOpsReq>,
+) -> impl IntoResponse {
+    match bridge.cancel_ops_code(&req.exec_id).await {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }
