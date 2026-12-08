@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
 use axum::extract::{Path, Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -103,11 +104,37 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
     if let Some(dir) = static_dir {
         let index = dir.join("index.html");
         if index.is_file() {
-            return router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
+            let static_service = ServeDir::new(dir).fallback(ServeFile::new(index));
+            return router
+                .fallback_service(static_service)
+                .layer(middleware::from_fn(no_cache_html_shell));
         }
     }
 
     router
+}
+
+/// Prevent browsers from serving a stale cached SPA `index.html` after WASM/UI rebuilds,
+/// while allowing Vite's content-hashed `/assets/*` bundles to remain cacheable.
+async fn no_cache_html_shell(
+    req: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    let is_hashed_asset = req.uri().path().starts_with("/assets/");
+    let mut resp = next.run(req).await;
+    if !is_hashed_asset
+        && resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/html"))
+    {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, must-revalidate"),
+        );
+    }
+    resp
 }
 
 async fn health(State(bridge): State<LiveBridge>) -> Json<Value> {
