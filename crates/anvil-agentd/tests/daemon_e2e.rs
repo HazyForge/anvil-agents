@@ -1420,7 +1420,7 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
     assert!(ready, "cluster must elect wsl leader and connect archlinux follower");
 
     // Give the follower ops chunk relay WS a moment to connect to the leader.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
 
     let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
     let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
@@ -1773,4 +1773,293 @@ async fn auth_mode_local_allows_frictionless_access_while_strict_requires_token(
     d_local.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_local);
     let _ = std::fs::remove_dir_all(&dir_strict);
+}
+
+#[tokio::test]
+async fn project_manager_delegates_archlinux_env_blocker_to_system_ops_sync_and_async_packet() {
+    use anvil_categorizer::{
+        CategorizerEvent, ProjectOrganizeRequest, ProjectStackOrganizer, SystemOpsAgent,
+    };
+    use anvil_messages::BurstId;
+    use anvil_project_manager::HarnessProjectOrganizer;
+    use anvil_projects::ProjectId;
+    use anvil_runtime::HarnessSystemOpsAgent;
+    use harness::adapters::MockModel;
+    use harness::prelude::{ModelResponse, ToolCall};
+    use serde_json::json;
+
+    let dir_wsl = temp_dir("pm-ops-wsl");
+    let dir_arch = temp_dir("pm-ops-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let cluster_token = "pm-ops-handoff-secret-77".to_string();
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-wsl-pmops",
+        port_wsl,
+        vec![],
+        Some(cluster_token.clone()),
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-pmops",
+        port_arch,
+        vec![addr_wsl.clone()],
+        Some(cluster_token.clone()),
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch peer");
+
+    // Wait for peering.
+    let mut ready = false;
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        if cluster
+            .peers
+            .iter()
+            .any(|p| p.label == "archlinux" && p.online)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(ready, "archlinux peer must connect online");
+
+    // Register HazyTrade project cleanly.
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let _ = wsl_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "hazy-trade".into(),
+                name: Some("Hazy Trade".into()),
+                summary: Some("Algorithmic trading engine".into()),
+                aliases: vec!["hazytrade".into()],
+            },
+            None,
+        )
+        .await
+        .expect("register hazy-trade");
+
+    // Build real HarnessSystemOpsAgent scripted to run `run_ops_code` on `archlinux` TWICE
+    // (once for PM sync consult, once for PM async_packet consult!).
+    let ops_model = MockModel::new();
+    ops_model
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "ops-tc-1",
+                "run_ops_code",
+                json!({
+                    "language": "bash",
+                    "target_node": "archlinux",
+                    "code": "echo ARCH_ENV_READY_SYNC:$ANVIL_OPS_NODE_LABEL"
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text(
+            "READY: verified archlinux host environment via run_ops_code (ARCH_ENV_READY_SYNC:archlinux).",
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "ops-tc-2",
+                "run_ops_code",
+                json!({
+                    "language": "bash",
+                    "target_node": "archlinux",
+                    "code": "echo ARCH_TOOLCHAIN_READY_ASYNC:$ANVIL_OPS_NODE_LABEL"
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text(
+            "READY: prepared archlinux build environment asynchronously (ARCH_TOOLCHAIN_READY_ASYNC:archlinux).",
+        ));
+
+    let ops_agent: std::sync::Arc<dyn SystemOpsAgent> =
+        std::sync::Arc::new(HarnessSystemOpsAgent::new(
+            ops_model,
+            daemon_wsl.runtime.clone(),
+        ));
+    let pm_ops_bridge = daemon_wsl
+        .runtime
+        .project_system_ops_bridge(std::sync::Arc::clone(&ops_agent));
+
+    // Build real HarnessProjectOrganizer wired to the canonical RuntimeProjectSystemOpsBridge!
+    let pm_model = MockModel::new();
+    pm_model
+        // Turn 1 (sync consult): PM detects archlinux env isn't verified yet -> calls consult_system_ops(sync)
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "pm-tc-1",
+                "consult_system_ops",
+                json!({
+                    "topic": "host_env",
+                    "target_node": "archlinux",
+                    "delivery_mode": "sync",
+                    "directive": "Check and prepare the HazyTrade environment on archlinux before I dispatch the builder."
+                }),
+            )],
+        ))
+        // Turn 2 (after sync report): PM queues feature work cleanly without bouncing a blocker to the user!
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "pm-tc-2",
+                "add_todo",
+                json!({
+                    "title": "Build trailing stop-loss feature on archlinux",
+                    "prompt": "Implement trailing stop-loss logic on archlinux now that System Ops verified host readiness.",
+                    "priority": 10
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text(
+            "Consulted System Ops to verify archlinux and queued trailing stop-loss work cleanly.",
+        ));
+
+    let organizer = HarnessProjectOrganizer::new(pm_model)
+        .with_workers(daemon_wsl.runtime.workers())
+        .with_system_ops(std::sync::Arc::clone(&pm_ops_bridge));
+
+    let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel::<CategorizerEvent>(128);
+    let mut wsl_cluster_stream = wsl_client
+        .subscribe(
+            vec![SubscriptionTopic::Cluster],
+            Some(wsl_client.health().await.unwrap().head_cursor),
+            None,
+            ClientSurface::Cli,
+        )
+        .await
+        .expect("subscribe cluster stream");
+
+    let mut gctx = daemon_wsl.runtime.registry().global_context().await.unwrap();
+    gctx.nodes = daemon_wsl.runtime.cluster_node_summaries().await;
+    let sync_out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "pm-sync-ops-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: ProjectId::new("hazy-trade"),
+                intent: anvil_categorizer::ClauseIntent::NewWork,
+                title: "Build trailing stop-loss on archlinux".into(),
+                directive: "Take over HazyTrade and build the trailing stop-loss feature on archlinux.".into(),
+                priority: 10,
+                source_message_ids: vec!["m-1".into()],
+                target_work_id: None,
+                history_tail: vec![],
+                global_context: gctx,
+                project_context: String::new(),
+            },
+            &daemon_wsl.runtime.registry(),
+            &ev_tx,
+        )
+        .await
+        .expect("pm organize with sync consult_system_ops");
+
+    assert_eq!(sync_out.tool_calls_executed, 2);
+    assert!(sync_out.mutated_stack);
+    assert!(
+        !sync_out.published_to_outbound,
+        "PM should solve archlinux env via System Ops rather than bouncing an infra blocker to the user"
+    );
+
+    // Verify live OpsCodeChunk from archlinux streamed to clients during PM -> System Ops sync handoff!
+    let mut saw_arch_sync_chunk = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_arch_sync_chunk {
+        if let Some(env) =
+            DaemonClient::collect_next_event(&mut wsl_cluster_stream, Duration::from_millis(250))
+                .await
+            && let DaemonEvent::OpsCodeChunk {
+                target_node_label,
+                data,
+                ..
+            } = env.event
+            && target_node_label == "archlinux"
+            && data.contains("ARCH_ENV_READY_SYNC:archlinux")
+        {
+            saw_arch_sync_chunk = true;
+        }
+    }
+    assert!(
+        saw_arch_sync_chunk,
+        "expected live OpsCodeChunk from archlinux during PM sync consult_system_ops"
+    );
+
+    // Verify CategorizerEvents captured both lane_ops activity AND system_ops return signal on hazy-trade!
+    let mut saw_ops_responder = false;
+    let mut saw_ops_return_sig = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            CategorizerEvent::ResponderCompleted { lane, .. } if lane == "system_ops" => {
+                saw_ops_responder = true;
+            }
+            CategorizerEvent::ProjectSignalEmitted {
+                project_id,
+                source_kind,
+                ..
+            } if project_id == "hazy-trade" && source_kind == "system_ops" => {
+                saw_ops_return_sig = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_ops_responder, "expected lane_ops ResponderCompleted telemetry");
+    assert!(saw_ops_return_sig, "expected system_ops Docking Pad signal telemetry");
+
+    // 2. Now verify `delivery_mode="async_packet"`: schedules async ops packet -> executes on archlinux ->
+    //    delivers `ProjectSignalSourceKind::SystemOps` return packet automatically onto Leader's floor loop!
+    let async_report = pm_ops_bridge
+        .consult_system_ops(
+            anvil_project_manager::ProjectSystemOpsRequest {
+                project_id: ProjectId::new("hazy-trade"),
+                topic: "toolchain_setup".into(),
+                target_node: Some("archlinux".into()),
+                directive: "Prepare build toolchain on archlinux asynchronously.".into(),
+                delivery_mode: "async_packet".into(),
+            },
+            &ev_tx,
+        )
+        .await
+        .expect("dispatch async ops packet");
+    assert!(async_report.dispatched_async);
+
+    let mut saw_arch_async_chunk = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !saw_arch_async_chunk {
+        if let Some(env) =
+            DaemonClient::collect_next_event(&mut wsl_cluster_stream, Duration::from_millis(250))
+                .await
+            && let DaemonEvent::OpsCodeChunk {
+                target_node_label,
+                data,
+                ..
+            } = env.event
+            && target_node_label == "archlinux"
+            && data.contains("ARCH_TOOLCHAIN_READY_ASYNC:archlinux")
+        {
+            saw_arch_async_chunk = true;
+        }
+    }
+    assert!(
+        saw_arch_async_chunk,
+        "expected async_packet ops execution to stream live output from archlinux"
+    );
+
+    wsl_cluster_stream.close();
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
 }

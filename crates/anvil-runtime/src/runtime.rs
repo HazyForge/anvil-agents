@@ -20,13 +20,17 @@ use anvil_categorizer::{
     OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts, OutboundItem,
     OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
     ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, StackReceiptVerifier,
-    SystemOpsAgent, WorkspaceAdopter, build_live_openai_model, build_outbound_instant_model,
+    SystemOpsAgent, SystemOpsRequest, WorkspaceAdopter, build_live_openai_model,
+    build_outbound_instant_model,
 };
 use anvil_messages::{
     BurstConfig, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent, MessageIngress,
     Sender, SqliteHistoryStore, StoredMessage,
 };
-use anvil_project_manager::HarnessProjectOrganizer;
+use anvil_project_manager::{
+    HarnessProjectOrganizer, ProjectSystemOpsPort, ProjectSystemOpsReport,
+    ProjectSystemOpsRequest,
+};
 use anvil_projects::{
     AgentProfile, AgentTrigger, ClusterNodeSummary, GLOBAL_AGENT_SCOPE, HarnessKind,
     InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase, LeaseAccess, LocalGitLogReader,
@@ -699,6 +703,19 @@ impl AnvilRuntime {
 
     pub fn peer_ops(&self) -> Option<Arc<dyn PeerOpsPort>> {
         self.peer_ops.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Build the canonical [`ProjectSystemOpsPort`] bridge connecting a Project Manager
+    /// directly to `ops_agent` (`lane_ops`) for autonomous sync or async return-packet delegation.
+    pub fn project_system_ops_bridge(
+        &self,
+        ops_agent: Arc<dyn SystemOpsAgent>,
+    ) -> Arc<dyn ProjectSystemOpsPort> {
+        Arc::new(RuntimeProjectSystemOpsBridge {
+            runtime: self.clone(),
+            ops_agent,
+            recent_async_packets: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn ops_runner(&self) -> &OpsCodeRunner {
@@ -2645,6 +2662,7 @@ impl AnvilRuntime {
                     "timer" => ProjectSignalSourceKind::Timer,
                     "scheduler" => ProjectSignalSourceKind::Scheduler,
                     "agent" => ProjectSignalSourceKind::Agent,
+                    "system_ops" => ProjectSignalSourceKind::SystemOps,
                     _ => ProjectSignalSourceKind::Listener,
                 };
                 let resolved_profile_id = profile_id
@@ -5046,29 +5064,35 @@ fn build_pipeline_on_existing_bus(
     workers: WorkerRegistry,
     outbound_bus: OutboundChatBus,
 ) -> (Option<BurstPipeline>, Option<Arc<dyn ProjectStackOrganizer>>) {
-    let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
-        ai.organizer.clone().or_else(|| {
-            if enable_live_llm {
-                build_live_openai_model().ok().map(|(model, _)| {
-                    Arc::new(
-                        HarnessProjectOrganizer::new(model)
-                            .with_workers(workers)
-                            .with_outbound(
-                                Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
-                            ),
-                    ) as Arc<dyn ProjectStackOrganizer>
-                })
-            } else {
-                None
-            }
-        });
-
     let final_system_ops: Option<Arc<dyn SystemOpsAgent>> =
         ai.system_ops.clone().or_else(|| {
             if enable_live_llm {
                 build_live_openai_model().ok().map(|(model, _)| {
                     Arc::new(HarnessSystemOpsAgent::new(model, runtime.clone()))
                         as Arc<dyn SystemOpsAgent>
+                })
+            } else {
+                None
+            }
+        });
+
+    let pm_ops_bridge: Option<Arc<dyn ProjectSystemOpsPort>> = final_system_ops
+        .as_ref()
+        .map(|ops| runtime.project_system_ops_bridge(Arc::clone(ops)));
+
+    let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
+        ai.organizer.clone().or_else(|| {
+            if enable_live_llm {
+                build_live_openai_model().ok().map(|(model, _)| {
+                    let mut org = HarnessProjectOrganizer::new(model)
+                        .with_workers(workers)
+                        .with_outbound(
+                            Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
+                        );
+                    if let Some(ref bridge) = pm_ops_bridge {
+                        org = org.with_system_ops(Arc::clone(bridge));
+                    }
+                    Arc::new(org) as Arc<dyn ProjectStackOrganizer>
                 })
             } else {
                 None
@@ -5493,5 +5517,225 @@ fn build_ops_output_excerpt(res: &OpsCodeNodeResult) -> String {
         format!("{clipped}…")
     } else {
         clipped
+    }
+}
+
+/// Canonical runtime bridge wiring Project Manager `consult_system_ops` calls straight into
+/// the live [`SystemOpsAgent`] (`lane_ops`) with real Studio telemetry and optional async
+/// return-packet delivery back to the calling project's Docking Pad (`DOCK`) & PM Inbox Queue.
+struct RuntimeProjectSystemOpsBridge {
+    runtime: AnvilRuntime,
+    ops_agent: Arc<dyn SystemOpsAgent>,
+    /// Per-project timestamps of recent async ops dispatches (anti-recursion guard).
+    recent_async_packets: Arc<std::sync::Mutex<HashMap<ProjectId, Vec<std::time::Instant>>>>,
+}
+
+impl RuntimeProjectSystemOpsBridge {
+    fn check_async_budget(&self, project_id: &ProjectId) -> std::result::Result<(), String> {
+        const WINDOW_SECS: u64 = 60;
+        const MAX_PER_WINDOW: usize = 3;
+        let now = std::time::Instant::now();
+        let mut map = self
+            .recent_async_packets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(project_id.clone()).or_default();
+        entry.retain(|ts| now.duration_since(*ts) < Duration::from_secs(WINDOW_SECS));
+        if entry.len() >= MAX_PER_WINDOW {
+            return Err(format!(
+                "async system_ops delegation limit ({MAX_PER_WINDOW} packets per {WINDOW_SECS}s) reached for `{project_id}`; summarize findings or escalate to user"
+            ));
+        }
+        entry.push(now);
+        Ok(())
+    }
+
+    async fn run_ops_once(
+        runtime: AnvilRuntime,
+        ops_agent: Arc<dyn SystemOpsAgent>,
+        req: ProjectSystemOpsRequest,
+        packet_id: String,
+        events: broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<ProjectSystemOpsReport, String> {
+        let mut global_context = runtime
+            .registry()
+            .global_context()
+            .await
+            .unwrap_or_default();
+        global_context.nodes = runtime.cluster_node_summaries().await;
+        let history_tail = runtime
+            .history()
+            .recent(8)
+            .await
+            .unwrap_or_default();
+
+        let burst_id = anvil_messages::BurstId::generate();
+        let call_id = format!("ops-pm-{}-{}", req.project_id, &packet_id[..packet_id.len().min(12)]);
+        let target_label = req.target_node.as_deref().unwrap_or("auto");
+        let full_directive = format!(
+            "[Delegated from Project Manager: `{}` | topic=`{}` | target_node=`{}`]\n{}\n\n\
+             Please inspect/prepare the environment directly using your tools (e.g. `inspect_cluster_nodes` + `run_ops_code`) and return a concise structured report stating clearly whether the node is READY (with exact verified paths/versions) or MANUAL_ACTION_REQUIRED.",
+            req.project_id, req.topic, target_label, req.directive
+        );
+
+        let configured_model = ops_agent.model_name().map(str::to_string);
+        let _ = events.send(CategorizerEvent::ResponderStarted {
+            call_id: call_id.clone(),
+            burst_id: burst_id.clone(),
+            lane: "system_ops".to_string(),
+            project_id: Some(req.project_id.to_string()),
+            model: configured_model.clone(),
+            uses_global_context: true,
+            input_preview: format!("[PM:{} -> OPS] {}", req.project_id, req.directive),
+            context_preview: global_context.render_for_prompt(),
+        });
+
+        let ops_req = SystemOpsRequest {
+            call_id: call_id.clone(),
+            burst_id: burst_id.clone(),
+            topic: req.topic.clone(),
+            directive: full_directive,
+            history_tail,
+            global_context,
+        };
+
+        match ops_agent.handle(ops_req, Some(&events)).await {
+            Ok(out) => {
+                let model = out.model.clone().or(configured_model);
+                let _ = events.send(CategorizerEvent::ResponderCompleted {
+                    call_id,
+                    burst_id,
+                    lane: "system_ops".to_string(),
+                    project_id: Some(req.project_id.to_string()),
+                    model: model.clone(),
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                    output_preview: out.content.clone(),
+                });
+                Ok(ProjectSystemOpsReport {
+                    packet_id,
+                    dispatched_async: false,
+                    summary: out.content,
+                    model,
+                    tool_calls_executed: out.tool_calls_executed,
+                })
+            }
+            Err(err) => {
+                let _ = events.send(CategorizerEvent::ResponderFailed {
+                    call_id,
+                    burst_id,
+                    lane: "system_ops".to_string(),
+                    project_id: Some(req.project_id.to_string()),
+                    model: configured_model,
+                    error: err.to_string(),
+                });
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
+    async fn consult_system_ops(
+        &self,
+        req: ProjectSystemOpsRequest,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<ProjectSystemOpsReport, String> {
+        let packet_id = format!("ops-pkt-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let is_async = req.delivery_mode.eq_ignore_ascii_case("async_packet")
+            || req.delivery_mode.eq_ignore_ascii_case("packet");
+
+        if is_async {
+            self.check_async_budget(&req.project_id)?;
+            let runtime = self.runtime.clone();
+            let ops_agent = Arc::clone(&self.ops_agent);
+            let ev_tx = events.clone();
+            let pid = req.project_id.clone();
+            let pid_display = pid.to_string();
+            let topic = req.topic.clone();
+            let target_hint = req.target_node.clone();
+            let pkt_id = packet_id.clone();
+
+            tokio::spawn(async move {
+                let outcome = Self::run_ops_once(
+                    runtime.clone(),
+                    ops_agent,
+                    req,
+                    pkt_id.clone(),
+                    ev_tx,
+                )
+                .await;
+                let (trigger_reason, summary) = match outcome {
+                    Ok(report) => (
+                        format!("ops_completed:{topic}"),
+                        format!(
+                            "System Ops completed packet `{pkt_id}` (target=`{}`, tools={}):\n{}",
+                            target_hint.as_deref().unwrap_or("auto"),
+                            report.tool_calls_executed,
+                            report.summary
+                        ),
+                    ),
+                    Err(err) => (
+                        format!("ops_failed:{topic}"),
+                        format!(
+                            "System Ops failed executing packet `{pkt_id}` (target=`{}`): {err}",
+                            target_hint.as_deref().unwrap_or("auto")
+                        ),
+                    ),
+                };
+                let signal = ProjectSignalPacket::new(
+                    pkt_id.clone(),
+                    pid.clone(),
+                    ProjectSignalSourceKind::SystemOps,
+                    pkt_id,
+                    format!("System Ops ({})", target_hint.as_deref().unwrap_or("cluster")),
+                    trigger_reason,
+                    summary,
+                );
+                let _ = runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                    project_id: pid,
+                    signal: Box::new(signal),
+                });
+            });
+
+            return Ok(ProjectSystemOpsReport {
+                packet_id: packet_id.clone(),
+                dispatched_async: true,
+                summary: format!(
+                    "Scheduled internal ops packet `{packet_id}` to System Ops (`lane_ops`). When finished, a return `OPS` packet will automatically dock at `{pid_display}`'s PM Inbox Queue to resume work."
+                ),
+                model: self.ops_agent.model_name().map(str::to_string),
+                tool_calls_executed: 0,
+            });
+        }
+
+        // Synchronous delegation: wait for System Ops to finish right now and emit a visual
+        // Docking Pad return receipt so Iso Studio renders the full round-trip cleanly.
+        let pid = req.project_id.clone();
+        let topic = req.topic.clone();
+        let target_label = req.target_node.clone().unwrap_or_else(|| "cluster".into());
+        let report = Self::run_ops_once(
+            self.runtime.clone(),
+            Arc::clone(&self.ops_agent),
+            req,
+            packet_id.clone(),
+            events.clone(),
+        )
+        .await?;
+
+        let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
+            signal_id: packet_id.clone(),
+            project_id: pid.to_string(),
+            source_kind: ProjectSignalSourceKind::SystemOps.as_str().to_string(),
+            source_id: packet_id,
+            source_label: format!("System Ops ({target_label})"),
+            trigger_reason: format!("ops_sync:{topic}"),
+            summary: report.summary.clone(),
+            completed_work_ids: Vec::new(),
+            proposed_work_titles: Vec::new(),
+        });
+
+        Ok(report)
     }
 }

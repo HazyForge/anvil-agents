@@ -4161,6 +4161,64 @@ fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
     );
 }
 
+#[test]
+fn project_manager_consult_system_ops_renders_tool_cube_beam_and_ops_return_dock_parcel() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "hazy-trade".into(),
+        name: "Hazy Trade".into(),
+        summary: "Trading bot".into(),
+        default_agent: "codex".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectToolCallStarted {
+        call_id: "pm-ops-1".into(),
+        tool_call_id: "tc-pm-ops-1".into(),
+        burst_id: "b-pm-ops".into(),
+        project_id: "hazy-trade".into(),
+        tool_name: "consult_system_ops".into(),
+        arguments_summary: r#"{"target_node":"archlinux","topic":"host_env"}"#.into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectSignalEmitted {
+        signal_id: "ops-pkt-1".into(),
+        project_id: "hazy-trade".into(),
+        source_kind: "system_ops".into(),
+        source_id: "ops-pkt-1".into(),
+        source_label: "System Ops (archlinux)".into(),
+        trigger_reason: "ops_completed:host_env".into(),
+        summary: "READY: verified bash & git on archlinux".into(),
+        completed_work_ids: vec![],
+        proposed_work_titles: vec![],
+    });
+
+    let scene = engine.render_scene();
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, .. }
+                if id == "ptool_hazy-trade_consult_system_ops"
+        )),
+        "expected consult_system_ops cube on hazy-trade PM tool board"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+                if id == "pdock_pkt_hazy-trade" && lbl == "OPS"
+        )),
+        "expected OPS parcel on hazy-trade Docking Pad"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+                if id == "conn_ops_to_dock_hazy-trade"
+        )),
+        "expected animated return wire conn_ops_to_dock_hazy-trade from lane_ops to hazy-trade DOCK"
+    );
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

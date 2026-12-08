@@ -336,12 +336,12 @@ pub async fn serve_peer_ops_events_ws(runtime: AnvilRuntime, mut socket: AxumWeb
 pub async fn run_follower_ops_event_relay(mgr: PeerMeshManager) {
     loop {
         if mgr.runtime().leadership().is_leader() {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             continue;
         }
 
         let Some(leader_addr) = mgr.runtime().leadership().leader_addr() else {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
         let leader_id = mgr

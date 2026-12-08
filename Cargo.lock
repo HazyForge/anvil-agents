@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "anvil-categorizer",
  "anvil-messages",
+ "anvil-project-manager",
  "anvil-projects",
  "anvil-protocol",
  "anvil-runtime",

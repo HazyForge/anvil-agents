@@ -504,6 +504,17 @@ pub enum ProjectManagerTool {
         desc = "Create, list, or cancel durable one-shot (`after_secs`) or recurring (`interval_secs`) tasks on the Global Scheduler for this project (either pinging this project's Docking Pad directly or waking a shared read-only Specialist Agent)."
     )]
     ScheduleTask,
+    #[tool(
+        name = "consult_system_ops",
+        label = "ops",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 4,
+        col = 2,
+        mutates_stack = false,
+        desc = "Delegate an internal host, environment, toolchain, or peer-node ops packet directly to the System Ops & Cluster Gate (`lane_ops`) — either `sync` (wait for System Ops' live report so you can continue immediately) or `async_packet` (schedule an async packet whose return report docks back at this project's PM Inbox Queue automatically)."
+    )]
+    ConsultSystemOps,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -775,7 +786,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 26);
+        assert_eq!(ProjectManagerTool::ALL.len(), 27);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

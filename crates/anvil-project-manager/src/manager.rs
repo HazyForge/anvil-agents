@@ -32,6 +32,43 @@ use crate::specialist::{SpecialistRuntimeDeps, run_specialist_agent};
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
 const MAX_INSPECT_CALLS_PER_RUN: usize = 2;
+const MAX_SYSTEM_OPS_CONSULTS_PER_RUN: usize = 2;
+
+/// Structured request delegated from a Project Manager (`HarnessProjectOrganizer`) to the
+/// System Ops & Cluster Gate (`lane_ops`) so fixable host, environment, toolchain, or peer-node
+/// blockers are solved autonomously instead of bounced back to the human user.
+#[derive(Debug, Clone)]
+pub struct ProjectSystemOpsRequest {
+    pub project_id: ProjectId,
+    pub topic: String,
+    pub target_node: Option<String>,
+    pub directive: String,
+    /// `"sync"` (wait for System Ops and return the report in this PM turn) or
+    /// `"async_packet"` (schedule an async internal ops packet whose result automatically docks
+    /// back into this project's PM Inbox Queue as a `ProjectSignalSourceKind::SystemOps` packet).
+    pub delivery_mode: String,
+}
+
+/// Result returned from [`ProjectSystemOpsPort::consult_system_ops`] back to the Project Manager.
+#[derive(Debug, Clone)]
+pub struct ProjectSystemOpsReport {
+    pub packet_id: String,
+    pub dispatched_async: bool,
+    pub summary: String,
+    pub model: Option<String>,
+    pub tool_calls_executed: usize,
+}
+
+/// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to the live
+/// System Ops & Cluster Gate (`lane_ops`, wired by `anvil-runtime`).
+#[async_trait]
+pub trait ProjectSystemOpsPort: Send + Sync {
+    async fn consult_system_ops(
+        &self,
+        req: ProjectSystemOpsRequest,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<ProjectSystemOpsReport, String>;
+}
 
 pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
     HarnessKind::Codex,
@@ -112,6 +149,14 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
         - Once the prerequisite work is completed and settled, accept the envelope: enqueue (`add_todo(..., origin="internal:<source_id>", required_harness=..., required_model=...)`) and dispatch (`feed_builder` with the exact required `harness`, `model`, `access`, and `skills`) AND cancel any one-purpose recurring reminder via `schedule_task(action="cancel", task_id=...)` so it stops pinging once fulfilled!
         - Passing `origin="internal:<source_id>"` prevents infinite listener recursion.
      3. **Evaluating Review / `grill-me` Findings:** When a `read_only` review or `grill-me` builder finishes (`agent_settled`), read its output (`inspect_working_thread` + `read_thread_entries`), mark the review item `completed` and settle its lease, and evaluate whether its findings should be acted on: summarize the key findings and your recommendation concisely in Chat (`publish_update(kind="result")`, or `kind="question", requires_reply=true` when adopting the review's changes needs the user's decision unless the user already told you to apply fixes automatically).
+
+10. Autonomous System Ops Delegation (`consult_system_ops` — Do NOT Bounce Fixable Host/Env Issues To The User):
+    - Whenever preparing, syncing, building, or running work on a target machine (e.g. `archlinux`, `ubuntu-wsl`, or a peer node) hits an **environment, toolchain, package, service, or peer-connectivity problem** — such as `"the environment isn't set up on archlinux"`, missing `cargo`/`rustc`/`python`/`node`/`git`, broken PATH, unhealthy daemon/peer, or missing host setup — **DO NOT immediately send a blocker to the user via `publish_update`!**
+    - Instead, proactively decide at the edge to dispatch an internal ops packet to the **System Ops & Cluster Gate (`lane_ops`)** via `consult_system_ops(topic, target_node, directive, delivery_mode)`:
+      - `delivery_mode="sync"` *(default)*: System Ops immediately inspects and fixes/prepares the target machine (using `run_ops_code` and cluster tools, streaming live output to Studio/Mobile/CLI) and hands its verified report straight back to you in this turn so you can immediately proceed to `feed_builder`!
+      - `delivery_mode="async_packet"`: schedules an asynchronous ops packet to `lane_ops` and returns immediately; once System Ops completes, a return `OPS` packet (`source_kind="system_ops"`) automatically lands at your Docking Pad (`DOCK`) and wakes your PM Inbox Queue so you can dispatch/resume the blocked task automatically!
+    - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms the issue genuinely requires manual user action (for example: private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval).
+    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), act on its findings directly (proceed to `feed_builder` if ready, or escalate cleanly if unfixable) — never re-delegate the exact same ops request in a loop.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -310,6 +355,7 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     model: M,
     workers: Option<WorkerRegistry>,
     outbound: Option<Arc<dyn OutboundPublisher>>,
+    system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
     pm_inboxes: Mutex<HashMap<ProjectId, Arc<PmInboxState>>>,
 }
 
@@ -319,6 +365,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             model,
             workers: None,
             outbound: None,
+            system_ops: None,
             pm_inboxes: Mutex::new(HashMap::new()),
         }
     }
@@ -413,6 +460,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         self
     }
 
+    pub fn with_system_ops(mut self, system_ops: Arc<dyn ProjectSystemOpsPort>) -> Self {
+        self.system_ops = Some(system_ops);
+        self
+    }
+
     /// Execute one unified Project Floor Agent run (stack tools + property steward + builder feeder).
     #[allow(clippy::too_many_arguments)]
     async fn execute_floor_run(
@@ -433,6 +485,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let completed_work_in_run = Arc::new(AtomicBool::new(false));
         let dispatched_in_run = Arc::new(AtomicBool::new(false));
         let inspect_calls_in_run = Arc::new(AtomicUsize::new(0));
+        let ops_consults_in_run = Arc::new(AtomicUsize::new(0));
         let last_action_summary = Arc::new(Mutex::new(None));
         let accepted_mutations: Arc<Mutex<Vec<(String, ReceiptActionKind)>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -1682,6 +1735,113 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             }
                             other => Ok(ToolOutput::error(format!(
                                 "unsupported schedule_task action '{other}' (expected create|list|cancel)"
+                            ))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let pid = project_id.clone();
+            let ops_port = self.system_ops.clone();
+            let ev_tx = events.clone();
+            let ops_count = Arc::clone(&ops_consults_in_run);
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::ConsultSystemOps,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "topic": {
+                                "type": ["string", "null"],
+                                "description": "Short ops topic such as 'host_env', 'toolchain_setup', 'peer_connect', or 'cluster_debug'."
+                            },
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Target machine label or node_id (e.g. 'archlinux', 'ubuntu-wsl', 'all')."
+                            },
+                            "directive": {
+                                "type": "string",
+                                "description": "Self-contained ops request describing what System Ops should inspect, fix, or verify on the target node before you proceed."
+                            },
+                            "delivery_mode": {
+                                "type": ["string", "null"],
+                                "enum": ["sync", "async_packet", "packet", null],
+                                "description": "'sync' (default) waits for System Ops' live fix/report in this turn; 'async_packet' schedules an asynchronous ops packet whose return report docks back into this project's PM Inbox Queue automatically."
+                            }
+                        },
+                        "required": ["directive"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let pid = pid.clone();
+                    let ops_port = ops_port.clone();
+                    let ev_tx = ev_tx.clone();
+                    let ops_count = Arc::clone(&ops_count);
+                    async move {
+                        let directive = args["directive"].as_str().unwrap_or("").trim().to_string();
+                        if directive.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "missing required non-empty argument 'directive'",
+                            ));
+                        }
+                        let prior = ops_count.fetch_add(1, Ordering::SeqCst);
+                        if prior >= MAX_SYSTEM_OPS_CONSULTS_PER_RUN {
+                            return Ok(ToolOutput::error(format!(
+                                "consult_system_ops call limit ({MAX_SYSTEM_OPS_CONSULTS_PER_RUN} per PM run) reached; act on the prior System Ops report or escalate concisely to the user"
+                            )));
+                        }
+                        let Some(port) = ops_port else {
+                            return Ok(ToolOutput::error(
+                                "System Ops delegation bridge is not attached on this standalone organizer",
+                            ));
+                        };
+                        let topic = args["topic"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("host_env")
+                            .to_string();
+                        let target_node = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let raw_mode = args["delivery_mode"]
+                            .as_str()
+                            .map(str::trim)
+                            .unwrap_or("sync")
+                            .to_ascii_lowercase();
+                        let delivery_mode = if raw_mode == "async_packet" || raw_mode == "packet" {
+                            "async_packet".to_string()
+                        } else {
+                            "sync".to_string()
+                        };
+
+                        let req = ProjectSystemOpsRequest {
+                            project_id: pid.clone(),
+                            topic,
+                            target_node: target_node.clone(),
+                            directive,
+                            delivery_mode,
+                        };
+                        match port.consult_system_ops(req, &ev_tx).await {
+                            Ok(report) => Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "packet_id": report.packet_id,
+                                    "dispatched_async": report.dispatched_async,
+                                    "target_node": target_node,
+                                    "model": report.model,
+                                    "tool_calls_executed": report.tool_calls_executed,
+                                    "summary": report.summary,
+                                }))
+                                .unwrap_or(report.summary),
+                            )),
+                            Err(err) => Ok(ToolOutput::error(format!(
+                                "consult_system_ops failed: {err}"
                             ))),
                         }
                     }
@@ -4178,39 +4338,62 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     req_constraints.push_str(&format!("- HARD REQUIRED MODEL (MUST OBLIGE): `{rm}`\n"));
                 }
 
-                let prompt = format!(
-                    "## Trigger: Courier Docking Pad Delivery ({} · {} · source=`{}`)\n\
-                     A Courier delivered this packet to `{project_id}`'s Docking Pad (`DOCK`) from the Global Scheduler / Shared Read-Only Agent Hall (not from user chat / Splitter).\n\
-                     - Packet summary: {}\n\
-                     - Completed batch work IDs: [{}]\n\
-                     {}\
-                     - Required `origin` tag if you enqueue work from this packet: `\"{internal_origin}\"` (pass `origin=\"{internal_origin}\"` to `add_todo` so listeners do not loop infinitely!)\n\n\
-                     {}\
-                     {}\
-                     ## Instructions For Project Manager\n\
-                     1. FIRST call `inspect_working_thread` to check active leases and open work items so you NEVER duplicate work someone is already doing or interrupt an active `read_write` builder prematurely.\n\
-                     2. Exercise situational judgment: if this is an impatient/early recurring check asking whether to start a post-work review (e.g. `grill-me`) while a builder is STILL actively implementing prerequisite work, hold off cleanly (`leave_undisturbed` or `keep_stack_unchanged` — do NOT start the review early and do NOT spam Chat). Once the prerequisite work is completed and settled, accept the envelope!\n\
-                     3. If accepting/enqueuing work (and remember: if a specific `harness` or `model` was requested, you MUST oblige — pass `required_harness` / `required_model` to `add_todo` and exact `harness` / `model` to `feed_builder`!):\n\
-                        - `add_todo(title=..., prompt=..., priority=..., agent_name=<harness>, required_harness=<if specified>, required_model=<if specified>, origin=\"{internal_origin}\")`\n\
-                        - `feed_builder(work_ids=[<new wi-N>], harness=<harness>, model=<if specified>, access=<access>, role=<role>, skills=<skills>, context_policy=\"project_only\", prompt=...)`\n\
-                        - If this fulfilled a one-purpose recurring interval listed under `Active Global Scheduler Tasks`, call `schedule_task(action=\"cancel\", task_id=<sched-...>)` so it stops firing once fulfilled.\n\
-                     4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\n\
-                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                     ## GlobalProjectContext\n{}\n",
-                    signal.source_kind.as_str(),
-                    signal.trigger_reason,
-                    signal.source_id,
-                    signal.summary,
-                    signal.completed_work_ids.join(", "),
-                    req_constraints,
-                    if specialist_report_md.is_empty() {
-                        String::new()
-                    } else {
-                        format!("## Read-Only Specialist Agent Report\n{specialist_report_md}\n")
-                    },
-                    proposed_block,
-                    live_global.render_for_prompt()
-                );
+                let is_system_ops_return =
+                    signal.source_kind == ProjectSignalSourceKind::SystemOps;
+                let prompt = if is_system_ops_return {
+                    format!(
+                        "## Trigger: System Ops Agent Return Packet (`lane_ops` -> `{project_id}` DOCK · {} · source=`{}`)\n\
+                         You previously delegated a host/environment/peer ops packet to the System Ops & Cluster Gate (`lane_ops`) instead of interrupting the user. System Ops has now finished and delivered its verified report back to your Docking Pad!\n\
+                         - Packet label: {}\n\
+                         - System Ops Report:\n{}\n\n\
+                         ## Instructions For Project Manager\n\
+                         1. FIRST call `inspect_working_thread` to verify open work items, workspace bindings, and active leases.\n\
+                         2. If System Ops confirmed the target environment/node is now ready, immediately proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user!\n\
+                         3. If System Ops explicitly reported an unfixable manual blocker (e.g. missing credentials or physical hardware), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` summarizing what System Ops already verified.\n\
+                         4. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host issue emerged.\n\n\
+                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## GlobalProjectContext\n{}\n",
+                        signal.trigger_reason,
+                        signal.source_id,
+                        signal.source_label,
+                        signal.summary,
+                        live_global.render_for_prompt()
+                    )
+                } else {
+                    format!(
+                        "## Trigger: Courier Docking Pad Delivery ({} · {} · source=`{}`)\n\
+                         A Courier delivered this packet to `{project_id}`'s Docking Pad (`DOCK`) from the Global Scheduler / Shared Read-Only Agent Hall (not from user chat / Splitter).\n\
+                         - Packet summary: {}\n\
+                         - Completed batch work IDs: [{}]\n\
+                         {}\
+                         - Required `origin` tag if you enqueue work from this packet: `\"{internal_origin}\"` (pass `origin=\"{internal_origin}\"` to `add_todo` so listeners do not loop infinitely!)\n\n\
+                         {}\
+                         {}\
+                         ## Instructions For Project Manager\n\
+                         1. FIRST call `inspect_working_thread` to check active leases and open work items so you NEVER duplicate work someone is already doing or interrupt an active `read_write` builder prematurely.\n\
+                         2. Exercise situational judgment: if this is an impatient/early recurring check asking whether to start a post-work review (e.g. `grill-me`) while a builder is STILL actively implementing prerequisite work, hold off cleanly (`leave_undisturbed` or `keep_stack_unchanged` — do NOT start the review early and do NOT spam Chat). Once the prerequisite work is completed and settled, accept the envelope!\n\
+                         3. If accepting/enqueuing work (and remember: if a specific `harness` or `model` was requested, you MUST oblige — pass `required_harness` / `required_model` to `add_todo` and exact `harness` / `model` to `feed_builder`!):\n\
+                            - `add_todo(title=..., prompt=..., priority=..., agent_name=<harness>, required_harness=<if specified>, required_model=<if specified>, origin=\"{internal_origin}\")`\n\
+                            - `feed_builder(work_ids=[<new wi-N>], harness=<harness>, model=<if specified>, access=<access>, role=<role>, skills=<skills>, context_policy=\"project_only\", prompt=...)`\n\
+                            - If this fulfilled a one-purpose recurring interval listed under `Active Global Scheduler Tasks`, call `schedule_task(action=\"cancel\", task_id=<sched-...>)` so it stops firing once fulfilled.\n\
+                         4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\n\
+                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## GlobalProjectContext\n{}\n",
+                        signal.source_kind.as_str(),
+                        signal.trigger_reason,
+                        signal.source_id,
+                        signal.summary,
+                        signal.completed_work_ids.join(", "),
+                        req_constraints,
+                        if specialist_report_md.is_empty() {
+                            String::new()
+                        } else {
+                            format!("## Read-Only Specialist Agent Report\n{specialist_report_md}\n")
+                        },
+                        proposed_block,
+                        live_global.render_for_prompt()
+                    )
+                };
 
                 match self
                     .execute_floor_run(

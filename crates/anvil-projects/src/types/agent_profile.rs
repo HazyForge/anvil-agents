@@ -50,6 +50,9 @@ pub enum ProjectSignalSourceKind {
     Scheduler,
     /// Shared Read-Only Specialist Agent delivering findings or work proposals to a project's Docking Pad.
     Agent,
+    /// System Ops & Cluster Gate (`lane_ops`) delivering host/environment/peer diagnostics or
+    /// setup completion back to a project's Docking Pad (`DOCK`) so the PM can resume automatically.
+    SystemOps,
 }
 
 impl ProjectSignalSourceKind {
@@ -59,6 +62,7 @@ impl ProjectSignalSourceKind {
             Self::Timer => "timer",
             Self::Scheduler => "scheduler",
             Self::Agent => "agent",
+            Self::SystemOps => "system_ops",
         }
     }
 }

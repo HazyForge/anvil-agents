@@ -4711,6 +4711,7 @@ impl LiveBridge {
             "timer" => anvil_projects::ProjectSignalSourceKind::Timer,
             "scheduler" => anvil_projects::ProjectSignalSourceKind::Scheduler,
             "agent" => anvil_projects::ProjectSignalSourceKind::Agent,
+            "system_ops" => anvil_projects::ProjectSignalSourceKind::SystemOps,
             _ => anvil_projects::ProjectSignalSourceKind::Listener,
         };
         let resolved_profile = profile_id

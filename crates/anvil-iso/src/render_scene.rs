@@ -2514,6 +2514,7 @@ impl IsoSceneEngine {
                     "timer" => "TMR".to_string(),
                     "agent" => "PROP".to_string(),
                     "listener" => "DRAIN".to_string(),
+                    "system_ops" => "OPS".to_string(),
                     _ => "MSG".to_string(),
                 };
                 let pkt_pal = if sig_is_fresh {
@@ -2653,6 +2654,16 @@ impl IsoSceneEngine {
                         from: scheduler_cell.add(6.5, 10.6, 0.95),
                         to: dock_target,
                         color: if sig_is_fresh { "#ea580c" } else { "#1d4ed8" }.into(),
+                        dashed: !sig_is_fresh,
+                        animated: sig_is_fresh,
+                    });
+                } else if sig.source_kind == "system_ops" {
+                    // Internal return packet from System Ops & Cluster Gate (`lane_ops`) -> Project Docking Pad (`DOCK`)
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_ops_to_dock_{}", proj.id),
+                        from: lane_ops_cell.add(12.0, 4.3, 1.9),
+                        to: dock_target,
+                        color: if sig_is_fresh { "#ea580c" } else { "#0284c7" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
                     });
@@ -7446,11 +7457,14 @@ impl IsoSceneEngine {
                     pcell.add(5.6, 9.6, 1.55),
                     format!("{} Specialist Agent Dock", proj.id),
                 ),
+                ToolTarget::ClusterMesh => (
+                    lane_ops_cell.add(6.9, 3.8, 2.2),
+                    "System Ops & Cluster Gate (lane_ops)".to_string(),
+                ),
                 ToolTarget::StackUnchanged
                 | ToolTarget::ModelTurn
                 | ToolTarget::ClauseChute
                 | ToolTarget::ChatOutput
-                | ToolTarget::ClusterMesh
                 | ToolTarget::RuntimeConfig
                 | ToolTarget::HostTerminal => (
                     pcell.add(9.8, 3.8, 2.0),
