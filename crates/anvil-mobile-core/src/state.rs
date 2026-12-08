@@ -443,7 +443,11 @@ impl MobileChatStore {
                 role: c.role.as_str().to_string(),
                 online: true,
                 is_self: true,
-                harnesses: Vec::new(),
+                os: c.self_platform.os.clone(),
+                environment: c.self_platform.environment.clone(),
+                capabilities: c.self_platform.capabilities.clone(),
+                platform_badge: c.self_platform.short_badge(),
+                harnesses: c.self_harnesses.clone(),
             });
             for p in &c.peers {
                 if p.node_id == c.self_node.node_id {
@@ -455,6 +459,10 @@ impl MobileChatStore {
                     role: p.role.clone(),
                     online: p.online,
                     is_self: false,
+                    os: p.platform.os.clone(),
+                    environment: p.platform.environment.clone(),
+                    capabilities: p.platform.capabilities.clone(),
+                    platform_badge: p.platform.short_badge(),
                     harnesses: p.harnesses.clone(),
                 });
             }
@@ -465,6 +473,10 @@ impl MobileChatStore {
                 role: h.role.as_str().to_string(),
                 online: true,
                 is_self: true,
+                os: h.platform.os.clone(),
+                environment: h.platform.environment.clone(),
+                capabilities: h.platform.capabilities.clone(),
+                platform_badge: h.platform.short_badge(),
                 harnesses: Vec::new(),
             });
         }

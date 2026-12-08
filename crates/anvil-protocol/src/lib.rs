@@ -23,7 +23,8 @@ pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};
 pub use node::{
     ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS, MeshLocalEndpoint,
-    MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodeRole, PROTOCOL_VERSION, PeerInfo,
+    MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PROTOCOL_VERSION,
+    PeerInfo,
 };
 pub use peer::{
     PeerChatActivity, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,

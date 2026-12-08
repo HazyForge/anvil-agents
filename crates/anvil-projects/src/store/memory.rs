@@ -578,7 +578,10 @@ impl ProjectStore for InMemoryProjectStore {
                 ProjectSnapshot { project, stack }
             })
             .collect();
-        Ok(GlobalProjectContext { projects })
+        Ok(GlobalProjectContext {
+            projects,
+            nodes: Vec::new(),
+        })
     }
 }
 

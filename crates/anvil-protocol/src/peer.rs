@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::chat::{ChatActivityState, PendingReplyItem};
 use crate::cursor::EventCursor;
 use crate::events::DaemonEventEnvelope;
-use crate::node::{MeshProviderKind, NodeId, PeerInfo};
+use crate::node::{MeshProviderKind, NodeId, NodePlatform, PeerInfo};
 use crate::wire::{ClientRequestFrame, DaemonWireFrame};
 
 /// Leader election vote request sent between symmetric `anvil-agentd` peers.
@@ -47,6 +47,8 @@ pub struct PeerHeartbeatRequest {
     pub leader_harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_provider: Option<MeshProviderKind>,
+    #[serde(default)]
+    pub leader_platform: NodePlatform,
 }
 
 /// Follower acknowledgment to Leader heartbeat, advertising its applied cursor & local harnesses.
@@ -61,6 +63,8 @@ pub struct PeerHeartbeatResponse {
     pub follower_harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_provider: Option<MeshProviderKind>,
+    #[serde(default)]
+    pub follower_platform: NodePlatform,
 }
 
 /// Ephemeral live chat activity state mirrored from Leader to Followers so mobile clients

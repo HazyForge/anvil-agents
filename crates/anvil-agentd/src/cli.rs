@@ -61,7 +61,8 @@ DAEMON COMMANDS:
   systemd-unit [options]    Print a ready-to-install systemd --user unit file
 
 MESSAGE & CLIENT COMMANDS:
-  send "<msg>" [--wait]     Send a message to the daemon (optionally wait for composed reply)
+  send "<msg>" [--node HOST] [--wait]
+                            Send a message to the daemon (optionally targeting a host or waiting)
   chat [conn-opts]          Interactive terminal chat attached to the `chat` topic stream
   watch [--topics LIST]     Stream live events with optional `--since-seq N` cursor replay
   projects [conn-opts]      List tracked projects, stack counts, and workspace host status
@@ -88,6 +89,7 @@ COMMON DAEMON RUN/START OPTIONS:
   --node-id ID              Explicit persistent NodeId override
   --node-label NAME         Human-readable host label (default: hostname)
   --peer URL                Repeatable peer daemon URL (can combine with NetBird/Tailscale discovery)
+  --capability TAG          Repeatable extra capability tag advertised by this node (e.g. ios, gpu)
   --failover POLICY         Leader failover policy: auto | availability | quorum (default: auto)
   --cluster-token SECRET    Shared cluster secret for /v1/peer/* RPCs (or ANVIL_CLUSTER_TOKEN)
   --admin-token SECRET      Operator bearer token for remote admin RPCs (or ANVIL_ADMIN_TOKEN)
@@ -165,6 +167,11 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 i += 1;
                 let v = args.get(i).ok_or("--peer requires a value")?;
                 cfg.peers.push(v.clone());
+            }
+            "--capability" | "--cap" => {
+                i += 1;
+                let v = args.get(i).ok_or("--capability requires a value")?;
+                cfg.extra_capabilities.push(v.clone());
             }
             "--failover" => {
                 i += 1;
@@ -409,6 +416,7 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
     let (client, rest) = build_client_from_args(&args)?;
     let mut wait = false;
     let mut destination: Option<String> = None;
+    let mut target_worker: Option<String> = None;
     let mut parts = Vec::new();
     let mut i = 0;
     while i < rest.len() {
@@ -417,6 +425,10 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
             "--destination" => {
                 i += 1;
                 destination = Some(rest.get(i).ok_or("--destination requires a value")?.clone());
+            }
+            "--node" | "--target-worker" => {
+                i += 1;
+                target_worker = Some(rest.get(i).ok_or("--node requires a value")?.clone());
             }
             _ => parts.push(rest[i].clone()),
         }
@@ -444,7 +456,7 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
     };
 
     let (msg_id, hist_seq, cursor, dedup) = client
-        .send_message(content, destination, ClientSurface::Cli, None)
+        .send_message_targeted(content, destination, ClientSurface::Cli, None, target_worker)
         .await?;
     println!(
         "sent [id={msg_id} history_seq={hist_seq} cursor={cursor} dedup={dedup}]"
@@ -520,8 +532,9 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
             }
         }
     }
-    println!("Type a message and press Enter (Ctrl-D or /quit to exit).\n");
+    println!("Type a message and press Enter (/node <host|auto> to target a node, /quit to exit).\n");
 
+    let mut target_worker: Option<String> = None;
     let mut stream = client
         .subscribe(
             SubscriptionTopic::chat_only(),
@@ -544,8 +557,25 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
                         if trimmed == "/quit" || trimmed == "/exit" {
                             break;
                         }
+                        if let Some(arg) = trimmed.strip_prefix("/node") {
+                            let val = arg.trim();
+                            if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                                target_worker = None;
+                                println!("Target node: Auto (capability-aware placement)");
+                            } else {
+                                target_worker = Some(val.to_string());
+                                println!("Target node pinned to: {val}");
+                            }
+                            continue;
+                        }
                         if let Err(err) = client
-                            .send_message(trimmed, destination.clone(), ClientSurface::Tui, None)
+                            .send_message_targeted(
+                                trimmed,
+                                destination.clone(),
+                                ClientSurface::Tui,
+                                None,
+                                target_worker.clone(),
+                            )
                             .await
                         {
                             eprintln!("send error: {err}");
@@ -654,12 +684,15 @@ async fn cmd_cluster(args: Vec<String>) -> Result<(), String> {
     let (client, _) = build_client_from_args(&args)?;
     let st = client.cluster_status().await?;
     println!(
-        "self:     {} ({})  role={}  term={}  policy={:?}",
+        "self:     {} ({})  role={}  term={}  policy={:?}  os={}/{}  caps=[{}]",
         st.self_node.node_id,
         st.self_node.label,
         st.role.as_str(),
         st.term,
-        st.failover_policy
+        st.failover_policy,
+        st.self_platform.os,
+        st.self_platform.environment,
+        st.self_platform.capabilities.join(", ")
     );
     println!(
         "leader:   {} ({})",
@@ -683,8 +716,16 @@ async fn cmd_cluster(args: Vec<String>) -> Result<(), String> {
         println!("peers:");
         for p in st.peers {
             println!(
-                "  - {} ({})  addr={}  role={}  online={}  seq={}",
-                p.node_id, p.label, p.advertise_addr, p.role, p.online, p.last_applied_seq
+                "  - {} ({})  addr={}  role={}  online={}  os={}/{}  caps=[{}]  seq={}",
+                p.node_id,
+                p.label,
+                p.advertise_addr,
+                p.role,
+                p.online,
+                p.platform.os,
+                p.platform.environment,
+                p.platform.capabilities.join(", "),
+                p.last_applied_seq
             );
         }
     }

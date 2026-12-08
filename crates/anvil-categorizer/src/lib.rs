@@ -13,6 +13,7 @@ pub mod ports;
 pub mod project_organizer;
 pub mod prompt;
 pub mod responder;
+pub mod system_ops;
 pub mod types;
 
 pub use discovery::{
@@ -38,7 +39,8 @@ pub use outbound::{
 };
 pub use pipeline::BurstPipeline;
 pub use ports::{
-    AdoptedRepoReport, BurstCategorizer, ResponseSpeaker, SpeakerOutput, WorkspaceAdopter,
+    AdoptedRepoReport, BurstCategorizer, ClusterContextProvider, ResponseSpeaker, SpeakerOutput,
+    WorkspaceAdopter,
 };
 pub use project_organizer::{
     AgentWakeRequest, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
@@ -46,6 +48,7 @@ pub use project_organizer::{
 };
 pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 pub use responder::HarnessResponder;
+pub use system_ops::{SystemOpsAgent, SystemOpsOutput, SystemOpsRequest};
 pub use types::{
     AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst,
     CutClause, PmInboxItemSummary, ProcessedBurst, RouteAction, StrictCutBurst, StrictCutClause,

@@ -86,9 +86,7 @@ pub async fn fetch_daemon_global_context(
     {
         return (parsed, global_context_prompt);
     }
-    let empty = GlobalProjectContext {
-        projects: Vec::new(),
-    };
+    let empty = GlobalProjectContext::default();
     let prompt = empty.render_for_prompt();
     (empty, prompt)
 }
@@ -613,6 +611,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
 pub enum DaemonPumpUpdate {
     Viz(VizEvent),
     RuntimeReset,
+    ClusterChanged,
     BurstConfigUpdated {
         quiet_window_ms: u64,
         max_window_ms: u64,
@@ -663,6 +662,10 @@ where
                                     checkpoint_interval_secs: *checkpoint_interval_secs,
                                 })
                                 .await;
+                            }
+                            DaemonEvent::PeerStatusChanged { .. }
+                            | DaemonEvent::LeadershipChanged { .. } => {
+                                on_update(DaemonPumpUpdate::ClusterChanged).await;
                             }
                             _ => {
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {

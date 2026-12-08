@@ -13,7 +13,10 @@ pub use agent_profile::{
     ProposedWorkItem, ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport,
     SpecialistCommandOutcome, sanitize_profile_id,
 };
-pub use context::{GlobalProjectContext, ProjectSnapshot};
+pub use context::{
+    ClusterNodeSummary, GlobalProjectContext, NodePlacementDecision, ProjectSnapshot,
+    infer_required_capabilities, resolve_node_placement,
+};
 pub use event::ProjectEvent;
 pub use id::{ProjectId, WorkItemId};
 pub use plinth::{GitCommitSummary, GitRepoSnapshot, KbDoc, ProjectPlinthContext};

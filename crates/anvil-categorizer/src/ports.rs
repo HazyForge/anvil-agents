@@ -1,5 +1,5 @@
 use anvil_messages::{MessageBurst, StoredMessage};
-use anvil_projects::{GlobalProjectContext, WorkspaceBinding};
+use anvil_projects::{ClusterNodeSummary, GlobalProjectContext, WorkspaceBinding};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -133,4 +133,13 @@ pub trait WorkspaceAdopter: Send + Sync {
         &self,
         raw_path: &str,
     ) -> std::result::Result<AdoptedRepoReport, String>;
+}
+
+/// Pluggable live cluster node provider used by [`BurstPipeline`](crate::BurstPipeline) to
+/// hydrate `GlobalProjectContext.nodes` before running the Categorizer, General Q, Lookback,
+/// System Ops, or Project Manager so every gate sees connected nodes (e.g. `ubuntu-wsl`,
+/// `archlinux`, `mac`) and their platform capabilities (`ios`, `macos`, `linux`, `wsl`, `gpu`).
+#[async_trait]
+pub trait ClusterContextProvider: Send + Sync {
+    async fn cluster_nodes(&self) -> Vec<ClusterNodeSummary>;
 }

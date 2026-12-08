@@ -821,6 +821,13 @@ export interface ChatMessageItem {
   origin_node?: string | null;
 }
 
+export interface NodePlatformSnapshot {
+  os?: string;
+  arch?: string;
+  environment?: string;
+  capabilities?: string[];
+}
+
 export interface DaemonHealthSnapshot {
   ok: boolean;
   service: string;
@@ -848,6 +855,7 @@ export interface DaemonHealthSnapshot {
   mesh_provider: string;
   mesh_online: boolean;
   mesh_ip?: string | null;
+  platform?: NodePlatformSnapshot;
 }
 
 export interface DaemonClusterSnapshot {
@@ -870,6 +878,8 @@ export interface DaemonClusterSnapshot {
     ip?: string | null;
     dns_name?: string | null;
   };
+  self_platform?: NodePlatformSnapshot;
+  self_harnesses?: string[];
   peers: Array<{
     node_id: string;
     label: string;
@@ -877,6 +887,8 @@ export interface DaemonClusterSnapshot {
     role: string;
     online: boolean;
     last_applied_seq: number;
+    harnesses?: string[];
+    platform?: NodePlatformSnapshot;
   }>;
 }
 
@@ -900,6 +912,10 @@ export type ServerWireMsg =
       burst_config: BurstConfigDto;
     }
   | {
+      kind: "cluster_updated";
+      cluster?: DaemonClusterSnapshot | null;
+    }
+  | {
       kind: "reset";
       burst_config: BurstConfigDto;
       llm_status: LlmProviderStatus;
@@ -911,6 +927,10 @@ export interface DaemonPeerViz {
   role: string;
   mesh_provider: string;
   online: boolean;
+  os?: string;
+  environment?: string;
+  capabilities?: string[];
+  harnesses?: string[];
 }
 
 export interface DaemonTopologyViz {

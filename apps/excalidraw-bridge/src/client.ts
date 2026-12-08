@@ -81,14 +81,18 @@ export const bridgeApi = {
     content: string,
     sender = "user",
     source_surface?: string,
-    origin_node?: string
+    origin_node?: string,
+    target_worker?: string | null
   ) =>
     postJson("/api/messages", {
       content,
       sender,
       ...(source_surface ? { source_surface } : {}),
       ...(origin_node ? { origin_node } : {}),
+      ...(target_worker ? { target_worker } : {}),
     }),
+  connectDaemonPeer: (addr: string) =>
+    postJson<{ ok: boolean; result: unknown }>("/api/daemon/peers/connect", { addr }),
   flushBurst: () => postJson("/api/messages/flush"),
   updateBurstConfig: (cfg: BurstConfigDto) => postJson("/api/messages/config", cfg),
   seedWorkspace: () => postJson("/api/projects/seed-workspace"),

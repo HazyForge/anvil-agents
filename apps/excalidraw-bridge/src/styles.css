@@ -1984,6 +1984,71 @@ label.field-label {
   gap: 6px;
 }
 
+.chat-node-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+
+.chat-node-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-node-strip-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.chat-node-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.chat-node-chip:hover {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+}
+
+.chat-node-chip.active {
+  background: #ecfeff;
+  border-color: #0891b2;
+  color: #0e7490;
+}
+
+.chat-node-chip.offline {
+  opacity: 0.6;
+}
+
+.chat-node-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
+.chat-node-dot.online {
+  background: #16a34a;
+  box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.16);
+}
+
 /* Floating System Reply Popup when user is outside the Chat tab */
 .system-reply-toast {
   position: absolute;

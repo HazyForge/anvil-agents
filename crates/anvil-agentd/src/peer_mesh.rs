@@ -12,11 +12,14 @@ use std::time::Duration;
 
 use anvil_projects::{HarnessKind, WorkerId};
 use anvil_protocol::{
-    ClientRequestFrame, DaemonEvent, DaemonWireFrame, PeerEventsResponse, PeerForwardRequest,
-    PeerForwardResponse, PeerHeartbeatResponse, PeerRuntimeSnapshot, PeerVoteResponse, WireError,
-    WireErrorCode,
+    ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodePlatform,
+    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatResponse,
+    PeerRuntimeSnapshot, PeerVoteResponse, WireError, WireErrorCode,
 };
-use anvil_runtime::AnvilRuntime;
+use anvil_runtime::{
+    AnvilRuntime, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
+};
+use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -306,6 +309,7 @@ impl PeerMeshManager {
                     let peer_id_str = ack.follower_id.to_string();
                     let peer_label = ack.follower_label.clone();
                     let peer_harnesses = ack.follower_harnesses.clone();
+                    let peer_platform = ack.follower_platform.clone();
                     let (changed, stepped_down) = self
                         .runtime
                         .leadership()
@@ -315,6 +319,7 @@ impl PeerMeshManager {
                         &peer_label,
                         &addr,
                         &peer_harnesses,
+                        Some(&peer_platform),
                     )
                     .await;
                     if let Some(peer) = changed {
@@ -338,6 +343,13 @@ impl PeerMeshManager {
                         && let Some(offline_peer) =
                             self.runtime.leadership().mark_peer_addr_offline(&addr)
                     {
+                        self.runtime
+                            .workers()
+                            .set_worker_host_online(
+                                &WorkerId::new(offline_peer.node_id.as_str()),
+                                false,
+                            )
+                            .await;
                         let _ = self
                             .runtime
                             .emit_event(DaemonEvent::PeerStatusChanged { peer: offline_peer });
@@ -364,6 +376,7 @@ impl PeerMeshManager {
         peer_label: &str,
         peer_addr: &str,
         advertised_harnesses: &[String],
+        platform: Option<&NodePlatform>,
     ) {
         if peer_node_id.trim().is_empty()
             || peer_node_id == self.runtime.identity().node_id.as_str()
@@ -423,8 +436,26 @@ impl PeerMeshManager {
         } else {
             peer_node_id.to_string()
         };
+        let (os, environment, arch, capabilities) = match platform {
+            Some(p) => (
+                p.os.clone(),
+                p.environment.clone(),
+                p.arch.clone(),
+                p.capabilities.clone(),
+            ),
+            None => (String::new(), String::new(), String::new(), Vec::new()),
+        };
         workers
-            .register_worker_host(wid.clone(), display_label, false)
+            .register_worker_host_with_platform(
+                wid.clone(),
+                display_label,
+                false,
+                true,
+                os,
+                environment,
+                arch,
+                capabilities,
+            )
             .await;
         if registered_any
             && !clean_label.is_empty()
@@ -572,6 +603,397 @@ impl PeerMeshManager {
         self.runtime
             .apply_replicated_chat_activities(batch.chat_activities);
         Ok(applied)
+    }
+
+    async fn send_single_heartbeat(&self, addr: &str) -> Result<PeerHeartbeatResponse, String> {
+        let head = self.runtime.head_cursor();
+        let mesh_provider = Some(self.runtime.mesh().provider_kind());
+        let hb_req = self
+            .runtime
+            .leadership()
+            .build_heartbeat_request(head, mesh_provider)
+            .ok_or_else(|| "this node is not currently the cluster leader".to_string())?;
+        let url = format!("{}/v1/peer/heartbeat", addr.trim_end_matches('/'));
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(3))
+            .json(&hb_req);
+        if let Some(ref tok) = self.cluster_token {
+            req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err("401 Unauthorized — cluster token mismatch with peer".to_string());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("peer heartbeat returned HTTP {}", resp.status()));
+        }
+        resp.json::<PeerHeartbeatResponse>()
+            .await
+            .map_err(|e| format!("invalid peer heartbeat response: {e}"))
+    }
+}
+
+#[async_trait]
+impl PeerOpsPort for PeerMeshManager {
+    async fn probe_peer(&self, target: &str) -> PeerProbeReport {
+        let cluster = self.runtime.cluster_status().await;
+        let matched = cluster.peers.iter().find(|p| {
+            p.label.eq_ignore_ascii_case(target)
+                || p.node_id.as_str().eq_ignore_ascii_case(target)
+                || p.advertise_addr.trim_end_matches('/') == target.trim().trim_end_matches('/')
+        });
+        let resolved_url = matched
+            .map(|p| p.advertise_addr.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                normalize_peer_endpoint(target, self.runtime.default_peer_port())
+            });
+
+        let Some(url) = resolved_url.clone() else {
+            return PeerProbeReport {
+                target: target.to_string(),
+                resolved_url: None,
+                reachable: false,
+                is_anvil_daemon: false,
+                latency_ms: None,
+                remote_node_id: None,
+                remote_label: None,
+                remote_role: None,
+                remote_platform: None,
+                cluster_auth_ok: None,
+                in_cluster_peers: false,
+                cluster_peer_online: false,
+                remote_worker_registered: false,
+                detail: format!("could not resolve '{target}' to a peer URL or known node"),
+            };
+        };
+
+        let start = std::time::Instant::now();
+        let health_url = format!("{}/v1/health", url.trim_end_matches('/'));
+        let health_res = self
+            .http
+            .get(&health_url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await;
+
+        let (reachable, latency_ms, health_dto, health_err) = match health_res {
+            Ok(resp) if resp.status().is_success() => {
+                let lat = start.elapsed().as_millis() as u64;
+                match resp.json::<DaemonHealthDto>().await {
+                    Ok(dto) => (true, Some(lat), Some(dto), None),
+                    Err(e) => (
+                        true,
+                        Some(lat),
+                        None,
+                        Some(format!("responded HTTP 200 but not valid anvil-agentd health JSON: {e}")),
+                    ),
+                }
+            }
+            Ok(resp) => (
+                true,
+                Some(start.elapsed().as_millis() as u64),
+                None,
+                Some(format!("HTTP {} from {health_url}", resp.status())),
+            ),
+            Err(err) => (false, None, None, Some(err.to_string())),
+        };
+
+        let is_anvil = health_dto
+            .as_ref()
+            .is_some_and(|h| h.service == "anvil-agentd");
+
+        // Probe peer auth endpoint to detect cluster-token mismatches clearly.
+        let cluster_auth_ok = if is_anvil {
+            let auth_url = format!("{}/v1/peer/events?after_seq=0&limit=0", url.trim_end_matches('/'));
+            let mut req = self.http.get(&auth_url).timeout(Duration::from_secs(2));
+            if let Some(ref tok) = self.cluster_token {
+                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+            }
+            match req.send().await {
+                Ok(r) if r.status().is_success() => Some(true),
+                Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let remote_node_id = health_dto
+            .as_ref()
+            .map(|h| h.node.node_id.to_string())
+            .or_else(|| matched.map(|p| p.node_id.to_string()));
+        let remote_worker_registered = if let Some(ref nid) = remote_node_id {
+            self.runtime
+                .workers()
+                .list_worker_hosts()
+                .await
+                .iter()
+                .any(|w| w.worker_id.as_str() == nid.as_str())
+        } else {
+            false
+        };
+
+        let detail = if !reachable {
+            format!(
+                "Unreachable at {health_url}: {}",
+                health_err.unwrap_or_else(|| "connection failed".into())
+            )
+        } else if !is_anvil {
+            health_err.unwrap_or_else(|| format!("Endpoint at {url} is not running anvil-agentd"))
+        } else if cluster_auth_ok == Some(false) {
+            format!(
+                "Reached anvil-agentd at {url}, but peer RPC returned 401 Unauthorized — check that ANVIL_CLUSTER_TOKEN matches on both hosts."
+            )
+        } else {
+            let lbl = health_dto
+                .as_ref()
+                .map(|h| h.node.label.as_str())
+                .unwrap_or("peer");
+            format!(
+                "Healthy anvil-agentd '{lbl}' at {url} ({}ms, cluster_auth_ok={:?}, in_cluster={}, worker_registered={remote_worker_registered}).",
+                latency_ms.unwrap_or(0),
+                cluster_auth_ok,
+                matched.is_some()
+            )
+        };
+
+        PeerProbeReport {
+            target: target.to_string(),
+            resolved_url: Some(url),
+            reachable,
+            is_anvil_daemon: is_anvil,
+            latency_ms,
+            remote_node_id,
+            remote_label: health_dto
+                .as_ref()
+                .map(|h| h.node.label.clone())
+                .or_else(|| matched.map(|p| p.label.clone())),
+            remote_role: health_dto
+                .as_ref()
+                .map(|h| h.role.as_str().to_string())
+                .or_else(|| matched.map(|p| p.role.clone())),
+            remote_platform: health_dto
+                .as_ref()
+                .map(|h| h.platform.clone())
+                .or_else(|| matched.map(|p| p.platform.clone())),
+            cluster_auth_ok,
+            in_cluster_peers: matched.is_some(),
+            cluster_peer_online: matched.is_some_and(|p| p.online),
+            remote_worker_registered,
+            detail,
+        }
+    }
+
+    async fn discover_and_probe_mesh(&self) -> Vec<MeshDiscoveryProbe> {
+        let cluster = self.runtime.cluster_status().await;
+        let candidates = self.runtime.discover_mesh_peers().await;
+        let mut futs = Vec::with_capacity(candidates.len());
+        for peer in candidates {
+            let http = self.http.clone();
+            let already_connected = cluster.peers.iter().any(|cp| {
+                cp.advertise_addr.trim_end_matches('/')
+                    == peer.endpoint_url.trim_end_matches('/')
+            });
+            futs.push(tokio::spawn(async move {
+                let mut anvil_reachable = false;
+                let mut remote_node_id = None;
+                let mut remote_label = None;
+                let mut remote_platform = None;
+                if peer.online {
+                    let health_url =
+                        format!("{}/v1/health", peer.endpoint_url.trim_end_matches('/'));
+                    if let Ok(resp) = http
+                        .get(&health_url)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                        && resp.status().is_success()
+                        && let Ok(dto) = resp.json::<DaemonHealthDto>().await
+                        && dto.service == "anvil-agentd"
+                    {
+                        anvil_reachable = true;
+                        remote_node_id = Some(dto.node.node_id.to_string());
+                        remote_label = Some(dto.node.label);
+                        remote_platform = Some(dto.platform);
+                    }
+                }
+                MeshDiscoveryProbe {
+                    provider: peer.provider.to_string(),
+                    label: peer.label,
+                    ip: peer.ip,
+                    dns_name: peer.dns_name,
+                    mesh_online: peer.online,
+                    endpoint_url: peer.endpoint_url,
+                    anvil_reachable,
+                    remote_node_id,
+                    remote_label,
+                    remote_platform,
+                    already_connected,
+                }
+            }));
+        }
+        let mut out = Vec::new();
+        for f in futs {
+            if let Ok(item) = f.await {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    async fn connect_peer(&self, addr: &str) -> PeerConnectResult {
+        let Some(normalized) = normalize_peer_endpoint(addr, self.runtime.default_peer_port())
+        else {
+            return PeerConnectResult {
+                normalized_url: String::new(),
+                added_to_cluster: false,
+                persisted: false,
+                reachable: false,
+                heartbeat_ok: false,
+                remote_worker_registered: false,
+                peer_node_id: None,
+                peer_label: None,
+                peer_platform: None,
+                detail: "invalid empty peer address".to_string(),
+            };
+        };
+
+        let probe = self.probe_peer(&normalized).await;
+        self.runtime
+            .leadership()
+            .merge_discovered_peer_addrs(vec![normalized.clone()]);
+        let persisted = self.runtime.persist_connected_peer(&normalized);
+
+        let mut heartbeat_ok = false;
+        let mut remote_worker_registered = probe.remote_worker_registered;
+        let mut peer_node_id = probe.remote_node_id.clone();
+        let mut peer_label = probe.remote_label.clone();
+        let mut peer_platform = probe.remote_platform.clone();
+        let mut hb_err: Option<String> = None;
+
+        if self.runtime.leadership().is_leader() && probe.is_anvil_daemon {
+            match self.send_single_heartbeat(&normalized).await {
+                Ok(ack) => {
+                    heartbeat_ok = true;
+                    let pid_str = ack.follower_id.to_string();
+                    let plabel = ack.follower_label.clone();
+                    let pharnesses = ack.follower_harnesses.clone();
+                    let pplat = ack.follower_platform.clone();
+                    peer_node_id = Some(pid_str.clone());
+                    peer_label = Some(plabel.clone());
+                    peer_platform = Some(pplat.clone());
+                    let (changed, stepped_down) = self
+                        .runtime
+                        .leadership()
+                        .record_peer_heartbeat_ack(&normalized, ack);
+                    self.ensure_remote_peer_workers_registered(
+                        &pid_str,
+                        &plabel,
+                        &normalized,
+                        &pharnesses,
+                        Some(&pplat),
+                    )
+                    .await;
+                    remote_worker_registered = true;
+                    if let Some(peer) = changed {
+                        let _ = self
+                            .runtime
+                            .emit_event(DaemonEvent::PeerStatusChanged { peer });
+                    }
+                    if stepped_down {
+                        self.runtime.notify_leadership_changed().await;
+                    } else {
+                        self.runtime.refresh_workspace_host_statuses().await;
+                    }
+                }
+                Err(err) => {
+                    hb_err = Some(err);
+                }
+            }
+        }
+
+        let detail = if heartbeat_ok {
+            format!(
+                "Connected peer '{}' ({normalized}) and registered its remote worker adapters — now visible in Chat.",
+                peer_label.as_deref().unwrap_or("peer")
+            )
+        } else if let Some(err) = hb_err {
+            format!(
+                "Added peer '{normalized}' to cluster, but immediate heartbeat failed: {err}"
+            )
+        } else if !probe.reachable {
+            format!(
+                "Added peer '{normalized}' to cluster (persisted={persisted}), but it is currently unreachable ({}). It will auto-connect as soon as anvil-agentd starts there.",
+                probe.detail
+            )
+        } else {
+            format!(
+                "Added peer '{normalized}' to cluster (persisted={persisted}). {}",
+                probe.detail
+            )
+        };
+
+        PeerConnectResult {
+            normalized_url: normalized,
+            added_to_cluster: true,
+            persisted,
+            reachable: probe.reachable,
+            heartbeat_ok,
+            remote_worker_registered,
+            peer_node_id,
+            peer_label,
+            peer_platform,
+            detail,
+        }
+    }
+
+    async fn remove_peer(&self, addr_or_node: &str) -> Result<String, String> {
+        let cluster = self.runtime.cluster_status().await;
+        let matched = cluster.peers.iter().find(|p| {
+            p.label.eq_ignore_ascii_case(addr_or_node)
+                || p.node_id.as_str().eq_ignore_ascii_case(addr_or_node)
+                || p.advertise_addr.trim_end_matches('/')
+                    == addr_or_node.trim().trim_end_matches('/')
+        });
+        let removed = self
+            .runtime
+            .leadership()
+            .remove_peer(addr_or_node)
+            .ok_or_else(|| format!("peer '{addr_or_node}' not found in cluster configuration"))?;
+        if let Some(peer) = matched {
+            self.runtime
+                .workers()
+                .set_worker_host_online(&WorkerId::new(peer.node_id.as_str()), false)
+                .await;
+            let mut offline_peer = peer.clone();
+            offline_peer.online = false;
+            let _ = self
+                .runtime
+                .emit_event(DaemonEvent::PeerStatusChanged { peer: offline_peer });
+        }
+        self.runtime.refresh_workspace_host_statuses().await;
+        Ok(removed)
+    }
+
+    fn has_cluster_token(&self) -> bool {
+        self.cluster_token.is_some()
+    }
+}
+
+fn normalize_peer_endpoint(raw: &str, default_port: u16) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.contains(':') {
+        Some(format!("http://{trimmed}"))
+    } else {
+        Some(format!("http://{trimmed}:{default_port}"))
     }
 }
 

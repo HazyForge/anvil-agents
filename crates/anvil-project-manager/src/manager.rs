@@ -11,9 +11,10 @@ use anvil_categorizer::{
 use anvil_messages::BurstId;
 use anvil_projects::{
     AgentTrigger, ContextPolicy, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
-    NewWorkItem, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
-    PropertyState, ScheduleTarget, ScheduledTask, StackLease, ThreadOwnership, ThreadStatus,
-    TrackedThread, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
+    NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry, ProjectSignalPacket,
+    ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask, StackLease,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
+    WorkspaceBinding, resolve_node_placement,
 };
 use anvil_tools::ProjectManagerTool;
 use anvil_workers::{
@@ -52,11 +53,13 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
    - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update leases (`broker_lease`), Anvil automatically syncs EACH builder's tailored `stack-contract.md` showing `YOUR ACTIVE BROKERED LEASE`, `YOUR OWNED PATHS`, `DO NOT TOUCH (Peer-Owned Paths)`, `PEER ACTIVE BUILDERS`, any composed `skills`, and the complete Outside Stack (zero extra builder tools, KV-cache preserved).
    - When new non-conflicting work arrives for a DIFFERENT harness with disjoint `owned_paths` (or `access="read_only"`, or a separate worktree), you CAN broker a second lease and dispatch that second builder in parallel while leaving the first builder undisturbed! When new work conflicts or belongs to the already-busy harness, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
 
-2. Property Steward (`git_repo`) & Target Worker Machines:
+2. Property Steward (`git_repo`) & Smooth Capability-Aware Node Placement:
    - NEVER guess or auto-bind a real repository path. Once `git_repo` is `Acquired` or `Dismissed`, NEVER ask about it again (unless the user explicitly asks to move/rebind the project onto a different connected worker machine).
-   - Check `connected_worker_hosts` under `Workspace & Builder Harness State` (e.g. `local` plus connected remote peers such as `archlinux`).
-   - If the user asks to work/build on a specific connected worker machine (or a `Target Worker Machine Requested by User` hint is present, e.g. `archlinux`), **ALWAYS pass that exact `worker_id` (e.g. `worker_id="archlinux"`)** to `init_git_workspace(worker_id=..., path=null)` or `bind_workspace(worker_id=..., path=...)`! Never silently fall back to `local` when the user requested a connected remote peer.
-   - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id=<requested_host_or_"local">, path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
+   - Check `connected_worker_hosts` under `Workspace & Builder Harness State` AND the `Node Placement Advisory` under `Categorized Request From Burst Belt` (every connected host advertises its OS/environment, capabilities such as `macos`/`ios`/`xcode`/`linux`/`wsl`/`archlinux`/`gpu`, online status, and harnesses).
+   - **Smooth Experience by Default (Zero Machine Friction):** Do NOT ask the user which machine to run on for normal cross-platform tasks. When `Node Placement Advisory` shows `AUTO_MATCHED` (e.g. an iOS/Xcode/SwiftUI task auto-matched to an online `macos` node), smoothly pass that exact `worker_id` to `init_git_workspace` / `bind_workspace` without bothering the user.
+   - **Hard Platform Constraints (e.g. iOS requires macOS):** If `Node Placement Advisory` shows `UNSATISFIED_PLATFORM_REQUIREMENT` (for example, the user asks to build/compile an iOS/Xcode app while only Linux/WSL/Arch nodes are online and NO macOS node is connected), **DO NOT** initialize or attempt the iOS build on a Linux node! Queue or hold the task and call `publish_update(kind="question", requires_reply=true)` explaining concisely that iOS/Xcode builds require a macOS node, listing the currently online nodes, and offering either to connect a Mac node via Chat or to work on cross-platform/shared code on Linux in the meantime.
+   - **Explicit User Host Target:** If the user explicitly asks to work/build on a specific connected worker machine (or a `Target Worker Machine Requested by User` hint is present, e.g. `archlinux`), **ALWAYS pass that exact `worker_id` (e.g. `worker_id="archlinux"`)** to `init_git_workspace(worker_id=..., path=null)` or `bind_workspace(worker_id=..., path=...)`! Never silently fall back to `local` when the user requested a connected remote peer (and if `Node Placement Advisory` warns of an OS mismatch like iOS on Linux, warn the user concisely before proceeding).
+   - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id=<advised_or_requested_host_or_"auto">, path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
 
 3. 2-Stage Inspect-Thread-First Funnel & Asynchronous Dispatch (NEVER Poll):
    - Stage 1 (ALWAYS first when inspecting builder state or handling checkpoints/steering): call `inspect_working_thread` ONCE to read ALL open `StackLease`s, all live managed builder threads across harnesses, and recent verbatim harness events directly without disturbing any builder.
@@ -1783,7 +1786,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         json!({
                             "type": "object",
                             "properties": {
-                                "worker_id": { "type": "string", "description": "Target worker ID ('local' by default)" },
+                                "worker_id": { "type": "string", "description": "Target worker ID or host label ('auto' for capability-aware placement, 'local', or a connected peer label such as 'archlinux' or 'mac-studio')" },
                                 "path": { "type": ["string", "null"], "description": "Optional explicit path; pass null to use Anvil's safe isolated scratch workspace for this project" }
                             },
                             "required": ["worker_id"],
@@ -1795,9 +1798,43 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let pid = pid.clone();
                         let w = w.clone();
                         async move {
-                            let worker_id = WorkerId::new(
-                                args["worker_id"].as_str().unwrap_or("local").to_string(),
-                            );
+                            let raw_wid = args["worker_id"].as_str().unwrap_or("auto").trim();
+                            let proj_opt = reg.get_project(&pid).await.ok().flatten();
+                            let worker_id = if raw_wid.is_empty()
+                                || raw_wid.eq_ignore_ascii_case("auto")
+                            {
+                                let hosts = w.list_worker_hosts().await;
+                                let nodes: Vec<_> = hosts
+                                    .iter()
+                                    .map(|h| {
+                                        h.to_cluster_node_summary(if h.is_local {
+                                            "leader"
+                                        } else {
+                                            "follower"
+                                        })
+                                    })
+                                    .collect();
+                                let hint = proj_opt
+                                    .as_ref()
+                                    .map(|p| format!("{} {}", p.name, p.summary))
+                                    .unwrap_or_default();
+                                match resolve_node_placement(&nodes, None, &hint) {
+                                    NodePlacementDecision::AutoMatched { node, .. }
+                                    | NodePlacementDecision::AutoDefault { node }
+                                    | NodePlacementDecision::Explicit { node, .. } => {
+                                        WorkerId::new(node.node_id)
+                                    }
+                                    NodePlacementDecision::UnsatisfiedRequirement {
+                                        reason, ..
+                                    } => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "Cannot auto-initialize workspace: {reason}"
+                                        )));
+                                    }
+                                }
+                            } else {
+                                WorkerId::new(raw_wid.to_string())
+                            };
                             let explicit_path = args["path"]
                                 .as_str()
                                 .map(str::trim)
@@ -1810,11 +1847,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 }
                                 None => format!("{REMOTE_SCRATCH_PREFIX}{}", pid.as_str()),
                             };
-                            let harness = reg
-                                .get_project(&pid)
-                                .await
-                                .ok()
-                                .flatten()
+                            let harness = proj_opt
                                 .map(|p| p.properties.preferred_harness)
                                 .unwrap_or_default();
                             match w.init_git_workspace(&worker_id, harness, &path).await {
@@ -3119,10 +3152,32 @@ pub(crate) async fn render_builder_context_snapshot(
                 .iter()
                 .map(|h| {
                     let hs: Vec<&str> = h.harnesses.iter().map(|k| k.as_str()).collect();
-                    if h.is_local {
-                        format!("`local` ({}, this leader) [{}]", h.label, hs.join(", "))
+                    let status = if h.online { "online" } else { "OFFLINE" };
+                    let plat = match (h.os.trim(), h.environment.trim()) {
+                        ("", "") => String::new(),
+                        (os, "") => format!(" · {os}"),
+                        ("", env) => format!(" · {env}"),
+                        (os, env) if os.eq_ignore_ascii_case(env) => format!(" · {os}"),
+                        (os, env) => format!(" · {os}/{env}"),
+                    };
+                    let caps = if h.capabilities.is_empty() {
+                        String::new()
                     } else {
-                        format!("`{}` (remote worker `{}`) [{}]", h.label, h.worker_id, hs.join(", "))
+                        format!(" · caps=[{}]", h.capabilities.join(", "))
+                    };
+                    if h.is_local {
+                        format!(
+                            "`local` ({}, this leader · {status}{plat}{caps}) [{}]",
+                            h.label,
+                            hs.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "`{}` (remote worker `{}` · {status}{plat}{caps}) [{}]",
+                            h.label,
+                            h.worker_id,
+                            hs.join(", ")
+                        )
                     }
                 })
                 .collect();
@@ -5296,6 +5351,53 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
         prompt.push_str(&format!(
             "- Target Worker Machine Requested by User: `{host}` (use `worker_id=\"{host}\"` when initializing or binding the project workspace)\n"
         ));
+    }
+    if !req.global_context.nodes.is_empty() {
+        let hint = format!("{} {}", req.title, req.directive);
+        match resolve_node_placement(&req.global_context.nodes, requested_worker, &hint) {
+            NodePlacementDecision::Explicit { node, warning } => {
+                if let Some(warn) = warning {
+                    prompt.push_str(&format!(
+                        "- Node Placement Advisory: EXPLICIT `{}` — WARNING: {warn}\n",
+                        node.label
+                    ));
+                } else {
+                    prompt.push_str(&format!(
+                        "- Node Placement Advisory: EXPLICIT `{}` (online, worker_id=`{}`)\n",
+                        node.label, node.node_id
+                    ));
+                }
+            }
+            NodePlacementDecision::AutoMatched {
+                node,
+                required_capabilities,
+                reason,
+            } => {
+                prompt.push_str(&format!(
+                    "- Node Placement Advisory: AUTO_MATCHED `{}` (worker_id=`{}`, satisfies [{}]) — {reason} Use this host smoothly without making the user pick a machine.\n",
+                    node.label,
+                    node.node_id,
+                    required_capabilities.join(", ")
+                ));
+            }
+            NodePlacementDecision::AutoDefault { node } => {
+                prompt.push_str(&format!(
+                    "- Node Placement Advisory: AUTO_DEFAULT `{}` (worker_id=`{}`) — no special platform constraints; stay on bound workspace or default cleanly without bothering the user.\n",
+                    node.label, node.node_id
+                ));
+            }
+            NodePlacementDecision::UnsatisfiedRequirement {
+                required_capabilities,
+                reason,
+                available_nodes,
+            } => {
+                prompt.push_str(&format!(
+                    "- Node Placement Advisory: UNSATISFIED_PLATFORM_REQUIREMENT [{}] — {reason} Online nodes: [{}]. Do NOT initialize/run this platform-locked task on an incompatible OS; explain clearly via `publish_update(kind=\"question\", requires_reply=true)`.\n",
+                    required_capabilities.join(", "),
+                    available_nodes.join(", ")
+                ));
+            }
+        }
     }
     prompt.push_str(
         "\nInspect the live stack, workspace properties, and builder state, call the right tool(s), and then summarize concisely.",

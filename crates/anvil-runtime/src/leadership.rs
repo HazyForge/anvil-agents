@@ -11,11 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anvil_projects::WorkerId;
+use anvil_projects::{ClusterNodeSummary, WorkerId};
 use anvil_protocol::{
     ClusterStatus, EventCursor, FailoverPolicy, MeshLocalEndpoint, MeshProviderKind, NodeId,
-    NodeIdentity, NodeRole, PeerHeartbeatRequest, PeerHeartbeatResponse, PeerInfo, PeerVoteRequest,
-    PeerVoteResponse, WorkspaceHostStatus,
+    NodeIdentity, NodePlatform, NodeRole, PeerHeartbeatRequest, PeerHeartbeatResponse, PeerInfo,
+    PeerVoteRequest, PeerVoteResponse, WorkspaceHostStatus,
 };
 use chrono::Utc;
 
@@ -32,6 +32,7 @@ struct LeadershipState {
     online_nodes: HashSet<NodeId>,
     configured_peer_addrs: Vec<String>,
     self_harnesses: Vec<String>,
+    self_platform: NodePlatform,
 }
 
 /// Thread-safe cluster role, peer directory, and host-availability oracle.
@@ -54,6 +55,7 @@ impl LeadershipController {
         failover_policy: FailoverPolicy,
         configured_peer_addrs: Vec<String>,
         self_harnesses: Vec<String>,
+        self_platform: NodePlatform,
         store: Arc<DaemonStore>,
     ) -> Self {
         let (persisted_term, persisted_vote) = store.load_election_state().unwrap_or((0, None));
@@ -95,6 +97,7 @@ impl LeadershipController {
                 online_nodes,
                 configured_peer_addrs,
                 self_harnesses,
+                self_platform,
             })),
         }
     }
@@ -105,6 +108,29 @@ impl LeadershipController {
 
     pub fn self_advertise_addr(&self) -> Option<&str> {
         self.self_advertise_addr.as_deref()
+    }
+
+    pub fn self_platform(&self) -> NodePlatform {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .self_platform
+            .clone()
+    }
+
+    pub fn set_self_platform(&self, platform: NodePlatform) {
+        self.state
+            .write()
+            .expect("leadership lock")
+            .self_platform = platform;
+    }
+
+    pub fn self_harnesses(&self) -> Vec<String> {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .self_harnesses
+            .clone()
     }
 
     pub fn role(&self) -> NodeRole {
@@ -164,6 +190,97 @@ impl LeadershipController {
                 guard.configured_peer_addrs.push(norm);
             }
         }
+    }
+
+    /// Remove a configured peer by URL, node ID, or label. Returns the removed peer summary if found.
+    pub fn remove_peer(&self, addr_or_node: &str) -> Option<String> {
+        let needle = normalize_addr(addr_or_node);
+        if needle.is_empty() {
+            return None;
+        }
+        let mut guard = self.state.write().expect("leadership lock");
+        let matched_node = guard
+            .peers_by_id
+            .values()
+            .find(|p| {
+                p.node_id.as_str().eq_ignore_ascii_case(&needle)
+                    || p.label.eq_ignore_ascii_case(&needle)
+                    || normalize_addr(&p.advertise_addr) == needle
+            })
+            .cloned();
+
+        let mut removed_any = false;
+        let before_len = guard.configured_peer_addrs.len();
+        guard.configured_peer_addrs.retain(|a| {
+            let norm = normalize_addr(a);
+            let matches_raw = norm == needle;
+            let matches_peer = matched_node
+                .as_ref()
+                .is_some_and(|p| normalize_addr(&p.advertise_addr) == norm);
+            !(matches_raw || matches_peer)
+        });
+        if guard.configured_peer_addrs.len() != before_len {
+            removed_any = true;
+        }
+
+        if let Some(peer) = matched_node {
+            guard.peers_by_id.remove(&peer.node_id);
+            guard.online_nodes.remove(&peer.node_id);
+            let norm = normalize_addr(&peer.advertise_addr);
+            guard.peers_by_addr.remove(&norm);
+            return Some(format!("{} ({})", peer.label, peer.advertise_addr));
+        }
+        if removed_any {
+            guard.peers_by_addr.remove(&needle);
+            return Some(needle);
+        }
+        None
+    }
+
+    /// Snapshot all known cluster nodes (self first, then peers sorted online-first by label)
+    /// as compact [`ClusterNodeSummary`] records for Categorizer, System Ops, and PM context.
+    pub fn cluster_node_summaries(&self) -> Vec<ClusterNodeSummary> {
+        let guard = self.state.read().expect("leadership lock");
+        let mut out = Vec::with_capacity(1 + guard.peers_by_id.len());
+        out.push(ClusterNodeSummary {
+            node_id: self.self_node.node_id.to_string(),
+            label: self.self_node.label.clone(),
+            role: guard.role.as_str().to_string(),
+            online: true,
+            is_local: true,
+            os: guard.self_platform.os.clone(),
+            environment: guard.self_platform.environment.clone(),
+            arch: guard.self_platform.arch.clone(),
+            capabilities: guard.self_platform.capabilities.clone(),
+            harnesses: guard.self_harnesses.clone(),
+            advertise_addr: self.self_advertise_addr.clone(),
+        });
+        let mut peers: Vec<&PeerInfo> = guard.peers_by_id.values().collect();
+        peers.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.label.cmp(&b.label))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+        for p in peers {
+            if p.node_id == self.self_node.node_id {
+                continue;
+            }
+            out.push(ClusterNodeSummary {
+                node_id: p.node_id.to_string(),
+                label: p.label.clone(),
+                role: p.role.clone(),
+                online: p.online,
+                is_local: false,
+                os: p.platform.os.clone(),
+                environment: p.platform.environment.clone(),
+                arch: p.platform.arch.clone(),
+                capabilities: p.platform.capabilities.clone(),
+                harnesses: p.harnesses.clone(),
+                advertise_addr: (!p.advertise_addr.is_empty()).then(|| p.advertise_addr.clone()),
+            });
+        }
+        out
     }
 
     pub fn total_known_nodes(&self) -> usize {
@@ -350,6 +467,7 @@ impl LeadershipController {
                     last_applied_seq: req.last_cursor.seq,
                     harnesses: Vec::new(),
                     mesh_provider: None,
+                    platform: NodePlatform::default(),
                 });
         }
 
@@ -432,6 +550,7 @@ impl LeadershipController {
                     last_applied_seq: req.head_cursor.seq,
                     harnesses: req.leader_harnesses,
                     mesh_provider: req.mesh_provider,
+                    platform: req.leader_platform,
                 },
             );
 
@@ -461,6 +580,7 @@ impl LeadershipController {
             last_applied_cursor: my_applied_cursor,
             follower_harnesses: guard.self_harnesses.clone(),
             mesh_provider: my_mesh_provider,
+            follower_platform: guard.self_platform.clone(),
         };
         (resp, role_changed)
     }
@@ -484,6 +604,7 @@ impl LeadershipController {
             known_peers: guard.peers_by_id.values().cloned().collect(),
             leader_harnesses: guard.self_harnesses.clone(),
             mesh_provider,
+            leader_platform: guard.self_platform.clone(),
         })
     }
 
@@ -531,6 +652,7 @@ impl LeadershipController {
             last_applied_seq: ack.last_applied_cursor.seq,
             harnesses: ack.follower_harnesses,
             mesh_provider: ack.mesh_provider,
+            platform: ack.follower_platform,
         };
         guard
             .peers_by_id
@@ -661,6 +783,8 @@ impl LeadershipController {
             self_advertise_addr: self.self_advertise_addr.clone(),
             head_cursor,
             mesh,
+            self_platform: guard.self_platform.clone(),
+            self_harnesses: guard.self_harnesses.clone(),
             peers,
         }
     }

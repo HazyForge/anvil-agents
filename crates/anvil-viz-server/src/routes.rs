@@ -28,6 +28,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/health", get(health))
         .route("/api/daemon/status", get(daemon_status))
         .route("/api/daemon/cluster", get(daemon_cluster))
+        .route("/api/daemon/peers/connect", post(connect_daemon_peer))
         .route("/api/harnesses", get(list_harnesses))
         .route("/api/harnesses/persist-sessions", post(set_harness_persist_sessions))
         .route("/api/editors", get(list_editors))
@@ -136,6 +137,21 @@ async fn daemon_cluster(State(bridge): State<LiveBridge>) -> impl IntoResponse {
             StatusCode::OK,
             Json(json!({ "attached": false, "cluster": null })),
         ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConnectPeerReq {
+    addr: String,
+}
+
+async fn connect_daemon_peer(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ConnectPeerReq>,
+) -> impl IntoResponse {
+    match bridge.connect_daemon_peer(req.addr).await {
+        Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }
 
@@ -359,6 +375,8 @@ struct MessageReq {
     source_surface: Option<String>,
     #[serde(default)]
     origin_node: Option<String>,
+    #[serde(default)]
+    target_worker: Option<String>,
 }
 
 async fn ingest_message(
@@ -366,7 +384,13 @@ async fn ingest_message(
     Json(req): Json<MessageReq>,
 ) -> impl IntoResponse {
     match bridge
-        .ingest_message_with_origin(req.content, req.sender, req.source_surface, req.origin_node)
+        .ingest_message_with_origin(
+            req.content,
+            req.sender,
+            req.source_surface,
+            req.origin_node,
+            req.target_worker,
+        )
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),

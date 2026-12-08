@@ -5,6 +5,7 @@
 //! device pairing/auth, notification hooks, pluggable `MeshNetworkAdapter`, and symmetric
 //! peer `LeadershipController`) with zero HTTP/UI/simulation coupling.
 
+pub mod capabilities;
 pub mod error;
 pub mod event_log;
 pub mod identity;
@@ -12,7 +13,9 @@ pub mod leadership;
 pub mod mesh;
 pub mod notifications;
 pub mod runtime;
+pub mod system_ops;
 
+pub use capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
 pub use error::{Result, RuntimeError};
 pub use event_log::DaemonStore;
 pub use identity::{load_or_create_node_identity, resolve_workspace_worker_id};
@@ -24,3 +27,7 @@ pub use mesh::{
 };
 pub use notifications::dispatch_notification_hooks;
 pub use runtime::{AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides};
+pub use system_ops::{
+    HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
+    RuntimeClusterContextProvider,
+};

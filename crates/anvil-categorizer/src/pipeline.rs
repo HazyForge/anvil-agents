@@ -11,8 +11,9 @@ use crate::outbound::{
     OutboundBatchConfig, OutboundChatBus, OutboundFacts, OutboundItem, ReceiptActionKind,
     StackReceiptHint, StackReceiptVerifier,
 };
-use crate::ports::{BurstCategorizer, ResponseSpeaker, WorkspaceAdopter};
+use crate::ports::{BurstCategorizer, ClusterContextProvider, ResponseSpeaker, WorkspaceAdopter};
 use crate::project_organizer::{ProjectOrganizeRequest, ProjectStackOrganizer};
+use crate::system_ops::{SystemOpsAgent, SystemOpsRequest};
 use crate::types::{
     AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutClause,
     ProcessedBurst, RouteAction, is_placeholder_project_name,
@@ -30,6 +31,8 @@ pub struct BurstPipeline {
     project_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
     workspace_adopter: Option<Arc<dyn WorkspaceAdopter>>,
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
+    system_ops_agent: Option<Arc<dyn SystemOpsAgent>>,
+    cluster_context_provider: Option<Arc<dyn ClusterContextProvider>>,
     /// Mandatory single outbound delivery path — `BurstPipeline` never writes `Sender::Assistant` directly.
     outbound_bus: OutboundChatBus,
     /// When using the pipeline's internal default bus (unit tests), flush per burst to populate `ProcessedBurst.replies`.
@@ -67,6 +70,8 @@ impl BurstPipeline {
             project_organizer: None,
             workspace_adopter: None,
             project_discoverer: None,
+            system_ops_agent: None,
+            cluster_context_provider: None,
             outbound_bus,
             flush_bus_per_burst: true,
             history,
@@ -102,6 +107,23 @@ impl BurstPipeline {
     /// explicitly emits a [`ClauseSubject::DiscoverProject`] clause. Never auto-adopts projects.
     pub fn with_project_discoverer(mut self, discoverer: Arc<dyn ProjectDiscoverer>) -> Self {
         self.project_discoverer = Some(discoverer);
+        self
+    }
+
+    /// Attach the System Ops & Cluster primitive agent gate (`lane_ops`) for internal daemon
+    /// configuration, debugging, and connecting/diagnosing peer nodes.
+    pub fn with_system_ops_agent(mut self, agent: Arc<dyn SystemOpsAgent>) -> Self {
+        self.system_ops_agent = Some(agent);
+        self
+    }
+
+    /// Attach a live [`ClusterContextProvider`] so `GlobalProjectContext.nodes` is automatically
+    /// hydrated with connected cluster nodes & capabilities before Categorizer/Responder/PM turns.
+    pub fn with_cluster_context_provider(
+        mut self,
+        provider: Arc<dyn ClusterContextProvider>,
+    ) -> Self {
+        self.cluster_context_provider = Some(provider);
         self
     }
 
@@ -147,7 +169,10 @@ impl BurstPipeline {
         });
 
         let history_tail = self.history.recent(self.history_tail_limit).await?;
-        let global_context = self.registry.global_context().await?;
+        let mut global_context = self.registry.global_context().await?;
+        if let Some(ref provider) = self.cluster_context_provider {
+            global_context.nodes = provider.cluster_nodes().await;
+        }
 
         let cut_burst = match self
             .categorizer
@@ -184,9 +209,12 @@ impl BurstPipeline {
             }
         }
 
-        let global_context_mid = self.registry.global_context().await?;
+        let mut global_context_mid = self.registry.global_context().await?;
+        if let Some(ref provider) = self.cluster_context_provider {
+            global_context_mid.nodes = provider.cluster_nodes().await;
+        }
 
-        // Build real outbound assistant replies / invoke tool-calling Project Organizer Agents,
+        // Build real outbound assistant replies / invoke tool-calling Project Organizer & System Ops Agents,
         // and publish onto OutboundChatBus (or persist verbatim to `HistoryStore`).
         let replies = self
             .emit_outbound_replies(
@@ -197,7 +225,10 @@ impl BurstPipeline {
             )
             .await?;
 
-        let global_context_after = self.registry.global_context().await?;
+        let mut global_context_after = self.registry.global_context().await?;
+        if let Some(ref provider) = self.cluster_context_provider {
+            global_context_after.nodes = provider.cluster_nodes().await;
+        }
 
         Ok(ProcessedBurst {
             cut_burst,
@@ -336,11 +367,16 @@ impl BurstPipeline {
                     source_message_ids,
                     target_work_id,
                 } => {
-                    let live_global = self
+                    let mut live_global = self
                         .registry
                         .global_context()
                         .await
                         .unwrap_or_else(|_| global_context.clone());
+                    if let Some(ref provider) = self.cluster_context_provider {
+                        live_global.nodes = provider.cluster_nodes().await;
+                    } else if live_global.nodes.is_empty() {
+                        live_global.nodes = global_context.nodes.clone();
+                    }
                     let project_context = match self.registry.project_plinth(project_id, 1500, 3).await {
                         Ok(plinth) => {
                             let mut s = plinth.snapshot.render_compact();
@@ -646,6 +682,70 @@ impl BurstPipeline {
                             .with_title(format!("Project Q&A ({project_id})")),
                     );
                 }
+                RouteAction::HandledSystemOps { topic, directive } => {
+                    let ctx_dump = global_context.render_for_prompt();
+                    let answer = if let Some(ops_agent) = &self.system_ops_agent {
+                        let configured_model = ops_agent.model_name().map(str::to_string);
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "system_ops".to_string(),
+                            project_id: None,
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: format!("[{topic}] {directive}"),
+                            context_preview: ctx_dump,
+                        });
+                        let req = SystemOpsRequest {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            topic: topic.clone(),
+                            directive: directive.clone(),
+                            history_tail: history_tail.to_vec(),
+                            global_context: global_context.clone(),
+                        };
+                        match ops_agent.handle(req, Some(&self.events)).await {
+                            Ok(out) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "system_ops".to_string(),
+                                    project_id: None,
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content.clone(),
+                                });
+                                out.content
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "system_ops".to_string(),
+                                    project_id: None,
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                });
+                                format!("System Ops gate failed while handling `{topic}`: {e}")
+                            }
+                        }
+                    } else {
+                        format!(
+                            "System Ops gate (`{topic}`) is not configured on this runtime yet — received: {directive}"
+                        )
+                    };
+                    let facts = OutboundFacts::default()
+                        .with_subject(format!("System Ops ({topic})"))
+                        .with_fact(answer.clone());
+                    outbound_items.push(
+                        OutboundItem::result("system_ops", answer)
+                            .with_lane("system_ops")
+                            .with_burst(burst_id.to_string())
+                            .with_facts(facts)
+                            .with_title(format!("System Ops ({topic})")),
+                    );
+                }
                 RouteAction::RoutedGeneral { question } => {
                     let ctx_dump = global_context.render_for_prompt();
                     let answer = if let Some(speaker) = &self.responder {
@@ -878,6 +978,14 @@ impl BurstPipeline {
         }
 
         match &clause.subject {
+            ClauseSubject::SystemOps { topic } => Ok(vec![(
+                RouteAction::HandledSystemOps {
+                    topic: topic.clone(),
+                    directive: clause.directive.clone(),
+                },
+                false,
+            )]),
+
             ClauseSubject::General => Ok(vec![(
                 RouteAction::RoutedGeneral {
                     question: clause.directive.clone(),

@@ -1071,7 +1071,7 @@ public func FfiConverterTypeMobileChatMessage_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
- * Complete, immutable UI snapshot pushed from Rust to SwiftUI on every state change.
+ * Complete, immutable UI snapshot pushed from Rust to SwiftUI (or WASM React simulator) on every state change.
  */
 public struct MobileChatSnapshot: Equatable, Hashable {
     public var connectionPhase: MobileConnectionPhase
@@ -1578,7 +1578,7 @@ public func FfiConverterTypeMobileReceiptItem_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
- * One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`).
+ * One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`, `mac-studio`).
  */
 public struct MobileWorkerHost: Equatable, Hashable {
     public var nodeId: String
@@ -1586,16 +1586,24 @@ public struct MobileWorkerHost: Equatable, Hashable {
     public var role: String
     public var online: Bool
     public var isSelf: Bool
+    public var os: String
+    public var environment: String
+    public var capabilities: [String]
+    public var platformBadge: String
     public var harnesses: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(nodeId: String, label: String, role: String, online: Bool, isSelf: Bool, harnesses: [String]) {
+    public init(nodeId: String, label: String, role: String, online: Bool, isSelf: Bool, os: String, environment: String, capabilities: [String], platformBadge: String, harnesses: [String]) {
         self.nodeId = nodeId
         self.label = label
         self.role = role
         self.online = online
         self.isSelf = isSelf
+        self.os = os
+        self.environment = environment
+        self.capabilities = capabilities
+        self.platformBadge = platformBadge
         self.harnesses = harnesses
     }
 
@@ -1620,6 +1628,10 @@ public struct FfiConverterTypeMobileWorkerHost: FfiConverterRustBuffer {
                 role: FfiConverterString.read(from: &buf), 
                 online: FfiConverterBool.read(from: &buf), 
                 isSelf: FfiConverterBool.read(from: &buf), 
+                os: FfiConverterString.read(from: &buf), 
+                environment: FfiConverterString.read(from: &buf), 
+                capabilities: FfiConverterSequenceString.read(from: &buf), 
+                platformBadge: FfiConverterString.read(from: &buf), 
                 harnesses: FfiConverterSequenceString.read(from: &buf)
         )
     }
@@ -1630,6 +1642,10 @@ public struct FfiConverterTypeMobileWorkerHost: FfiConverterRustBuffer {
         FfiConverterString.write(value.role, into: &buf)
         FfiConverterBool.write(value.online, into: &buf)
         FfiConverterBool.write(value.isSelf, into: &buf)
+        FfiConverterString.write(value.os, into: &buf)
+        FfiConverterString.write(value.environment, into: &buf)
+        FfiConverterSequenceString.write(value.capabilities, into: &buf)
+        FfiConverterString.write(value.platformBadge, into: &buf)
         FfiConverterSequenceString.write(value.harnesses, into: &buf)
     }
 }

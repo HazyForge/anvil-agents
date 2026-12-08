@@ -433,7 +433,7 @@ private struct WorkerTargetBarView: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Text("Work on:")
+                Text("Node:")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
 
@@ -445,9 +445,11 @@ private struct WorkerTargetBarView: View {
                 )
 
                 ForEach(workers, id: \.nodeId) { worker in
-                    let suffix = worker.role == "leader" ? " (leader)" : ""
+                    let badge = worker.platformBadge.isEmpty
+                        ? (worker.role == "leader" ? " (leader)" : "")
+                        : " · \(worker.platformBadge)"
                     WorkerChipButton(
-                        title: "\(worker.label)\(suffix)",
+                        title: "\(worker.label)\(badge)",
                         isOnline: worker.online,
                         isSelected: selectedWorker == worker.label,
                         onTap: { onSelect(worker.label) }

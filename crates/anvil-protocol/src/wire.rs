@@ -9,7 +9,7 @@ use crate::auth::{
 use crate::chat::{ChatTimelinePage, PendingReplyItem};
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
-use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodeRole};
+use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform, NodeRole};
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +68,8 @@ pub struct DaemonHealthDto {
     pub mesh_online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_ip: Option<String>,
+    #[serde(default)]
+    pub platform: NodePlatform,
 }
 
 /// Compact project overview with live host availability status.
@@ -115,6 +117,21 @@ pub enum ClientRequest {
     GetHealth,
     GetClusterStatus,
     DiscoverMeshPeers,
+    ConnectPeer {
+        addr: String,
+    },
+    RemovePeer {
+        addr_or_node: String,
+    },
+    ProbePeer {
+        target: String,
+    },
+    SetNodeCapabilities {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
 
     // --- Conversational Message Passing ---
     SendMessage {

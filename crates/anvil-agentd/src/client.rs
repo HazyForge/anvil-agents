@@ -302,6 +302,18 @@ impl DaemonClient {
         surface: ClientSurface,
         idempotency_key: Option<String>,
     ) -> Result<(String, u64, EventCursor, bool), String> {
+        self.send_message_targeted(content, destination, surface, idempotency_key, None)
+            .await
+    }
+
+    pub async fn send_message_targeted(
+        &self,
+        content: impl Into<String>,
+        destination: Option<String>,
+        surface: ClientSurface,
+        idempotency_key: Option<String>,
+        target_worker: Option<String>,
+    ) -> Result<(String, u64, EventCursor, bool), String> {
         match self
             .call(
                 ClientRequest::SendMessage {
@@ -309,7 +321,7 @@ impl DaemonClient {
                     sender: None,
                     destination,
                     source_surface: Some(surface),
-                    target_worker: None,
+                    target_worker,
                 },
                 idempotency_key,
             )

@@ -233,11 +233,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       {snapshot.available_workers.length > 0 && (
         <div className="ios-worker-bar">
-          <span className="ios-worker-bar-label">Work on:</span>
+          <span className="ios-worker-bar-label">Node:</span>
           <button
             type="button"
             className={`ios-worker-chip ${snapshot.selected_worker === null ? "active" : ""}`}
             onClick={() => onSelectWorker(null)}
+            title="Automatic capability-aware routing (e.g. iOS builds route to Mac)"
           >
             Auto
           </button>
@@ -247,11 +248,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
               type="button"
               className={`ios-worker-chip ${snapshot.selected_worker === w.label ? "active" : ""}`}
               onClick={() => onSelectWorker(w.label)}
+              title={`${w.label} (${w.role} · ${w.os || "unknown"}${w.capabilities.length ? ` · ${w.capabilities.join(", ")}` : ""})`}
             >
               <span className={`ios-worker-dot ${w.online ? "online" : ""}`} />
               <span>
                 {w.label}
-                {w.role === "leader" ? " (leader)" : ""}
+                {w.platform_badge ? ` · ${w.platform_badge}` : w.role === "leader" ? " (leader)" : ""}
               </span>
             </button>
           ))}

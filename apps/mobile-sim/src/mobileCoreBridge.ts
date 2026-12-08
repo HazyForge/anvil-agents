@@ -507,6 +507,19 @@ export class MobileSimController {
     const selfNode = isFollower
       ? { node_id: "node-arch", label: "archlinux", created_at: nowIso }
       : { node_id: "node-wsl", label: "ubuntu-wsl", created_at: nowIso };
+    const selfPlatform = isFollower
+      ? {
+          os: "linux",
+          arch: "x86_64",
+          environment: "archlinux",
+          capabilities: ["linux", "archlinux", "rust", "docker"],
+        }
+      : {
+          os: "linux",
+          arch: "x86_64",
+          environment: "wsl",
+          capabilities: ["linux", "wsl", "ubuntu", "rust", "node"],
+        };
     const peerNode = isFollower
       ? {
           node_id: "node-wsl",
@@ -518,6 +531,12 @@ export class MobileSimController {
           last_seen_at: nowIso,
           last_applied_seq: 163,
           harnesses: ["agy", "claude", "codex", "pi"],
+          platform: {
+            os: "linux",
+            arch: "x86_64",
+            environment: "wsl",
+            capabilities: ["linux", "wsl", "ubuntu", "rust", "node"],
+          },
         }
       : {
           node_id: "node-arch",
@@ -529,6 +548,12 @@ export class MobileSimController {
           last_seen_at: nowIso,
           last_applied_seq: 163,
           harnesses: ["agy", "claude", "codex", "pi"],
+          platform: {
+            os: "linux",
+            arch: "x86_64",
+            environment: "archlinux",
+            capabilities: ["linux", "archlinux", "rust", "docker"],
+          },
         };
 
     const role = isFollower
@@ -547,6 +572,7 @@ export class MobileSimController {
         service: "anvil-agentd",
         protocol_version: 1,
         node: selfNode,
+        platform: selfPlatform,
         role,
         head_cursor: { term: 1, seq: 42 },
         llm_configured: true,
@@ -558,6 +584,8 @@ export class MobileSimController {
       }),
       JSON.stringify({
         self_node: selfNode,
+        self_platform: selfPlatform,
+        self_harnesses: ["agy", "claude", "codex", "pi"],
         role,
         term: 1,
         leader_id: "node-wsl",

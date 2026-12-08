@@ -3,7 +3,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use anvil_runtime::{AnvilRuntime, AnvilRuntimeOverrides, build_mesh_adapter};
+use std::sync::Arc;
+use anvil_runtime::{AnvilRuntime, AnvilRuntimeOverrides, PeerOpsPort, build_mesh_adapter};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -93,6 +94,7 @@ impl DaemonServer {
             config.replication_interval,
             config.mesh_discovery_interval,
         );
+        runtime.attach_peer_ops(Arc::new(mesh.clone()) as Arc<dyn PeerOpsPort>);
 
         let mut tasks = mesh.spawn_background_loops();
 

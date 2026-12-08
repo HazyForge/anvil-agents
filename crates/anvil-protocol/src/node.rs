@@ -235,6 +235,79 @@ pub enum MeshPeerTrust {
     Unknown,
 }
 
+/// Host OS, environment, architecture, and probed/operator capability tags advertised across peers.
+///
+/// Enables smooth, zero-friction machine placement (e.g. automatically routing iOS/Xcode/SwiftUI
+/// builds to a connected `macos` node, or surfacing clear diagnostics when no matching node exists).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePlatform {
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl NodePlatform {
+    pub fn is_empty(&self) -> bool {
+        self.os.trim().is_empty()
+            && self.environment.trim().is_empty()
+            && self.arch.trim().is_empty()
+            && self.capabilities.is_empty()
+    }
+
+    pub fn has_capability(&self, cap: &str) -> bool {
+        let needle = cap.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        self.os.eq_ignore_ascii_case(&needle)
+            || self.environment.eq_ignore_ascii_case(&needle)
+            || self.arch.eq_ignore_ascii_case(&needle)
+            || self
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&needle))
+    }
+
+    /// Compact human tag suitable for chat chips (e.g. `"mac · ios"`, `"arch"`, `"wsl"`, `"linux"`).
+    pub fn short_badge(&self) -> String {
+        let env = self.environment.trim().to_ascii_lowercase();
+        let os = self.os.trim().to_ascii_lowercase();
+        let base = if env == "macos" || os == "macos" || os == "darwin" {
+            "mac"
+        } else if env == "wsl" {
+            "wsl"
+        } else if env == "archlinux" || env == "arch" {
+            "arch"
+        } else if !env.is_empty() {
+            env.as_str()
+        } else if !os.is_empty() {
+            os.as_str()
+        } else {
+            ""
+        };
+        if self.has_capability("ios") || self.has_capability("xcode") {
+            if base.is_empty() {
+                "ios".to_string()
+            } else {
+                format!("{base}·ios")
+            }
+        } else if self.has_capability("gpu") || self.has_capability("cuda") {
+            if base.is_empty() {
+                "gpu".to_string()
+            } else {
+                format!("{base}·gpu")
+            }
+        } else {
+            base.to_string()
+        }
+    }
+}
+
 /// Known state of one peer daemon in the cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInfo {
@@ -250,6 +323,8 @@ pub struct PeerInfo {
     pub harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_provider: Option<MeshProviderKind>,
+    #[serde(default)]
+    pub platform: NodePlatform,
 }
 
 /// Full cluster view returned by `GetClusterStatus` and `GET /v1/cluster`.
@@ -267,6 +342,10 @@ pub struct ClusterStatus {
     pub self_advertise_addr: Option<String>,
     pub head_cursor: EventCursor,
     pub mesh: MeshLocalEndpoint,
+    #[serde(default)]
+    pub self_platform: NodePlatform,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_harnesses: Vec<String>,
     #[serde(default)]
     pub peers: Vec<PeerInfo>,
 }

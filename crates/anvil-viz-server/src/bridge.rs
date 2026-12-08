@@ -91,6 +91,9 @@ pub enum ServerWireMsg {
     ConfigUpdated {
         burst_config: BurstConfigDto,
     },
+    ClusterUpdated {
+        cluster: Option<serde_json::Value>,
+    },
     Reset {
         burst_config: BurstConfigDto,
         llm_status: LlmProviderStatus,
@@ -676,6 +679,14 @@ impl LiveBridge {
                         inner.write().await.burst_config = cfg;
                         let _ = tx.send(ServerWireMsg::ConfigUpdated { burst_config: cfg });
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::ClusterChanged => {
+                        let cluster = cli
+                            .cluster_status()
+                            .await
+                            .ok()
+                            .and_then(|c| serde_json::to_value(c).ok());
+                        let _ = tx.send(ServerWireMsg::ClusterUpdated { cluster });
+                    }
                 }
             }
         });
@@ -911,6 +922,10 @@ impl LiveBridge {
                         role: p.role.clone(),
                         mesh_provider: c.mesh.provider.to_string(),
                         online: p.online,
+                        os: p.platform.os.clone(),
+                        environment: p.platform.environment.clone(),
+                        capabilities: p.platform.capabilities.clone(),
+                        harnesses: p.harnesses.clone(),
                     })
                     .collect()
             })
@@ -3095,7 +3110,7 @@ impl LiveBridge {
     }
 
     pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
-        self.ingest_message_with_origin(content, sender, None, None)
+        self.ingest_message_with_origin(content, sender, None, None, None)
             .await
     }
 
@@ -3105,11 +3120,17 @@ impl LiveBridge {
         sender: Option<String>,
         source_surface: Option<String>,
         origin_node: Option<String>,
+        target_worker: Option<String>,
     ) -> Result<(), String> {
         let surface = match source_surface.as_deref().map(str::trim) {
             None | Some("") => anvil_protocol::ClientSurface::Studio,
             Some(raw) => anvil_protocol::ClientSurface::parse_loose(raw),
         };
+        let clean_target = target_worker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .map(ToString::to_string);
         if let Some(ref cli) = self.daemon_client {
             if sender.as_deref() == Some("assistant") {
                 return Err(
@@ -3117,7 +3138,8 @@ impl LiveBridge {
                         .to_string(),
                 );
             }
-            cli.send_message(content, None, surface, None).await?;
+            cli.send_message_targeted(content, None, surface, None, clean_target)
+                .await?;
             return Ok(());
         }
         let ingress = self.ingress().await;
@@ -3143,8 +3165,34 @@ impl LiveBridge {
             msg.metadata
                 .insert("origin_node".to_string(), serde_json::json!(node));
         }
+        if let Some(host) = clean_target {
+            msg.metadata
+                .insert("target_worker".to_string(), serde_json::json!(host));
+        }
         ingress.ingest(msg).await.map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub async fn connect_daemon_peer(&self, addr: String) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Not attached to a live anvil-agentd daemon.".to_string());
+        };
+        match cli
+            .call(anvil_protocol::ClientRequest::ConnectPeer { addr }, None)
+            .await?
+        {
+            anvil_protocol::DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } => Ok(val),
+            anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(err.message),
+            other => Err(format!("unexpected connect_peer response: {other:?}")),
+        }
     }
 
     pub async fn flush_burst(&self) {
@@ -6496,6 +6544,13 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
                     None,
                     0,
                     format!("Non-mutating question for {project_id}"),
+                ),
+                RouteAction::HandledSystemOps { topic, .. } => (
+                    "system_ops".to_string(),
+                    None,
+                    None,
+                    0,
+                    format!("Routed internal ops ({topic}) to System Ops gate"),
                 ),
                 RouteAction::RoutedGeneral { .. } => (
                     "general".to_string(),

@@ -739,3 +739,240 @@ async fn leader_executes_remote_worker_rpc_on_follower_host() {
     let _ = std::fs::remove_dir_all(&dir_leader);
     let _ = std::fs::remove_dir_all(&dir_worker);
 }
+
+#[tokio::test]
+async fn system_ops_gate_diagnoses_connects_archlinux_and_checks_ios_mac_capability_placement() {
+    use anvil_categorizer::{SystemOpsAgent, SystemOpsRequest};
+    use anvil_runtime::HarnessSystemOpsAgent;
+    use harness::adapters::MockModel;
+    use harness::prelude::{ModelResponse, ToolCall};
+    use serde_json::json;
+
+    let dir_wsl = temp_dir("sysops-wsl");
+    let dir_arch = temp_dir("sysops-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+    let secret_cluster_token = "sysops-super-secret-cluster-token-999".to_string();
+
+    // 1. Start ubuntu-wsl leader standalone (no initial peers!) + isolated archlinux node (also standalone initially).
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-wsl-sysops",
+        port_wsl,
+        vec![],
+        Some(secret_cluster_token.clone()),
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.extra_capabilities = vec!["wsl".into(), "ubuntu".into(), "rust".into()];
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-sysops",
+        port_arch,
+        vec![],
+        Some(secret_cluster_token.clone()),
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.extra_capabilities = vec!["archlinux".into(), "rust".into(), "docker".into()];
+
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start isolated arch peer");
+
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+    assert!(
+        daemon_wsl.runtime.cluster_status().await.peers.is_empty(),
+        "wsl leader should start with zero connected peers"
+    );
+
+    // 2. Drive the real HarnessSystemOpsAgent with a scripted tool sequence against the live WSL runtime:
+    //    Turn 1: inspect_cluster_nodes + diagnose_node_connection(addr_arch)
+    //    Turn 2: connect_peer_node(addr_arch)
+    //    Turn 3: manage_node_capabilities(evaluate_workload="build iOS SwiftUI app in Xcode") + generate_node_join_guide(macos)
+    //    Turn 4: final summary
+    let model = MockModel::new();
+    model
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![
+                ToolCall::new("tc-1", "inspect_cluster_nodes", json!({})),
+                ToolCall::new(
+                    "tc-2",
+                    "diagnose_node_connection",
+                    json!({ "target": addr_arch.clone() }),
+                ),
+            ],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-3",
+                "connect_peer_node",
+                json!({ "addr": addr_arch.clone() }),
+            )],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![
+                ToolCall::new(
+                    "tc-4",
+                    "manage_node_capabilities",
+                    json!({
+                        "evaluate_workload": "build and sign our iOS SwiftUI app in Xcode"
+                    }),
+                ),
+                ToolCall::new(
+                    "tc-5",
+                    "generate_node_join_guide",
+                    json!({
+                        "target_label": "mac-studio",
+                        "target_os": "macos"
+                    }),
+                ),
+            ],
+        ))
+        .push_response(ModelResponse::text(
+            "Connected archlinux to the cluster and verified iOS/Xcode requires an online macOS node.",
+        ));
+
+    let mut init_gctx = daemon_wsl.runtime.registry().global_context().await.unwrap();
+    init_gctx.nodes = daemon_wsl.runtime.cluster_node_summaries().await;
+    let agent = HarnessSystemOpsAgent::new(model, daemon_wsl.runtime.clone());
+    let output = agent
+        .handle(
+            SystemOpsRequest {
+                call_id: "sysops-e2e-1".into(),
+                burst_id: anvil_messages::BurstId::generate(),
+                topic: "cluster_nodes".into(),
+                directive: format!(
+                    "Diagnose and connect archlinux at {addr_arch}, then check whether we can build iOS apps."
+                ),
+                global_context: init_gctx,
+                history_tail: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("system ops agent run");
+
+    assert!(output.content.contains("archlinux"));
+    assert_eq!(output.tool_calls_executed, 5);
+
+    // Verify archlinux is now live in ClusterStatus, WorkerRegistry, AND hydrated GlobalProjectContext.nodes!
+    let mut arch_connected = false;
+    for _ in 0..40 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        let hosts = daemon_wsl.runtime.workers().list_worker_hosts().await;
+        let has_peer = cluster
+            .peers
+            .iter()
+            .any(|p| p.label == "archlinux" && p.online && p.platform.has_capability("archlinux"));
+        let has_worker = hosts
+            .iter()
+            .any(|h| !h.is_local && h.label == "archlinux" && h.online);
+        if has_peer && has_worker {
+            arch_connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        arch_connected,
+        "connect_peer_node must bring archlinux online with capabilities & remote worker registration; cluster={:?}",
+        daemon_wsl.runtime.cluster_status().await
+    );
+
+    // Hydrated GlobalProjectContext.nodes via GetGlobalContext RPC exposes both ubuntu-wsl and archlinux!
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let gc_resp = wsl_client
+        .call(ClientRequest::GetGlobalContext, None)
+        .await
+        .expect("GetGlobalContext RPC");
+    let gctx: anvil_projects::GlobalProjectContext = match gc_resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(anvil_protocol::ClientResponsePayload::GlobalContext {
+                global_context,
+                ..
+            }),
+            ..
+        } => serde_json::from_value(global_context).expect("parse GlobalProjectContext"),
+        other => panic!("unexpected GetGlobalContext response: {other:?}"),
+    };
+    assert!(
+        gctx.nodes
+            .iter()
+            .any(|n| n.label == "archlinux" && n.online && n.has_capability("archlinux")),
+        "expected archlinux in hydrated GlobalProjectContext.nodes: {:?}",
+        gctx.nodes
+    );
+
+    // Capability-aware smooth auto placement:
+    // - iOS/Xcode has NO macOS node -> returns UnsatisfiedRequirement (never silently runs on Linux!)
+    // - Explicit archlinux target -> selects archlinux cleanly!
+    let ios_decision = anvil_projects::resolve_node_placement(
+        &gctx.nodes,
+        None,
+        "Archive iOS SwiftUI app with xcodebuild",
+    );
+    assert!(
+        matches!(
+            ios_decision,
+            anvil_projects::NodePlacementDecision::UnsatisfiedRequirement { .. }
+        ),
+        "iOS workload without online Mac must return UnsatisfiedRequirement, got {ios_decision:?}"
+    );
+    let arch_decision = anvil_projects::resolve_node_placement(
+        &gctx.nodes,
+        Some("archlinux"),
+        "Build Rust CLI tool",
+    );
+    assert!(
+        matches!(
+            arch_decision,
+            anvil_projects::NodePlacementDecision::Explicit { ref node, warning: None }
+                if node.label == "archlinux"
+        ),
+        "explicit archlinux target must select archlinux without warning, got {arch_decision:?}"
+    );
+
+    // Direct RPC check: SetNodeCapabilities persists custom tags & ProbePeer never leaks secret tokens!
+    let cap_resp = wsl_client
+        .call(
+            ClientRequest::SetNodeCapabilities {
+                add: vec!["cuda".into()],
+                remove: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("SetNodeCapabilities RPC");
+    assert!(matches!(cap_resp, DaemonWireFrame::Response { ok: true, .. }));
+    assert!(
+        daemon_wsl
+            .runtime
+            .leadership()
+            .self_platform()
+            .has_capability("cuda")
+    );
+
+    let probe_resp = wsl_client
+        .call(
+            ClientRequest::ProbePeer {
+                target: addr_arch.clone(),
+            },
+            None,
+        )
+        .await
+        .expect("ProbePeer RPC");
+    let probe_json = serde_json::to_string(&probe_resp).unwrap();
+    assert!(
+        !probe_json.contains(&secret_cluster_token),
+        "ProbePeer response must NEVER leak raw cluster token!"
+    );
+
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

@@ -27,8 +27,12 @@ use crate::sop::IsoPalette;
 fn palette_for_tool_group(group: ToolGroup) -> IsoPalette {
     match group {
         ToolGroup::Stack | ToolGroup::Schema | ToolGroup::Routing => IsoPalette::Purple,
-        ToolGroup::Inspect | ToolGroup::Steward | ToolGroup::Context => IsoPalette::Cyan,
-        ToolGroup::Lease | ToolGroup::Builder | ToolGroup::Hook => IsoPalette::Blue,
+        ToolGroup::Inspect | ToolGroup::Steward | ToolGroup::Context | ToolGroup::Cluster => {
+            IsoPalette::Cyan
+        }
+        ToolGroup::Lease | ToolGroup::Builder | ToolGroup::Hook | ToolGroup::Config => {
+            IsoPalette::Blue
+        }
         ToolGroup::Control => IsoPalette::Green,
     }
 }
@@ -234,8 +238,9 @@ impl IsoSceneEngine {
         let scheduler_cell = self.anchor("scheduler", IsoCoord::new(68.0, -17.0, 0.0));
         let agent_hall_cell = self.anchor("agent_hall", IsoCoord::new(85.0, -19.0, 0.0));
         let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
-        let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 21.0, 0.0));
+        let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 23.0, 0.0));
         let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
+        let lane_ops_cell = self.anchor("lane_ops", IsoCoord::new(28.0, 24.0, 0.0));
 
         // Stable sorted bay ordering for the Shared Read-Only Agent Hall (`agent_hall`).
         let mut agent_hall_ids: Vec<String> = self.global_agents.keys().cloned().collect();
@@ -853,14 +858,31 @@ impl IsoSceneEngine {
                     } else {
                         peer.mesh_provider.clone()
                     };
+                    let plat_tag = if peer.capabilities.iter().any(|c| c.eq_ignore_ascii_case("ios"))
+                        || peer.os.eq_ignore_ascii_case("macos")
+                    {
+                        if peer.capabilities.iter().any(|c| c.eq_ignore_ascii_case("ios")) {
+                            " · mac/ios"
+                        } else {
+                            " · mac"
+                        }
+                    } else if peer.environment.eq_ignore_ascii_case("archlinux") {
+                        " · arch"
+                    } else if peer.environment.eq_ignore_ascii_case("wsl") {
+                        " · wsl"
+                    } else if !peer.os.is_empty() {
+                        " · linux"
+                    } else {
+                        ""
+                    };
                     let status_lbl = if peer.online {
                         if peer.role.eq_ignore_ascii_case("leader") {
-                            format!("{mesh_lbl} · leader")
+                            format!("{mesh_lbl} · leader{plat_tag}")
                         } else {
-                            format!("{mesh_lbl} · peer")
+                            format!("{mesh_lbl} · peer{plat_tag}")
                         }
                     } else {
-                        format!("{mesh_lbl} · offline")
+                        format!("{mesh_lbl} · offline{plat_tag}")
                     };
                     entries.push(ExtConnEntry {
                         key,
@@ -5701,6 +5723,294 @@ impl IsoSceneEngine {
             });
         }
 
+        // Dedicated System Ops & Cluster Gate Building (`lane_ops`, always visible from start)
+        let ops_clauses: Vec<_> = self
+            .routed_clauses
+            .iter()
+            .filter(|c| c.lane == "system_ops")
+            .collect();
+        let ops_thinking = self.ops_call.is_calling();
+        let latest_ops_answer = self
+            .answer_flows
+            .iter()
+            .rev()
+            .find(|a| a.lane == "system_ops");
+        let has_ops_caps = self
+            .factory_capability_calls
+            .iter()
+            .any(|c| c.factory_id == HarnessFactoryId::SystemOps.as_str());
+        if !ops_clauses.is_empty() || ops_thinking || has_ops_caps {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_global_lane_ops".into(),
+                from: global_cell.add(3.0, 8.0, 0.8),
+                to: lane_ops_cell.add(8.2, 1.4, 2.2),
+                color: if ops_thinking { "#1d4ed8".into() } else { "#0284c7".into() },
+                dashed: true,
+                animated: ops_thinking,
+            });
+        }
+        nodes.push(DraggableNodeInfo {
+            node_id: "lane_ops".into(),
+            label: "SYSTEM OPS & CLUSTER GATE".into(),
+            anchor: lane_ops_cell,
+            width: 13.8,
+            depth: 13.0,
+            bounds: IsoBounds::from_box(
+                lane_ops_cell.x,
+                lane_ops_cell.y,
+                lane_ops_cell.z,
+                13.8,
+                13.0,
+                0.5,
+            ),
+            accent: "#0284c7".into(),
+        });
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_ops_floor".into(),
+            node_id: "lane_ops".into(),
+            x: lane_ops_cell.x,
+            y: lane_ops_cell.y,
+            z: 0.0,
+            w: 13.8,
+            d: 8.0,
+            h: 0.55,
+            palette: IsoPalette::Blue,
+            opacity: if ops_clauses.is_empty() && !ops_thinking { 0.86 } else { 0.98 },
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "System Ops & Cluster Gate".into(),
+                badge: if ops_thinking {
+                    "CALLING…".into()
+                } else {
+                    format!("{} calls · 8 tools", self.ops_call.total_calls)
+                },
+                accent: "#0284c7".into(),
+                subtitle: Some(
+                    "Primitive agent gate for internal config, mesh debugging, and connecting cluster nodes".into(),
+                ),
+                body: Some(
+                    "Handles chat requests about daemon settings, mesh discovery, diagnosing/connecting peers (e.g. archlinux, macOS/iOS), and capability-aware node placement without touching user project stacks.".into(),
+                ),
+                fields: vec![
+                    ("Model".into(), self.ops_call.model_label().to_string()),
+                    (
+                        "Connected Peers".into(),
+                        self.daemon_topology
+                            .as_ref()
+                            .map(|t| t.peers.len().to_string())
+                            .unwrap_or_else(|| "0".into()),
+                    ),
+                    (
+                        "Node Cell".into(),
+                        format!("({:.0}, {:.0})", lane_ops_cell.x, lane_ops_cell.y),
+                    ),
+                ],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_lane_ops".into(),
+            node_id: "lane_ops".into(),
+            at: lane_ops_cell.add(2.0, 13.4, 0.0),
+            title: "SYSTEM OPS GATE".into(),
+            metric: Some(if ops_thinking {
+                format!("CALLING · {}", self.ops_call.model_label())
+            } else if self.ops_call.total_calls > 0 {
+                format!("{} · {} ops", self.ops_call.model_label(), self.ops_call.total_calls)
+            } else {
+                "nodes · cfg · debug".into()
+            }),
+            color: if ops_thinking { "#15803d".into() } else { "#0284c7".into() },
+        });
+        primitives.push(RenderPrimitive::PortDock {
+            id: "lane_ops_port_in".into(),
+            node_id: "lane_ops".into(),
+            role: "input".into(),
+            x: lane_ops_cell.x + 1.55,
+            y: lane_ops_cell.y - 0.3,
+            z: 0.0,
+            w: 2.4,
+            d: 2.1,
+            facing: IsoDir::NegY,
+            stencil: "IN·OPS".into(),
+            palette: IsoPalette::Blue,
+            active: !ops_clauses.is_empty() || ops_thinking,
+            queued_count: ops_clauses.len(),
+            inspect: Some(InspectInfo {
+                title: "System Ops Gate Conveyor Intake".into(),
+                badge: format!("{} arrived", ops_clauses.len()),
+                accent: "#0284c7".into(),
+                subtitle: Some(
+                    "Internal configuration, debugging, and node-connection clauses land here".into(),
+                ),
+                body: self.ops_call.input_preview.clone(),
+                fields: vec![],
+            }),
+        });
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_ops_in_dock".into(),
+            node_id: "lane_ops".into(),
+            x: lane_ops_cell.x + 0.7,
+            y: lane_ops_cell.y + 1.8,
+            z: 0.6,
+            w: 4.1,
+            d: 4.1,
+            h: 0.35,
+            palette: IsoPalette::Grey,
+            opacity: 0.85,
+            dashed: true,
+            struck: false,
+            face_label: if ops_clauses.is_empty() {
+                Some("in".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "System Ops Input Dock (in)".into(),
+                badge: format!("{} arrived", ops_clauses.len()),
+                accent: "#0284c7".into(),
+                subtitle: Some("Incoming internal ops, cluster, and debugging requests".into()),
+                body: self.ops_call.input_preview.clone(),
+                fields: vec![],
+            }),
+        });
+        for (oidx, clause) in ops_clauses.iter().rev().take(4).enumerate() {
+            let oz = 1.0 + (oidx as f64) * 0.82;
+            primitives.push(RenderPrimitive::Box {
+                id: format!("lane_ops_item_{}_{}", clause.burst_id, clause.clause_index),
+                node_id: "lane_ops".into(),
+                x: lane_ops_cell.x + 1.0,
+                y: lane_ops_cell.y + 2.1,
+                z: oz,
+                w: 3.5,
+                d: 3.4,
+                h: 0.68,
+                palette: IsoPalette::Blue,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some(format!("OPS{}", ops_clauses.len() - oidx)),
+                anim: AnimHint::DropIn,
+                inspect: Some(InspectInfo {
+                    title: format!("Ops Request {}: {}", ops_clauses.len() - oidx, clause.title),
+                    badge: "SYSTEM OPS".into(),
+                    accent: "#0284c7".into(),
+                    subtitle: Some(clause.action_summary.clone()),
+                    body: Some(clause.directive.clone()),
+                    fields: vec![("LLM Reasoning".into(), clause.reasoning.clone())],
+                }),
+            });
+        }
+        if ops_thinking {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_lane_ops_in_to_model".into(),
+                from: lane_ops_cell.add(4.6, 3.8, 1.5),
+                to: lane_ops_cell.add(6.6, 3.8, 3.2),
+                color: "#0284c7".into(),
+                dashed: true,
+                animated: true,
+            });
+        }
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "lane_ops_ai",
+                node_id: "lane_ops",
+                origin: lane_ops_cell.add(5.6, 1.5, 0.6),
+                w: 4.8,
+                d: 4.8,
+                housing_h: 1.65,
+                building_title: "System Ops & Cluster AI",
+                building_subtitle:
+                    "Tool-calling primitive gate for internal config, mesh debugging, and connecting peer nodes",
+                accent: "#0284c7",
+                state: &self.ops_call,
+                detail_override: None,
+                context_fallback: "Live cluster topology, mesh adapters, peer capabilities & daemon config",
+            },
+        );
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::SystemOps,
+                node_id: "lane_ops",
+                deck_origin: lane_ops_cell.add(1.9, 8.4, 0.0),
+                llm_anchor: lane_ops_cell.add(8.0, 3.9, 4.1),
+                accent: "#0284c7",
+                llm_state: &self.ops_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+        primitives.push(RenderPrimitive::Box {
+            id: "lane_ops_out_port".into(),
+            node_id: "lane_ops".into(),
+            x: lane_ops_cell.x + 10.9,
+            y: lane_ops_cell.y + 3.0,
+            z: 0.6,
+            w: 2.2,
+            d: 2.6,
+            h: 0.45,
+            palette: if latest_ops_answer.is_some() {
+                IsoPalette::Green
+            } else {
+                IsoPalette::Grey
+            },
+            opacity: if latest_ops_answer.is_some() { 0.92 } else { 0.72 },
+            dashed: latest_ops_answer.is_none(),
+            struck: false,
+            face_label: if latest_ops_answer.is_none() {
+                Some("out".into())
+            } else {
+                None
+            },
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "System Ops Output Port (out)".into(),
+                badge: latest_ops_answer
+                    .map(|a| a.model.clone())
+                    .unwrap_or_else(|| "IDLE".into()),
+                accent: "#15803d".into(),
+                subtitle: Some("Ops diagnostics & config confirmations leave to Outbound Chat Bus".into()),
+                body: latest_ops_answer.map(|a| a.output_preview.clone()),
+                fields: vec![],
+            }),
+        });
+        if let Some(o_ans) = latest_ops_answer {
+            primitives.push(RenderPrimitive::Box {
+                id: format!("lane_ops_out_packet_{}", o_ans.call_id),
+                node_id: "lane_ops".into(),
+                x: lane_ops_cell.x + 11.15,
+                y: lane_ops_cell.y + 3.25,
+                z: 1.1,
+                w: 1.7,
+                d: 2.1,
+                h: 0.75,
+                palette: IsoPalette::Green,
+                opacity: 1.0,
+                dashed: false,
+                struck: false,
+                face_label: Some("out".into()),
+                anim: AnimHint::DropIn,
+                inspect: Some(InspectInfo {
+                    title: format!(
+                        "System Ops Report{}",
+                        o_ans.reply_seq.map(|s| format!(" → a{s}")).unwrap_or_default()
+                    ),
+                    badge: o_ans.model.clone(),
+                    accent: "#15803d".into(),
+                    subtitle: Some(format!(
+                        "{} in / {} out tokens",
+                        o_ans.input_tokens, o_ans.output_tokens
+                    )),
+                    body: Some(o_ans.output_preview.clone()),
+                    fields: vec![],
+                }),
+            });
+        }
+
         // -------------------------------------------------------------------
         // NODE 8: CATEGORIZER OUTPUT CONVEYOR, DETERMINISTIC SPLITTER & BRANCH BELTS
         // Depicts the deterministic routing decision already resolved by Categorizer + route_clause.
@@ -5720,13 +6030,15 @@ impl IsoSceneEngine {
         let splitter_center = splitter_cell.add(2.2, 2.2, 0.56);
         let splitter_in = splitter_cell.add(2.2, 0.0, 0.0);
         let exit_proj_pt = splitter_cell.add(4.4, 2.2, 0.0);
-        let exit_q_pt = splitter_cell.add(3.2, 4.4, 0.0);
-        let exit_unsure_pt = splitter_cell.add(1.2, 4.4, 0.0);
+        let exit_ops_pt = splitter_cell.add(3.6, 4.4, 0.0);
+        let exit_q_pt = splitter_cell.add(2.2, 4.4, 0.0);
+        let exit_unsure_pt = splitter_cell.add(0.8, 4.4, 0.0);
         let exit_fluff_pt = splitter_cell.add(0.0, 3.4, 0.0);
 
         let latest_route_exit = self.routed_clauses.last().map(|c| match c.lane.as_str() {
             "general" => "exit_general".to_string(),
             "unsure" => "exit_unsure".to_string(),
+            "system_ops" => "exit_ops".to_string(),
             "fluff" => "exit_fluff".to_string(),
             _ => "exit_project".to_string(),
         });
@@ -5774,12 +6086,21 @@ impl IsoSceneEngine {
                     offset_y: 2.2,
                 },
                 SplitterExit {
+                    id: "exit_ops".into(),
+                    facing: IsoDir::PosY,
+                    stencil: "OPS".into(),
+                    route_key: "system_ops".into(),
+                    palette: IsoPalette::Blue,
+                    offset_x: 3.6,
+                    offset_y: 4.4,
+                },
+                SplitterExit {
                     id: "exit_general".into(),
                     facing: IsoDir::PosY,
                     stencil: "Q".into(),
                     route_key: "general".into(),
                     palette: IsoPalette::Cyan,
-                    offset_x: 3.2,
+                    offset_x: 2.2,
                     offset_y: 4.4,
                 },
                 SplitterExit {
@@ -5788,7 +6109,7 @@ impl IsoSceneEngine {
                     stencil: "?".into(),
                     route_key: "unsure".into(),
                     palette: IsoPalette::Yellow,
-                    offset_x: 1.2,
+                    offset_x: 0.8,
                     offset_y: 4.4,
                 },
                 SplitterExit {
@@ -5808,11 +6129,11 @@ impl IsoSceneEngine {
                 accent: "#334155".into(),
                 subtitle: Some("Pure Rust route_clause diverter — zero LLM calls".into()),
                 body: Some(
-                    "Sorts the Categorizer's mixed stream by already-resolved lane into physical branch belts for Projects, Q AI, ? Lookback AI, or Fluff Bin.".into(),
+                    "Sorts the Categorizer's mixed stream by already-resolved lane into physical branch belts for Projects, System Ops Gate, Q AI, ? Lookback AI, or Fluff Bin.".into(),
                 ),
                 fields: vec![
                     ("Node Cell".into(), format!("({:.0}, {:.0})", splitter_cell.x, splitter_cell.y)),
-                    ("Exits".into(), "PROJ (+x) · Q (+y) · ? (+y) · ⊘ (-x)".into()),
+                    ("Exits".into(), "PROJ (+x) · OPS (+y) · Q (+y) · ? (+y) · ⊘ (-x)".into()),
                 ],
             }),
         });
@@ -5840,7 +6161,7 @@ impl IsoSceneEngine {
         for node in &nodes {
             let pad = match node.node_id.as_str() {
                 "router_splitter" => 0.35,
-                "history" | "belt" | "outbound_bus" | "lane_q" | "lane_unsure" => 0.50,
+                "history" | "belt" | "outbound_bus" | "lane_q" | "lane_unsure" | "lane_ops" => 0.50,
                 _ => 0.65,
             };
             belt_router.add_obstacle(ObstacleRect {
@@ -6014,7 +6335,7 @@ impl IsoSceneEngine {
             start: BeltTerminal {
                 anchor: exit_unsure_pt,
                 dir: IsoDir::PosY,
-                stub_len: 3.2,
+                stub_len: 4.6,
             },
             end: BeltTerminal {
                 anchor: IsoCoord::new(lane_unsure_cell.x + 2.75, lane_unsure_cell.y - 0.3, 0.0),
@@ -6031,7 +6352,7 @@ impl IsoSceneEngine {
             }),
         });
 
-        // 4. Q / General Question AI branch belt (bottom planar lane: exits east-side +y port -> wraps cleanly outside ? with 0 crossings into IN·Q)
+        // 4. Q / General Question AI branch belt (middle planar lane: runs cleanly between ? and OPS with 0 crossings)
         belt_router.add_belt(BeltSpec {
             id: "belt_branch_q".into(),
             node_id: "router_splitter".into(),
@@ -6046,7 +6367,7 @@ impl IsoSceneEngine {
             start: BeltTerminal {
                 anchor: exit_q_pt,
                 dir: IsoDir::PosY,
-                stub_len: 6.2,
+                stub_len: 7.6,
             },
             end: BeltTerminal {
                 anchor: IsoCoord::new(lane_q_cell.x + 2.75, lane_q_cell.y - 0.3, 0.0),
@@ -6058,6 +6379,40 @@ impl IsoSceneEngine {
                 badge: format!("{} routed", general_clauses.len()),
                 accent: "#0e7490".into(),
                 subtitle: Some("Procedural dotted-rail lane routing around obstacles into Q AI input dock".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 4b. System Ops & Cluster Gate branch belt (inner planar lane: exits east-most +y port straight into IN·OPS)
+        belt_router.add_belt(BeltSpec {
+            id: "belt_branch_ops".into(),
+            node_id: "router_splitter".into(),
+            route_key: "system_ops".into(),
+            shared_group: None,
+            width: 1.55,
+            palette: IsoPalette::Blue,
+            rail_style: BeltRailStyle::Solid,
+            chevron_style: BeltChevronStyle::Double,
+            active_flow: !ops_clauses.is_empty() || ops_thinking,
+            label: Some("OPS".into()),
+            start: BeltTerminal {
+                anchor: exit_ops_pt,
+                dir: IsoDir::PosY,
+                stub_len: 10.6,
+            },
+            end: BeltTerminal {
+                anchor: IsoCoord::new(lane_ops_cell.x + 2.75, lane_ops_cell.y - 0.3, 0.0),
+                dir: IsoDir::NegY,
+                stub_len: 1.5,
+            },
+            inspect: Some(InspectInfo {
+                title: "System Ops & Cluster Gate Branch Belt".into(),
+                badge: format!("{} routed", ops_clauses.len()),
+                accent: "#0284c7".into(),
+                subtitle: Some(
+                    "Routes internal configuration, debugging, and node-connection clauses directly to the System Ops Gate".into(),
+                ),
                 body: None,
                 fields: vec![],
             }),
@@ -6484,6 +6839,30 @@ impl IsoSceneEngine {
                         claimed,
                     )
                 }
+                "system_ops" => {
+                    linked_prim_ids.push(format!(
+                        "lane_ops_item_{}_{}",
+                        clause.burst_id, clause.clause_index
+                    ));
+                    let dock_center = lane_ops_cell.add(2.75, 3.85, 0.85);
+                    let claimed = self.ops_call.burst_id.as_deref()
+                        == Some(clause.burst_id.as_str())
+                        && self.ops_call.status != "idle";
+                    (
+                        "lane_ops".to_string(),
+                        "System Ops & Cluster Gate".to_string(),
+                        dock_center,
+                        IsoPalette::Blue,
+                        "→ OPS · in".to_string(),
+                        "exit_ops".to_string(),
+                        "belt_branch_ops".to_string(),
+                        ParcelShape::Loupe,
+                        "OPS".to_string(),
+                        None,
+                        lane_ops_cell.add(6.6, 3.85, 1.35),
+                        claimed,
+                    )
+                }
                 "fluff" => {
                     let bin_drop = bin_cell.add(4.5, 3.45, 1.6);
                     (
@@ -6763,7 +7142,9 @@ impl IsoSceneEngine {
                 ToolTarget::StackUnchanged
                 | ToolTarget::ModelTurn
                 | ToolTarget::ClauseChute
-                | ToolTarget::ChatOutput => (
+                | ToolTarget::ChatOutput
+                | ToolTarget::ClusterMesh
+                | ToolTarget::RuntimeConfig => (
                     pcell.add(9.8, 3.8, 2.0),
                     format!("{} Stack (kept unchanged)", proj.id),
                 ),
@@ -6976,6 +7357,15 @@ impl IsoSceneEngine {
                     ],
                     "? Lookback AI Building".to_string(),
                 ),
+                "system_ops" => (
+                    "lane_ops".to_string(),
+                    lane_ops_cell.add(12.0, 4.3, 1.9),
+                    vec![
+                        format!("lane_ops_out_packet_{}", ans.call_id),
+                        "lane_ops_ai_model".to_string(),
+                    ],
+                    "System Ops & Cluster Gate".to_string(),
+                ),
                 "project" => {
                     let pidx_opt = ans
                         .project_id
@@ -7056,6 +7446,13 @@ impl IsoSceneEngine {
                     "lane_unsure".to_string(),
                     lane_unsure_cell.add(12.0, 4.3, 1.9),
                     "? AI".to_string(),
+                );
+            }
+            if item.source_component == "system_ops" || item.lane == "system_ops" {
+                return (
+                    "lane_ops".to_string(),
+                    lane_ops_cell.add(12.0, 4.3, 1.9),
+                    "System Ops".to_string(),
                 );
             }
             if let Some(pid) = item.project_id.as_deref()

@@ -659,8 +659,9 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "scheduler"       @ ( 68, -17, 0),
         node "agent_hall"      @ ( 85, -19, 0),
         node "fluff_bin"       @ ( -6,  16, 0),
-        node "lane_q"          @ ( 10,  21, 0),
+        node "lane_q"          @ ( 10,  23, 0),
         node "lane_unsure"     @ ( -6,  33, 0),
+        node "lane_ops"        @ ( 28,  24, 0),
     }
 }
 
@@ -675,6 +676,14 @@ pub struct DaemonPeerViz {
     pub mesh_provider: String,
     #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Vec<String>,
 }
 
 /// Live daemon role & mesh peer context injected from `/api/daemon/status` + `/api/daemon/cluster`.
@@ -720,6 +729,7 @@ pub struct IsoSceneEngine {
     pub(crate) categorizer_call: LlmCallSiteState,
     pub(crate) q_call: LlmCallSiteState,
     pub(crate) unsure_call: LlmCallSiteState,
+    pub(crate) ops_call: LlmCallSiteState,
     pub(crate) project_calls: BTreeMap<String, LlmCallSiteState>,
     pub(crate) project_tool_calls: Vec<ProjectToolCallViz>,
     pub(crate) factory_capability_calls: Vec<FactoryCapabilityCallViz>,
@@ -778,6 +788,7 @@ impl IsoSceneEngine {
             categorizer_call: LlmCallSiteState::default(),
             q_call: LlmCallSiteState::default(),
             unsure_call: LlmCallSiteState::default(),
+            ops_call: LlmCallSiteState::default(),
             project_calls: BTreeMap::new(),
             project_tool_calls: Vec::new(),
             factory_capability_calls: Vec::new(),
@@ -967,7 +978,7 @@ impl IsoSceneEngine {
         let mut placer = crate::floor_layout::FloorPlacer::new();
 
         // 1. Always-present core stations (base pad + attached wings + docks + tool decks)
-        const CORE_IDS: [&str; 9] = [
+        const CORE_IDS: [&str; 10] = [
             "history",
             "belt",
             "router_splitter",
@@ -977,6 +988,7 @@ impl IsoSceneEngine {
             "fluff_bin",
             "lane_q",
             "lane_unsure",
+            "lane_ops",
         ];
         let defaults = default_node_anchors();
         for cid in CORE_IDS {
@@ -1243,6 +1255,7 @@ impl IsoSceneEngine {
         self.categorizer_call = LlmCallSiteState::default();
         self.q_call = LlmCallSiteState::default();
         self.unsure_call = LlmCallSiteState::default();
+        self.ops_call = LlmCallSiteState::default();
         self.project_calls.clear();
         self.project_tool_calls.clear();
         self.factory_capability_calls.clear();
@@ -1307,6 +1320,8 @@ impl IsoSceneEngine {
                 Some(self.q_call.model_label().to_string())
             } else if self.unsure_call.is_calling() {
                 Some(self.unsure_call.model_label().to_string())
+            } else if self.ops_call.is_calling() {
+                Some(self.ops_call.model_label().to_string())
             } else if self.outbound_composer_call.is_calling() {
                 Some(self.outbound_composer_call.model_label().to_string())
             } else {
@@ -1610,6 +1625,7 @@ impl IsoSceneEngine {
                 let site = match lane.as_str() {
                     "general" => &mut self.q_call,
                     "unsure" => &mut self.unsure_call,
+                    "system_ops" => &mut self.ops_call,
                     "project" => {
                         let key = project_id
                             .clone()
@@ -1666,6 +1682,7 @@ impl IsoSceneEngine {
                 let site = match lane.as_str() {
                     "general" => &mut self.q_call,
                     "unsure" => &mut self.unsure_call,
+                    "system_ops" => &mut self.ops_call,
                     "project" => {
                         let key = project_id
                             .clone()
@@ -1724,6 +1741,7 @@ impl IsoSceneEngine {
                 let site = match lane.as_str() {
                     "general" => &mut self.q_call,
                     "unsure" => &mut self.unsure_call,
+                    "system_ops" => &mut self.ops_call,
                     "project" => {
                         let key = project_id
                             .clone()

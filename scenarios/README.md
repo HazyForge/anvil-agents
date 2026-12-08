@@ -31,6 +31,7 @@ Every scenario below is grounded in real, sanitized verbatim software-workflow u
 | **6** | Project Execution, Live Steer/Cancel & `+` Agents | Project Floor (`agent` + `+` empty socket) + Serialized Stack | [06-project-execution-steer-cancel-and-agents.md](06-project-execution-steer-cancel-and-agents.md) |
 | **7** | Project Storage Plinth & Durability | DB Adapter (SQLite), Local `.md` KB, Git Log, Per-Harness Sessions | [07-project-plinth-kb-git-and-durability.md](07-project-plinth-kb-git-and-durability.md) |
 | **8** | Decoupled Agent Daemon, Protocol, Mesh & Peer Leader | `anvil-protocol` + `anvil-runtime` + `anvil-agentd` (UDS/WS, NetBird/Tailscale, Elected Leader) | [08-daemon-protocol-and-peer-leader.md](08-daemon-protocol-and-peer-leader.md) |
+| **9** | System Ops Primitive Gate & Capability-Aware Node Placement | `lane_ops` (`SystemOpsTool`) + `NodePlatform` Probing + Smooth `Auto` Machine Routing (e.g. iOS → Mac) | [09-system-ops-gate-and-node-capabilities.md](09-system-ops-gate-and-node-capabilities.md) |
 
 ## Design Invariants Across All Scenarios
 

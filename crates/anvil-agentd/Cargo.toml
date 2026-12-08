@@ -31,3 +31,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 anvil-projects = { path = "../anvil-projects" }
+harness = { workspace = true }

@@ -522,10 +522,24 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     renderWorkerBar();
   }
 
+  function shortPlatformBadge(plat) {
+    if (!plat) return "";
+    const env = (plat.environment || "").toLowerCase();
+    const os = (plat.os || "").toLowerCase();
+    const caps = (plat.capabilities || []).map((c) => String(c).toLowerCase());
+    const base = env === "macos" || os === "macos" || os === "darwin" ? "mac"
+      : env === "wsl" ? "wsl"
+      : env === "archlinux" || env === "arch" ? "arch"
+      : env || os || "";
+    if (caps.includes("ios") || caps.includes("xcode")) return base ? `${base}·ios` : "ios";
+    if (caps.includes("gpu") || caps.includes("cuda")) return base ? `${base}·gpu` : "gpu";
+    return base;
+  }
+
   function renderWorkerBar() {
     const bar = $("worker-bar");
     if (!bar) return;
-    bar.innerHTML = `<span class="worker-label">Work on:</span>`;
+    bar.innerHTML = `<span class="worker-label">Node:</span>`;
     const hosts = [];
     if (state.cluster?.self_node) {
       const r = typeof state.cluster.role === "string" ? state.cluster.role : (state.cluster.role?.role || "node");
@@ -533,11 +547,17 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         label: state.cluster.self_node.label || state.cluster.self_node.node_id,
         role: r,
         online: true,
+        badge: shortPlatformBadge(state.cluster.self_platform || state.health?.platform),
       });
     }
     for (const p of state.cluster?.peers || []) {
       if (state.cluster?.self_node && p.node_id === state.cluster.self_node.node_id) continue;
-      hosts.push({ label: p.label || p.node_id, role: p.role || "peer", online: !!p.online });
+      hosts.push({
+        label: p.label || p.node_id,
+        role: p.role || "peer",
+        online: !!p.online,
+        badge: shortPlatformBadge(p.platform),
+      });
     }
 
     const mkChip = (label, display, online, active, onClick) => {
@@ -563,8 +583,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     }));
 
     for (const h of hosts) {
-      const suffix = h.role === "leader" ? " (leader)" : "";
-      bar.appendChild(mkChip(h.label, `${h.label}${suffix}`, h.online, state.targetWorker === h.label, () => {
+      const badge = h.badge ? ` · ${h.badge}` : "";
+      bar.appendChild(mkChip(h.label, `${h.label}${badge}`, h.online, state.targetWorker === h.label, () => {
         state.targetWorker = h.label;
         saveCreds();
         renderWorkerBar();

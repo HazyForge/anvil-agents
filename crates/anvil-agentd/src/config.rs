@@ -23,6 +23,7 @@ pub struct DaemonConfig {
     pub mesh_provider: MeshProviderKind,
     pub mesh_tag_or_group: Option<String>,
     pub peers: Vec<String>,
+    pub extra_capabilities: Vec<String>,
     pub failover_policy: FailoverPolicy,
     pub cluster_token: Option<String>,
     pub admin_token: Option<String>,
@@ -52,6 +53,7 @@ impl Default for DaemonConfig {
             mesh_provider: MeshProviderKind::Auto,
             mesh_tag_or_group: None,
             peers: Vec::new(),
+            extra_capabilities: Vec::new(),
             failover_policy: FailoverPolicy::Auto,
             cluster_token: std::env::var("ANVIL_CLUSTER_TOKEN")
                 .ok()
@@ -99,6 +101,7 @@ impl DaemonConfig {
             mesh_provider: self.mesh_provider,
             mesh_tag_or_group: self.mesh_tag_or_group.clone(),
             static_peers: self.peers.clone(),
+            extra_capabilities: self.extra_capabilities.clone(),
             enable_live_llm: self.enable_live_llm,
         }
     }

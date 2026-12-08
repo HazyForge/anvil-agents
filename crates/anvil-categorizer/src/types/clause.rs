@@ -18,6 +18,9 @@ pub enum ClauseSubject {
     /// Explicit request to search for an existing project on disk via the dedicated read-only
     /// Project Discovery harness (returns minimal candidates for confirmation; never auto-adopts).
     DiscoverProject { query: String },
+    /// Internal Anvil Agents configuration, daemon/mesh debugging, and connecting or managing
+    /// cluster peer nodes & capabilities (`OPS` / `lane_ops` primitive agent gate).
+    SystemOps { topic: String },
     /// Decoupled general knowledge / architecture question (`Q` lane).
     General,
     /// Insufficient context or genuinely ambiguous target (`?` Deep Lookback / Clarify lane).

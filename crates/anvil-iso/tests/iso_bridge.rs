@@ -1154,6 +1154,7 @@ fn categorizer_conveyor_splitter_routes_mixed_batch_to_exact_docks_with_non_colo
         "belt_cat_out",
         "belt_branch_q",
         "belt_branch_unsure",
+        "belt_branch_ops",
         "belt_branch_fluff",
         "belt_branch_proj_trunk",
     ] {
@@ -1169,9 +1170,9 @@ fn categorizer_conveyor_splitter_routes_mixed_batch_to_exact_docks_with_non_colo
         idle.primitives.iter().any(|p| matches!(
             p,
             anvil_iso::RenderPrimitive::SplitterHub { id, exits, .. }
-                if id == "router_splitter_hub" && exits.len() == 4
+                if id == "router_splitter_hub" && exits.len() == 5
         )),
-        "expected deterministic 4-exit SplitterHub at idle"
+        "expected deterministic 5-exit SplitterHub at idle (PROJ, Q, ?, OPS, BIN)"
     );
     assert!(
         idle.primitives.iter().any(|p| matches!(
@@ -3677,6 +3678,186 @@ fn process_contexts_auto_expose_ask_pm_tool_and_nonblocking_ro_pm_side_thread_po
         anvil_iso::RenderPrimitive::IsoBadge { id, text, pulse: true, .. }
             if id == "pm_ro_badge_pulse-flags" && text.contains("RO·PM")
     )));
+}
+
+#[test]
+fn system_ops_gate_renders_building_eight_tool_board_and_live_tool_pulse_without_overlap() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+
+    // 1. At idle, `lane_ops` building + macro-driven 8-tool SystemOps board render cleanly without overlapping neighbors!
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "hazy-trade".into(),
+        name: "Hazy Trade".into(),
+        summary: "Trading bot".into(),
+        default_agent: "codex".into(),
+    });
+    let idle = engine.render_scene();
+    let ops_node = idle
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "lane_ops")
+        .expect("expected lane_ops node at idle");
+    for neighbor_id in ["lane_q", "router_splitter", "project:0"] {
+        let neighbor = idle
+            .nodes
+            .iter()
+            .find(|n| n.node_id == neighbor_id)
+            .unwrap_or_else(|| panic!("expected neighbor {neighbor_id}"));
+        assert!(
+            !ops_node.bounds.intersects_xy(&neighbor.bounds, 0.5),
+            "lane_ops ({:?}) must not overlap {neighbor_id} ({:?})",
+            ops_node.bounds,
+            neighbor.bounds
+        );
+    }
+
+    assert!(
+        idle.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, .. } if id == "ftool_deck_system_ops"
+        )),
+        "expected macro-driven ftool_deck_system_ops tool board at idle"
+    );
+    for tool_name in [
+        "inspect_cluster_nodes",
+        "discover_mesh_peers",
+        "diagnose_node_connection",
+        "connect_peer_node",
+        "inspect_runtime_config",
+        "update_runtime_config",
+        "manage_node_capabilities",
+        "generate_node_join_guide",
+    ] {
+        let expected_id = format!("ftool_system_ops_{tool_name}");
+        assert!(
+            idle.primitives.iter().any(|p| matches!(
+                p,
+                anvil_iso::RenderPrimitive::Box { id, .. } if id == &expected_id
+            )),
+            "expected SystemOps tool cube `{expected_id}` on ftool_deck_system_ops"
+        );
+    }
+
+    // 2. Route a system_ops clause -> verify conveyor parcel, live tool call pulse, and answer arc!
+    iso_emit!(
+        engine,
+        BurstCategorized {
+            burst_id: "b-ops".into(),
+            model: "gpt-6.2-sol".into(),
+            clause_count: 1,
+            input_tokens: 120,
+            output_tokens: 60,
+        }
+    );
+    iso_emit!(
+        engine,
+        ClauseRouted {
+            burst_id: "b-ops".into(),
+            clause_index: 0,
+            lane: "system_ops".into(),
+            project_id: None,
+            work_id: None,
+            priority: 0,
+            intent: "question".into(),
+            title: "Connect archlinux node".into(),
+            directive: "Check why archlinux is not showing up and connect it".into(),
+            reasoning: "Internal cluster node management".into(),
+            action_summary: "routed system_ops".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ResponderStarted {
+            call_id: "ops-call-1".into(),
+            burst_id: "b-ops".into(),
+            lane: "system_ops".into(),
+            project_id: None,
+            model: Some("gpt-6.2-sol".into()),
+            uses_global_context: true,
+            input_preview: "Check why archlinux is not showing up".into(),
+            context_preview: "- ubuntu-wsl (leader)".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        FactoryCapabilityStarted {
+            factory_id: "system_ops".into(),
+            call_id: "ops-call-1".into(),
+            invocation_id: "ops-call-1:connect_peer_node:t1".into(),
+            capability_name: "connect_peer_node".into(),
+            capability_kind: "tool".into(),
+            arguments_summary: r#"{"addr":"http://100.88.140.200:4180"}"#.into(),
+        }
+    );
+
+    let active = engine.render_scene();
+    assert!(
+        active.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ConveyorParcel {
+                target_node_id,
+                exit_id,
+                shape: anvil_iso::ParcelShape::Loupe,
+                glyph,
+                ..
+            } if target_node_id == "lane_ops" && exit_id == "exit_ops" && glyph == "OPS"
+        )),
+        "expected OPS ConveyorParcel routing via exit_ops to lane_ops"
+    );
+    assert!(
+        active.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+                if id == "conn_llm_to_ftool_system_ops_connect_peer_node"
+        )),
+        "expected animated beam to connect_peer_node tool cube on lane_ops"
+    );
+
+    iso_emit!(
+        engine,
+        FactoryCapabilityCompleted {
+            factory_id: "system_ops".into(),
+            call_id: "ops-call-1".into(),
+            invocation_id: "ops-call-1:connect_peer_node:t1".into(),
+            capability_name: "connect_peer_node".into(),
+            capability_kind: "tool".into(),
+            success: true,
+            result_summary: "archlinux connected".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ResponderCompleted {
+            call_id: "ops-call-1".into(),
+            burst_id: "b-ops".into(),
+            lane: "system_ops".into(),
+            project_id: None,
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 180,
+            output_tokens: 75,
+            output_preview: "Connected archlinux (online) to cluster.".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        AssistantReplied {
+            burst_id: "b-ops".into(),
+            message_id: "msg-ops-1".into(),
+            seq: 2,
+            lane: "system_ops".into(),
+            project_id: None,
+            content: "Connected archlinux (online) to cluster.".into(),
+        }
+    );
+
+    let done = engine.render_scene();
+    assert!(
+        done.routes
+            .iter()
+            .any(|r| r.flow_kind == "answer" && r.from_node_id == "lane_ops"),
+        "expected outgoing answer arc from lane_ops"
+    );
 }
 
 fn assert_unique_ids(elements: &[Value]) {

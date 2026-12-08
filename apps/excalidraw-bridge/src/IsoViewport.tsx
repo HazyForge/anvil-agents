@@ -987,6 +987,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           if (ev.onBranch) {
             if (parcel.lane === "general") activeBranchKeys.add("general");
             else if (parcel.lane === "unsure") activeBranchKeys.add("unsure");
+            else if (parcel.lane === "system_ops") activeBranchKeys.add("system_ops");
             else if (parcel.lane === "fluff") activeBranchKeys.add("fluff");
             else {
               activeBranchKeys.add("project");
@@ -1005,6 +1006,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               inTransitReceiptIds.add(`lane_q_item_${parcel.burst_id}_${parcel.clause_index}`);
             } else if (parcel.lane === "unsure") {
               inTransitReceiptIds.add(`lane_unsure_item_${parcel.burst_id}_${parcel.clause_index}`);
+            } else if (parcel.lane === "system_ops") {
+              inTransitReceiptIds.add(`lane_ops_item_${parcel.burst_id}_${parcel.clause_index}`);
             }
           }
           if (parcel.lane === "outbound_chat" && ev.phase === "belt") {

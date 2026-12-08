@@ -87,6 +87,10 @@ export interface MobileWorkerHost {
   role: string;
   online: boolean;
   is_self: boolean;
+  os: string;
+  environment: string;
+  capabilities: string[];
+  platform_badge: string;
   harnesses: string[];
 }
 

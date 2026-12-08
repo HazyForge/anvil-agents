@@ -37,7 +37,45 @@ pub struct WorkerHostEntry {
     pub worker_id: WorkerId,
     pub label: String,
     pub is_local: bool,
+    pub online: bool,
+    pub os: String,
+    pub environment: String,
+    pub arch: String,
+    pub capabilities: Vec<String>,
     pub harnesses: Vec<HarnessKind>,
+}
+
+impl WorkerHostEntry {
+    pub fn to_cluster_node_summary(&self, role: &str) -> anvil_projects::ClusterNodeSummary {
+        anvil_projects::ClusterNodeSummary {
+            node_id: self.worker_id.to_string(),
+            label: self.label.clone(),
+            role: role.to_string(),
+            online: self.online,
+            is_local: self.is_local,
+            os: self.os.clone(),
+            environment: self.environment.clone(),
+            arch: self.arch.clone(),
+            capabilities: self.capabilities.clone(),
+            harnesses: self
+                .harnesses
+                .iter()
+                .map(|h| h.as_str().to_string())
+                .collect(),
+            advertise_addr: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WorkerHostMeta {
+    label: String,
+    is_local: bool,
+    online: bool,
+    os: String,
+    environment: String,
+    arch: String,
+    capabilities: Vec<String>,
 }
 
 /// Multi-worker, multi-harness router (`(WorkerId, HarnessKind) -> WorkerHarnessAdapter`).
@@ -47,7 +85,7 @@ pub struct WorkerHostEntry {
 #[derive(Clone)]
 pub struct WorkerRegistry {
     adapters: Arc<RwLock<AdapterMap>>,
-    worker_hosts: Arc<RwLock<HashMap<WorkerId, (String, bool)>>>,
+    worker_hosts: Arc<RwLock<HashMap<WorkerId, WorkerHostMeta>>>,
     local_worker_ids: Arc<RwLock<std::collections::HashSet<WorkerId>>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
@@ -132,6 +170,32 @@ impl WorkerRegistry {
     /// Record a human-readable host label for a local or remote worker machine so the Project
     /// Manager and UI can enumerate all connected worker targets (e.g. `ubuntu-wsl`, `archlinux`).
     pub async fn register_worker_host(&self, worker_id: WorkerId, label: String, is_local: bool) {
+        self.register_worker_host_with_platform(
+            worker_id,
+            label,
+            is_local,
+            true,
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+        )
+        .await;
+    }
+
+    /// Record a worker host together with its probed OS/environment/capabilities and live online status.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_worker_host_with_platform(
+        &self,
+        worker_id: WorkerId,
+        label: String,
+        is_local: bool,
+        online: bool,
+        os: String,
+        environment: String,
+        arch: String,
+        capabilities: Vec<String>,
+    ) {
         let clean = label.trim().to_string();
         if is_local {
             let mut local_ids = self.local_worker_ids.write().await;
@@ -140,10 +204,47 @@ impl WorkerRegistry {
                 local_ids.insert(WorkerId::new(clean.clone()));
             }
         }
-        self.worker_hosts
-            .write()
-            .await
-            .insert(worker_id, (clean, is_local));
+        let mut hosts = self.worker_hosts.write().await;
+        let prev = hosts.get(&worker_id).cloned();
+        let meta = WorkerHostMeta {
+            label: if clean.is_empty() {
+                prev.as_ref().map(|p| p.label.clone()).unwrap_or_default()
+            } else {
+                clean
+            },
+            is_local,
+            online,
+            os: if os.is_empty() {
+                prev.as_ref().map(|p| p.os.clone()).unwrap_or_default()
+            } else {
+                os
+            },
+            environment: if environment.is_empty() {
+                prev.as_ref()
+                    .map(|p| p.environment.clone())
+                    .unwrap_or_default()
+            } else {
+                environment
+            },
+            arch: if arch.is_empty() {
+                prev.as_ref().map(|p| p.arch.clone()).unwrap_or_default()
+            } else {
+                arch
+            },
+            capabilities: if capabilities.is_empty() {
+                prev.map(|p| p.capabilities).unwrap_or_default()
+            } else {
+                capabilities
+            },
+        };
+        hosts.insert(worker_id, meta);
+    }
+
+    /// Update the live online/offline status of an already-registered remote worker host.
+    pub async fn set_worker_host_online(&self, worker_id: &WorkerId, online: bool) {
+        if let Some(entry) = self.worker_hosts.write().await.get_mut(worker_id) {
+            entry.online = online;
+        }
     }
 
     /// True if `worker_id` resolves to this local daemon host (`"local"`, local `NodeId`, or local label).
@@ -159,28 +260,34 @@ impl WorkerRegistry {
         let hosts = self.worker_hosts.read().await.clone();
         let adapters = self.adapters.read().await;
         let mut out = Vec::with_capacity(hosts.len());
-        for (wid, (label, is_local)) in hosts {
+        for (wid, meta) in hosts {
             let mut harnesses: Vec<HarnessKind> = adapters
                 .keys()
-                .filter(|(k_wid, _)| k_wid == &wid || (is_local && k_wid.is_local()))
+                .filter(|(k_wid, _)| k_wid == &wid || (meta.is_local && k_wid.is_local()))
                 .map(|(_, h)| *h)
                 .collect();
             harnesses.sort_by_key(|h| h.as_str());
             harnesses.dedup();
             out.push(WorkerHostEntry {
-                label: if label.is_empty() {
+                label: if meta.label.is_empty() {
                     wid.to_string()
                 } else {
-                    label
+                    meta.label
                 },
                 worker_id: wid,
-                is_local,
+                is_local: meta.is_local,
+                online: meta.online,
+                os: meta.os,
+                environment: meta.environment,
+                arch: meta.arch,
+                capabilities: meta.capabilities,
                 harnesses,
             });
         }
         out.sort_by(|a, b| {
             b.is_local
                 .cmp(&a.is_local)
+                .then_with(|| b.online.cmp(&a.online))
                 .then_with(|| a.label.cmp(&b.label))
         });
         out

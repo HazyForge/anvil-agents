@@ -59,6 +59,7 @@ pub enum HarnessFactoryId {
     GeneralQ,
     Lookback,
     OutboundComposer,
+    SystemOps,
     ProjectManager,
 }
 
@@ -76,6 +77,7 @@ impl HarnessFactoryId {
             Self::GeneralQ => "general_q",
             Self::Lookback => "lookback",
             Self::OutboundComposer => "outbound_composer",
+            Self::SystemOps => "system_ops",
             Self::ProjectManager => "project_manager",
         }
     }
@@ -86,6 +88,7 @@ impl HarnessFactoryId {
             "general_q" => Some(Self::GeneralQ),
             "lookback" => Some(Self::Lookback),
             "outbound_composer" => Some(Self::OutboundComposer),
+            "system_ops" => Some(Self::SystemOps),
             "project_manager" => Some(Self::ProjectManager),
             _ => None,
         }
@@ -97,6 +100,7 @@ impl HarnessFactoryId {
             Self::GeneralQ => "General Q AI",
             Self::Lookback => "? Lookback Clarifier AI",
             Self::OutboundComposer => "Outbound Composer AI",
+            Self::SystemOps => "System Ops & Cluster AI",
             Self::ProjectManager => "Project Manager AI",
         }
     }
@@ -108,6 +112,7 @@ impl HarnessFactoryId {
             Self::GeneralQ => GeneralQCapability::CATALOG,
             Self::Lookback => LookbackCapability::CATALOG,
             Self::OutboundComposer => OutboundComposerCapability::CATALOG,
+            Self::SystemOps => SystemOpsTool::CATALOG,
             Self::ProjectManager => ProjectManagerTool::CATALOG,
         }
     }
@@ -119,6 +124,7 @@ impl HarnessFactoryId {
             Self::GeneralQ => "GeneralQCapability",
             Self::Lookback => "LookbackCapability",
             Self::OutboundComposer => "OutboundComposerCapability",
+            Self::SystemOps => "SystemOpsTool",
             Self::ProjectManager => "ProjectManagerTool",
         }
     }
@@ -138,6 +144,8 @@ pub enum ToolGroup {
     Schema,
     Hook,
     Routing,
+    Cluster,
+    Config,
 }
 
 impl ToolGroup {
@@ -153,6 +161,8 @@ impl ToolGroup {
             Self::Schema => "Strict Schema Hook",
             Self::Hook => "Harness Lifecycle Hook",
             Self::Routing => "Clause Parsing & Output",
+            Self::Cluster => "Cluster & Mesh Nodes",
+            Self::Config => "Runtime Config & Debug",
         }
     }
 }
@@ -173,6 +183,8 @@ pub enum ToolTarget {
     ModelTurn,
     ClauseChute,
     ChatOutput,
+    ClusterMesh,
+    RuntimeConfig,
 }
 
 /// Compile-time metadata record generated for every variant of an `AnvilToolCatalog` enum.
@@ -622,6 +634,107 @@ pub enum OutboundComposerCapability {
     ComposeTurnHook,
 }
 
+/// Authoritative tool catalog for the System Ops & Cluster primitive agent gate (`lane_ops`).
+///
+/// Handles chat messages about Anvil Agents internal configurations, daemon/mesh debugging,
+/// connecting or diagnosing peer nodes (e.g. Arch Linux, macOS for iOS builds, WSL), and
+/// managing node capability tags and smooth auto-placement rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemOpsTool {
+    // Row 0 — Cluster Nodes, Mesh Discovery & Peer Connection Diagnostics
+    #[tool(
+        name = "inspect_cluster_nodes",
+        label = "nodes",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 0,
+        col = 0,
+        mutates_stack = false,
+        desc = "Inspect the local daemon and all cluster peer nodes: online/offline status, leadership term, advertise URLs, OS/environment, capabilities (ios, macos, linux, wsl, gpu), installed harnesses, and project host bindings."
+    )]
+    InspectClusterNodes,
+    #[tool(
+        name = "discover_mesh_peers",
+        label = "mesh",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 0,
+        col = 1,
+        mutates_stack = false,
+        desc = "Run live mesh overlay discovery (NetBird, Tailscale, Static) and probe discovered peers' /v1/health endpoints to see which machines are running anvil-agentd."
+    )]
+    DiscoverMeshPeers,
+    #[tool(
+        name = "diagnose_node_connection",
+        label = "diag",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 0,
+        col = 2,
+        mutates_stack = false,
+        desc = "Actively probe a peer URL, IP, or node label (/v1/health, peer auth token check, heartbeat state, remote worker adapter registration) to diagnose why a daemon isn't connecting or visible."
+    )]
+    DiagnoseNodeConnection,
+    #[tool(
+        name = "connect_peer_node",
+        label = "join",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 0,
+        col = 3,
+        mutates_stack = true,
+        desc = "Register a peer daemon endpoint URL, verify reachability, trigger an immediate leader heartbeat and remote worker registration, and persist the peer so it appears in Chat immediately."
+    )]
+    ConnectPeerNode,
+
+    // Row 1 — Internal Runtime Config, Capabilities & Node Onboarding
+    #[tool(
+        name = "inspect_runtime_config",
+        label = "cfg",
+        group = Config,
+        target = RuntimeConfig,
+        row = 1,
+        col = 0,
+        mutates_stack = false,
+        desc = "Inspect internal daemon configuration: burst window timings, checkpoint interval, LLM provider/model/auth status, failover policy, data dir, harness session persistence flags, and paired devices."
+    )]
+    InspectRuntimeConfig,
+    #[tool(
+        name = "update_runtime_config",
+        label = "setCfg",
+        group = Config,
+        target = RuntimeConfig,
+        row = 1,
+        col = 1,
+        mutates_stack = true,
+        desc = "Live-update internal runtime settings: burst window (quiet_window_ms, max_window_ms, max_messages), checkpoint_interval_secs, or harness external session persistence."
+    )]
+    UpdateRuntimeConfig,
+    #[tool(
+        name = "manage_node_capabilities",
+        label = "caps",
+        group = Config,
+        target = RuntimeConfig,
+        row = 1,
+        col = 2,
+        mutates_stack = true,
+        desc = "Add or remove custom capability tags on this node (e.g. ios, xcode, gpu, archlinux) or evaluate which cluster node auto-matches a target workload's platform constraints."
+    )]
+    ManageNodeCapabilities,
+    #[tool(
+        name = "generate_node_join_guide",
+        label = "onboard",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 1,
+        col = 3,
+        mutates_stack = false,
+        desc = "Generate an exact, secret-safe `anvil-agentd run` / systemd-unit onboarding command to connect a remote machine (e.g. Arch Linux, macOS for iOS builds) to this cluster."
+    )]
+    GenerateNodeJoinGuide,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -695,5 +808,23 @@ mod tests {
                 factory
             );
         }
+    }
+
+    #[test]
+    fn system_ops_catalog_has_eight_real_tools_and_valid_slots() {
+        assert_eq!(SystemOpsTool::ALL.len(), SystemOpsTool::CATALOG.len());
+        assert_eq!(SystemOpsTool::ALL.len(), 8);
+        assert_catalog_well_formed(SystemOpsTool::CATALOG);
+        assert_eq!(
+            HarnessFactoryId::parse("system_ops"),
+            Some(HarnessFactoryId::SystemOps)
+        );
+        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 8);
+        for tool in SystemOpsTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(SystemOpsTool::from_name(tool.name()), Some(*tool));
+        }
+        assert!(SystemOpsTool::ConnectPeerNode.mutates_stack());
+        assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
     }
 }

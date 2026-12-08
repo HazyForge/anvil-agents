@@ -712,3 +712,197 @@ async fn new_project_emits_burst_categorized_and_clause_routed_before_project_up
         "ClauseRouted (ROUTE NEW_PROJECT) must already be emitted before ProjectUpserted"
     );
 }
+
+#[tokio::test]
+async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes_and_splits_mixed_burst() {
+    use anvil_categorizer::{
+        ClusterContextProvider, SystemOpsAgent, SystemOpsOutput, SystemOpsRequest,
+    };
+    use anvil_messages::{FlushReason, MessageBurst};
+    use anvil_projects::ClusterNodeSummary;
+    use async_trait::async_trait;
+    use tokio::sync::Mutex;
+
+    struct StubClusterProvider;
+    #[async_trait]
+    impl ClusterContextProvider for StubClusterProvider {
+        async fn cluster_nodes(&self) -> Vec<ClusterNodeSummary> {
+            vec![
+                ClusterNodeSummary {
+                    node_id: "node-wsl".into(),
+                    label: "ubuntu-wsl".into(),
+                    role: "leader".into(),
+                    is_local: true,
+                    online: true,
+                    advertise_addr: Some("http://100.88.49.60:4180".into()),
+                    os: "linux".into(),
+                    environment: "wsl".into(),
+                    arch: "x86_64".into(),
+                    capabilities: vec!["linux".into(), "wsl".into(), "rust".into()],
+                    harnesses: vec!["codex".into(), "pi".into()],
+                },
+                ClusterNodeSummary {
+                    node_id: "node-arch".into(),
+                    label: "archlinux".into(),
+                    role: "follower".into(),
+                    is_local: false,
+                    online: true,
+                    advertise_addr: Some("http://100.88.140.200:4180".into()),
+                    os: "linux".into(),
+                    environment: "archlinux".into(),
+                    arch: "x86_64".into(),
+                    capabilities: vec!["linux".into(), "archlinux".into(), "rust".into()],
+                    harnesses: vec!["codex".into()],
+                },
+                ClusterNodeSummary {
+                    node_id: "node-mac".into(),
+                    label: "mac-studio".into(),
+                    role: "follower".into(),
+                    is_local: false,
+                    online: true,
+                    advertise_addr: Some("http://100.88.140.205:4180".into()),
+                    os: "macos".into(),
+                    environment: "macos".into(),
+                    arch: "aarch64".into(),
+                    capabilities: vec!["macos".into(), "xcode".into(), "ios".into()],
+                    harnesses: vec!["claude".into(), "codex".into()],
+                },
+            ]
+        }
+    }
+
+    struct CaptureSystemOps {
+        captured: Arc<Mutex<Vec<SystemOpsRequest>>>,
+    }
+    #[async_trait]
+    impl SystemOpsAgent for CaptureSystemOps {
+        async fn handle(
+            &self,
+            req: SystemOpsRequest,
+            _events: Option<&tokio::sync::broadcast::Sender<CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<SystemOpsOutput> {
+            self.captured.lock().await.push(req);
+            Ok(SystemOpsOutput {
+                content: "Connected nodes: ubuntu-wsl (leader), archlinux (online), mac-studio (macos/ios).".into(),
+                model: Some("stub-sysops".into()),
+                input_tokens: 42,
+                output_tokens: 18,
+                tool_calls_executed: 1,
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(
+            Project::new("hazy-trade", "Hazy Trade").with_summary("Rust trading engine"),
+        )
+        .await
+        .unwrap();
+
+    let stored = history
+        .append(anvil_messages::InboundMessage::user(
+            "check why archlinux isn't showing up and also add a health endpoint to hazy-trade",
+        ))
+        .await
+        .unwrap();
+    let burst = MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored.clone()],
+        flush_reason: FlushReason::ManualFlush,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+
+    // Mixed burst: clause 0 -> system_ops, clause 1 -> project(hazy-trade)
+    let scripted_cut = json!({
+        "clauses": [
+            {
+                "subject_kind": "system_ops",
+                "project_ref": "cluster_nodes",
+                "new_project_summary": null,
+                "repo_path": null,
+                "intent": "question",
+                "confidence": "clear",
+                "title": "Diagnose archlinux node visibility",
+                "directive": "Check why archlinux isn't showing up in the cluster.",
+                "priority": 0,
+                "target_work_id": null,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "User is asking about Anvil Agents' own cluster node visibility.",
+                "clarification_question": null
+            },
+            {
+                "subject_kind": "project",
+                "project_ref": "hazy-trade",
+                "new_project_summary": null,
+                "repo_path": null,
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Add health endpoint",
+                "directive": "Add a health endpoint to hazy-trade.",
+                "priority": 0,
+                "target_work_id": null,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "Concrete project work for hazy-trade.",
+                "clarification_question": null
+            }
+        ]
+    });
+
+    let categorizer = Arc::new(HarnessCategorizer::new(
+        MockModel::new().with_text(scripted_cut.to_string()),
+    ));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sysops = Arc::new(CaptureSystemOps {
+        captured: Arc::clone(&captured),
+    });
+
+    let pipe = BurstPipeline::new(categorizer, Arc::clone(&history), registry.clone())
+        .with_cluster_context_provider(Arc::new(StubClusterProvider))
+        .with_system_ops_agent(sysops);
+
+    let outcome = pipe.process_burst(&burst).await.expect("process mixed burst");
+    assert_eq!(outcome.actions.len(), 2);
+    assert!(matches!(
+        &outcome.actions[0],
+        RouteAction::HandledSystemOps { topic, .. } if topic == "cluster_nodes"
+    ));
+    assert!(matches!(
+        &outcome.actions[1],
+        RouteAction::QueuedWork { project_id, .. } if project_id.as_str() == "hazy-trade"
+    ));
+
+    // SystemOps gate received live hydrated cluster nodes (including archlinux & mac-studio)!
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].global_context.nodes.len(), 3);
+    let rendered = reqs[0].global_context.render_for_prompt();
+    assert!(rendered.contains("archlinux"), "prompt must include archlinux: {rendered}");
+    assert!(rendered.contains("mac-studio"), "prompt must include mac-studio: {rendered}");
+    assert!(rendered.contains("ios"), "prompt must include ios capability: {rendered}");
+
+    // Outbound Chat Bus composes the System Ops answer + Hazy Trade receipt into a cohesive assistant reply!
+    let tail = history.recent(10).await.unwrap();
+    assert!(
+        tail.iter().any(|m| {
+            m.sender == anvil_messages::Sender::Assistant
+                && m.content.contains("System Ops")
+                && m.content.contains("archlinux")
+                && m.content.contains("Hazy Trade")
+        }),
+        "expected composed assistant reply containing System Ops (archlinux) and Hazy Trade in history tail: {tail:?}"
+    );
+    let stack = registry
+        .project_snapshot(&ProjectId::new("hazy-trade"))
+        .await
+        .unwrap()
+        .expect("hazy-trade project snapshot");
+    assert_eq!(stack.stack.queued.len(), 1);
+    assert_eq!(stack.stack.queued[0].title, "Add health endpoint");
+}

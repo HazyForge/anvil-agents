@@ -150,7 +150,7 @@ pub struct MobileCredentials {
     pub device_label: String,
 }
 
-/// One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`).
+/// One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`, `mac-studio`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "native", derive(uniffi::Record))]
 pub struct MobileWorkerHost {
@@ -159,6 +159,10 @@ pub struct MobileWorkerHost {
     pub role: String,
     pub online: bool,
     pub is_self: bool,
+    pub os: String,
+    pub environment: String,
+    pub capabilities: Vec<String>,
+    pub platform_badge: String,
     pub harnesses: Vec<String>,
 }
 

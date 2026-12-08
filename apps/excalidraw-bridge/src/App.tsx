@@ -1497,6 +1497,75 @@ export default function App() {
   const [daemonAttached, setDaemonAttached] = useState(false);
   const [daemonHealth, setDaemonHealth] = useState<DaemonHealthSnapshot | null>(null);
   const [daemonCluster, setDaemonCluster] = useState<DaemonClusterSnapshot | null>(null);
+  const [selectedTargetWorker, setSelectedTargetWorker] = useState<string | null>(null);
+
+  const availableChatNodes = useMemo(() => {
+    const shortBadge = (plat?: { os?: string; environment?: string; capabilities?: string[] }) => {
+      if (!plat) return "";
+      const env = (plat.environment ?? "").toLowerCase();
+      const os = (plat.os ?? "").toLowerCase();
+      const caps = (plat.capabilities ?? []).map((c) => c.toLowerCase());
+      const base =
+        env === "macos" || os === "macos" || os === "darwin"
+          ? "mac"
+          : env === "wsl"
+            ? "wsl"
+            : env === "archlinux" || env === "arch"
+              ? "arch"
+              : env || os || "";
+      if (caps.includes("ios") || caps.includes("xcode")) return base ? `${base}·ios` : "ios";
+      if (caps.includes("gpu") || caps.includes("cuda")) return base ? `${base}·gpu` : "gpu";
+      return base;
+    };
+
+    const nodes: Array<{
+      nodeId: string;
+      label: string;
+      role: string;
+      online: boolean;
+      isSelf: boolean;
+      badge: string;
+      capabilities: string[];
+    }> = [];
+
+    if (daemonCluster) {
+      const selfPlat = daemonCluster.self_platform ?? daemonHealth?.platform;
+      nodes.push({
+        nodeId: daemonCluster.self_node.node_id,
+        label: daemonCluster.self_node.label || daemonCluster.self_node.node_id,
+        role: daemonCluster.role.role,
+        online: true,
+        isSelf: true,
+        badge: shortBadge(selfPlat),
+        capabilities: selfPlat?.capabilities ?? [],
+      });
+      for (const p of daemonCluster.peers ?? []) {
+        if (p.node_id === daemonCluster.self_node.node_id) continue;
+        nodes.push({
+          nodeId: p.node_id,
+          label: p.label || p.node_id,
+          role: p.role || "peer",
+          online: Boolean(p.online),
+          isSelf: false,
+          badge: shortBadge(p.platform),
+          capabilities: p.platform?.capabilities ?? [],
+        });
+      }
+    } else if (daemonHealth) {
+      nodes.push({
+        nodeId: daemonHealth.node.node_id,
+        label: daemonHealth.node.label || daemonHealth.node.node_id,
+        role: daemonHealth.role.role,
+        online: true,
+        isSelf: true,
+        badge: shortBadge(daemonHealth.platform),
+        capabilities: daemonHealth.platform?.capabilities ?? [],
+      });
+    }
+
+    nodes.sort((a, b) => Number(b.online) - Number(a.online) || a.label.localeCompare(b.label));
+    return nodes;
+  }, [daemonCluster, daemonHealth]);
 
   useEffect(() => {
     if (!connectedToRustServer) {
@@ -1647,6 +1716,10 @@ export default function App() {
               role: p.role,
               mesh_provider: daemonCluster?.mesh.provider ?? daemonHealth.mesh_provider,
               online: p.online,
+              os: p.platform?.os ?? "",
+              environment: p.platform?.environment ?? "",
+              capabilities: p.platform?.capabilities ?? [],
+              harnesses: p.harnesses ?? [],
             })),
           }
         : null;
@@ -2125,6 +2198,8 @@ export default function App() {
             handleIncomingEvent(msg.event, msg.global_context_prompt, msg.global_context);
           } else if (msg.kind === "config_updated") {
             setBurstConfig(msg.burst_config);
+          } else if (msg.kind === "cluster_updated") {
+            setDaemonCluster(msg.cluster ?? null);
           } else if (msg.kind === "reset") {
             timelineRef.current = [];
             cursorRef.current = 0;
@@ -2844,7 +2919,9 @@ export default function App() {
       await exitRecordingReplay();
     }
     setMsgInput("");
-    await runServerAction(() => bridgeApi.sendMessage(content));
+    await runServerAction(() =>
+      bridgeApi.sendMessage(content, "user", "studio", undefined, selectedTargetWorker)
+    );
   };
 
   const handleSendQuickReply = async (e?: React.FormEvent) => {
@@ -2854,7 +2931,7 @@ export default function App() {
     setQuickReplyInput("");
     setFloatingReply(null);
     await runServerAction(async () => {
-      await bridgeApi.sendMessage(content);
+      await bridgeApi.sendMessage(content, "user", "studio", undefined, selectedTargetWorker);
       await bridgeApi.flushBurst();
     });
   };
@@ -3137,6 +3214,7 @@ export default function App() {
       }
       if (m.lane === "unsure") return `? clarify · composed${mod}`;
       if (m.lane === "general") return `Q general · composed${mod}`;
+      if (m.lane === "system_ops") return `OPS system · composed${mod}`;
       if (m.project_id) return `${m.project_id} · composed${mod}`;
       return `bus · composed${mod}`;
     }
@@ -3148,6 +3226,7 @@ export default function App() {
     }
     if (m.lane === "unsure") return "? clarify";
     if (m.lane === "general") return "Q general";
+    if (m.lane === "system_ops") return "OPS system";
     if (m.lane === "new_project") return m.project_id ? `new · ${m.project_id}` : "new project";
     if (m.project_id) return m.project_id;
     return m.lane ?? "bus";
@@ -3316,7 +3395,9 @@ export default function App() {
                     ? `● Q AI CALLING · ${activeCallModel ?? "unknown"}`
                     : responderLane === "unsure"
                       ? `● ? AI CALLING · ${activeCallModel ?? "unknown"}`
-                      : responderLane === "project"
+                      : responderLane === "system_ops"
+                        ? `● SYSTEM OPS · ${activeCallModel ?? "unknown"}`
+                        : responderLane === "project"
                         ? `● ${responderProject ?? "PROJECT"} AI · ${activeCallModel ?? "unknown"}`
                         : llmStatus?.configured
                           ? `● LLM: ${llmStatus.model}`
@@ -3513,7 +3594,7 @@ export default function App() {
                       : selectedRoute.flow_kind === "tool_hook"
                         ? `${selectedRoute.project_id ?? "Project"} AI (hook)`
                         : selectedRoute.flow_kind === "answer"
-                          ? `${selectedRoute.from_node_id === "lane_q" ? "Q AI Building" : selectedRoute.from_node_id === "lane_unsure" ? "? AI Building" : "Project AI"} (out)`
+                          ? `${selectedRoute.from_node_id === "lane_q" ? "Q AI Building" : selectedRoute.from_node_id === "lane_unsure" ? "? AI Building" : selectedRoute.from_node_id === "lane_ops" ? "System Ops Gate" : "Project AI"} (out)`
                           : "Clause Tray"}
                 </strong>
                 <span className="route-flow-arrow">→</span>
@@ -4576,7 +4657,9 @@ export default function App() {
                               ? `Q AI building calling ${activeCallModel ?? "unknown"} with ${globalContext.projects.length} projects…`
                               : responderLane === "unsure"
                                 ? `? Lookback AI calling ${activeCallModel ?? "unknown"}…`
-                              : `${responderProject ?? "Project"} AI calling ${activeCallModel ?? "unknown"}…`}
+                                : responderLane === "system_ops"
+                                  ? `System Ops AI calling ${activeCallModel ?? "unknown"}…`
+                                  : `${responderProject ?? "Project"} AI calling ${activeCallModel ?? "unknown"}…`}
                       </span>
                     </div>
                   )}
@@ -4590,11 +4673,45 @@ export default function App() {
                       <div className="countdown-bar-fill" style={{ width: `${quietPct}%` }} />
                     </div>
                   )}
+                  {availableChatNodes.length > 0 && (
+                    <div className="chat-node-strip" role="group" aria-label="Target cluster node">
+                      <span className="chat-node-strip-label">Node:</span>
+                      <button
+                        type="button"
+                        className={`chat-node-chip ${selectedTargetWorker === null ? "active" : ""}`}
+                        onClick={() => setSelectedTargetWorker(null)}
+                        title="Automatic capability-aware routing (default — e.g. iOS/Xcode tasks auto-route to an online Mac node without picking a machine)"
+                      >
+                        Auto
+                      </button>
+                      {availableChatNodes.map((n) => (
+                        <button
+                          key={n.nodeId}
+                          type="button"
+                          className={`chat-node-chip ${selectedTargetWorker === n.label ? "active" : ""} ${!n.online ? "offline" : ""}`}
+                          onClick={() =>
+                            setSelectedTargetWorker((curr) => (curr === n.label ? null : n.label))
+                          }
+                          title={`${n.label} (${n.role} · ${n.online ? "online" : "offline"}${n.capabilities.length ? ` · caps: ${n.capabilities.join(", ")}` : ""})`}
+                        >
+                          <span className={`chat-node-dot ${n.online ? "online" : ""}`} />
+                          <span>
+                            {n.label}
+                            {n.badge ? ` · ${n.badge}` : ""}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className="row">
                     <input
                       ref={chatInputRef}
                       type="text"
-                      placeholder="Message or follow up with assistant… (Enter to send)"
+                      placeholder={
+                        selectedTargetWorker
+                          ? `Message Anvil (targeting ${selectedTargetWorker})…`
+                          : "Message Anvil (Auto node routing · ask about projects, nodes, or config)…"
+                      }
                       value={msgInput}
                       onChange={(e) => setMsgInput(e.target.value)}
                       disabled={!liveUi}

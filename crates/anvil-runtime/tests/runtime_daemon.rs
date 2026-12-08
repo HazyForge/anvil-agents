@@ -538,6 +538,7 @@ async fn snapshot_replication_leader_failover_and_host_offline_handling() {
             head_cursor: EventCursor::new(1, snapshot.seq),
             known_peers: vec![],
             leader_harnesses: vec!["pi".into()],
+            leader_platform: Default::default(),
             mesh_provider: Some(MeshProviderKind::NetBird),
         },
         EventCursor::ZERO,

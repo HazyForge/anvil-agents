@@ -14,12 +14,13 @@ use std::time::Duration;
 
 use anvil_categorizer::{
     AdoptedRepoReport, AgentWakeRequest, BurstCategorizer, BurstPipeline, CategorizerEvent,
-    ChatWidget, HarnessCategorizer, HarnessOutboundComposer, HarnessProjectDiscoverer,
-    HarnessResponder, LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig,
-    OutboundBusEvent, OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundDestination,
-    OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher, ProjectDiscoverer,
-    ProjectDiscoverySource, ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker,
-    StackReceiptVerifier, WorkspaceAdopter, build_live_openai_model, build_outbound_instant_model,
+    ChatWidget, ClusterContextProvider, HarnessCategorizer, HarnessOutboundComposer,
+    HarnessProjectDiscoverer, HarnessResponder, LlmProviderStatus, LocalHomeDiscoverySource,
+    OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, OutboundComposer, OutboundDelivery,
+    OutboundDestination, OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher,
+    ProjectDiscoverer, ProjectDiscoverySource, ProjectFloorTrigger, ProjectStackOrganizer,
+    ResponseSpeaker, StackReceiptVerifier, SystemOpsAgent, WorkspaceAdopter,
+    build_live_openai_model, build_outbound_instant_model,
 };
 use anvil_messages::{
     BurstConfig, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent, MessageIngress,
@@ -27,9 +28,9 @@ use anvil_messages::{
 };
 use anvil_project_manager::HarnessProjectOrganizer;
 use anvil_projects::{
-    AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, HarnessKind, InMemoryKnowledgeBase,
-    InMemoryProjectStore, KnowledgeBase, LeaseAccess, LocalGitLogReader, MarkdownKb,
-    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
+    AgentProfile, AgentTrigger, ClusterNodeSummary, GLOBAL_AGENT_SCOPE, HarnessKind,
+    InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase, LeaseAccess, LocalGitLogReader,
+    MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
     ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ScheduleKind, ScheduleTarget,
     ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
     WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
@@ -39,9 +40,9 @@ use anvil_protocol::{
     ClientRequest,
     ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent, DaemonEventEnvelope,
     DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor, FailoverPolicy,
-    MeshProviderKind, NodeId, NodeIdentity, PeerChatActivity, PeerRuntimeSnapshot, PmInboxItemDto,
-    ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode,
-    WorkspaceHostStatus,
+    MeshProviderKind, NodeId, NodeIdentity, NodePlatform, PeerChatActivity, PeerRuntimeSnapshot,
+    PmInboxItemDto, ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError,
+    WireErrorCode, WorkspaceHostStatus,
 };
 use anvil_workers::{CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry};
 use async_trait::async_trait;
@@ -50,12 +51,17 @@ use serde_json::json;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
 use crate::error::{Result, RuntimeError};
 use crate::event_log::DaemonStore;
 use crate::identity::load_or_create_node_identity;
 use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
 use crate::notifications::dispatch_notification_hooks;
+use crate::system_ops::{
+    HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
+    RuntimeClusterContextProvider,
+};
 
 /// Configuration for launching a headless [`AnvilRuntime`].
 #[derive(Debug, Clone)]
@@ -72,6 +78,8 @@ pub struct AnvilRuntimeConfig {
     pub mesh_provider: MeshProviderKind,
     pub mesh_tag_or_group: Option<String>,
     pub static_peers: Vec<String>,
+    /// Extra operator capability tags advertised by this node (merged with auto-probed OS/toolchain capabilities).
+    pub extra_capabilities: Vec<String>,
     /// When `false`, skips auto-probing OpenAI/Codex credentials (useful for deterministic unit tests).
     pub enable_live_llm: bool,
 }
@@ -100,6 +108,7 @@ impl Default for AnvilRuntimeConfig {
             mesh_provider: MeshProviderKind::Auto,
             mesh_tag_or_group: None,
             static_peers: Vec::new(),
+            extra_capabilities: Vec::new(),
             enable_live_llm: true,
         }
     }
@@ -113,6 +122,7 @@ pub struct AnvilRuntimeOverrides {
     pub organizer: Option<Arc<dyn ProjectStackOrganizer>>,
     pub composer: Option<Arc<dyn OutboundComposer>>,
     pub discoverer: Option<Arc<dyn ProjectDiscoverer>>,
+    pub system_ops: Option<Arc<dyn SystemOpsAgent>>,
     pub mesh_adapter: Option<Arc<dyn MeshNetworkAdapter>>,
 }
 
@@ -142,6 +152,7 @@ pub struct AnvilRuntime {
     lifecycle_lock: Arc<Mutex<()>>,
     leadership: Arc<LeadershipController>,
     mesh: Arc<dyn MeshNetworkAdapter>,
+    peer_ops: Arc<std::sync::RwLock<Option<Arc<dyn PeerOpsPort>>>>,
     events_tx: broadcast::Sender<DaemonEventEnvelope>,
     llm_status: LlmProviderStatus,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -193,6 +204,15 @@ impl AnvilRuntime {
             None => Arc::new(InMemoryKnowledgeBase::new()),
         };
 
+        // Auto-probe local host OS/environment/capabilities and merge persisted operator overrides.
+        let mut self_platform = probe_local_platform(&config.extra_capabilities);
+        let persisted_add = load_meta_string_list(&daemon_store, "node:capabilities_add");
+        let persisted_remove = load_meta_string_list(&daemon_store, "node:capabilities_remove");
+        if !persisted_add.is_empty() || !persisted_remove.is_empty() {
+            self_platform =
+                apply_capability_updates(self_platform, &persisted_add, &persisted_remove);
+        }
+
         let worker_runtime_dir = config.data_dir.clone().unwrap_or_else(|| {
             std::env::temp_dir().join(format!("anvil-agentd-{}", identity.node_id))
         });
@@ -202,10 +222,15 @@ impl AnvilRuntime {
         )
         .await;
         workers
-            .register_worker_host(
+            .register_worker_host_with_platform(
                 WorkerId::new(identity.node_id.as_str()),
                 identity.label.clone(),
                 true,
+                true,
+                self_platform.os.clone(),
+                self_platform.environment.clone(),
+                self_platform.arch.clone(),
+                self_platform.capabilities.clone(),
             )
             .await;
         if !identity.label.trim().is_empty()
@@ -239,12 +264,23 @@ impl AnvilRuntime {
             MessageIngress::spawn(Arc::clone(&history), config.burst_config.clone())
                 .map_err(|e| RuntimeError::Internal(format!("spawn ingress: {e}")))?;
 
+        // Merge any peers previously connected via System Ops / ConnectPeer so they survive restarts.
+        let mut merged_peers = config.static_peers.clone();
+        for saved_peer in load_meta_string_list(&daemon_store, "cluster:connected_peers") {
+            if !merged_peers
+                .iter()
+                .any(|p| p.trim().trim_end_matches('/') == saved_peer.trim().trim_end_matches('/'))
+            {
+                merged_peers.push(saved_peer);
+            }
+        }
+
         let advertise_ip = config.advertise_addr.as_deref().and_then(extract_host_ip);
         let mesh = overrides.mesh_adapter.unwrap_or_else(|| {
             build_mesh_adapter(
                 config.mesh_provider,
                 advertise_ip,
-                config.static_peers.clone(),
+                merged_peers.clone(),
                 config.mesh_tag_or_group.clone(),
             )
         });
@@ -253,8 +289,9 @@ impl AnvilRuntime {
             identity.clone(),
             config.advertise_addr.clone(),
             config.failover_policy,
-            config.static_peers.clone(),
+            merged_peers,
             local_harnesses,
+            self_platform,
             Arc::clone(&daemon_store),
         ));
 
@@ -266,34 +303,30 @@ impl AnvilRuntime {
             overrides.organizer,
             overrides.composer,
             overrides.discoverer,
+            overrides.system_ops,
             workers.clone(),
         );
         let llm_status = ai_components.llm_status.clone();
 
-        let BuiltPipelineStack {
-            outbound_bus,
-            pipeline,
-            final_organizer,
-        } = build_pipeline_stack(
-            &identity.node_id,
-            config.enable_live_llm,
-            config.outbound_batch_config,
-            &ai_components,
+        let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(registry.clone());
+        let outbound_bus = OutboundChatBus::spawn_with_verifier(
             Arc::clone(&history),
-            registry.clone(),
-            workers.clone(),
-        )?;
+            ai_components.composer.clone(),
+            Some(verifier),
+            config.outbound_batch_config,
+        )
+        .map_err(|e| RuntimeError::Internal(format!("spawn outbound bus: {e}")))?;
 
         let (events_tx, _) = broadcast::channel(1024);
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
         let core = RuntimeCore {
-            history,
-            registry,
-            workers,
+            history: Arc::clone(&history),
+            registry: registry.clone(),
+            workers: workers.clone(),
             ingress,
-            outbound_bus,
+            outbound_bus: outbound_bus.clone(),
             floor_tx,
             agent_wake_tx,
             burst_config: config.burst_config,
@@ -301,17 +334,18 @@ impl AnvilRuntime {
         };
 
         let runtime = Self {
-            identity,
+            identity: identity.clone(),
             data_dir: config.data_dir,
             default_peer_port: config.default_peer_port,
             enable_live_llm: config.enable_live_llm,
             outbound_batch_config: config.outbound_batch_config,
-            ai_components,
+            ai_components: ai_components.clone(),
             daemon_store,
             core: Arc::new(std::sync::RwLock::new(core)),
             lifecycle_lock: Arc::new(Mutex::new(())),
             leadership,
             mesh,
+            peer_ops: Arc::new(std::sync::RwLock::new(None)),
             events_tx,
             llm_status,
             tasks: Arc::new(Mutex::new(Vec::new())),
@@ -321,6 +355,17 @@ impl AnvilRuntime {
             in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
+
+        let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
+            &runtime,
+            &identity.node_id,
+            config.enable_live_llm,
+            &ai_components,
+            history,
+            registry,
+            workers,
+            outbound_bus,
+        );
 
         runtime
             .spawn_background_loops(
@@ -498,6 +543,7 @@ impl AnvilRuntime {
             pipeline,
             final_organizer,
         } = build_pipeline_stack(
+            self,
             &self.identity.node_id,
             self.enable_live_llm,
             self.outbound_batch_config,
@@ -576,6 +622,7 @@ impl AnvilRuntime {
                 .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
+            self,
             &self.identity.node_id,
             self.enable_live_llm,
             &self.ai_components,
@@ -623,6 +670,237 @@ impl AnvilRuntime {
         &self.mesh
     }
 
+    /// Attach the live peer networking implementation (`PeerMeshManager` in `anvil-agentd`) so
+    /// the System Ops primitive gate and RPC handlers can actively probe, discover, and connect peers.
+    pub fn attach_peer_ops(&self, ops: Arc<dyn PeerOpsPort>) {
+        if let Ok(mut guard) = self.peer_ops.write() {
+            *guard = Some(ops);
+        }
+    }
+
+    pub fn peer_ops(&self) -> Option<Arc<dyn PeerOpsPort>> {
+        self.peer_ops.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn has_cluster_token(&self) -> bool {
+        self.peer_ops()
+            .map(|ops| ops.has_cluster_token())
+            .unwrap_or(false)
+    }
+
+    /// Live cluster node summaries (local leader + peers with OS/capabilities/harnesses) for
+    /// Categorizer, General Q, System Ops, and Project Manager context.
+    pub async fn cluster_node_summaries(&self) -> Vec<ClusterNodeSummary> {
+        self.leadership.cluster_node_summaries()
+    }
+
+    /// Add or remove custom capability tags on this daemon node (persisted in `daemon.db`) and
+    /// immediately propagate to `LeadershipController` and `WorkerRegistry`.
+    pub async fn update_node_capabilities(
+        &self,
+        add: Vec<String>,
+        remove: Vec<String>,
+    ) -> Result<NodePlatform> {
+        let mut saved_add = load_meta_string_list(&self.daemon_store, "node:capabilities_add");
+        let mut saved_remove = load_meta_string_list(&self.daemon_store, "node:capabilities_remove");
+        for tag in &add {
+            if let Some(norm) = normalize_capability_tag(tag) {
+                saved_remove.retain(|x| x != &norm);
+                if !saved_add.contains(&norm) {
+                    saved_add.push(norm);
+                }
+            }
+        }
+        for tag in &remove {
+            if let Some(norm) = normalize_capability_tag(tag) {
+                saved_add.retain(|x| x != &norm);
+                if !saved_remove.contains(&norm) {
+                    saved_remove.push(norm);
+                }
+            }
+        }
+        save_meta_string_list(&self.daemon_store, "node:capabilities_add", &saved_add)?;
+        save_meta_string_list(&self.daemon_store, "node:capabilities_remove", &saved_remove)?;
+
+        let updated = apply_capability_updates(self.leadership.self_platform(), &add, &remove);
+        self.leadership.set_self_platform(updated.clone());
+        self.workers()
+            .register_worker_host_with_platform(
+                WorkerId::new(self.identity.node_id.as_str()),
+                self.identity.label.clone(),
+                true,
+                true,
+                updated.os.clone(),
+                updated.environment.clone(),
+                updated.arch.clone(),
+                updated.capabilities.clone(),
+            )
+            .await;
+        Ok(updated)
+    }
+
+    /// Actively probe a peer URL, IP, or known peer label to diagnose connection/auth/worker issues.
+    pub async fn probe_peer(&self, target: &str) -> PeerProbeReport {
+        if let Some(ops) = self.peer_ops() {
+            return ops.probe_peer(target).await;
+        }
+        let cluster = self.cluster_status().await;
+        let matched = cluster.peers.iter().find(|p| {
+            p.label.eq_ignore_ascii_case(target)
+                || p.node_id.as_str().eq_ignore_ascii_case(target)
+                || p.advertise_addr.trim_end_matches('/') == target.trim().trim_end_matches('/')
+        });
+        let resolved_url = matched
+            .map(|p| p.advertise_addr.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| normalize_peer_url_opt(target, self.default_peer_port));
+        let wid_registered = match matched {
+            Some(p) => self
+                .workers()
+                .list_worker_hosts()
+                .await
+                .iter()
+                .any(|w| w.worker_id.as_str() == p.node_id.as_str()),
+            None => false,
+        };
+        PeerProbeReport {
+            target: target.to_string(),
+            resolved_url,
+            reachable: matched.is_some_and(|p| p.online),
+            is_anvil_daemon: matched.is_some(),
+            latency_ms: None,
+            remote_node_id: matched.map(|p| p.node_id.to_string()),
+            remote_label: matched.map(|p| p.label.clone()),
+            remote_role: matched.map(|p| p.role.clone()),
+            remote_platform: matched.map(|p| p.platform.clone()),
+            cluster_auth_ok: None,
+            in_cluster_peers: matched.is_some(),
+            cluster_peer_online: matched.is_some_and(|p| p.online),
+            remote_worker_registered: wid_registered,
+            detail: if let Some(p) = matched {
+                format!(
+                    "Known cluster peer '{}' ({}) online={}",
+                    p.label, p.advertise_addr, p.online
+                )
+            } else {
+                "PeerMeshManager HTTP probe bridge is not attached on this standalone runtime."
+                    .to_string()
+            },
+        }
+    }
+
+    /// Discover mesh peers and probe each for a live `anvil-agentd` `/v1/health` response.
+    pub async fn discover_and_probe_mesh(&self) -> Vec<MeshDiscoveryProbe> {
+        if let Some(ops) = self.peer_ops() {
+            return ops.discover_and_probe_mesh().await;
+        }
+        let cluster = self.cluster_status().await;
+        let peers = self.discover_mesh_peers().await;
+        peers
+            .into_iter()
+            .map(|p| {
+                let already = cluster.peers.iter().any(|cp| {
+                    cp.advertise_addr.trim_end_matches('/') == p.endpoint_url.trim_end_matches('/')
+                });
+                MeshDiscoveryProbe {
+                    provider: p.provider.to_string(),
+                    label: p.label,
+                    ip: p.ip,
+                    dns_name: p.dns_name,
+                    mesh_online: p.online,
+                    endpoint_url: p.endpoint_url,
+                    anvil_reachable: false,
+                    remote_node_id: None,
+                    remote_label: None,
+                    remote_platform: None,
+                    already_connected: already,
+                }
+            })
+            .collect()
+    }
+
+    /// Connect and persist a peer daemon URL, immediately heartbeating and registering its worker adapters when live.
+    pub async fn connect_peer(&self, addr: &str) -> PeerConnectResult {
+        if let Some(ops) = self.peer_ops() {
+            let res = ops.connect_peer(addr).await;
+            if res.added_to_cluster {
+                self.persist_connected_peer(&res.normalized_url);
+            }
+            return res;
+        }
+        let normalized = normalize_peer_url_opt(addr, self.default_peer_port)
+            .unwrap_or_else(|| addr.trim().trim_end_matches('/').to_string());
+        if normalized.is_empty() {
+            return PeerConnectResult {
+                normalized_url: String::new(),
+                added_to_cluster: false,
+                persisted: false,
+                reachable: false,
+                heartbeat_ok: false,
+                remote_worker_registered: false,
+                peer_node_id: None,
+                peer_label: None,
+                peer_platform: None,
+                detail: "peer address cannot be empty".to_string(),
+            };
+        }
+        self.leadership
+            .merge_discovered_peer_addrs(vec![normalized.clone()]);
+        let persisted = self.persist_connected_peer(&normalized);
+        PeerConnectResult {
+            normalized_url: normalized.clone(),
+            added_to_cluster: true,
+            persisted,
+            reachable: false,
+            heartbeat_ok: false,
+            remote_worker_registered: false,
+            peer_node_id: None,
+            peer_label: None,
+            peer_platform: None,
+            detail: format!(
+                "Added peer '{normalized}' to cluster config (standalone runtime without live HTTP mesh)."
+            ),
+        }
+    }
+
+    /// Remove a configured peer by URL, node ID, or label (and remove from persisted connected peers).
+    pub async fn remove_peer(&self, addr_or_node: &str) -> std::result::Result<String, String> {
+        let res = if let Some(ops) = self.peer_ops() {
+            ops.remove_peer(addr_or_node).await
+        } else {
+            self.leadership
+                .remove_peer(addr_or_node)
+                .ok_or_else(|| format!("peer '{addr_or_node}' not found in cluster configuration"))
+        };
+        if res.is_ok() {
+            let norm = addr_or_node.trim().trim_end_matches('/');
+            let mut saved = load_meta_string_list(&self.daemon_store, "cluster:connected_peers");
+            let before = saved.len();
+            saved.retain(|p| p.trim().trim_end_matches('/') != norm && !p.contains(norm));
+            if saved.len() != before {
+                let _ = save_meta_string_list(&self.daemon_store, "cluster:connected_peers", &saved);
+            }
+        }
+        res
+    }
+
+    pub fn persist_connected_peer(&self, normalized_url: &str) -> bool {
+        let clean = normalized_url.trim().trim_end_matches('/').to_string();
+        if clean.is_empty() {
+            return false;
+        }
+        let mut saved = load_meta_string_list(&self.daemon_store, "cluster:connected_peers");
+        if !saved
+            .iter()
+            .any(|p| p.trim().trim_end_matches('/') == clean.as_str())
+        {
+            saved.push(clean);
+            return save_meta_string_list(&self.daemon_store, "cluster:connected_peers", &saved)
+                .is_ok();
+        }
+        true
+    }
+
     pub fn llm_status(&self) -> &LlmProviderStatus {
         &self.llm_status
     }
@@ -653,6 +931,7 @@ impl AnvilRuntime {
             mesh_provider: mesh.provider.to_string(),
             mesh_online: mesh.online,
             mesh_ip: mesh.ip,
+            platform: self.leadership.self_platform(),
         }
     }
 
@@ -892,6 +1171,52 @@ impl AnvilRuntime {
                     peers: self.discover_mesh_peers().await,
                 },
             ),
+            ClientRequest::ConnectPeer { addr } => {
+                let res = self.connect_peer(&addr).await;
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                    ),
+                )
+            }
+            ClientRequest::RemovePeer { addr_or_node } => {
+                match self.remove_peer(&addr_or_node).await {
+                    Ok(removed) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Ack {
+                            message: format!("removed peer {removed}"),
+                        },
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::NotFound, err),
+                    ),
+                }
+            }
+            ClientRequest::ProbePeer { target } => {
+                let report = self.probe_peer(&target).await;
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+                    ),
+                )
+            }
+            ClientRequest::SetNodeCapabilities { add, remove } => {
+                match self.update_node_capabilities(add, remove).await {
+                    Ok(platform) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(
+                            serde_json::to_value(platform).unwrap_or_else(|_| json!({})),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::SendMessage {
                 content,
                 sender,
@@ -1169,7 +1494,8 @@ impl AnvilRuntime {
                 ),
             },
             ClientRequest::GetGlobalContext => match self.registry().global_context().await {
-                Ok(ctx) => {
+                Ok(mut ctx) => {
+                    ctx.nodes = self.cluster_node_summaries().await;
                     let prompt = ctx.render_for_prompt();
                     let val = serde_json::to_value(&ctx).unwrap_or_else(|_| json!({}));
                     DaemonWireFrame::ok(
@@ -3164,6 +3490,19 @@ impl AnvilRuntime {
                     },
                 });
             }
+            CategorizerEvent::FactoryCapabilityStarted {
+                factory_id,
+                capability_name,
+                ..
+            } if factory_id == "system_ops" => {
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: "local_chat".to_string(),
+                    project_id: None,
+                    activity: ChatActivityState::Thinking {
+                        summary: format!("System Ops ({capability_name})"),
+                    },
+                });
+            }
             CategorizerEvent::ProjectToolCallStarted {
                 project_id,
                 tool_name,
@@ -3960,10 +4299,13 @@ struct ResolvedAiComponents {
     organizer: Option<Arc<dyn ProjectStackOrganizer>>,
     composer: Option<Arc<dyn OutboundComposer>>,
     discoverer: Option<Arc<dyn ProjectDiscoverer>>,
+    system_ops: Option<Arc<dyn SystemOpsAgent>>,
     llm_status: LlmProviderStatus,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pipeline_on_existing_bus(
+    runtime: &AnvilRuntime,
     self_node: &NodeId,
     enable_live_llm: bool,
     ai: &ResolvedAiComponents,
@@ -3989,6 +4331,21 @@ fn build_pipeline_on_existing_bus(
             }
         });
 
+    let final_system_ops: Option<Arc<dyn SystemOpsAgent>> =
+        ai.system_ops.clone().or_else(|| {
+            if enable_live_llm {
+                build_live_openai_model().ok().map(|(model, _)| {
+                    Arc::new(HarnessSystemOpsAgent::new(model, runtime.clone()))
+                        as Arc<dyn SystemOpsAgent>
+                })
+            } else {
+                None
+            }
+        });
+
+    let cluster_provider: Arc<dyn ClusterContextProvider> =
+        Arc::new(RuntimeClusterContextProvider::new(runtime.clone()));
+
     let adopter: Arc<dyn WorkspaceAdopter> = Arc::new(RuntimeLocalWorkspaceAdopter {
         self_node: self_node.clone(),
     });
@@ -3996,7 +4353,8 @@ fn build_pipeline_on_existing_bus(
     let pipeline = ai.categorizer.clone().map(|cat| {
         let mut pipe = BurstPipeline::new(cat, history, registry)
             .with_outbound_bus(outbound_bus)
-            .with_workspace_adopter(adopter);
+            .with_workspace_adopter(adopter)
+            .with_cluster_context_provider(cluster_provider);
         if let Some(resp) = ai.responder.clone() {
             pipe = pipe.with_responder(resp);
         }
@@ -4005,6 +4363,9 @@ fn build_pipeline_on_existing_bus(
         }
         if let Some(disc) = ai.discoverer.clone() {
             pipe = pipe.with_project_discoverer(disc);
+        }
+        if let Some(ops) = final_system_ops.clone() {
+            pipe = pipe.with_system_ops_agent(ops);
         }
         pipe
     });
@@ -4018,7 +4379,9 @@ struct BuiltPipelineStack {
     final_organizer: Option<Arc<dyn ProjectStackOrganizer>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pipeline_stack(
+    runtime: &AnvilRuntime,
     self_node: &NodeId,
     enable_live_llm: bool,
     outbound_batch_config: OutboundBatchConfig,
@@ -4037,6 +4400,7 @@ fn build_pipeline_stack(
     .map_err(|e| RuntimeError::Internal(format!("spawn outbound bus: {e}")))?;
 
     let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
+        runtime,
         self_node,
         enable_live_llm,
         ai,
@@ -4052,6 +4416,7 @@ fn build_pipeline_stack(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_ai_components(
     enable_live_llm: bool,
     cat_ov: Option<Arc<dyn BurstCategorizer>>,
@@ -4059,6 +4424,7 @@ fn resolve_ai_components(
     org_ov: Option<Arc<dyn ProjectStackOrganizer>>,
     comp_ov: Option<Arc<dyn OutboundComposer>>,
     disc_ov: Option<Arc<dyn ProjectDiscoverer>>,
+    ops_ov: Option<Arc<dyn SystemOpsAgent>>,
     _workers: WorkerRegistry,
 ) -> ResolvedAiComponents {
     if !enable_live_llm {
@@ -4068,6 +4434,7 @@ fn resolve_ai_components(
             organizer: org_ov,
             composer: comp_ov,
             discoverer: disc_ov,
+            system_ops: ops_ov,
             llm_status: LlmProviderStatus {
                 configured: false,
                 provider: "disabled".to_string(),
@@ -4104,6 +4471,7 @@ fn resolve_ai_components(
                 organizer: org_ov,
                 composer: Some(comp),
                 discoverer: disc,
+                system_ops: ops_ov,
                 llm_status: status,
             }
         }
@@ -4113,6 +4481,7 @@ fn resolve_ai_components(
             organizer: org_ov,
             composer: comp_ov,
             discoverer: disc_ov,
+            system_ops: ops_ov,
             llm_status: LlmProviderStatus {
                 configured: false,
                 provider: "unconfigured".to_string(),
@@ -4199,6 +4568,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::FlushBurst
             | ClientRequest::UpdateBurstConfig { .. }
             | ClientRequest::ResetRuntime
+            | ClientRequest::ConnectPeer { .. }
+            | ClientRequest::RemovePeer { .. }
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
@@ -4249,6 +4620,36 @@ fn extract_host_ip(addr: &str) -> Option<String> {
         None
     } else {
         Some(host.to_string())
+    }
+}
+
+fn load_meta_string_list(store: &DaemonStore, key: &str) -> Vec<String> {
+    store
+        .get_meta(key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_meta_string_list(store: &DaemonStore, key: &str, items: &[String]) -> Result<()> {
+    let raw = serde_json::to_string(items)
+        .map_err(|e| RuntimeError::Storage(format!("serialize meta '{key}': {e}")))?;
+    store.set_meta(key, &raw)?;
+    Ok(())
+}
+
+fn normalize_peer_url_opt(raw: &str, default_port: u16) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.contains(':') {
+        Some(format!("http://{trimmed}"))
+    } else {
+        Some(format!("http://{trimmed}:{default_port}"))
     }
 }
 

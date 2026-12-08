@@ -532,6 +532,7 @@ async fn peer_heartbeat(
     let leader_label = req.leader_label.clone();
     let leader_addr = req.leader_addr.clone();
     let leader_harnesses = req.leader_harnesses.clone();
+    let leader_platform = req.leader_platform.clone();
     let my_cursor = state.mesh.runtime().head_cursor();
     let my_mesh = Some(state.mesh.runtime().mesh().provider_kind());
     let (resp, role_changed) = state
@@ -546,6 +547,7 @@ async fn peer_heartbeat(
             &leader_label,
             &leader_addr,
             &leader_harnesses,
+            Some(&leader_platform),
         )
         .await;
     if role_changed {

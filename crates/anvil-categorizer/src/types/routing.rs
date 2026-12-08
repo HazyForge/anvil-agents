@@ -73,6 +73,12 @@ pub enum RouteAction {
         project_id: ProjectId,
         question: String,
     },
+    /// Routed an internal configuration, debugging, or cluster node/mesh request to the dedicated
+    /// System Ops primitive agent gate (`lane_ops`).
+    HandledSystemOps {
+        topic: String,
+        directive: String,
+    },
     /// Routed a decoupled general question to the `Q` lane.
     RoutedGeneral { question: String },
     /// Routed an ambiguous or unresolved clause to the `?` Deep Lookback / Clarify lane.

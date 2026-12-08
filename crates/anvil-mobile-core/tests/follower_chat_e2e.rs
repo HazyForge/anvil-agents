@@ -415,16 +415,19 @@ async fn dynamic_archlinux_join_target_worker_picker_and_remote_scratch_path() {
         .expect("connect to wsl leader");
 
     let mut saw_arch_chip = false;
+    let mut arch_worker_entry = None;
     for _ in 0..60 {
         let snap = client.current_snapshot();
-        if snap.connection_phase == MobileConnectionPhase::Connected
-            && snap
+        if snap.connection_phase == MobileConnectionPhase::Connected {
+            if let Some(w) = snap
                 .available_workers
                 .iter()
-                .any(|w| w.label == "archlinux" && w.online)
-        {
-            saw_arch_chip = true;
-            break;
+                .find(|w| w.label == "archlinux" && w.online)
+            {
+                saw_arch_chip = true;
+                arch_worker_entry = Some(w.clone());
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
@@ -432,6 +435,19 @@ async fn dynamic_archlinux_join_target_worker_picker_and_remote_scratch_path() {
         saw_arch_chip,
         "mobile snapshot must expose online archlinux host in available_workers: {:?}",
         client.current_snapshot().available_workers
+    );
+    let arch_worker = arch_worker_entry.unwrap();
+    assert!(
+        !arch_worker.os.is_empty(),
+        "archlinux MobileWorkerHost must populate probed OS: {arch_worker:?}"
+    );
+    assert!(
+        !arch_worker.capabilities.is_empty(),
+        "archlinux MobileWorkerHost must populate probed capabilities: {arch_worker:?}"
+    );
+    assert!(
+        !arch_worker.platform_badge.is_empty(),
+        "archlinux MobileWorkerHost must populate concise platform_badge: {arch_worker:?}"
     );
 
     client.set_target_worker(Some("archlinux".into()));
