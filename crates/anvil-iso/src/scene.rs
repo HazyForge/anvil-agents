@@ -2454,6 +2454,11 @@ impl IsoSceneEngine {
                 builder_paused,
                 desired_worktree_limit,
             } => {
+                let local_node_id = self
+                    .daemon_topology
+                    .as_ref()
+                    .filter(|t| t.attached && !t.node_id.is_empty())
+                    .map(|t| t.node_id.clone());
                 let proj = self.ensure_project(&project_id, tick);
                 let prev_ws = proj.workspace_path.clone();
                 proj.git_repo_state = git_repo_state.clone();
@@ -2487,6 +2492,19 @@ impl IsoSceneEngine {
                         }
                     }
                 } else if git_repo_state == "acquired" {
+                    let canonical_wid = if proj.worker_id.trim().eq_ignore_ascii_case("local") {
+                        local_node_id.unwrap_or_else(|| proj.worker_id.clone())
+                    } else {
+                        proj.worker_id.clone()
+                    };
+                    if !canonical_wid.trim().is_empty()
+                        && !proj
+                            .replicas
+                            .iter()
+                            .any(|r| r.eq_ignore_ascii_case(&canonical_wid))
+                    {
+                        proj.replicas.push(canonical_wid);
+                    }
                     if matches!(proj.builder_status.as_str(), "unbound" | "host_offline") {
                         proj.builder_status = "idle".to_string();
                     }

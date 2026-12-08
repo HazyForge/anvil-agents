@@ -8,7 +8,8 @@ use crate::types::clause::{ClauseIntent, CutBurst};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum RouteAction {
-    /// Registered a brand-new tracked project in `ProjectRegistry` (optionally adopting an existing local repo).
+    /// Registered a brand-new tracked project in `ProjectRegistry` (cluster-independent by default,
+    /// or adopting an existing repo / initializing a scratch workspace on an explicitly requested node).
     RegisteredProject {
         project_id: ProjectId,
         name: String,
@@ -19,6 +20,12 @@ pub enum RouteAction {
         verified_git: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initialized_host_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initialized_workspace_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_init_warning: Option<String>,
     },
     /// Delegated an explicit project-lookup request to the dedicated read-only Project Discovery
     /// harness and returned minimal candidate metadata for user confirmation (ZERO auto-adoption).

@@ -2714,33 +2714,77 @@ impl IsoSceneEngine {
                 format!("{} queued", proj.queued.len())
             };
 
+            let proj_bound = proj.git_repo_state == "acquired";
+            let proj_host_offline = proj.git_repo_state == "host_offline";
+            let proj_has_host = proj_bound || proj_host_offline;
+            let proj_host_display =
+                resolve_display_worker_label(&proj.worker_id, self.daemon_topology.as_ref());
+            let proj_host_is_remote =
+                proj_has_host && is_remote_worker_id(&proj.worker_id, self.daemon_topology.as_ref());
+            let proj_replica_labels: Vec<String> = {
+                let mut seen: Vec<String> = Vec::new();
+                for r in &proj.replicas {
+                    let lbl = resolve_display_worker_label(r, self.daemon_topology.as_ref());
+                    if !lbl.is_empty() && !seen.iter().any(|s| s.eq_ignore_ascii_case(&lbl)) {
+                        seen.push(lbl);
+                    }
+                }
+                if proj_has_host
+                    && !proj_host_display.is_empty()
+                    && !seen
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&proj_host_display))
+                {
+                    seen.push(proj_host_display.clone());
+                }
+                seen
+            };
+            let caption_host_suffix = if proj_host_offline {
+                format!(" · ○ {proj_host_display} offline")
+            } else if proj_bound {
+                if proj_replica_labels.len() > 1 {
+                    format!(" · @ {proj_host_display} ({}n)", proj_replica_labels.len())
+                } else {
+                    format!(" · @ {proj_host_display}")
+                }
+            } else {
+                " · cluster (unbound)".to_string()
+            };
+
             primitives.push(RenderPrimitive::FloorCaption {
                 id: format!("cap_proj_{pidx}"),
                 node_id: node_key.clone(),
                 at: pcell.add(0.4, 31.6, 0.0),
                 title: proj.id.to_uppercase(),
-                metric: Some(active_metric),
-                color: "#862e9c".into(),
+                metric: Some(format!("{active_metric}{caption_host_suffix}")),
+                color: if proj_host_offline {
+                    "#dc2626".into()
+                } else if proj_host_is_remote {
+                    "#0f766e".into()
+                } else {
+                    "#862e9c".into()
+                },
             });
 
             // Project Floor Roadside Banner (north-west shoulder, clear of IN dock, Hook, and DOCK!)
-            let proj_banner_sub = if !proj.active_items.is_empty() {
-                format!("● {} ACTIVE", proj.active_items.len())
-            } else if let Some(ref a) = proj.active {
-                format!("● {} ACTIVE", a.id.to_ascii_uppercase())
+            let host_banner_prefix = if proj_host_offline {
+                format!("○ {} OFF", proj_host_display.to_ascii_uppercase())
+            } else if proj_bound {
+                let glyph = if proj_host_is_remote { "●" } else { "★" };
+                format!("{glyph} {}", proj_host_display.to_ascii_uppercase())
             } else {
-                let done_n = proj
-                    .recent_terminal
-                    .iter()
-                    .filter(|w| w.status == "completed")
-                    .count();
-                if done_n > 0 {
-                    format!("✓ {done_n} DONE · {} QUEUED", proj.queued.len())
-                } else if !proj.queued.is_empty() {
-                    format!("{} QUEUED", proj.queued.len())
-                } else {
-                    "READY".to_string()
-                }
+                "CLUSTER".to_string()
+            };
+            let proj_banner_sub = if !proj.active_items.is_empty() {
+                format!("{host_banner_prefix} · {} ACTIVE", proj.active_items.len())
+            } else if let Some(ref a) = proj.active {
+                format!("{host_banner_prefix} · {}", a.id.to_ascii_uppercase())
+            } else if !proj_has_host {
+                "CLUSTER · UNBOUND".to_string()
+            } else if proj_replica_labels.len() > 1 {
+                format!("{host_banner_prefix} · {} NODES", proj_replica_labels.len())
+            } else {
+                format!("{host_banner_prefix} · READY")
             };
             let proj_is_active = proj.active.is_some() || !proj.active_items.is_empty();
             emit_roadside_banner(
@@ -2758,25 +2802,132 @@ impl IsoSceneEngine {
                     subtitle: Some(proj_banner_sub),
                     accent: if proj_is_active {
                         "#ea580c".into()
+                    } else if proj_host_offline {
+                        "#dc2626".into()
+                    } else if proj_host_is_remote {
+                        "#0d9488".into()
                     } else {
                         badge_pal.colors().stroke.into()
                     },
-                    palette: if proj_is_active { IsoPalette::Orange } else { badge_pal },
+                    palette: if proj_is_active {
+                        IsoPalette::Orange
+                    } else if proj_host_offline {
+                        IsoPalette::Red
+                    } else if proj_host_is_remote {
+                        IsoPalette::Cyan
+                    } else {
+                        badge_pal
+                    },
                     lamps: true,
                     anim: AnimHint::Static,
                     inspect: Some(InspectInfo {
                         title: format!("Project Floor: {}", proj.name),
-                        badge: proj.id.clone(),
-                        accent: badge_pal.colors().stroke.into(),
+                        badge: if proj_host_offline {
+                            format!("{} OFFLINE", proj_host_display.to_ascii_uppercase())
+                        } else if proj_bound {
+                            proj_host_display.to_ascii_uppercase()
+                        } else {
+                            "CLUSTER · UNBOUND".into()
+                        },
+                        accent: if proj_host_is_remote {
+                            "#0d9488".into()
+                        } else {
+                            badge_pal.colors().stroke.into()
+                        },
                         subtitle: Some(proj.summary.clone()),
                         body: None,
                         fields: vec![
+                            (
+                                "Active Host".into(),
+                                if proj_has_host {
+                                    proj_host_display.clone()
+                                } else {
+                                    "Unbound (cluster-wide until first workspace)".into()
+                                },
+                            ),
+                            (
+                                "Synced Replicas".into(),
+                                if proj_replica_labels.is_empty() {
+                                    "(none yet)".into()
+                                } else {
+                                    proj_replica_labels.join(" ⇄ ")
+                                },
+                            ),
                             ("Default Harness".into(), proj.default_agent.clone()),
                             ("Queued".into(), proj.queued.len().to_string()),
                         ],
                     }),
                 },
             );
+
+            // Crisp Color-Coded Host / Cluster Ownership Pill floating above the Project Banner
+            let (host_pill_text, host_pill_bg) = if proj_host_offline {
+                (
+                    format!("○ {} · OFFLINE", proj_host_display.to_ascii_uppercase()),
+                    "#dc2626",
+                )
+            } else if proj_bound {
+                let glyph = if proj_host_is_remote { "●" } else { "★" };
+                let rep_suffix = if proj_replica_labels.len() > 1 {
+                    format!(" · {}N", proj_replica_labels.len())
+                } else {
+                    String::new()
+                };
+                (
+                    format!(
+                        "{glyph} {}{rep_suffix}",
+                        proj_host_display.to_ascii_uppercase()
+                    ),
+                    if proj_host_is_remote {
+                        "#0d9488"
+                    } else {
+                        "#0891b2"
+                    },
+                )
+            } else {
+                ("CLUSTER · UNBOUND".to_string(), "#475569")
+            };
+            primitives.push(RenderPrimitive::IsoBadge {
+                id: format!("phost_badge_{}", proj.id),
+                node_id: node_key.clone(),
+                at: pcell.add(3.6, -1.02, 3.25),
+                text: host_pill_text,
+                bg: host_pill_bg.into(),
+                fg: "#ffffff".into(),
+                pulse: false,
+                inspect: Some(InspectInfo {
+                    title: format!("Project Host Placement — {}", proj.name),
+                    badge: if proj_has_host {
+                        proj_host_display.to_ascii_uppercase()
+                    } else {
+                        "CLUSTER-PORTABLE".into()
+                    },
+                    accent: host_pill_bg.into(),
+                    subtitle: Some(if proj_has_host {
+                        format!(
+                            "Active workspace on `{proj_host_display}` ({})",
+                            proj.workspace_path.as_deref().unwrap_or("bound")
+                        )
+                    } else {
+                        "Machine-independent cluster project (no host checkout yet)".into()
+                    }),
+                    body: Some(if proj_has_host {
+                        "Projects are cluster-portable: work can stay warm on this host or JIT-sync its git tree + dirty edits to any other online cluster node anytime.".into()
+                    } else {
+                        "Control-plane metadata lives in the cluster. No filesystem checkout exists on any node yet — it will materialize on whichever node runs your first task.".into()
+                    }),
+                    fields: vec![
+                        (
+                            "Replicas".into(),
+                            if proj_replica_labels.is_empty() {
+                                "(none yet)".into()
+                            } else {
+                                proj_replica_labels.join(" ⇄ ")
+                            },
+                        ),
+                    ],
+                }),
+            });
 
             // Project Badge cube
             primitives.push(RenderPrimitive::Box {
@@ -4987,6 +5138,8 @@ impl IsoSceneEngine {
                     .unwrap_or_default();
                 let builder_tag_detail = if slot_offline {
                     Some(format!("{role_prefix}OFFLINE @ {slot_worker_display}"))
+                } else if !builder_bound {
+                    Some(format!("{role_prefix}unbound · cluster"))
                 } else if proj.builder_paused {
                     Some(format!("{role_prefix}paused @ {slot_worker_display}"))
                 } else if let Some(ref tool) = slot.active_tool {
@@ -8087,7 +8240,8 @@ impl IsoSceneEngine {
                 .projects
                 .iter()
                 .filter(|p| {
-                    matches_bay(&p.worker_id) || p.replicas.iter().any(|r| matches_bay(r))
+                    (p.git_repo_state != "missing" && matches_bay(&p.worker_id))
+                        || p.replicas.iter().any(|r| matches_bay(r))
                 })
                 .map(|p| p.id.as_str())
                 .collect();
@@ -8457,32 +8611,53 @@ impl IsoSceneEngine {
             });
         }
 
-        // J. Live Remote Execution conduits from each Peer Bay on Cluster Mesh -> Remote Builder on Project Cards!
+        // J. Live Host Ownership & Execution conduits from Cluster Mesh Node Bays -> Bound Project Cards!
+        // Unbound cluster projects (`git_repo_state == "missing"`) intentionally draw NO host conduit
+        // until a checkout actually materializes on a machine.
         for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
+            if proj.git_repo_state == "missing" {
+                continue;
+            }
             let slots = effective_builder_slots(proj);
-            let Some(remote_slot) = slots
+            let active_slot = slots
                 .iter()
                 .find(|s| is_remote_worker_id(&s.worker_id, Some(topo)))
-            else {
+                .or_else(|| slots.first());
+            let Some(slot) = active_slot else {
                 continue;
             };
-            let Some((_, _, peer_center, peer_online)) = bay_centers.iter().skip(1).find(
-                |(nid, lbl, _, _)| {
-                    remote_slot.worker_id.eq_ignore_ascii_case(nid)
-                        || remote_slot.worker_id.eq_ignore_ascii_case(lbl)
-                },
-            ) else {
+            let is_remote = is_remote_worker_id(&slot.worker_id, Some(topo));
+            let matched_bay = if is_remote {
+                bay_centers.iter().skip(1).find(|(nid, lbl, _, _)| {
+                    slot.worker_id.eq_ignore_ascii_case(nid)
+                        || slot.worker_id.eq_ignore_ascii_case(lbl)
+                })
+            } else {
+                bay_centers.first()
+            };
+            let Some((_, _, node_center, node_online)) = matched_bay else {
                 continue;
             };
             let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
-            let is_busy = remote_slot.status == "busy";
+            let is_busy = slot.status == "busy";
+            let color = if !*node_online {
+                "#dc2626"
+            } else if is_remote {
+                "#0d9488"
+            } else {
+                "#0891b2"
+            };
             primitives.push(RenderPrimitive::Connector {
-                id: format!("conn_cluster_peer_to_proj_{}", proj.id),
-                from: IsoCoord::new(peer_center.x, mesh_cell.y + mesh_d, 1.4),
+                id: if is_remote {
+                    format!("conn_cluster_peer_to_proj_{}", proj.id)
+                } else {
+                    format!("conn_cluster_local_to_proj_{}", proj.id)
+                },
+                from: IsoCoord::new(node_center.x, mesh_cell.y + mesh_d, 1.4),
                 to: pcell.add(8.0, 24.75, 1.0),
-                color: if *peer_online { "#0d9488".into() } else { "#dc2626".into() },
+                color: color.into(),
                 dashed: !is_busy,
-                animated: *peer_online && is_busy,
+                animated: *node_online && is_busy,
             });
         }
     }

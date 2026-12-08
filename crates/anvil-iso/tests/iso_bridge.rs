@@ -4007,6 +4007,159 @@ fn cluster_mesh_renders_leader_and_archlinux_peer_with_jit_replication() {
     );
 }
 
+#[test]
+fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 9,
+        node_id: "node-wsl".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "static".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        self_capabilities: vec!["linux".into(), "wsl".into()],
+        self_harnesses: vec!["codex".into(), "pi".into()],
+        peers: vec![anvil_iso::DaemonPeerViz {
+            node_id: "node-arch".into(),
+            label: "archlinux".into(),
+            role: "follower".into(),
+            mesh_provider: "static".into(),
+            online: true,
+            os: "linux".into(),
+            environment: "archlinux".into(),
+            capabilities: vec!["archlinux".into(), "linux".into()],
+            harnesses: vec!["codex".into()],
+        }],
+    }));
+
+    // 1. Unbound cluster project (no workspace yet)
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "zeezeezaza".into(),
+            name: "zeezeezaza".into(),
+            summary: "Cluster project without host checkout".into(),
+            default_agent: "pi".into(),
+        }
+    );
+    // 2. Local Leader-bound project (ubuntu-wsl)
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "local-app".into(),
+            name: "Local App".into(),
+            summary: "Running on ubuntu-wsl".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ProjectPropertiesUpdated {
+            project_id: "local-app".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "node-wsl".into(),
+            workspace_path: Some("/home/user/.local/share/anvil-agentd/workspaces/local-app".into()),
+            verified_git: true,
+            preferred_harness: "codex".into(),
+            preferred_model: "gpt-6.2-sol".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        }
+    );
+    // 3. Remote Peer-bound project (archlinux)
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "arch-app".into(),
+            name: "Arch App".into(),
+            summary: "Running on archlinux".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ProjectPropertiesUpdated {
+            project_id: "arch-app".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "node-arch".into(),
+            workspace_path: Some("/var/lib/anvil-agentd/workspaces/arch-app".into()),
+            verified_git: true,
+            preferred_harness: "codex".into(),
+            preferred_model: "gpt-6.2-sol".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        }
+    );
+
+    let scene = engine.render_scene();
+
+    // Unbound project: CLUSTER · UNBOUND pill, `unbound · cluster` builder tag, NO host wire!
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
+                if id == "phost_badge_zeezeezaza" && text == "CLUSTER · UNBOUND"
+        )),
+        "expected CLUSTER · UNBOUND pill on unbound project"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ModelTag { id, detail: Some(d), .. }
+                if id == "pbuilder_model_tag_zeezeezaza" && d.contains("unbound · cluster") && !d.contains("ubuntu-wsl")
+        )),
+        "unbound project builder tag must say `unbound · cluster`, never `@ ubuntu-wsl`"
+    );
+    assert!(
+        !scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, .. }
+                if id.ends_with("_zeezeezaza") && id.starts_with("conn_cluster_")
+        )),
+        "unbound project must not draw a host ownership wire from cluster_mesh"
+    );
+
+    // Local Leader-bound project: cyan UBUNTU-WSL pill + local host wire!
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::IsoBadge { id, text, bg, .. }
+                if id == "phost_badge_local-app" && text.contains("UBUNTU-WSL") && bg == "#0891b2"
+        )),
+        "expected cyan UBUNTU-WSL host pill on local-app"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, .. }
+                if id == "conn_cluster_local_to_proj_local-app"
+        )),
+        "expected cyan local host link from ubuntu-wsl bay on cluster_mesh to local-app"
+    );
+
+    // Remote Peer-bound project: teal ARCHLINUX pill + remote peer wire!
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::IsoBadge { id, text, bg, .. }
+                if id == "phost_badge_arch-app" && text.contains("ARCHLINUX") && bg == "#0d9488"
+        )),
+        "expected teal ARCHLINUX host pill on arch-app"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, .. }
+                if id == "conn_cluster_peer_to_proj_arch-app"
+        )),
+        "expected teal remote host link from archlinux bay on cluster_mesh to arch-app"
+    );
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

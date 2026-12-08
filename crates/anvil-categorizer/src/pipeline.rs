@@ -196,7 +196,7 @@ impl BurstPipeline {
 
         let mut actions = Vec::with_capacity(cut_burst.clauses.len());
         for clause in &cut_burst.clauses {
-            let clause_actions = self.route_clause(&burst.id, clause).await?;
+            let clause_actions = self.route_clause(burst, clause, &global_context).await?;
             for (action, already_emitted) in clause_actions {
                 if !already_emitted {
                     let _ = self.events.send(CategorizerEvent::ClauseRouted {
@@ -257,6 +257,9 @@ impl BurstPipeline {
                     adopted_repo_path,
                     verified_git,
                     branch,
+                    initialized_host_label,
+                    initialized_workspace_path,
+                    host_init_warning,
                 } => {
                     let clean_summary = summary.trim().trim_end_matches('.');
                     let brief = if clean_summary.is_empty() {
@@ -264,7 +267,7 @@ impl BurstPipeline {
                     } else {
                         format!(" — {clean_summary}")
                     };
-                    let content = if let Some(path) = adopted_repo_path {
+                    let (content, facts, title) = if let Some(path) = adopted_repo_path {
                         let git_note = if *verified_git {
                             match branch.as_deref() {
                                 Some(b) if !b.is_empty() => format!(" (git repo · branch `{b}`)"),
@@ -273,14 +276,7 @@ impl BurstPipeline {
                         } else {
                             " (local folder, no `.git` yet)".to_string()
                         };
-                        format!(
-                            "Adopted existing local repo at `{path}`{git_note} as project \"{name}\" ({project_id}){brief}."
-                        )
-                    } else {
-                        format!("Created project \"{name}\" ({project_id}){brief}.")
-                    };
-                    let facts = if let Some(path) = adopted_repo_path {
-                        let git_note = if *verified_git {
+                        let git_fact = if *verified_git {
                             match branch.as_deref() {
                                 Some(b) if !b.is_empty() => format!("git repo on branch `{b}`"),
                                 _ => "verified git repo".to_string(),
@@ -288,15 +284,53 @@ impl BurstPipeline {
                         } else {
                             "local folder without .git yet".to_string()
                         };
-                        OutboundFacts::default()
+                        let msg = format!(
+                            "Adopted existing local repo at `{path}`{git_note} as project \"{name}\" ({project_id}){brief}."
+                        );
+                        let facts = OutboundFacts::default()
                             .with_subject(format!("Adopted existing local repo as {name}"))
-                            .with_fact(format!("Adopted existing local repo at `{path}` ({git_note}) as project \"{name}\"{brief}."))
-                            .with_scope_completed(true)
+                            .with_fact(format!(
+                                "Adopted existing local repo at `{path}` ({git_fact}) as project \"{name}\"{brief}."
+                            ))
+                            .with_scope_completed(true);
+                        (msg, facts, format!("Adopted local repo {project_id}"))
+                    } else if let Some(host) = initialized_host_label {
+                        let path_note = initialized_workspace_path
+                            .as_deref()
+                            .map(|p| format!(" at `{p}`"))
+                            .unwrap_or_default();
+                        let msg = format!(
+                            "Created project \"{name}\" ({project_id}) with an initialized git workspace on `{host}`{path_note}. It remains cluster-portable and can JIT-sync to other nodes anytime{brief}."
+                        );
+                        let facts = OutboundFacts::default()
+                            .with_subject(format!("Created project {name} on {host}"))
+                            .with_fact(format!(
+                                "Created project \"{name}\" ({project_id}) with an initialized git workspace on `{host}`{path_note} (cluster-portable across nodes)."
+                            ))
+                            .with_scope_completed(true);
+                        (msg, facts, format!("Created project {project_id} on {host}"))
+                    } else if let Some(warn) = host_init_warning {
+                        let msg = format!(
+                            "Created cluster project \"{name}\" ({project_id}) without a host workspace yet because initializing on the requested node failed: {warn}. It stays unbound in the cluster until that node reconnects or you run work on another node."
+                        );
+                        let facts = OutboundFacts::default()
+                            .with_subject(format!("Created cluster project {name} (unbound)"))
+                            .with_fact(format!(
+                                "Registered cluster project \"{name}\" ({project_id}), currently unbound (no workspace on disk yet): {warn}."
+                            ))
+                            .with_scope_completed(true);
+                        (msg, facts, format!("Registered unbound project {project_id}"))
                     } else {
-                        OutboundFacts::default()
-                            .with_subject(format!("Created project {name}"))
-                            .with_fact(format!("Created project \"{name}\"{brief}."))
-                            .with_scope_completed(true)
+                        let msg = format!(
+                            "Created cluster project \"{name}\" ({project_id}){brief}. No host checkout yet — it will materialize automatically on whichever node runs your first task."
+                        );
+                        let facts = OutboundFacts::default()
+                            .with_subject(format!("Created cluster project {name}"))
+                            .with_fact(format!(
+                                "Created machine-independent cluster project \"{name}\" ({project_id}){brief}; no host checkout exists yet until first work runs."
+                            ))
+                            .with_scope_completed(true);
+                        (msg, facts, format!("Registered project {project_id}"))
                     };
                     outbound_items.push(
                         OutboundItem::result(format!("project:{project_id}"), content)
@@ -304,11 +338,7 @@ impl BurstPipeline {
                             .with_project(project_id.to_string())
                             .with_burst(burst_id.to_string())
                             .with_facts(facts)
-                            .with_title(if adopted_repo_path.is_some() {
-                                format!("Adopted local repo {project_id}")
-                            } else {
-                                format!("Registered project {project_id}")
-                            }),
+                            .with_title(title),
                     );
                 }
                 RouteAction::DiscoveredProjectCandidates {
@@ -947,9 +977,11 @@ impl BurstPipeline {
     /// precede `BurstCategorized` / `ClauseRouted` on downstream event streams.
     async fn route_clause(
         &self,
-        burst_id: &anvil_messages::BurstId,
+        burst: &MessageBurst,
         clause: &CutClause,
+        global_context: &GlobalProjectContext,
     ) -> Result<Vec<(RouteAction, bool)>> {
+        let burst_id = &burst.id;
         // 1. Ambiguous clauses NEVER guess or mutate a project stack — send straight to `?`
         //    and ask a clarifying question in chat!
         if clause.confidence == ClauseConfidence::Ambiguous {
@@ -1205,6 +1237,9 @@ impl BurstPipeline {
                         adopted_repo_path: Some(report.canonical_path),
                         verified_git: report.verified_git,
                         branch: report.branch,
+                        initialized_host_label: None,
+                        initialized_workspace_path: None,
+                        host_init_warning: None,
                     };
                     // Emit `ClauseRouted` BEFORE mutating `ProjectRegistry` so downstream logs
                     // always record `BurstCategorized` -> `ClauseRouted(new_project)` -> `ProjectUpserted`.
@@ -1222,13 +1257,16 @@ impl BurstPipeline {
 
                 let proj = Project::new(suggested_name.as_str(), suggested_name.as_str())
                     .with_summary(summary.as_str());
-                let action = RouteAction::RegisteredProject {
+                let mut action = RouteAction::RegisteredProject {
                     project_id: proj.id.clone(),
                     name: proj.name.clone(),
                     summary: proj.summary.clone(),
                     adopted_repo_path: None,
                     verified_git: false,
                     branch: None,
+                    initialized_host_label: None,
+                    initialized_workspace_path: None,
+                    host_init_warning: None,
                 };
                 // Emit `ClauseRouted` BEFORE mutating `ProjectRegistry` so downstream logs
                 // always record `BurstCategorized` -> `ClauseRouted(new_project)` -> `ProjectUpserted`.
@@ -1237,7 +1275,48 @@ impl BurstPipeline {
                     clause: Box::new(clause.clone()),
                     action: Box::new(action.clone()),
                 });
-                let _ = self.registry.register_project(proj).await?;
+                let registered = self.registry.register_project(proj).await?;
+
+                // If the user explicitly requested a target cluster node on creation (via the Chat
+                // Node picker or by naming a node such as "on archlinux"), initialize a real scratch
+                // git workspace on that host immediately while keeping the project cluster-portable!
+                if let Some(target_host) = resolve_explicit_new_project_target(
+                    burst,
+                    clause,
+                    summary,
+                    &global_context.nodes,
+                ) && let Some(adopter) = self.workspace_adopter.as_ref()
+                {
+                    match adopter
+                        .init_scratch_on_worker(registered.id.as_str(), &target_host)
+                        .await
+                    {
+                        Ok(init) => {
+                            if let RouteAction::RegisteredProject {
+                                verified_git,
+                                branch,
+                                initialized_host_label,
+                                initialized_workspace_path,
+                                ..
+                            } = &mut action
+                            {
+                                *verified_git = init.verified_git;
+                                *branch = init.branch;
+                                *initialized_host_label = Some(init.worker_label);
+                                *initialized_workspace_path = Some(init.workspace_path);
+                            }
+                        }
+                        Err(err) => {
+                            if let RouteAction::RegisteredProject {
+                                host_init_warning, ..
+                            } = &mut action
+                            {
+                                *host_init_warning = Some(err);
+                            }
+                        }
+                    }
+                }
+
                 Ok(vec![(action, true)])
             }
 
@@ -1537,4 +1616,85 @@ fn format_discovery_confirmation_message(
         );
     }
     lines.join("\n")
+}
+
+/// Resolve an explicit cluster node target requested during `NewProject` creation:
+/// 1. Explicit `target_worker` metadata attached by the Chat Node picker (`!= "auto"`),
+/// 2. Explicit mention of a known cluster node label/ID in `clause.directive` or `summary`
+///    (e.g. `"on archlinux"`, `"arch linux"`, `"on ubuntu-wsl"`).
+/// Returns `None` for normal machine-independent (`Auto`) project creation.
+fn resolve_explicit_new_project_target(
+    burst: &MessageBurst,
+    clause: &CutClause,
+    summary: &str,
+    nodes: &[anvil_projects::ClusterNodeSummary],
+) -> Option<String> {
+    // 1. Explicit Chat composer target_worker metadata takes highest priority.
+    for msg in burst.messages.iter().rev() {
+        if let Some(raw) = msg
+            .metadata
+            .get("target_worker")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            return Some(raw.to_string());
+        }
+    }
+
+    if nodes.is_empty() {
+        return None;
+    }
+
+    // 2. Check whether the categorizer directive or summary explicitly names a known cluster node.
+    let hay = format!("{} {}", clause.directive, summary).to_ascii_lowercase();
+    let contains_token = |needle: &str| -> bool {
+        let n = needle.trim().to_ascii_lowercase();
+        if n.len() < 3 {
+            return false;
+        }
+        let mut search_from = 0usize;
+        while let Some(rel) = hay[search_from..].find(&n) {
+            let start = search_from + rel;
+            let end = start + n.len();
+            let left_ok = start == 0
+                || !hay[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let right_ok = end == hay.len()
+                || !hay[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if left_ok && right_ok {
+                return true;
+            }
+            search_from = end;
+        }
+        false
+    };
+
+    for node in nodes {
+        let lbl = node.label.trim();
+        let nid = node.node_id.trim();
+        if !lbl.is_empty() && contains_token(lbl) {
+            return Some(lbl.to_string());
+        }
+        if !nid.is_empty() && contains_token(nid) {
+            return Some(if lbl.is_empty() { nid } else { lbl }.to_string());
+        }
+        // Handle natural spaced phrasing such as "arch linux" -> "archlinux" or "ubuntu wsl" -> "ubuntu-wsl"
+        if !lbl.is_empty() {
+            let spaced = lbl.replace('-', " ");
+            if spaced != lbl && contains_token(&spaced) {
+                return Some(lbl.to_string());
+            }
+            if lbl.eq_ignore_ascii_case("archlinux") && contains_token("arch linux") {
+                return Some(lbl.to_string());
+            }
+        }
+    }
+
+    None
 }

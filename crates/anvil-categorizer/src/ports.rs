@@ -125,14 +125,37 @@ pub struct AdoptedRepoReport {
     pub binding: WorkspaceBinding,
 }
 
-/// Pluggable local-filesystem port invoked by [`BurstPipeline`](crate::BurstPipeline) when a
-/// `NewProject` clause specifies an existing `repo_path` to adopt read-only without mutating files.
+/// Verified metadata returned when initializing a brand-new scratch git workspace on a target
+/// cluster node (`ubuntu-wsl`, `archlinux`, `mac-studio`, etc.) during `NewProject` registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitializedScratchReport {
+    pub worker_id: String,
+    pub worker_label: String,
+    pub workspace_path: String,
+    pub verified_git: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub binding: WorkspaceBinding,
+}
+
+/// Pluggable workspace port invoked by [`BurstPipeline`](crate::BurstPipeline) when a `NewProject`
+/// clause adopts an existing local `repo_path` read-only or explicitly requests initializing a new
+/// project workspace on a specific cluster node (`archlinux`, `ubuntu-wsl`, etc.).
 #[async_trait]
 pub trait WorkspaceAdopter: Send + Sync {
     async fn adopt_existing_repo(
         &self,
         raw_path: &str,
     ) -> std::result::Result<AdoptedRepoReport, String>;
+
+    /// Initialize and bind a fresh git scratch workspace for `project_id` on `target_worker`.
+    async fn init_scratch_on_worker(
+        &self,
+        _project_id: &str,
+        _target_worker: &str,
+    ) -> std::result::Result<InitializedScratchReport, String> {
+        Err("scratch workspace initialization is not configured on this runtime".to_string())
+    }
 }
 
 /// Pluggable live cluster node provider used by [`BurstPipeline`](crate::BurstPipeline) to

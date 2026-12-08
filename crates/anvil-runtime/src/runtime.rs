@@ -15,12 +15,12 @@ use std::time::Duration;
 use anvil_categorizer::{
     AdoptedRepoReport, AgentWakeRequest, BurstCategorizer, BurstPipeline, CategorizerEvent,
     ChatWidget, ClusterContextProvider, HarnessCategorizer, HarnessOutboundComposer,
-    HarnessProjectDiscoverer, HarnessResponder, LlmProviderStatus, LocalHomeDiscoverySource,
-    OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, OutboundComposer, OutboundDelivery,
-    OutboundDestination, OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher,
-    ProjectDiscoverer, ProjectDiscoverySource, ProjectFloorTrigger, ProjectStackOrganizer,
-    ResponseSpeaker, StackReceiptVerifier, SystemOpsAgent, WorkspaceAdopter,
-    build_live_openai_model, build_outbound_instant_model,
+    HarnessProjectDiscoverer, HarnessResponder, InitializedScratchReport, LlmProviderStatus,
+    LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
+    OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts, OutboundItem,
+    OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
+    ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, StackReceiptVerifier,
+    SystemOpsAgent, WorkspaceAdopter, build_live_openai_model, build_outbound_instant_model,
 };
 use anvil_messages::{
     BurstConfig, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent, MessageIngress,
@@ -1215,6 +1215,92 @@ impl AnvilRuntime {
         self.refresh_workspace_host_statuses().await;
     }
 
+    /// Canonical scratch git workspace initializer shared by `ClientRequest::InitScratchWorkspace`
+    /// and `NewProject` explicit-host initialization (`RuntimeLocalWorkspaceAdopter`).
+    pub async fn init_scratch_workspace(
+        &self,
+        pid: &ProjectId,
+        path: Option<String>,
+        worker_id: Option<&str>,
+    ) -> std::result::Result<(Project, WorkspaceBinding, String), WireError> {
+        let reg = self.registry();
+        let workers = self.workers();
+        let Some(proj) = reg.get_project(pid).await.ok().flatten() else {
+            return Err(WireError::new(
+                WireErrorCode::NotFound,
+                format!("project '{pid}' not found"),
+            ));
+        };
+        let resolved_wid = self.leadership.resolve_worker_id(worker_id);
+        let is_local = workers.is_local_worker(&resolved_wid).await;
+        let host_label = if is_local {
+            self.identity.label.clone()
+        } else {
+            let status = self.cluster_status().await;
+            let matched_peer = status.peers.iter().find(|p| {
+                p.node_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
+                    || p.label.eq_ignore_ascii_case(resolved_wid.as_str())
+            });
+            if let Some(peer) = matched_peer {
+                if !peer.online {
+                    return Err(WireError::new(
+                        WireErrorCode::InvalidRequest,
+                        format!("target node `{}` is currently offline", peer.label),
+                    ));
+                }
+                peer.label.clone()
+            } else {
+                worker_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(resolved_wid.as_str())
+                    .to_string()
+            }
+        };
+        let explicit_path = path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let target_path = match explicit_path {
+            Some(p) => p,
+            None if is_local => workers.scratch_workspace_path(pid),
+            None => format!("{REMOTE_SCRATCH_PREFIX}{}", pid.as_str()),
+        };
+        let mut binding = workers
+            .init_git_workspace(&resolved_wid, proj.properties.preferred_harness, &target_path)
+            .await
+            .map_err(|err| WireError::new(WireErrorCode::Internal, err.to_string()))?;
+        if binding.worker_id.is_local() {
+            binding.worker_id = resolved_wid.clone();
+        }
+        let bound_path_display = binding.path.clone();
+        let saved = reg
+            .bind_workspace(pid, binding.clone())
+            .await
+            .map_err(|err| WireError::new(WireErrorCode::InvalidRequest, err.to_string()))?;
+        let mut props = saved.properties.clone();
+        if let Some(rep) = props
+            .workspace_replicas
+            .iter_mut()
+            .find(|r| r.worker_id == binding.worker_id)
+            && rep.worker_label.is_empty()
+        {
+            rep.worker_label = host_label.clone();
+            let _ = reg.update_properties(pid, props).await;
+        }
+        let _ = reg.set_builder_paused(pid, false).await;
+        self.refresh_workspace_host_statuses().await;
+        let _ = self
+            .floor_tx()
+            .send(ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: format!(
+                    "initialized scratch git workspace on {host_label} ({bound_path_display})"
+                ),
+            });
+        let latest = reg.get_project(pid).await.ok().flatten().unwrap_or(saved);
+        Ok((latest, binding, host_label))
+    }
+
     /// Execute one canonical [`ClientRequestFrame`].
     ///
     /// - Read operations run directly against local (or replicated) state on any peer.
@@ -1719,62 +1805,15 @@ impl AnvilRuntime {
                 worker_id,
             } => {
                 let pid = ProjectId::new(project_id);
-                let reg = self.registry();
-                let workers = self.workers();
-                let Some(proj) = reg.get_project(&pid).await.ok().flatten() else {
-                    return DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(
-                            WireErrorCode::NotFound,
-                            format!("project '{pid}' not found"),
-                        ),
-                    );
-                };
-                let resolved_wid = self.leadership.resolve_worker_id(worker_id.as_deref());
-                let explicit_path = path
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let target_path = match explicit_path {
-                    Some(p) => p,
-                    None if workers.is_local_worker(&resolved_wid).await => {
-                        workers.scratch_workspace_path(&pid)
-                    }
-                    None => format!("{REMOTE_SCRATCH_PREFIX}{}", pid.as_str()),
-                };
-                match workers
-                    .init_git_workspace(&resolved_wid, proj.properties.preferred_harness, &target_path)
+                match self
+                    .init_scratch_workspace(&pid, path, worker_id.as_deref())
                     .await
                 {
-                    Ok(mut binding) => {
-                        if binding.worker_id.is_local() {
-                            binding.worker_id = resolved_wid;
-                        }
-                        let bound_path_display = binding.path.clone();
-                        match reg.bind_workspace(&pid, binding).await {
-                            Ok(saved) => {
-                                let _ = reg.set_builder_paused(&pid, false).await;
-                                self.refresh_workspace_host_statuses().await;
-                                let _ = self.floor_tx().send(
-                                    ProjectFloorTrigger::OutsideStackChanged {
-                                        project_id: pid,
-                                        reason: format!(
-                                            "initialized scratch git workspace ({bound_path_display})"
-                                        ),
-                                    },
-                                );
-                                let overview = self.project_overview(&saved).await;
-                                DaemonWireFrame::ok(req_id, ClientResponsePayload::Project(overview))
-                            }
-                            Err(err) => DaemonWireFrame::err(
-                                req_id,
-                                WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                            ),
-                        }
+                    Ok((saved, _, _)) => {
+                        let overview = self.project_overview(&saved).await;
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::Project(overview))
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, err),
                 }
             }
             ClientRequest::SyncProjectWorkspace {
@@ -4647,6 +4686,7 @@ fn build_pipeline_on_existing_bus(
 
     let adopter: Arc<dyn WorkspaceAdopter> = Arc::new(RuntimeLocalWorkspaceAdopter {
         self_node: self_node.clone(),
+        runtime: runtime.clone(),
     });
 
     let pipeline = ai.categorizer.clone().map(|cat| {
@@ -4965,6 +5005,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 struct RuntimeLocalWorkspaceAdopter {
     self_node: NodeId,
+    runtime: AnvilRuntime,
 }
 
 #[async_trait]
@@ -5001,6 +5042,27 @@ impl WorkspaceAdopter for RuntimeLocalWorkspaceAdopter {
             dirty_files: 0,
             detected_stack: None,
             readme_summary: None,
+            binding,
+        })
+    }
+
+    async fn init_scratch_on_worker(
+        &self,
+        project_id: &str,
+        target_worker: &str,
+    ) -> std::result::Result<InitializedScratchReport, String> {
+        let pid = ProjectId::new(project_id);
+        let (_saved, binding, worker_label) = self
+            .runtime
+            .init_scratch_workspace(&pid, None, Some(target_worker))
+            .await
+            .map_err(|e| e.message)?;
+        Ok(InitializedScratchReport {
+            worker_id: binding.worker_id.to_string(),
+            worker_label,
+            workspace_path: binding.path.clone(),
+            verified_git: binding.verified_git,
+            branch: binding.default_branch.clone(),
             binding,
         })
     }

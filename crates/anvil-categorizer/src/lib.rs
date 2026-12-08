@@ -39,8 +39,8 @@ pub use outbound::{
 };
 pub use pipeline::BurstPipeline;
 pub use ports::{
-    AdoptedRepoReport, BurstCategorizer, ClusterContextProvider, ResponseSpeaker, SpeakerOutput,
-    WorkspaceAdopter,
+    AdoptedRepoReport, BurstCategorizer, ClusterContextProvider, InitializedScratchReport,
+    ResponseSpeaker, SpeakerOutput, WorkspaceAdopter,
 };
 pub use project_organizer::{
     AgentWakeRequest, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,

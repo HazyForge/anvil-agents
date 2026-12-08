@@ -6471,6 +6471,8 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
                     adopted_repo_path,
                     verified_git,
                     branch,
+                    initialized_host_label,
+                    host_init_warning,
                     ..
                 } => (
                     "new_project".to_string(),
@@ -6487,8 +6489,12 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
                             " [folder]".to_string()
                         };
                         format!("Adopted local repo '{name}' ({project_id}){git_tag} @ {path}")
+                    } else if let Some(host) = initialized_host_label {
+                        format!("Created project '{name}' ({project_id}) on {host}")
+                    } else if host_init_warning.is_some() {
+                        format!("Registered cluster project '{name}' ({project_id}) [unbound]")
                     } else {
-                        format!("Registered new project '{name}' ({project_id})")
+                        format!("Registered cluster project '{name}' ({project_id})")
                     },
                 ),
                 RouteAction::DiscoveredProjectCandidates {

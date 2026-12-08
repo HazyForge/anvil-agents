@@ -906,3 +906,215 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
     assert_eq!(stack.stack.queued.len(), 1);
     assert_eq!(stack.stack.queued[0].title, "Add health endpoint");
 }
+
+#[tokio::test]
+async fn new_project_explicit_node_initializes_scratch_and_auto_stays_cluster_unbound() {
+    use anvil_categorizer::{
+        AdoptedRepoReport, ClusterContextProvider, InitializedScratchReport, WorkspaceAdopter,
+    };
+    use anvil_projects::{ClusterNodeSummary, WorkerId, WorkspaceBinding};
+    use tokio::sync::Mutex;
+
+    struct StubCluster;
+    #[async_trait::async_trait]
+    impl ClusterContextProvider for StubCluster {
+        async fn cluster_nodes(&self) -> Vec<ClusterNodeSummary> {
+            vec![
+                ClusterNodeSummary {
+                    node_id: "node-wsl".into(),
+                    label: "ubuntu-wsl".into(),
+                    role: "leader".into(),
+                    is_local: true,
+                    online: true,
+                    os: "linux".into(),
+                    environment: "wsl".into(),
+                    arch: "x86_64".into(),
+                    capabilities: vec!["linux".into(), "wsl".into()],
+                    harnesses: vec!["codex".into()],
+                    advertise_addr: Some("http://10.0.0.83:4180".into()),
+                },
+                ClusterNodeSummary {
+                    node_id: "node-arch".into(),
+                    label: "archlinux".into(),
+                    role: "follower".into(),
+                    is_local: false,
+                    online: true,
+                    os: "linux".into(),
+                    environment: "archlinux".into(),
+                    arch: "x86_64".into(),
+                    capabilities: vec!["archlinux".into(), "linux".into()],
+                    harnesses: vec!["codex".into()],
+                    advertise_addr: Some("http://10.0.0.83:4181".into()),
+                },
+            ]
+        }
+    }
+
+    struct RecordingAdopter {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    #[async_trait::async_trait]
+    impl WorkspaceAdopter for RecordingAdopter {
+        async fn adopt_existing_repo(&self, _raw_path: &str) -> Result<AdoptedRepoReport, String> {
+            Err("unused".into())
+        }
+        async fn init_scratch_on_worker(
+            &self,
+            project_id: &str,
+            target_worker: &str,
+        ) -> Result<InitializedScratchReport, String> {
+            self.calls
+                .lock()
+                .await
+                .push((project_id.to_string(), target_worker.to_string()));
+            let path = format!("/var/lib/anvil-agentd/workspaces/{project_id}");
+            let binding = WorkspaceBinding::on_worker(WorkerId::new("node-arch"), path.clone())
+                .with_git_verified(true)
+                .with_branch("main");
+            Ok(InitializedScratchReport {
+                worker_id: "node-arch".into(),
+                worker_label: "archlinux".into(),
+                workspace_path: path,
+                verified_git: true,
+                branch: Some("main".into()),
+                binding,
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+
+    // 1. Machine-independent Auto project creation (no node named -> stays cluster-unbound).
+    let stored_auto = history
+        .append(anvil_messages::InboundMessage::user(
+            "make a new project called nebula",
+        ))
+        .await
+        .unwrap();
+    let burst_auto = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored_auto.clone()],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let cut_auto = serde_json::json!({
+        "clauses": [{
+            "subject_kind": "new_project",
+            "project_ref": "nebula",
+            "new_project_summary": "A cross-platform CLI tool",
+            "repo_path": null,
+            "intent": "new_work",
+            "confidence": "clear",
+            "title": "Create nebula",
+            "directive": "Create a new project named nebula.",
+            "priority": 0,
+            "target_work_id": null,
+            "source_message_ids": [stored_auto.id.to_string()],
+            "reasoning": "New project with no specific machine requested.",
+            "clarification_question": null
+        }]
+    });
+    let pipe_auto = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(
+            MockModel::new().with_text(cut_auto.to_string()),
+        )),
+        Arc::clone(&history),
+        registry.clone(),
+    )
+    .with_cluster_context_provider(Arc::new(StubCluster))
+    .with_workspace_adopter(Arc::new(RecordingAdopter {
+        calls: Arc::clone(&calls),
+    }));
+
+    let res_auto = pipe_auto.process_burst(&burst_auto).await.unwrap();
+    assert!(calls.lock().await.is_empty(), "Auto NewProject must stay cluster-unbound");
+    assert!(matches!(
+        &res_auto.actions[0],
+        RouteAction::RegisteredProject {
+            project_id,
+            initialized_host_label: None,
+            host_init_warning: None,
+            ..
+        } if project_id.as_str() == "nebula"
+    ));
+    assert!(
+        res_auto.replies[0]
+            .content
+            .to_ascii_lowercase()
+            .contains("no host checkout"),
+        "expected honest unbound cluster confirmation: {}",
+        res_auto.replies[0].content
+    );
+
+    // 2. Explicit target node requested ("on archlinux") -> initializes scratch workspace on archlinux immediately!
+    let stored_arch = history
+        .append(anvil_messages::InboundMessage::user("zeezeezaza"))
+        .await
+        .unwrap();
+    let burst_arch = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored_arch.clone()],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let cut_arch = serde_json::json!({
+        "clauses": [{
+            "subject_kind": "new_project",
+            "project_ref": "zeezeezaza",
+            "new_project_summary": "A new project named zeezeezaza on archlinux",
+            "repo_path": null,
+            "intent": "new_work",
+            "confidence": "clear",
+            "title": "Create zeezeezaza",
+            "directive": "Create a new project named `zeezeezaza` on the `archlinux` node.",
+            "priority": 0,
+            "target_work_id": null,
+            "source_message_ids": [stored_arch.id.to_string()],
+            "reasoning": "User explicitly requested archlinux.",
+            "clarification_question": null
+        }]
+    });
+    let pipe_arch = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(
+            MockModel::new().with_text(cut_arch.to_string()),
+        )),
+        Arc::clone(&history),
+        registry.clone(),
+    )
+    .with_cluster_context_provider(Arc::new(StubCluster))
+    .with_workspace_adopter(Arc::new(RecordingAdopter {
+        calls: Arc::clone(&calls),
+    }));
+
+    let res_arch = pipe_arch.process_burst(&burst_arch).await.unwrap();
+    assert_eq!(
+        *calls.lock().await,
+        vec![("zeezeezaza".to_string(), "archlinux".to_string())]
+    );
+    assert!(matches!(
+        &res_arch.actions[0],
+        RouteAction::RegisteredProject {
+            project_id,
+            initialized_host_label: Some(host),
+            initialized_workspace_path: Some(path),
+            verified_git: true,
+            ..
+        } if project_id.as_str() == "zeezeezaza"
+            && host == "archlinux"
+            && path.ends_with("/zeezeezaza")
+    ));
+    assert!(
+        res_arch.replies[0].content.contains("archlinux")
+            && res_arch.replies[0].content.contains("cluster-portable"),
+        "expected truthful archlinux + cluster-portable reply: {}",
+        res_arch.replies[0].content
+    );
+}
