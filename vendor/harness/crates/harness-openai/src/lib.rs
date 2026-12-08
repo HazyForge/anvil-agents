@@ -678,10 +678,27 @@ impl OpenAiResponsesModel {
                 }
                 Role::Tool => {
                     if let Some(call_id) = &msg.tool_call_id {
+                        let output_val = if let Some(image_url) = msg
+                            .metadata
+                            .get(META_IMAGE_DATA_URL)
+                            .and_then(Value::as_str)
+                        {
+                            let mut parts = Vec::new();
+                            if !msg.content.is_empty() {
+                                parts.push(json!({"type": "input_text", "text": msg.content}));
+                            }
+                            parts.push(json!({
+                                "type": "input_image",
+                                "image_url": image_url,
+                            }));
+                            Value::Array(parts)
+                        } else {
+                            Value::String(msg.content.clone())
+                        };
                         input_items.push(json!({
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": msg.content,
+                            "output": output_val,
                         }));
                     }
                 }
@@ -1012,6 +1029,32 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("data:image/jpeg;base64,")
+        );
+    }
+
+    #[test]
+    fn request_body_encodes_multimodal_tool_output_image() {
+        let model = OpenAiResponsesModel::new("sk-test", "gpt-5.4-mini").unwrap();
+        let tool_out = harness_core::types::ToolOutput::text("Captured screenshot")
+            .with_metadata(
+                META_IMAGE_DATA_URL,
+                Value::String("data:image/png;base64,AAAA".to_string()),
+            );
+        let req = ModelRequest {
+            messages: vec![Message::tool_result("call_1", "screenshot", tool_out)],
+            tools: vec![],
+            system_prompt: None,
+            metadata: Map::new(),
+        };
+        let body = model.build_request_body(&req);
+        assert_eq!(body["input"][0]["type"], "function_call_output");
+        assert_eq!(body["input"][0]["call_id"], "call_1");
+        assert_eq!(body["input"][0]["output"][0]["type"], "input_text");
+        assert_eq!(body["input"][0]["output"][0]["text"], "Captured screenshot");
+        assert_eq!(body["input"][0]["output"][1]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["output"][1]["image_url"],
+            "data:image/png;base64,AAAA"
         );
     }
 

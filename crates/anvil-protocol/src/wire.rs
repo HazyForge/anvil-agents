@@ -6,6 +6,9 @@ use crate::auth::{
     ClaimedDeviceTokenDto, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
     PairingCodeDto,
 };
+use crate::browser::{
+    BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
+};
 use crate::chat::{ChatTimelinePage, PendingReplyItem};
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
@@ -166,6 +169,32 @@ pub enum ClientRequest {
     },
     /// Inspect this node's active Ops code execution policy, mode, and detected script interpreters.
     GetOpsPolicy,
+    /// List active & recent Live Browser Handoff sessions across the cluster.
+    ListBrowserHandoffs,
+    /// Capture a live screenshot + metadata frame for an active Live Browser Handoff session.
+    CaptureBrowserHandoffFrame {
+        session_id: String,
+    },
+    /// Dispatch a live mouse/keyboard/navigation input to a Live Browser Handoff session and return an updated frame.
+    DispatchBrowserHandoffInput {
+        session_id: String,
+        input: BrowserHandoffInput,
+    },
+    /// Relay a localhost OAuth callback URL (`http://localhost:<port>/...`) to the target node of a handoff session.
+    RelayBrowserOAuthCallback {
+        session_id: String,
+        callback_url: String,
+    },
+    /// Mark a Live Browser Handoff session completed so waiting agents/users know sign-in/takeover is done.
+    CompleteBrowserHandoff {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Close and dismiss a Live Browser Handoff session.
+    CloseBrowserHandoff {
+        session_id: String,
+    },
 
     // --- Conversational Message Passing ---
     SendMessage {
@@ -435,6 +464,11 @@ pub enum ClientResponsePayload {
     },
     OpsCodeResult(OpsCodeBatchResult),
     OpsPolicy(OpsPolicySummary),
+    BrowserHandoffs {
+        sessions: Vec<BrowserHandoffSessionDto>,
+    },
+    BrowserHandoff(BrowserHandoffSessionDto),
+    BrowserHandoffFrame(BrowserHandoffFrameDto),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

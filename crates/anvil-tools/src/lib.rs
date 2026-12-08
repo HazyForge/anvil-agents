@@ -147,6 +147,7 @@ pub enum ToolGroup {
     Cluster,
     Config,
     Terminal,
+    Browser,
 }
 
 impl ToolGroup {
@@ -165,6 +166,7 @@ impl ToolGroup {
             Self::Cluster => "Cluster & Mesh Nodes",
             Self::Config => "Runtime Config & Debug",
             Self::Terminal => "Ops Code & Terminal",
+            Self::Browser => "Browser, CUA & Handoff",
         }
     }
 }
@@ -188,6 +190,7 @@ pub enum ToolTarget {
     ClusterMesh,
     RuntimeConfig,
     HostTerminal,
+    BrowserHost,
 }
 
 /// Compile-time metadata record generated for every variant of an `AnvilToolCatalog` enum.
@@ -748,7 +751,7 @@ pub enum SystemOpsTool {
     )]
     GenerateNodeJoinGuide,
 
-    // Row 2 — Streaming Host & Peer Ops Code Execution
+    // Row 2 — Streaming Host & Peer Ops Code Execution, Browser/CUA Provisioning & Live Handoff
     #[tool(
         name = "run_ops_code",
         label = "code",
@@ -760,6 +763,39 @@ pub enum SystemOpsTool {
         desc = "Execute a self-contained script (`python`, `bash`, `sh`, `node`, `ruby`, or `powershell`) on the local daemon, a specific peer node (e.g. `archlinux`, `mac`), or `all` online nodes, streaming stdout/stderr live across the cluster."
     )]
     RunOpsCode,
+    #[tool(
+        name = "install_browser_stack",
+        label = "brwInst",
+        group = Browser,
+        target = BrowserHost,
+        row = 2,
+        col = 1,
+        mutates_stack = true,
+        desc = "Idempotently install Chromium, Linux virtual display/AT-SPI (`Xvfb`), and `trycua/cua` (`cua-driver`) onto the local daemon, a specific peer node (e.g. `archlinux`), or `all` online nodes, streaming live install output and refreshing `browser`/`chromium`/`cua`/`cua-driver` capabilities."
+    )]
+    InstallBrowserStack,
+    #[tool(
+        name = "run_browser_cua",
+        label = "cua",
+        group = Browser,
+        target = BrowserHost,
+        row = 2,
+        col = 2,
+        mutates_stack = true,
+        desc = "Run a hybrid browser & desktop Computer-Use Agent task on a cluster node: prefers signed-in BrowserOS neo when local/reachable, or drives `cua-driver` MCP + managed Chromium/Xvfb on remote/headless peers (with automatic Live Browser Handoff when login, MFA, or CAPTCHA requires the human user)."
+    )]
+    RunBrowserCua,
+    #[tool(
+        name = "browser_handoff",
+        label = "handoff",
+        group = Browser,
+        target = BrowserHost,
+        row = 2,
+        col = 3,
+        mutates_stack = true,
+        desc = "Open, inspect, relay a localhost OAuth callback to, or close an interactive Live Browser Handoff session in Studio/Mobile so the human user can complete sign-ins, OAuth consents (like `pi /login` or `codex login`), MFA, or CAPTCHAs safely on any node."
+    )]
+    BrowserHandoff,
 }
 
 #[cfg(test)]
@@ -838,21 +874,24 @@ mod tests {
     }
 
     #[test]
-    fn system_ops_catalog_has_nine_real_tools_and_valid_slots() {
+    fn system_ops_catalog_has_twelve_real_tools_and_valid_slots() {
         assert_eq!(SystemOpsTool::ALL.len(), SystemOpsTool::CATALOG.len());
-        assert_eq!(SystemOpsTool::ALL.len(), 9);
+        assert_eq!(SystemOpsTool::ALL.len(), 12);
         assert_catalog_well_formed(SystemOpsTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("system_ops"),
             Some(HarnessFactoryId::SystemOps)
         );
-        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 9);
+        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 12);
         for tool in SystemOpsTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(SystemOpsTool::from_name(tool.name()), Some(*tool));
         }
         assert!(SystemOpsTool::ConnectPeerNode.mutates_stack());
         assert!(SystemOpsTool::RunOpsCode.mutates_stack());
+        assert!(SystemOpsTool::InstallBrowserStack.mutates_stack());
+        assert!(SystemOpsTool::RunBrowserCua.mutates_stack());
+        assert!(SystemOpsTool::BrowserHandoff.mutates_stack());
         assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
     }
 }

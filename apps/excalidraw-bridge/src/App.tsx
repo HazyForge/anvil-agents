@@ -8,6 +8,11 @@ import { FileDiffModal } from "./FileDiffModal";
 import { AdoptRepoModal } from "./AdoptRepoModal";
 import { DeleteWorktreeModal } from "./DeleteWorktreeModal";
 import { ChatMarkdown } from "./ChatMarkdown";
+import {
+  BrowserHandoffChatBanner,
+  BrowserHandoffModal,
+  upsertBrowserHandoff,
+} from "./BrowserHandoffPanel";
 import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
 import {
   OpsCodeInlineChatStream,
@@ -19,6 +24,7 @@ import { pickStoryboard } from "./showcase/storyboards";
 import { createStudioHost } from "./showcase/studioHost";
 import type {
   BehaviorRule,
+  BrowserHandoffSessionDto,
   BurstConfigDto,
   ChatMessageItem,
   DaemonClusterSnapshot,
@@ -1443,6 +1449,8 @@ export default function App() {
 
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
   const [opsRuns, setOpsRuns] = useState<OpsCodeRunDto[]>([]);
+  const [browserHandoffs, setBrowserHandoffs] = useState<BrowserHandoffSessionDto[]>([]);
+  const [activeHandoffId, setActiveHandoffId] = useState<string | null>(null);
   const [unreadReplies, setUnreadReplies] = useState(0);
   const [floatingReply, setFloatingReply] = useState<ChatMessageItem | null>(null);
   const [quickReplyInput, setQuickReplyInput] = useState("");
@@ -2234,6 +2242,9 @@ export default function App() {
             if (Array.isArray(msg.ops_runs)) {
               setOpsRuns(msg.ops_runs);
             }
+            if (Array.isArray(msg.browser_handoffs)) {
+              setBrowserHandoffs(msg.browser_handoffs);
+            }
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
             renderAtCursor(filtered, filtered.length, true);
@@ -2241,6 +2252,11 @@ export default function App() {
             handleIncomingEvent(msg.event, msg.global_context_prompt, msg.global_context);
           } else if (msg.kind === "ops_code_event") {
             setOpsRuns((prev) => applyOpsCodeStreamEvent(prev, msg.event));
+          } else if (msg.kind === "browser_handoff_updated") {
+            setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, msg.session));
+            if (msg.session.status === "waiting_for_user") {
+              setActiveHandoffId((cur) => cur ?? msg.session.session_id);
+            }
           } else if (msg.kind === "config_updated") {
             setBurstConfig(msg.burst_config);
           } else if (msg.kind === "cluster_updated") {
@@ -2257,6 +2273,8 @@ export default function App() {
             setEventFeed([]);
             setChatMessages([]);
             setOpsRuns([]);
+            setBrowserHandoffs([]);
+            setActiveHandoffId(null);
             setUnreadReplies(0);
             setFloatingReply(null);
             setGlobalPrompt("(no tracked projects yet)\n");
@@ -4719,6 +4737,19 @@ export default function App() {
                     </div>
                   )}
 
+                  <BrowserHandoffChatBanner
+                    sessions={browserHandoffs}
+                    onOpenSession={(sid) => setActiveHandoffId(sid)}
+                    onCompleteSession={(sid) => {
+                      void bridgeApi
+                        .completeBrowserHandoff(sid, "Completed by user from Studio Chat")
+                        .then((r) =>
+                          setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
+                        )
+                        .catch(() => {});
+                    }}
+                  />
+
                   <OpsCodeInlineChatStream
                     runs={opsRuns}
                     onCancel={(execId) => {
@@ -6923,6 +6954,7 @@ export default function App() {
                 {tab === "ops" && (
                   <OpsCodeTabView
                     runs={opsRuns}
+                    handoffs={browserHandoffs}
                     nodes={availableChatNodes.map((n) => ({
                       label: n.label,
                       online: n.online,
@@ -6936,6 +6968,38 @@ export default function App() {
                       void bridgeApi.cancelOpsCode(execId).catch(() => {});
                     }}
                     onClearLocal={() => setOpsRuns([])}
+                    onInstallBrowserStack={async (node) => {
+                      const targetDesc =
+                        node === "all"
+                          ? "all online cluster nodes"
+                          : node === "local"
+                            ? "the local leader node"
+                            : node;
+                      await bridgeApi.sendMessage(
+                        `Install Chromium, Xvfb, and cua-driver on ${targetDesc} using install_browser_stack and report the verified paths and refreshed node capabilities.`,
+                        "user",
+                        "studio",
+                        undefined,
+                        node === "all" || node === "local" ? undefined : node
+                      );
+                    }}
+                    onOpenHandoff={(sid) => setActiveHandoffId(sid)}
+                    onCompleteHandoff={(sid) => {
+                      void bridgeApi
+                        .completeBrowserHandoff(sid, "Completed by user in Studio Ops")
+                        .then((r) =>
+                          setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
+                        )
+                        .catch(() => {});
+                    }}
+                    onCloseHandoff={(sid) => {
+                      void bridgeApi
+                        .closeBrowserHandoff(sid)
+                        .then((r) =>
+                          setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
+                        )
+                        .catch(() => {});
+                    }}
                   />
                 )}
 
@@ -7249,6 +7313,13 @@ export default function App() {
           onClose={() => setDeleteWorktreeModal(null)}
         />
       )}
+      <BrowserHandoffModal
+        session={browserHandoffs.find((s) => s.session_id === activeHandoffId) ?? null}
+        onCloseModal={() => setActiveHandoffId(null)}
+        onSessionUpdated={(updated) =>
+          setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, updated))
+        }
+      />
       {showcaseMode && <IsoMotionOverlay store={showcaseStore} />}
     </div>
   );

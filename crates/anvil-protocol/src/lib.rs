@@ -4,6 +4,7 @@
 //! (via JSON/WebSocket), and peer-to-peer daemon replication & leader election.
 
 pub mod auth;
+pub mod browser;
 pub mod chat;
 pub mod cursor;
 pub mod events;
@@ -15,6 +16,12 @@ pub mod wire;
 pub use auth::{
     ClaimedDeviceTokenDto, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
     PairingCodeDto,
+};
+pub use browser::{
+    BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
+    BrowserHandoffStatus, BrowserNodeStatusDto, BrowserStackInstallBatchResult,
+    BrowserStackInstallRequest, BrowserStackNodeResult, PeerBrowserRpcRequest,
+    PeerBrowserRpcResponse, RemoteMcpToolSpec,
 };
 pub use chat::{
     ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatTimelineEntry,

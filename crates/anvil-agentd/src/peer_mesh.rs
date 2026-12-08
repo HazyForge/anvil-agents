@@ -13,8 +13,9 @@ use std::time::Duration;
 use anvil_projects::{HarnessKind, ProjectId, WorkerId};
 use anvil_protocol::{
     ClientRequest, ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodeId,
-    NodePlatform, OpsCodeExecRequest, OpsCodeNodeResult, PeerEventsResponse, PeerForwardRequest,
-    PeerForwardResponse, PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
+    NodePlatform, OpsCodeExecRequest, OpsCodeNodeResult, PeerBrowserRpcRequest,
+    PeerBrowserRpcResponse, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
+    PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteResponse, WireError,
     WireErrorCode,
@@ -264,9 +265,12 @@ impl PeerMeshManager {
                     .timeout_secs
                     .unwrap_or(30)
                     .saturating_add(15)
-                    .clamp(15, 320);
+                    .clamp(15, 620);
                 Some(Duration::from_secs(secs))
             }
+            ClientRequest::CaptureBrowserHandoffFrame { .. }
+            | ClientRequest::DispatchBrowserHandoffInput { .. }
+            | ClientRequest::RelayBrowserOAuthCallback { .. } => Some(Duration::from_secs(60)),
             _ => None,
         };
         let payload = PeerForwardRequest {
@@ -1264,6 +1268,74 @@ impl PeerOpsPort for PeerMeshManager {
             cancel_rx,
         )
         .await
+    }
+
+    async fn call_peer_browser_rpc(
+        &self,
+        target_node_id: &str,
+        target_node_label: &str,
+        request: PeerBrowserRpcRequest,
+    ) -> PeerBrowserRpcResponse {
+        let cluster = self.runtime.cluster_status().await;
+        let peer_info = cluster.peers.iter().find(|p| {
+            p.node_id.as_str().eq_ignore_ascii_case(target_node_id)
+                || p.label.eq_ignore_ascii_case(target_node_label)
+        });
+        let advertised = peer_info
+            .map(|p| p.advertise_addr.clone())
+            .unwrap_or_default();
+        let mut peer_base = self
+            .resolve_reachable_peer_addr(Some(target_node_id), &advertised)
+            .await;
+        if peer_base.is_empty()
+            && let Some(fallback) = self
+                .discover_fallback_peer_addr(Some(target_node_id), &advertised)
+                .await
+        {
+            peer_base = fallback;
+        }
+        if peer_base.is_empty() {
+            return PeerBrowserRpcResponse::Error {
+                message: format!(
+                    "no reachable HTTP endpoint resolved for peer '{target_node_label}' ({target_node_id})"
+                ),
+            };
+        }
+
+        let url = format!("{}/v1/peer/browser/rpc", peer_base.trim_end_matches('/'));
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(60))
+            .json(&request);
+        if let Some(tok) = &self.cluster_token {
+            req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    return PeerBrowserRpcResponse::Error {
+                        message: format!(
+                            "peer '{target_node_label}' returned HTTP {} for /v1/peer/browser/rpc",
+                            resp.status()
+                        ),
+                    };
+                }
+                match resp.json::<PeerBrowserRpcResponse>().await {
+                    Ok(parsed) => parsed,
+                    Err(err) => PeerBrowserRpcResponse::Error {
+                        message: format!(
+                            "invalid JSON from peer '{target_node_label}' /v1/peer/browser/rpc: {err}"
+                        ),
+                    },
+                }
+            }
+            Err(err) => PeerBrowserRpcResponse::Error {
+                message: format!(
+                    "failed calling peer '{target_node_label}' /v1/peer/browser/rpc: {err}"
+                ),
+            },
+        }
     }
 }
 

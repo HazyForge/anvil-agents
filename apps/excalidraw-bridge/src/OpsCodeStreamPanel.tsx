@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { OpsCodeRunDto, OpsCodeStreamEventDto } from "./types";
+import { BrowserHandoffOpsList } from "./BrowserHandoffPanel";
+import type { BrowserHandoffSessionDto, OpsCodeRunDto, OpsCodeStreamEventDto } from "./types";
 
 const MAX_OPS_RUNS = 24;
 const MAX_CHUNKS_PER_RUN = 400;
@@ -246,13 +247,19 @@ export function OpsCodeInlineChatStream({
 /** Dedicated Studio "Ops" tab: live cluster-wide stream viewer + direct quick script runner. */
 export function OpsCodeTabView({
   runs,
+  handoffs,
   nodes,
   connected,
   onRun,
   onCancel,
   onClearLocal,
+  onInstallBrowserStack,
+  onOpenHandoff,
+  onCompleteHandoff,
+  onCloseHandoff,
 }: {
   runs: OpsCodeRunDto[];
+  handoffs: BrowserHandoffSessionDto[];
   nodes: { label: string; online: boolean; role: string }[];
   connected: boolean;
   onRun: (opts: {
@@ -263,6 +270,10 @@ export function OpsCodeTabView({
   }) => Promise<void>;
   onCancel: (execId: string) => void;
   onClearLocal: () => void;
+  onInstallBrowserStack: (targetNode: string) => Promise<void>;
+  onOpenHandoff: (sessionId: string) => void;
+  onCompleteHandoff: (sessionId: string) => void;
+  onCloseHandoff: (sessionId: string) => void;
 }) {
   const [targetNode, setTargetNode] = useState<string>("all");
   const [language, setLanguage] = useState<string>("bash");
@@ -270,6 +281,7 @@ export function OpsCodeTabView({
     'echo "host=$(hostname) node=$ANVIL_OPS_NODE_LABEL up=$(uptime -p 2>/dev/null || uptime)"'
   );
   const [submitting, setSubmitting] = useState(false);
+  const [installingBrowser, setInstallingBrowser] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -290,6 +302,44 @@ export function OpsCodeTabView({
 
   return (
     <div className="ops-tab-root">
+      <BrowserHandoffOpsList
+        sessions={handoffs}
+        onOpenSession={onOpenHandoff}
+        onCompleteSession={onCompleteHandoff}
+        onCloseSession={onCloseHandoff}
+      />
+
+      <div className="card ops-browser-card">
+        <div className="card-title">
+          <span>Browser &amp; CUA (`cua-driver`) Provisioning</span>
+          <button
+            type="button"
+            className="primary-btn brw-sm-btn"
+            disabled={!connected || installingBrowser}
+            onClick={async () => {
+              setInstallingBrowser(true);
+              setRunError(null);
+              try {
+                await onInstallBrowserStack(targetNode);
+              } catch (err) {
+                setRunError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setInstallingBrowser(false);
+              }
+            }}
+          >
+            {installingBrowser
+              ? `Installing on ${targetNode}…`
+              : `Install Chromium + cua-driver (${targetNode})`}
+          </button>
+        </div>
+        <div className="ops-runner-hint">
+          Hybrid mode uses signed-in BrowserOS neo when local/reachable and managed Chromium + Xvfb +{" "}
+          <code>cua-driver</code> MCP on remote/headless peers (with Live Browser Handoff for logins,
+          OAuth &amp; MFA).
+        </div>
+      </div>
+
       <form className="card ops-runner-form" onSubmit={handleSubmit}>
         <div className="card-title">
           <span>Run Ops Code (Streams Live to All Peers)</span>

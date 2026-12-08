@@ -22,7 +22,7 @@ const STREAM_READ_BUF_BYTES: usize = 4096;
 const DEFAULT_MAX_STREAM_BYTES: usize = 512 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_MAX_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_MAX_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_MAX_CONCURRENT: usize = 4;
 
 /// Node-local policy governing `run_ops_code` execution.

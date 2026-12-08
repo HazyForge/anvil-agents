@@ -40,11 +40,14 @@ use anvil_projects::{
     WorkItemId, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
 };
 use anvil_protocol::{
-    ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatWidgetDto,
-    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent,
-    DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor,
-    FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, OpsCallerPrincipal,
-    OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeNodeResult, OpsPolicySummary,
+    BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
+    BrowserHandoffStatus, BrowserStackInstallBatchResult, BrowserStackInstallRequest,
+    BrowserStackNodeResult, ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto,
+    ChatReceiptItemDto, ChatWidgetDto, ClientRequest, ClientRequestFrame, ClientResponsePayload,
+    ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame,
+    DiscoveredMeshPeer, EventCursor, FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity,
+    NodePlatform, OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage,
+    OpsCodeNodeResult, OpsPolicySummary, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
     PeerChatActivity, PeerOpsWsServerFrame, PeerRuntimeSnapshot, PmInboxItemDto,
     ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode,
     WorkspaceHostStatus, WorkspaceReplicaDto,
@@ -58,6 +61,10 @@ use serde_json::json;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::browser::{
+    BrowserRuntimeManager, build_browser_stack_install_script, parse_install_summary_json,
+    sanitize_profile_slug,
+};
 use crate::capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
 use crate::error::{Result, RuntimeError};
 use crate::event_log::DaemonStore;
@@ -167,6 +174,7 @@ pub struct AnvilRuntime {
     mesh: Arc<dyn MeshNetworkAdapter>,
     peer_ops: Arc<std::sync::RwLock<Option<Arc<dyn PeerOpsPort>>>>,
     ops_runner: OpsCodeRunner,
+    browser: BrowserRuntimeManager,
     events_tx: broadcast::Sender<DaemonEventEnvelope>,
     llm_status: LlmProviderStatus,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -355,6 +363,15 @@ impl AnvilRuntime {
         if let Some(auth) = overrides.ops_authorizer {
             ops_runner.attach_authorizer(auth);
         }
+        let browser_data_dir = config
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("anvil-agentd-browser"));
+        let browser = BrowserRuntimeManager::new(
+            identity.node_id.clone(),
+            identity.label.clone(),
+            browser_data_dir,
+        );
 
         let runtime = Self {
             identity: identity.clone(),
@@ -371,6 +388,7 @@ impl AnvilRuntime {
             mesh,
             peer_ops: Arc::new(std::sync::RwLock::new(None)),
             ops_runner,
+            browser,
             events_tx,
             llm_status,
             tasks: Arc::new(Mutex::new(Vec::new())),
@@ -722,6 +740,429 @@ impl AnvilRuntime {
 
     pub fn ops_runner(&self) -> &OpsCodeRunner {
         &self.ops_runner
+    }
+
+    pub fn browser(&self) -> &BrowserRuntimeManager {
+        &self.browser
+    }
+
+    /// Resolve a target node selector (`None`/`"local"`, node_id, or peer label) into
+    /// `(node_id, label, is_local)`.
+    pub async fn resolve_browser_target_node(
+        &self,
+        target_node: Option<&str>,
+    ) -> std::result::Result<(NodeId, String, bool), String> {
+        let sel = target_node.map(str::trim).filter(|s| !s.is_empty());
+        let Some(token) = sel else {
+            return Ok((
+                self.identity.node_id.clone(),
+                self.identity.label.clone(),
+                true,
+            ));
+        };
+        if token.eq_ignore_ascii_case("local")
+            || token.eq_ignore_ascii_case(self.identity.node_id.as_str())
+            || token.eq_ignore_ascii_case(&self.identity.label)
+        {
+            return Ok((
+                self.identity.node_id.clone(),
+                self.identity.label.clone(),
+                true,
+            ));
+        }
+        let cluster = self.cluster_status().await;
+        if let Some(peer) = cluster.peers.iter().find(|p| {
+            p.label.eq_ignore_ascii_case(token)
+                || p.node_id.as_str().eq_ignore_ascii_case(token)
+                || p.advertise_addr.trim_end_matches('/') == token.trim_end_matches('/')
+        }) {
+            if !peer.online {
+                return Err(format!(
+                    "target peer '{}' ({}) is currently offline",
+                    peer.label, peer.node_id
+                ));
+            }
+            return Ok((peer.node_id.clone(), peer.label.clone(), false));
+        }
+        Err(format!(
+            "unknown target node '{token}' (available: local '{}'{})",
+            self.identity.label,
+            if cluster.peers.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", peers: {}",
+                    cluster
+                        .peers
+                        .iter()
+                        .map(|p| p.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ))
+    }
+
+    /// Execute one [`PeerBrowserRpcRequest`] on either the local node or a targeted online peer.
+    pub async fn call_browser_rpc_on_node(
+        &self,
+        target_node: Option<&str>,
+        request: PeerBrowserRpcRequest,
+    ) -> std::result::Result<(NodeId, String, PeerBrowserRpcResponse), String> {
+        let (node_id, node_label, is_local) = self.resolve_browser_target_node(target_node).await?;
+        let resp = if is_local {
+            self.browser.handle_local_rpc(request).await
+        } else if let Some(ops) = self.peer_ops() {
+            ops.call_peer_browser_rpc(node_id.as_str(), &node_label, request)
+                .await
+        } else {
+            PeerBrowserRpcResponse::Error {
+                message: format!(
+                    "PeerMeshManager browser RPC bridge is not attached on this standalone runtime (target '{node_label}')"
+                ),
+            }
+        };
+        Ok((node_id, node_label, resp))
+    }
+
+    /// Idempotently install Chromium, Linux virtual display/AT-SPI (`Xvfb`), and `trycua/cua`
+    /// (`cua-driver`) across one or more cluster nodes, streaming live install output over the
+    /// standard Ops stream and refreshing live node capabilities immediately.
+    pub async fn install_browser_stack(
+        &self,
+        req: BrowserStackInstallRequest,
+    ) -> BrowserStackInstallBatchResult {
+        let script = build_browser_stack_install_script(&req);
+        let timeout_secs = req.timeout_secs.unwrap_or(300).clamp(30, 600);
+        let ops_req = OpsCodeExecRequest {
+            exec_id: format!("brw-{}", uuid::Uuid::new_v4().simple()),
+            language: OpsCodeLanguage::Bash,
+            code: script,
+            args: Vec::new(),
+            cwd: None,
+            timeout_secs: Some(timeout_secs),
+            target_node: req.target_node.clone(),
+            principal: OpsCallerPrincipal::system_ops_agent(Some(self.identity.node_id.clone())),
+        };
+        let batch = self.execute_ops_code(ops_req).await;
+
+        let mut results = Vec::with_capacity(batch.results.len());
+        for node_res in batch.results {
+            let parsed = parse_install_summary_json(&node_res.stdout);
+            let mut browser_path = parsed.browser_path;
+            let mut browser_version = parsed.browser_version;
+            let mut cua_driver_path = parsed.cua_driver_path;
+            let mut cua_driver_version = parsed.cua_driver_version;
+            let mut xvfb_path = parsed.xvfb_path;
+            let mut browseros_available = false;
+            let mut capabilities_after = Vec::new();
+
+            if let Ok((_, _, PeerBrowserRpcResponse::Status(status))) = self
+                .call_browser_rpc_on_node(
+                    Some(node_res.node_id.as_str()),
+                    PeerBrowserRpcRequest::InspectStatus,
+                )
+                .await
+            {
+                if browser_path.is_none() {
+                    browser_path = status.browser_path;
+                }
+                if browser_version.is_none() {
+                    browser_version = status.browser_version;
+                }
+                if cua_driver_path.is_none() {
+                    cua_driver_path = status.cua_driver_path;
+                }
+                if cua_driver_version.is_none() {
+                    cua_driver_version = status.cua_driver_version;
+                }
+                if xvfb_path.is_none() {
+                    xvfb_path = status.xvfb_path;
+                }
+                browseros_available = status.browseros_available;
+                capabilities_after = status.capabilities;
+            }
+
+            let stdout_excerpt: String = node_res.stdout.chars().take(1600).collect();
+            let stderr_excerpt: String = node_res.stderr.chars().take(800).collect();
+            results.push(BrowserStackNodeResult {
+                node_id: node_res.node_id,
+                node_label: node_res.node_label,
+                ok: node_res.ok,
+                exit_code: node_res.exit_code,
+                duration_ms: node_res.duration_ms,
+                browser_path,
+                browser_version,
+                cua_driver_path,
+                cua_driver_version,
+                xvfb_path,
+                browseros_available,
+                doctor_summary: parsed.doctor_summary,
+                capabilities_after,
+                stdout_excerpt,
+                stderr_excerpt,
+                error: node_res.error,
+            });
+        }
+
+        let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
+        BrowserStackInstallBatchResult {
+            exec_id: batch.exec_id,
+            all_ok,
+            results,
+        }
+    }
+
+    /// Open a Live Browser Handoff session on `target_node` (starting managed Chromium + CDP when
+    /// available so Studio & Mobile get a live interactive screenshot + click/type view, plus
+    /// optional clickable OAuth link & loopback callback relay).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_browser_handoff(
+        &self,
+        target_node: Option<&str>,
+        backend: BrowserBackendKind,
+        title: &str,
+        reason: &str,
+        target_url: Option<&str>,
+        oauth_url: Option<&str>,
+        callback_port: Option<u16>,
+        profile: &str,
+    ) -> std::result::Result<BrowserHandoffSessionDto, String> {
+        let (node_id, node_label, _is_local) = self.resolve_browser_target_node(target_node).await?;
+        let slug = sanitize_profile_slug(profile);
+        let launch_url = target_url.or(oauth_url);
+
+        let mut cdp_port = None;
+        let mut current_url = launch_url.map(ToString::to_string);
+        let mut page_title = None;
+        let mut interactive_stream = false;
+        let mut resolved_backend = backend;
+
+        if backend != BrowserBackendKind::BrowserOsNeo {
+            if let Ok((_, _, PeerBrowserRpcResponse::ManagedBrowserReady {
+                cdp_port: port,
+                current_url: url,
+                page_title: ptitle,
+                ..
+            })) = self
+                .call_browser_rpc_on_node(
+                    Some(node_id.as_str()),
+                    PeerBrowserRpcRequest::EnsureManagedBrowser {
+                        profile: slug.clone(),
+                        start_url: launch_url.map(ToString::to_string),
+                        viewport_width: 1280,
+                        viewport_height: 800,
+                    },
+                )
+                .await
+            {
+                cdp_port = Some(port);
+                if url.is_some() {
+                    current_url = url;
+                }
+                page_title = ptitle;
+                interactive_stream = true;
+                if resolved_backend == BrowserBackendKind::Auto {
+                    resolved_backend = BrowserBackendKind::CuaDriver;
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let session = BrowserHandoffSessionDto {
+            session_id: format!("brw-handoff-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            node_id,
+            node_label,
+            backend: resolved_backend,
+            title: title.trim().to_string(),
+            reason: reason.trim().to_string(),
+            target_url: target_url.map(ToString::to_string),
+            current_url,
+            page_title,
+            oauth_url: oauth_url.map(ToString::to_string),
+            callback_port,
+            profile: slug,
+            cdp_port,
+            interactive_stream,
+            status: BrowserHandoffStatus::WaitingForUser,
+            completion_note: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.browser.upsert_handoff(session.clone()).await;
+        let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
+            session: session.clone(),
+        });
+        Ok(session)
+    }
+
+    pub async fn list_browser_handoffs(&self) -> Vec<BrowserHandoffSessionDto> {
+        self.browser.list_handoffs().await
+    }
+
+    pub async fn capture_browser_handoff_frame(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<BrowserHandoffFrameDto, String> {
+        let session = self
+            .browser
+            .get_handoff(session_id)
+            .await
+            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        let (_, _, resp) = self
+            .call_browser_rpc_on_node(
+                Some(session.node_id.as_str()),
+                PeerBrowserRpcRequest::CaptureCdpFrame {
+                    profile: session.profile.clone(),
+                    session_id: session.session_id.clone(),
+                },
+            )
+            .await?;
+        match resp {
+            PeerBrowserRpcResponse::Frame(mut frame) => {
+                frame.status = session.status;
+                if frame.current_url != session.current_url || frame.page_title != session.page_title
+                {
+                    let mut updated = session;
+                    updated.current_url = frame.current_url.clone();
+                    updated.page_title = frame.page_title.clone();
+                    updated.interactive_stream = true;
+                    updated.updated_at = Utc::now();
+                    self.browser.upsert_handoff(updated).await;
+                }
+                Ok(frame)
+            }
+            PeerBrowserRpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected capture frame response: {other:?}")),
+        }
+    }
+
+    pub async fn dispatch_browser_handoff_input(
+        &self,
+        session_id: &str,
+        input: BrowserHandoffInput,
+    ) -> std::result::Result<BrowserHandoffFrameDto, String> {
+        let session = self
+            .browser
+            .get_handoff(session_id)
+            .await
+            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        let (_, _, resp) = self
+            .call_browser_rpc_on_node(
+                Some(session.node_id.as_str()),
+                PeerBrowserRpcRequest::DispatchCdpInput {
+                    profile: session.profile.clone(),
+                    session_id: session.session_id.clone(),
+                    input,
+                },
+            )
+            .await?;
+        match resp {
+            PeerBrowserRpcResponse::Frame(mut frame) => {
+                frame.status = session.status;
+                let mut updated = session;
+                updated.current_url = frame.current_url.clone();
+                updated.page_title = frame.page_title.clone();
+                updated.interactive_stream = true;
+                updated.updated_at = Utc::now();
+                self.browser.upsert_handoff(updated).await;
+                Ok(frame)
+            }
+            PeerBrowserRpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected dispatch input response: {other:?}")),
+        }
+    }
+
+    pub async fn relay_browser_oauth_callback(
+        &self,
+        session_id: &str,
+        callback_url: &str,
+    ) -> std::result::Result<String, String> {
+        let session = self
+            .browser
+            .get_handoff(session_id)
+            .await
+            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        let msg = self
+            .relay_direct_oauth_callback(
+                Some(session.node_id.as_str()),
+                callback_url,
+                session.callback_port,
+            )
+            .await?;
+        Ok(msg)
+    }
+
+    pub async fn relay_direct_oauth_callback(
+        &self,
+        target_node: Option<&str>,
+        callback_url: &str,
+        expected_port: Option<u16>,
+    ) -> std::result::Result<String, String> {
+        let (_, node_label, resp) = self
+            .call_browser_rpc_on_node(
+                target_node,
+                PeerBrowserRpcRequest::RelayOAuthCallback {
+                    callback_url: callback_url.to_string(),
+                    expected_port,
+                },
+            )
+            .await?;
+        match resp {
+            PeerBrowserRpcResponse::OAuthCallbackRelayed {
+                status_code,
+                target_url,
+                body_excerpt,
+            } => Ok(format!(
+                "Relayed OAuth callback to '{node_label}' ({target_url}) -> HTTP {status_code}: {}",
+                if body_excerpt.trim().is_empty() {
+                    "(empty body)".to_string()
+                } else {
+                    body_excerpt.trim().to_string()
+                }
+            )),
+            PeerBrowserRpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected OAuth relay response: {other:?}")),
+        }
+    }
+
+    pub async fn complete_browser_handoff(
+        &self,
+        session_id: &str,
+        note: Option<String>,
+    ) -> std::result::Result<BrowserHandoffSessionDto, String> {
+        let mut session = self
+            .browser
+            .get_handoff(session_id)
+            .await
+            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        session.status = BrowserHandoffStatus::Completed;
+        session.completion_note = note;
+        session.updated_at = Utc::now();
+        self.browser.upsert_handoff(session.clone()).await;
+        let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
+            session: session.clone(),
+        });
+        Ok(session)
+    }
+
+    pub async fn close_browser_handoff(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<BrowserHandoffSessionDto, String> {
+        let mut session = self
+            .browser
+            .get_handoff(session_id)
+            .await
+            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        session.status = BrowserHandoffStatus::Closed;
+        session.updated_at = Utc::now();
+        self.browser.upsert_handoff(session.clone()).await;
+        let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
+            session: session.clone(),
+        });
+        Ok(session)
     }
 
     /// Attach a custom [`OpsCodeAuthorizer`] (e.g., ZITADEL OIDC/RBAC verifier) onto this node.
@@ -1880,6 +2321,73 @@ impl AnvilRuntime {
                 req_id,
                 ClientResponsePayload::OpsPolicy(self.ops_policy_summary()),
             ),
+            ClientRequest::ListBrowserHandoffs => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::BrowserHandoffs {
+                    sessions: self.list_browser_handoffs().await,
+                },
+            ),
+            ClientRequest::CaptureBrowserHandoffFrame { session_id } => {
+                match self.capture_browser_handoff_frame(&session_id).await {
+                    Ok(frame) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::BrowserHandoffFrame(frame),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err),
+                    ),
+                }
+            }
+            ClientRequest::DispatchBrowserHandoffInput { session_id, input } => {
+                match self.dispatch_browser_handoff_input(&session_id, input).await {
+                    Ok(frame) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::BrowserHandoffFrame(frame),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err),
+                    ),
+                }
+            }
+            ClientRequest::RelayBrowserOAuthCallback {
+                session_id,
+                callback_url,
+            } => match self
+                .relay_browser_oauth_callback(&session_id, &callback_url)
+                .await
+            {
+                Ok(message) => DaemonWireFrame::ok(req_id, ClientResponsePayload::Ack { message }),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err),
+                ),
+            },
+            ClientRequest::CompleteBrowserHandoff { session_id, note } => {
+                match self.complete_browser_handoff(&session_id, note).await {
+                    Ok(session) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::BrowserHandoff(session),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::NotFound, err),
+                    ),
+                }
+            }
+            ClientRequest::CloseBrowserHandoff { session_id } => {
+                match self.close_browser_handoff(&session_id).await {
+                    Ok(session) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::BrowserHandoff(session),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::NotFound, err),
+                    ),
+                }
+            }
             ClientRequest::SendMessage {
                 content,
                 sender,
@@ -3461,6 +3969,9 @@ impl AnvilRuntime {
                     .kb()
                     .write_doc(&pid, slug, title, content)
                     .await;
+            }
+            DaemonEvent::BrowserHandoffUpdated { session } => {
+                self.browser.upsert_handoff(session.clone()).await;
             }
             _ => {}
         }
@@ -5361,6 +5872,12 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::RemovePeer { .. }
             | ClientRequest::RunOpsCode { .. }
             | ClientRequest::CancelOpsCode { .. }
+            | ClientRequest::ListBrowserHandoffs
+            | ClientRequest::CaptureBrowserHandoffFrame { .. }
+            | ClientRequest::DispatchBrowserHandoffInput { .. }
+            | ClientRequest::RelayBrowserOAuthCallback { .. }
+            | ClientRequest::CompleteBrowserHandoff { .. }
+            | ClientRequest::CloseBrowserHandoff { .. }
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }

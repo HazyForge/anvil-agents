@@ -968,6 +968,58 @@ export type OpsCodeStreamEventDto =
       timestamp_ms: number;
     };
 
+export type BrowserBackendKind = "auto" | "browseros_neo" | "cua_driver" | "chromium_cdp";
+
+export type BrowserHandoffStatus = "waiting_for_user" | "completed" | "closed";
+
+export interface BrowserHandoffSessionDto {
+  session_id: string;
+  node_id: string;
+  node_label: string;
+  backend: BrowserBackendKind;
+  title: string;
+  reason: string;
+  target_url?: string | null;
+  current_url?: string | null;
+  page_title?: string | null;
+  oauth_url?: string | null;
+  callback_port?: number | null;
+  profile: string;
+  cdp_port?: number | null;
+  interactive_stream: boolean;
+  status: BrowserHandoffStatus;
+  completion_note?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BrowserHandoffFrameDto {
+  session_id: string;
+  node_id: string;
+  node_label: string;
+  mime_type: string;
+  image_base64: string;
+  width: number;
+  height: number;
+  current_url?: string | null;
+  page_title?: string | null;
+  status: BrowserHandoffStatus;
+  error?: string | null;
+}
+
+export type BrowserHandoffInput =
+  | { action: "click"; x: number; y: number }
+  | { action: "double_click"; x: number; y: number }
+  | { action: "right_click"; x: number; y: number }
+  | { action: "move"; x: number; y: number }
+  | { action: "scroll"; x: number; y: number; delta_x: number; delta_y: number }
+  | { action: "type_text"; text: string }
+  | { action: "key_press"; key: string }
+  | { action: "navigate"; url: string }
+  | { action: "back" }
+  | { action: "forward" }
+  | { action: "reload" };
+
 export type ServerWireMsg =
   | {
       kind: "snapshot";
@@ -977,6 +1029,7 @@ export type ServerWireMsg =
       global_context: GlobalProjectContextSnapshot;
       llm_status: LlmProviderStatus;
       ops_runs?: OpsCodeRunDto[];
+      browser_handoffs?: BrowserHandoffSessionDto[];
     }
   | {
       kind: "event";
@@ -987,6 +1040,10 @@ export type ServerWireMsg =
   | {
       kind: "ops_code_event";
       event: OpsCodeStreamEventDto;
+    }
+  | {
+      kind: "browser_handoff_updated";
+      session: BrowserHandoffSessionDto;
     }
   | {
       kind: "config_updated";

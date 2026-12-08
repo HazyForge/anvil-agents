@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anvil_protocol::{
-    ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest, ClientRequestFrame,
+    BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto, ChatTimelinePage,
+    ClaimedDeviceTokenDto, ClientIdentity, ClientRequest, ClientRequestFrame,
     ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope, DaemonHealthDto,
     DaemonWireFrame, EventCursor, OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
     PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PendingReplyItem, ProjectOverviewDto,
@@ -117,13 +118,21 @@ impl DaemonClient {
             } => {
                 let url = format!("{base_url}/v1/rpc");
                 let mut req = self.http.post(&url).json(&frame);
-                if let ClientRequest::RunOpsCode { ref request } = frame.request {
-                    let secs = request
-                        .timeout_secs
-                        .unwrap_or(30)
-                        .saturating_add(20)
-                        .clamp(20, 320);
-                    req = req.timeout(Duration::from_secs(secs));
+                match &frame.request {
+                    ClientRequest::RunOpsCode { request } => {
+                        let secs = request
+                            .timeout_secs
+                            .unwrap_or(30)
+                            .saturating_add(20)
+                            .clamp(20, 620);
+                        req = req.timeout(Duration::from_secs(secs));
+                    }
+                    ClientRequest::CaptureBrowserHandoffFrame { .. }
+                    | ClientRequest::DispatchBrowserHandoffInput { .. }
+                    | ClientRequest::RelayBrowserOAuthCallback { .. } => {
+                        req = req.timeout(Duration::from_secs(60));
+                    }
+                    _ => {}
                 }
                 if let Some(tok) = bearer_token {
                     req = req.bearer_auth(tok);
@@ -594,6 +603,163 @@ impl DaemonClient {
                 ..
             } => Err(format!("{:?}: {}", err.code, err.message)),
             other => Err(format!("unexpected ops policy response: {other:?}")),
+        }
+    }
+
+    pub async fn list_browser_handoffs(&self) -> Result<Vec<BrowserHandoffSessionDto>, String> {
+        match self.call(ClientRequest::ListBrowserHandoffs, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::BrowserHandoffs { sessions }),
+                ..
+            } => Ok(sessions),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected browser handoffs response: {other:?}")),
+        }
+    }
+
+    pub async fn capture_browser_handoff_frame(
+        &self,
+        session_id: &str,
+    ) -> Result<BrowserHandoffFrameDto, String> {
+        match self
+            .call(
+                ClientRequest::CaptureBrowserHandoffFrame {
+                    session_id: session_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::BrowserHandoffFrame(frame)),
+                ..
+            } => Ok(frame),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected browser frame response: {other:?}")),
+        }
+    }
+
+    pub async fn dispatch_browser_handoff_input(
+        &self,
+        session_id: &str,
+        input: BrowserHandoffInput,
+    ) -> Result<BrowserHandoffFrameDto, String> {
+        match self
+            .call(
+                ClientRequest::DispatchBrowserHandoffInput {
+                    session_id: session_id.to_string(),
+                    input,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::BrowserHandoffFrame(frame)),
+                ..
+            } => Ok(frame),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected browser input response: {other:?}")),
+        }
+    }
+
+    pub async fn relay_browser_oauth_callback(
+        &self,
+        session_id: &str,
+        callback_url: &str,
+    ) -> Result<String, String> {
+        match self
+            .call(
+                ClientRequest::RelayBrowserOAuthCallback {
+                    session_id: session_id.to_string(),
+                    callback_url: callback_url.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Ack { message }),
+                ..
+            } => Ok(message),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected oauth relay response: {other:?}")),
+        }
+    }
+
+    pub async fn complete_browser_handoff(
+        &self,
+        session_id: &str,
+        note: Option<String>,
+    ) -> Result<BrowserHandoffSessionDto, String> {
+        match self
+            .call(
+                ClientRequest::CompleteBrowserHandoff {
+                    session_id: session_id.to_string(),
+                    note,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::BrowserHandoff(session)),
+                ..
+            } => Ok(session),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected complete handoff response: {other:?}")),
+        }
+    }
+
+    pub async fn close_browser_handoff(
+        &self,
+        session_id: &str,
+    ) -> Result<BrowserHandoffSessionDto, String> {
+        match self
+            .call(
+                ClientRequest::CloseBrowserHandoff {
+                    session_id: session_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::BrowserHandoff(session)),
+                ..
+            } => Ok(session),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected close handoff response: {other:?}")),
         }
     }
 

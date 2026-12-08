@@ -296,6 +296,8 @@ pub enum ServerWireMsg {
         llm_status: LlmProviderStatus,
         #[serde(default)]
         ops_runs: Vec<OpsCodeRunDto>,
+        #[serde(default)]
+        browser_handoffs: Vec<anvil_protocol::BrowserHandoffSessionDto>,
     },
     Event {
         event: VizEvent,
@@ -304,6 +306,9 @@ pub enum ServerWireMsg {
     },
     OpsCodeEvent {
         event: crate::daemon_attach::OpsCodeStreamEventDto,
+    },
+    BrowserHandoffUpdated {
+        session: anvil_protocol::BrowserHandoffSessionDto,
     },
     ConfigUpdated {
         burst_config: BurstConfigDto,
@@ -502,6 +507,7 @@ pub struct LiveBridge {
     daemon_client: Option<anvil_agentd::DaemonClient>,
     daemon_reset_notify: Arc<tokio::sync::Notify>,
     ops_runs: Arc<RwLock<Vec<OpsCodeRunDto>>>,
+    browser_handoffs: Arc<RwLock<Vec<anvil_protocol::BrowserHandoffSessionDto>>>,
     _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
     recordings: crate::recordings::RecordingStore,
 }
@@ -599,6 +605,7 @@ impl LiveBridge {
             daemon_client: None,
             daemon_reset_notify: Arc::new(tokio::sync::Notify::new()),
             ops_runs: Arc::new(RwLock::new(Vec::new())),
+            browser_handoffs: Arc::new(RwLock::new(Vec::new())),
             _daemon_pump: Arc::new(Mutex::new(None)),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
@@ -646,6 +653,8 @@ impl LiveBridge {
         let inner_arc = Arc::new(RwLock::new(inner_val));
         let daemon_reset_notify = Arc::new(tokio::sync::Notify::new());
         let ops_runs = Arc::new(RwLock::new(Vec::<OpsCodeRunDto>::new()));
+        let initial_handoffs = client.list_browser_handoffs().await.unwrap_or_default();
+        let browser_handoffs = Arc::new(RwLock::new(initial_handoffs));
 
         let daemon_workspaces: Arc<Mutex<std::collections::HashMap<String, String>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -661,6 +670,7 @@ impl LiveBridge {
         let th_map_bg = Arc::clone(&daemon_thread_harnesses);
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
         let ops_runs_bg = Arc::clone(&ops_runs);
+        let browser_handoffs_bg = Arc::clone(&browser_handoffs);
         let tx_bg = wire_tx.clone();
         let client_bg = client.clone();
         let llm_status_bg = llm_status.clone();
@@ -674,6 +684,7 @@ impl LiveBridge {
             let th_map = Arc::clone(&th_map_bg);
             let reset_notify = Arc::clone(&reset_notify_bg);
             let ops_runs_live = Arc::clone(&ops_runs_bg);
+            let browser_handoffs_live = Arc::clone(&browser_handoffs_bg);
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
             let llm_st = llm_status_bg.clone();
@@ -879,9 +890,27 @@ impl LiveBridge {
                         }
                         let _ = tx.send(ServerWireMsg::OpsCodeEvent { event: ops_ev });
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::BrowserHandoff(session) => {
+                        {
+                            let mut list = browser_handoffs_live.write().await;
+                            if let Some(pos) =
+                                list.iter().position(|s| s.session_id == session.session_id)
+                            {
+                                list[pos] = session.clone();
+                            } else {
+                                list.insert(0, session.clone());
+                                if list.len() > 32 {
+                                    list.truncate(32);
+                                }
+                            }
+                            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                        }
+                        let _ = tx.send(ServerWireMsg::BrowserHandoffUpdated { session });
+                    }
                     crate::daemon_attach::DaemonPumpUpdate::RuntimeReset => {
                         log.write().await.clear();
                         ops_runs_live.write().await.clear();
+                        browser_handoffs_live.write().await.clear();
                         fs_fp.lock().await.clear();
                         ws_map.lock().await.clear();
                         th_map.lock().await.clear();
@@ -941,6 +970,7 @@ impl LiveBridge {
             daemon_client: Some(client),
             daemon_reset_notify,
             ops_runs,
+            browser_handoffs,
             _daemon_pump: Arc::new(Mutex::new(Some(pump))),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
@@ -1131,6 +1161,7 @@ impl LiveBridge {
             read_global(&registry).await
         };
         let ops_runs = self.ops_runs.read().await.clone();
+        let browser_handoffs = self.browser_handoffs.read().await.clone();
         ServerWireMsg::Snapshot {
             events,
             burst_config,
@@ -1138,11 +1169,78 @@ impl LiveBridge {
             global_context,
             llm_status: self.llm_status.clone(),
             ops_runs,
+            browser_handoffs,
         }
     }
 
     pub async fn ops_runs_snapshot(&self) -> Vec<OpsCodeRunDto> {
         self.ops_runs.read().await.clone()
+    }
+
+    pub async fn browser_handoffs_snapshot(
+        &self,
+    ) -> Vec<anvil_protocol::BrowserHandoffSessionDto> {
+        if let Some(ref cli) = self.daemon_client
+            && let Ok(fresh) = cli.list_browser_handoffs().await
+        {
+            *self.browser_handoffs.write().await = fresh.clone();
+            return fresh;
+        }
+        self.browser_handoffs.read().await.clone()
+    }
+
+    pub async fn capture_browser_handoff_frame(
+        &self,
+        session_id: &str,
+    ) -> Result<anvil_protocol::BrowserHandoffFrameDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.capture_browser_handoff_frame(session_id).await
+    }
+
+    pub async fn dispatch_browser_handoff_input(
+        &self,
+        session_id: &str,
+        input: anvil_protocol::BrowserHandoffInput,
+    ) -> Result<anvil_protocol::BrowserHandoffFrameDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.dispatch_browser_handoff_input(session_id, input).await
+    }
+
+    pub async fn relay_browser_oauth_callback(
+        &self,
+        session_id: &str,
+        callback_url: &str,
+    ) -> Result<String, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.relay_browser_oauth_callback(session_id, callback_url)
+            .await
+    }
+
+    pub async fn complete_browser_handoff(
+        &self,
+        session_id: &str,
+        note: Option<String>,
+    ) -> Result<anvil_protocol::BrowserHandoffSessionDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.complete_browser_handoff(session_id, note).await
+    }
+
+    pub async fn close_browser_handoff(
+        &self,
+        session_id: &str,
+    ) -> Result<anvil_protocol::BrowserHandoffSessionDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.close_browser_handoff(session_id).await
     }
 
     pub async fn run_ops_code(

@@ -438,9 +438,24 @@ impl Plugin for &McpClient {
     }
 }
 
+const MAX_MCP_IMAGE_BASE64_BYTES: usize = 6 * 1024 * 1024;
+
 fn convert_call_tool_result(remote_name: &str, result: CallToolResult) -> ToolOutput {
     let mut parts = Vec::with_capacity(result.content.len());
+    let mut image_data_url: Option<String> = None;
     for block in &result.content {
+        if image_data_url.is_none()
+            && let ContentBlock::Image(image) = block
+            && !image.data.is_empty()
+            && image.data.len() <= MAX_MCP_IMAGE_BASE64_BYTES
+        {
+            let mime = if image.mime_type.trim().is_empty() {
+                "image/png"
+            } else {
+                image.mime_type.trim()
+            };
+            image_data_url = Some(format!("data:{mime};base64,{}", image.data));
+        }
         parts.push(render_content_block(block));
     }
 
@@ -456,6 +471,9 @@ fn convert_call_tool_result(remote_name: &str, result: CallToolResult) -> ToolOu
         "mcp_tool".to_string(),
         Value::String(remote_name.to_string()),
     );
+    if let Some(url) = image_data_url {
+        metadata.insert("image_data_url".to_string(), Value::String(url));
+    }
     if let Some(structured) = result.structured_content {
         metadata.insert("structured_content".to_string(), structured);
     }

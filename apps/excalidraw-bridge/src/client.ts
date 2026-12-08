@@ -1,4 +1,7 @@
 import type {
+  BrowserHandoffFrameDto,
+  BrowserHandoffInput,
+  BrowserHandoffSessionDto,
   BurstConfigDto,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
@@ -105,6 +108,32 @@ export const bridgeApi = {
   }) => postJson<{ ok: boolean; result: unknown }>("/api/ops/run", opts),
   cancelOpsCode: (exec_id: string) =>
     postJson<{ ok: boolean; message: string }>("/api/ops/cancel", { exec_id }),
+  listBrowserHandoffs: () =>
+    getJson<{ ok: boolean; sessions: BrowserHandoffSessionDto[] }>("/api/browser/handoffs"),
+  captureBrowserHandoffFrame: (sessionId: string) =>
+    getJson<{ ok: boolean; frame: BrowserHandoffFrameDto }>(
+      `/api/browser/handoffs/${encodeURIComponent(sessionId)}/frame`
+    ),
+  dispatchBrowserHandoffInput: (sessionId: string, input: BrowserHandoffInput) =>
+    postJson<{ ok: boolean; frame: BrowserHandoffFrameDto }>(
+      `/api/browser/handoffs/${encodeURIComponent(sessionId)}/input`,
+      input
+    ),
+  relayBrowserOAuthCallback: (sessionId: string, callback_url: string) =>
+    postJson<{ ok: boolean; message: string }>(
+      `/api/browser/handoffs/${encodeURIComponent(sessionId)}/relay-oauth`,
+      { callback_url }
+    ),
+  completeBrowserHandoff: (sessionId: string, note?: string) =>
+    postJson<{ ok: boolean; session: BrowserHandoffSessionDto }>(
+      `/api/browser/handoffs/${encodeURIComponent(sessionId)}/complete`,
+      note ? { note } : {}
+    ),
+  closeBrowserHandoff: (sessionId: string) =>
+    postJson<{ ok: boolean; session: BrowserHandoffSessionDto }>(
+      `/api/browser/handoffs/${encodeURIComponent(sessionId)}/close`,
+      {}
+    ),
   flushBurst: () => postJson("/api/messages/flush"),
   updateBurstConfig: (cfg: BurstConfigDto) => postJson("/api/messages/config", cfg),
   seedWorkspace: () => postJson("/api/projects/seed-workspace"),

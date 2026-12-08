@@ -17,17 +17,23 @@ use anvil_projects::{
     ClusterNodeSummary, HarnessKind, NodePlacementDecision, WorkerId, resolve_node_placement,
 };
 use anvil_protocol::{
-    NodeId, NodePlatform, OpsCallerPrincipal, OpsCodeExecRequest, OpsCodeLanguage,
-    OpsCodeNodeResult, PeerOpsWsServerFrame,
+    BrowserBackendKind, BrowserHandoffInput, BrowserHandoffSessionDto,
+    BrowserStackInstallRequest, NodeId, NodePlatform, OpsCallerPrincipal, OpsCodeExecRequest,
+    OpsCodeLanguage, OpsCodeNodeResult, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
+    PeerOpsWsServerFrame, RemoteMcpToolSpec,
 };
 use anvil_tools::{CapabilityKind, HarnessFactoryId, SystemOpsTool};
 use async_trait::async_trait;
-use harness::openai::response_model;
+use harness::openai::{META_IMAGE_DATA_URL, response_model};
 use harness::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
+use crate::browser::{
+    BrowserOsSessionHook, connect_local_browseros_neo, sanitize_profile_slug,
+};
+use crate::capabilities::detect_local_browseros_neo;
 use crate::runtime::AnvilRuntime;
 
 const SYSTEM_OPS_MAX_TURNS: usize = 20;
@@ -52,13 +58,22 @@ Core Principles:
    - Use `run_ops_code` to execute a concise, self-contained script (`python` by default, or `bash`, `sh`, `node`, `ruby`, `powershell`) on the local daemon (`target_node` omitted/`"local"`), a specific peer (`target_node: "archlinux"`), or `"all"` online cluster nodes in parallel!
    - **Batch related checks/installs into 1-2 clean scripts** (instead of 6+ separate tiny `run_ops_code` calls) so work finishes quickly and leaves turns to summarize cleanly. Check node capabilities first — if a node like `archlinux` doesn't have `python` installed yet, use `bash` or `sh`!
    - Output streams live to connected cluster surfaces (CLI/Studio/Peers) while running, so keep stdout concise and readable. NEVER print secrets or raw tokens, and avoid destructive mutations unless the user explicitly requested them.
-5. Delegated Project Manager Ops Packets (Autonomous Environment & Node Prep):
+5. Browser Provisioning, Hybrid CUA (`BrowserOS neo` + `trycua/cua` `cua-driver`), and Live Browser Handoff:
+   - Use `install_browser_stack` to idempotently install Chromium, headless Linux display/AT-SPI (`Xvfb` + `at-spi2-core`), and the official Rust `cua-driver` (`trycua/cua`) onto the local daemon, a specific peer node (e.g. `archlinux`), or `all` online nodes. Progress streams live and node capabilities (`browser`, `chromium`, `cua`, `cua-driver`, `xvfb`, `browseros`) refresh automatically!
+   - Use `run_browser_cua` for browser or native GUI automation tasks:
+     - `backend="auto"` (hybrid default): prefers signed-in **BrowserOS neo** when running locally and reachable, and uses **`cua-driver` MCP + managed Chromium/Xvfb** on remote/headless peers like `archlinux` (falling back to managed Chromium CDP if `cua-driver` isn't installed yet).
+     - If the target node has neither BrowserOS neo nor Chromium/`cua-driver` installed yet, run `install_browser_stack(target_node=...)` first, then run `run_browser_cua`!
+   - Use `browser_handoff` whenever a browser sign-in, OAuth consent (like `pi /login` or `codex login` on `archlinux`), MFA/2FA prompt, or CAPTCHA requires the human user:
+     - NEVER attempt to solve/bypass CAPTCHAs or ask the user to paste raw passwords/2FA codes into chat.
+     - Instead, open a **Live Browser Handoff** (`browser_handoff(action="open", target_node=..., title=..., reason=..., target_url=..., oauth_url=..., callback_port=...)`) so Studio & Mobile immediately show an interactive live browser view (click/type/scroll right into the target node's Chromium!) AND an **OAuth Callback Relay** input (delivering `http://localhost:<port>/...` callbacks directly to the target peer's loopback listener).
+     - If the user pastes a redirected `http://localhost:<port>/...` OAuth callback URL in chat, call `browser_handoff(action="relay_oauth_callback", session_id=..., callback_url=...)` to complete the remote CLI login immediately!
+6. Delegated Project Manager Ops Packets (Autonomous Environment & Node Prep):
    - Requests may be delegated internally by a Project Manager AI (`[Delegated from Project Manager: <project_id>]`, e.g. `hazy-trade` needing `archlinux` prepared to build/test a project) instead of interrupting the human user.
-   - When handling a PM-delegated packet: inspect the target node (`inspect_cluster_nodes` + 1 batched `run_ops_code` diagnostic script), diagnose what is missing or broken (toolchains like `cargo`/`rustc`/`python`/`node`/`git`, `PATH`, packages, permissions, peer connection, AND builder CLI availability + auth status such as `codex login status` vs `pi` auth!), fix/install safe non-destructive local dev prerequisites when feasible on the target machine, verify readiness with a concrete check command, and return a crisp report starting with `READY:` (including verified tool paths/versions AND which coding harness — e.g. `codex` or `pi` — is both installed AND authenticated to run immediately!) or `MANUAL_BLOCKER:` (only if something genuinely requires human credentials, missing hardware like macOS for iOS builds, or destructive confirmation). Always leave your final turn to emit that concise report!
-6. Internal Runtime Configuration & Capabilities:
+   - When handling a PM-delegated packet: inspect the target node (`inspect_cluster_nodes` + 1 batched `run_ops_code` diagnostic script), diagnose what is missing or broken (toolchains like `cargo`/`rustc`/`python`/`node`/`git`, `PATH`, packages, permissions, peer connection, browser/`cua-driver` readiness, AND builder CLI availability + auth status such as `codex login status` vs `pi` auth!), fix/install safe non-destructive local dev prerequisites (including `install_browser_stack` when a browser/CUA is needed!) when feasible on the target machine, verify readiness with a concrete check command, and return a crisp report starting with `READY:` (including verified tool paths/versions AND which coding harness — e.g. `codex` or `pi` — is both installed AND authenticated to run immediately!) or `MANUAL_BLOCKER:` (only if something genuinely requires human credentials/sign-in — opening a `browser_handoff` session if a browser login is needed! — missing hardware like macOS for iOS builds, or destructive confirmation). Always leave your final turn to emit that concise report!
+7. Internal Runtime Configuration & Capabilities:
    - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
-7. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
+8. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
 
 /// Diagnostic probe result returned by [`PeerOpsPort::probe_peer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +168,22 @@ pub trait PeerOpsPort: Send + Sync {
             result: res.clone(),
         });
         res
+    }
+
+    /// Invoke one authenticated [`PeerBrowserRpcRequest`] on a remote cluster peer over
+    /// `POST /v1/peer/browser/rpc` (for managed Chromium, `cua-driver mcp`, live CDP handoff
+    /// frames/input, and loopback OAuth callback relay).
+    async fn call_peer_browser_rpc(
+        &self,
+        _target_node_id: &str,
+        target_node_label: &str,
+        _request: PeerBrowserRpcRequest,
+    ) -> PeerBrowserRpcResponse {
+        PeerBrowserRpcResponse::Error {
+            message: format!(
+                "PeerOpsPort::call_peer_browser_rpc is not attached on this standalone runtime (target '{target_node_label}')"
+            ),
+        }
     }
 }
 
@@ -928,6 +959,439 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        let t_install_browser = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::InstallBrowserStack.name(),
+                    SystemOpsTool::InstallBrowserStack.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Optional cluster target: omit or 'local' for Leader, a peer label or node_id (e.g. 'archlinux'), comma-separated nodes, or 'all' online nodes."
+                            },
+                            "install_browser": {
+                                "type": ["boolean", "null"],
+                                "description": "Install Chromium browser if missing (default: true)."
+                            },
+                            "install_cua_driver": {
+                                "type": ["boolean", "null"],
+                                "description": "Install trycua/cua Rust `cua-driver` if missing (default: true)."
+                            },
+                            "include_virtual_display": {
+                                "type": ["boolean", "null"],
+                                "description": "Ensure Linux virtual X11 display (`Xvfb` + `at-spi2-core`) for headless peers (default: true)."
+                            },
+                            "timeout_secs": {
+                                "type": ["integer", "null"],
+                                "description": "Optional timeout in seconds (default: 300)."
+                            }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let req = BrowserStackInstallRequest {
+                            target_node: args
+                                .get("target_node")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                            install_browser: args
+                                .get("install_browser")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                            install_cua_driver: args
+                                .get("install_cua_driver")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                            include_virtual_display: args
+                                .get("include_virtual_display")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                            timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
+                        };
+                        let batch = rt.install_browser_stack(req).await;
+                        Ok(ToolOutput::text(
+                            serde_json::to_string_pretty(&batch).unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        let t_run_browser_cua = {
+            let rt = rt.clone();
+            let model = self.model.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::RunBrowserCua.name(),
+                    SystemOpsTool::RunBrowserCua.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "goal": {
+                                "type": "string",
+                                "description": "Clear, self-contained browser or desktop CUA objective to accomplish on the target machine."
+                            },
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Optional cluster target: omit or 'local' for Leader, or a peer label/node_id (e.g. 'archlinux', 'mac-studio')."
+                            },
+                            "backend": {
+                                "type": ["string", "null"],
+                                "enum": ["auto", "browseros_neo", "cua_driver", "chromium_cdp", null],
+                                "description": "Hybrid default 'auto' prefers signed-in BrowserOS neo when local/reachable and uses `cua-driver` MCP + managed Chromium/Xvfb on remote/headless peers."
+                            },
+                            "start_url": {
+                                "type": ["string", "null"],
+                                "description": "Optional starting URL to open before running the CUA loop."
+                            },
+                            "profile": {
+                                "type": ["string", "null"],
+                                "description": "Optional persistent browser profile slug on the target node (default: 'default')."
+                            },
+                            "max_turns": {
+                                "type": ["integer", "null"],
+                                "description": "Optional CUA turn limit (default: 12, clamped 2..=25)."
+                            }
+                        },
+                        "required": ["goal"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let model = model.clone();
+                    async move {
+                        let goal = args
+                            .get("goal")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string();
+                        if goal.is_empty() {
+                            return Ok(ToolOutput::error("missing required non-empty argument 'goal'"));
+                        }
+                        let target_node = args
+                            .get("target_node")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let backend = match args
+                            .get("backend")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(raw) => match BrowserBackendKind::parse_loose(raw) {
+                                Some(b) => b,
+                                None => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported backend '{raw}'; expected auto, browseros_neo, cua_driver, or chromium_cdp"
+                                    )));
+                                }
+                            },
+                            None => BrowserBackendKind::Auto,
+                        };
+                        let start_url = args
+                            .get("start_url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let profile = sanitize_profile_slug(
+                            args.get("profile").and_then(Value::as_str).unwrap_or("default"),
+                        );
+                        let max_turns = args
+                            .get("max_turns")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(12)
+                            .clamp(2, 25) as usize;
+
+                        match run_hybrid_browser_cua(
+                            model,
+                            rt,
+                            target_node.as_deref(),
+                            backend,
+                            &goal,
+                            start_url.as_deref(),
+                            &profile,
+                            max_turns,
+                        )
+                        .await
+                        {
+                            Ok(val) => Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()),
+                            )),
+                            Err(err) => Ok(ToolOutput::error(err)),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        let t_browser_handoff = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::BrowserHandoff.name(),
+                    SystemOpsTool::BrowserHandoff.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["open", "status", "list", "relay_oauth_callback", "complete", "close"],
+                                "description": "Action to perform on a Live Browser Handoff session."
+                            },
+                            "session_id": {
+                                "type": ["string", "null"],
+                                "description": "Existing handoff session ID (for status, relay_oauth_callback, complete, close)."
+                            },
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Target node for 'open' (omit or 'local' for Leader, or peer label like 'archlinux')."
+                            },
+                            "backend": {
+                                "type": ["string", "null"],
+                                "enum": ["auto", "browseros_neo", "cua_driver", "chromium_cdp", null],
+                                "description": "Optional backend hint for 'open' (default: 'auto')."
+                            },
+                            "title": {
+                                "type": ["string", "null"],
+                                "description": "Concise human-readable title shown in Studio/Mobile handoff card (e.g. 'Sign in to OpenAI Codex on archlinux')."
+                            },
+                            "reason": {
+                                "type": ["string", "null"],
+                                "description": "Why user takeover is needed (e.g. 'Complete OAuth login / MFA in browser')."
+                            },
+                            "target_url": {
+                                "type": ["string", "null"],
+                                "description": "Optional URL to open inside the target node's managed browser for live interactive takeover."
+                            },
+                            "oauth_url": {
+                                "type": ["string", "null"],
+                                "description": "Optional clickable OAuth authorization URL the user can also open in BrowserOS neo / their own browser."
+                            },
+                            "callback_port": {
+                                "type": ["integer", "null"],
+                                "description": "Optional loopback OAuth listener port on the target node (e.g. 1455) so Studio/Mobile can relay the localhost redirect URL."
+                            },
+                            "callback_url": {
+                                "type": ["string", "null"],
+                                "description": "Loopback redirect URL (`http://localhost:<port>/...`) to deliver for action='relay_oauth_callback'."
+                            },
+                            "profile": {
+                                "type": ["string", "null"],
+                                "description": "Managed browser profile slug (default: 'default')."
+                            },
+                            "note": {
+                                "type": ["string", "null"],
+                                "description": "Optional completion note for action='complete'."
+                            }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let action = args
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        match action.as_str() {
+                            "open" => {
+                                let target_node = args
+                                    .get("target_node")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let backend = args
+                                    .get("backend")
+                                    .and_then(Value::as_str)
+                                    .and_then(BrowserBackendKind::parse_loose)
+                                    .unwrap_or(BrowserBackendKind::Auto);
+                                let title = args
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Live Browser Handoff");
+                                let reason = args
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Human browser action or sign-in required");
+                                let target_url = args
+                                    .get("target_url")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let oauth_url = args
+                                    .get("oauth_url")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let callback_port = args
+                                    .get("callback_port")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|p| u16::try_from(p).ok());
+                                let profile = sanitize_profile_slug(
+                                    args.get("profile").and_then(Value::as_str).unwrap_or("default"),
+                                );
+                                match rt
+                                    .open_browser_handoff(
+                                        target_node,
+                                        backend,
+                                        title,
+                                        reason,
+                                        target_url,
+                                        oauth_url,
+                                        callback_port,
+                                        &profile,
+                                    )
+                                    .await
+                                {
+                                    Ok(session) => Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&session)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    )),
+                                    Err(err) => Ok(ToolOutput::error(err)),
+                                }
+                            }
+                            "list" => {
+                                let sessions = rt.list_browser_handoffs().await;
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&json!({ "sessions": sessions }))
+                                        .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            "status" => {
+                                let sid = args
+                                    .get("session_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if sid.is_empty() {
+                                    let sessions = rt.list_browser_handoffs().await;
+                                    return Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&json!({ "sessions": sessions }))
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    ));
+                                }
+                                match rt.browser().get_handoff(sid).await {
+                                    Some(session) => Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&session)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    )),
+                                    None => Ok(ToolOutput::error(format!(
+                                        "unknown browser handoff session '{sid}'"
+                                    ))),
+                                }
+                            }
+                            "relay_oauth_callback" => {
+                                let sid = args
+                                    .get("session_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                let cb = args
+                                    .get("callback_url")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if cb.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "missing required argument 'callback_url'",
+                                    ));
+                                }
+                                let res = if !sid.is_empty() {
+                                    rt.relay_browser_oauth_callback(sid, cb).await
+                                } else {
+                                    let target_node = args
+                                        .get("target_node")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    let expected_port = args
+                                        .get("callback_port")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|p| u16::try_from(p).ok());
+                                    rt.relay_direct_oauth_callback(target_node, cb, expected_port)
+                                        .await
+                                };
+                                match res {
+                                    Ok(msg) => Ok(ToolOutput::text(
+                                        json!({ "ok": true, "detail": msg }).to_string(),
+                                    )),
+                                    Err(err) => Ok(ToolOutput::error(err)),
+                                }
+                            }
+                            "complete" => {
+                                let sid = args
+                                    .get("session_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if sid.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "missing required argument 'session_id'",
+                                    ));
+                                }
+                                let note = args
+                                    .get("note")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                match rt.complete_browser_handoff(sid, note).await {
+                                    Ok(session) => Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&session)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    )),
+                                    Err(err) => Ok(ToolOutput::error(err)),
+                                }
+                            }
+                            "close" => {
+                                let sid = args
+                                    .get("session_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if sid.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "missing required argument 'session_id'",
+                                    ));
+                                }
+                                match rt.close_browser_handoff(sid).await {
+                                    Ok(session) => Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&session)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    )),
+                                    Err(err) => Ok(ToolOutput::error(err)),
+                                }
+                            }
+                            other => Ok(ToolOutput::error(format!(
+                                "unsupported browser_handoff action '{other}'; expected open, status, list, relay_oauth_callback, complete, or close"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_nodes,
             t_discover_mesh,
@@ -938,7 +1402,614 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             t_caps,
             t_onboard,
             t_run_ops_code,
+            t_install_browser,
+            t_run_browser_cua,
+            t_browser_handoff,
         ]
+    }
+}
+
+/// Run a focused hybrid Browser/CUA sub-agent loop on `target_node`:
+/// - `BrowserOsNeo` (or `Auto` when targeting local and BrowserOS neo is reachable): connects via
+///   `harness-mcp` to the user's real signed-in BrowserOS neo session.
+/// - `CuaDriver` / `Auto` on remote/headless peers (like `archlinux`): ensures managed Chromium +
+///   Xvfb on the target node, discovers real `cua-driver mcp` tools over local/peer RPC, mounts
+///   them alongside reliable CDP screenshot/page/input companions, and always exposes
+///   `request_browser_handoff` so logins/MFA/CAPTCHAs hand off cleanly to Studio & Mobile!
+#[allow(clippy::too_many_arguments)]
+async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
+    model: M,
+    rt: AnvilRuntime,
+    target_node: Option<&str>,
+    requested_backend: BrowserBackendKind,
+    goal: &str,
+    start_url: Option<&str>,
+    profile: &str,
+    max_turns: usize,
+) -> std::result::Result<Value, String> {
+    let (resolved_node_id, resolved_node_label, is_local) =
+        rt.resolve_browser_target_node(target_node).await?;
+
+    let mut active_backend = requested_backend;
+    let mut browseros_client: Option<harness::adapters::McpClient> = None;
+    let mut fallback_notes: Vec<String> = Vec::new();
+
+    // 1. Try BrowserOS neo first when explicitly requested OR hybrid `Auto` on local host.
+    if requested_backend == BrowserBackendKind::BrowserOsNeo
+        || (requested_backend == BrowserBackendKind::Auto
+            && is_local
+            && detect_local_browseros_neo().is_some())
+    {
+        if !is_local && requested_backend == BrowserBackendKind::BrowserOsNeo {
+            return Err(format!(
+                "BrowserOS neo is a local signed-in browser; target_node '{}' is remote. Use backend='auto' or 'cua_driver' on remote peers.",
+                resolved_node_label
+            ));
+        }
+        match connect_local_browseros_neo().await {
+            Ok(client) => {
+                active_backend = BrowserBackendKind::BrowserOsNeo;
+                browseros_client = Some(client);
+            }
+            Err(err) => {
+                if requested_backend == BrowserBackendKind::BrowserOsNeo {
+                    return Err(err);
+                }
+                fallback_notes.push(format!(
+                    "BrowserOS neo unavailable locally ({err}); falling back to target node cua-driver + Chromium."
+                ));
+            }
+        }
+    }
+
+    let mut cua_tools: Vec<RemoteMcpToolSpec> = Vec::new();
+    let mut managed_cdp_port: Option<u16> = None;
+    let mut managed_display: Option<String> = None;
+
+    // 2. Otherwise ensure managed Chromium + Xvfb on target node and discover `cua-driver mcp` tools.
+    if browseros_client.is_none() {
+        let (_, _, ensure_resp) = rt
+            .call_browser_rpc_on_node(
+                Some(resolved_node_id.as_str()),
+                PeerBrowserRpcRequest::EnsureManagedBrowser {
+                    profile: profile.to_string(),
+                    start_url: start_url.map(ToString::to_string),
+                    viewport_width: 1280,
+                    viewport_height: 800,
+                },
+            )
+            .await?;
+
+        match ensure_resp {
+            PeerBrowserRpcResponse::ManagedBrowserReady {
+                cdp_port, display, ..
+            } => {
+                managed_cdp_port = Some(cdp_port);
+                managed_display = display;
+            }
+            PeerBrowserRpcResponse::Error { message } => {
+                return Err(message);
+            }
+            other => {
+                return Err(format!(
+                    "unexpected response ensuring managed browser on '{}': {other:?}",
+                    resolved_node_label
+                ));
+            }
+        }
+
+        if requested_backend != BrowserBackendKind::ChromiumCdp {
+            let (_, _, list_resp) = rt
+                .call_browser_rpc_on_node(
+                    Some(resolved_node_id.as_str()),
+                    PeerBrowserRpcRequest::ListCuaTools {
+                        profile: profile.to_string(),
+                    },
+                )
+                .await?;
+            match list_resp {
+                PeerBrowserRpcResponse::CuaTools { tools, .. } if !tools.is_empty() => {
+                    active_backend = BrowserBackendKind::CuaDriver;
+                    cua_tools = tools;
+                }
+                PeerBrowserRpcResponse::CuaTools { .. } => {
+                    if requested_backend == BrowserBackendKind::CuaDriver {
+                        return Err(format!(
+                            "`cua-driver mcp` on '{}' advertised 0 tools",
+                            resolved_node_label
+                        ));
+                    }
+                    active_backend = BrowserBackendKind::ChromiumCdp;
+                    fallback_notes.push(
+                        "`cua-driver mcp` advertised 0 tools; using managed Chromium CDP tools."
+                            .to_string(),
+                    );
+                }
+                PeerBrowserRpcResponse::Error { message } => {
+                    if requested_backend == BrowserBackendKind::CuaDriver {
+                        return Err(message);
+                    }
+                    active_backend = BrowserBackendKind::ChromiumCdp;
+                    fallback_notes.push(format!(
+                        "`cua-driver` unavailable on '{}' ({message}); using managed Chromium CDP tools. Run `install_browser_stack` to add `cua-driver`.",
+                        resolved_node_label
+                    ));
+                }
+                _ => {
+                    active_backend = BrowserBackendKind::ChromiumCdp;
+                }
+            }
+        } else {
+            active_backend = BrowserBackendKind::ChromiumCdp;
+        }
+    }
+
+    let handoff_opened: Arc<Mutex<Option<BrowserHandoffSessionDto>>> =
+        Arc::new(Mutex::new(None));
+
+    let cdp_tool_count;
+    let cua_tool_count = cua_tools.len();
+    let browseros_tool_count = browseros_client.as_ref().map(|c| c.tools().len()).unwrap_or(0);
+
+    let system_prompt = format!(
+        "You are Anvil's Computer-Use & Browser Sub-Agent running on node `{}` via backend `{}`.\n\
+         Accomplish the requested browser/desktop goal cleanly, accurately, and concisely.\n\
+         Rules:\n\
+         1. Inspect page/window state before clicking or typing, and verify results after actions.\n\
+         2. NEVER attempt to bypass CAPTCHAs, anti-bot challenges, or security checks, and NEVER ask for or guess passwords or 2FA codes.\n\
+         3. The moment you hit a sign-in page, OAuth consent screen, MFA/2FA prompt, or CAPTCHA that requires the human user, IMMEDIATELY call `request_browser_handoff` with a clear `title`, `reason`, and any `oauth_url`/`callback_port`, then stop and report that Live Browser Handoff is open.\n\
+         4. Keep your final summary crisp: report observed URL/title, exact actions taken, verified outcome, or the opened handoff session ID.",
+        resolved_node_label,
+        active_backend.as_str()
+    );
+
+    let mut builder = Harness::builder(model)
+        .system_prompt(system_prompt)
+        .max_turns(max_turns)
+        .parallel_tool_calls(false)
+        .tool_timeout(Some(Duration::from_secs(60)));
+
+    if let Some(ref client) = browseros_client {
+        builder = builder
+            .plugin(client)
+            .hook(BrowserOsSessionHook::new("neo_"));
+        cdp_tool_count = 0;
+    } else {
+        // Mount real `cua-driver` MCP tools (proxied through local/peer `PeerBrowserRpcRequest::CallCuaTool`).
+        for spec in cua_tools {
+            let rt_t = rt.clone();
+            let node_id_t = resolved_node_id.clone();
+            let profile_t = profile.to_string();
+            let remote_name = spec.name.clone();
+            let exposed_name = format!("cua_{}", spec.name);
+            let params = if spec.parameters.is_object() {
+                spec.parameters
+            } else {
+                json!({ "type": "object", "properties": {} })
+            };
+            let tool = Arc::new(FnTool::new(
+                ToolSpec::new(exposed_name, spec.description, params),
+                move |args, _ctx| {
+                    let rt_t = rt_t.clone();
+                    let node_id_t = node_id_t.clone();
+                    let profile_t = profile_t.clone();
+                    let remote_name = remote_name.clone();
+                    async move {
+                        match rt_t
+                            .call_browser_rpc_on_node(
+                                Some(node_id_t.as_str()),
+                                PeerBrowserRpcRequest::CallCuaTool {
+                                    profile: profile_t,
+                                    tool_name: remote_name,
+                                    arguments: args,
+                                },
+                            )
+                            .await
+                        {
+                            Ok((_, _, PeerBrowserRpcResponse::CuaToolResult {
+                                content,
+                                is_error,
+                                image_data_url,
+                                structured_content,
+                            })) => {
+                                let mut out = if is_error {
+                                    ToolOutput::error(content)
+                                } else {
+                                    ToolOutput::text(content)
+                                };
+                                if let Some(img) = image_data_url {
+                                    out = out.with_metadata(META_IMAGE_DATA_URL, Value::String(img));
+                                }
+                                if let Some(sc) = structured_content {
+                                    out = out.with_metadata("structured_content", sc);
+                                }
+                                Ok(out)
+                            }
+                            Ok((_, _, PeerBrowserRpcResponse::Error { message })) => {
+                                Ok(ToolOutput::error(message))
+                            }
+                            Ok((_, _, other)) => Ok(ToolOutput::error(format!(
+                                "unexpected cua tool response: {other:?}"
+                            ))),
+                            Err(err) => Ok(ToolOutput::error(err)),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>;
+            builder = builder.tool_arc(tool);
+        }
+
+        // Mount reliable CDP page/screenshot/input companions on the managed Chromium instance.
+        for tool in build_cdp_companion_tools(
+            rt.clone(),
+            resolved_node_id.clone(),
+            profile.to_string(),
+        ) {
+            builder = builder.tool_arc(tool);
+        }
+        cdp_tool_count = 4;
+    }
+
+    // Always mount `request_browser_handoff` so CUA hands off auth/MFA/CAPTCHA safely!
+    {
+        let rt_h = rt.clone();
+        let node_id_h = resolved_node_id.clone();
+        let profile_h = profile.to_string();
+        let handoff_slot = Arc::clone(&handoff_opened);
+        let t_handoff = Arc::new(FnTool::new(
+            ToolSpec::new(
+                "request_browser_handoff",
+                "Open a Live Browser Handoff session in Studio/Mobile when login, OAuth consent, MFA/2FA, or CAPTCHA requires the human user to take over safely.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short action title for the user." },
+                        "reason": { "type": "string", "description": "What the user needs to complete (e.g. sign in / approve OAuth / complete CAPTCHA)." },
+                        "target_url": { "type": ["string", "null"], "description": "Optional URL currently displayed or to open in the handoff browser." },
+                        "oauth_url": { "type": ["string", "null"], "description": "Optional clickable OAuth authorization URL." },
+                        "callback_port": { "type": ["integer", "null"], "description": "Optional loopback OAuth callback port on the target node." }
+                    },
+                    "required": ["title", "reason"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args, _ctx| {
+                let rt_h = rt_h.clone();
+                let node_id_h = node_id_h.clone();
+                let profile_h = profile_h.clone();
+                let handoff_slot = Arc::clone(&handoff_slot);
+                async move {
+                    let title = args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Live Browser Handoff");
+                    let reason = args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Human sign-in or approval required");
+                    let target_url = args
+                        .get("target_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let oauth_url = args
+                        .get("oauth_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let callback_port = args
+                        .get("callback_port")
+                        .and_then(Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok());
+
+                    match rt_h
+                        .open_browser_handoff(
+                            Some(node_id_h.as_str()),
+                            active_backend,
+                            title,
+                            reason,
+                            target_url,
+                            oauth_url,
+                            callback_port,
+                            &profile_h,
+                        )
+                        .await
+                    {
+                        Ok(session) => {
+                            *handoff_slot.lock().await = Some(session.clone());
+                            Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&session)
+                                    .unwrap_or_else(|_| "{}".into()),
+                            ))
+                        }
+                        Err(err) => Ok(ToolOutput::error(err)),
+                    }
+                }
+            },
+        )) as Arc<dyn Tool>;
+        builder = builder.tool_arc(t_handoff);
+    }
+
+    let harness = builder
+        .build()
+        .map_err(|e| format!("failed building browser CUA harness: {e}"))?;
+
+    let mut prompt = format!("Goal: {goal}\nTarget node: {resolved_node_label}\nBackend: {}\n", active_backend.as_str());
+    if let Some(url) = start_url {
+        prompt.push_str(&format!("Starting URL: {url}\n"));
+    }
+
+    let run_res = harness.run(prompt).await;
+    if let Some(client) = browseros_client {
+        let _ = client.shutdown().await;
+    }
+
+    let out = run_res.map_err(|e| format!("browser CUA run failed: {e}"))?;
+    let opened = handoff_opened.lock().await.clone();
+
+    Ok(json!({
+        "ok": true,
+        "node_id": resolved_node_id,
+        "node_label": resolved_node_label,
+        "backend": active_backend.as_str(),
+        "profile": profile,
+        "cdp_port": managed_cdp_port,
+        "display": managed_display,
+        "browseros_tools": browseros_tool_count,
+        "cua_driver_tools": cua_tool_count,
+        "cdp_tools": cdp_tool_count,
+        "turns": out.turns,
+        "handoff_required": opened.is_some(),
+        "handoff_session": opened,
+        "fallback_notes": fallback_notes,
+        "summary": out.final_message.content.trim(),
+    }))
+}
+
+fn build_cdp_companion_tools(
+    rt: AnvilRuntime,
+    node_id: NodeId,
+    profile: String,
+) -> Vec<Arc<dyn Tool>> {
+    let t_screenshot = {
+        let rt = rt.clone();
+        let node_id = node_id.clone();
+        let profile = profile.clone();
+        Arc::new(FnTool::new(
+            ToolSpec::new(
+                "cdp_screenshot",
+                "Capture a live JPEG screenshot + current URL, page title, and viewport size from the managed Chromium browser on the target node.",
+                json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            ),
+            move |_args, _ctx| {
+                let rt = rt.clone();
+                let node_id = node_id.clone();
+                let profile = profile.clone();
+                async move {
+                    match rt
+                        .call_browser_rpc_on_node(
+                            Some(node_id.as_str()),
+                            PeerBrowserRpcRequest::CaptureCdpFrame {
+                                profile,
+                                session_id: String::new(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok((_, _, PeerBrowserRpcResponse::Frame(frame))) => {
+                            let summary = json!({
+                                "url": frame.current_url,
+                                "title": frame.page_title,
+                                "width": frame.width,
+                                "height": frame.height,
+                            })
+                            .to_string();
+                            let mut out = ToolOutput::text(summary);
+                            if !frame.image_base64.is_empty() {
+                                out = out.with_metadata(
+                                    META_IMAGE_DATA_URL,
+                                    Value::String(format!(
+                                        "data:{};base64,{}",
+                                        frame.mime_type, frame.image_base64
+                                    )),
+                                );
+                            }
+                            Ok(out)
+                        }
+                        Ok((_, _, PeerBrowserRpcResponse::Error { message })) => {
+                            Ok(ToolOutput::error(message))
+                        }
+                        Ok((_, _, other)) => Ok(ToolOutput::error(format!("{other:?}"))),
+                        Err(err) => Ok(ToolOutput::error(err)),
+                    }
+                }
+            },
+        )) as Arc<dyn Tool>
+    };
+
+    let t_inspect = {
+        let rt = rt.clone();
+        let node_id = node_id.clone();
+        let profile = profile.clone();
+        Arc::new(FnTool::new(
+            ToolSpec::new(
+                "cdp_inspect_page",
+                "Read current URL, page title, visible text excerpt, and clickable interactive element coordinates (x, y) from the managed Chromium browser.",
+                json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            ),
+            move |_args, _ctx| {
+                let rt = rt.clone();
+                let node_id = node_id.clone();
+                let profile = profile.clone();
+                async move {
+                    match rt
+                        .call_browser_rpc_on_node(
+                            Some(node_id.as_str()),
+                            PeerBrowserRpcRequest::InspectCdpPage { profile },
+                        )
+                        .await
+                    {
+                        Ok((_, _, resp @ PeerBrowserRpcResponse::PageSummary { .. })) => {
+                            Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into()),
+                            ))
+                        }
+                        Ok((_, _, PeerBrowserRpcResponse::Error { message })) => {
+                            Ok(ToolOutput::error(message))
+                        }
+                        Ok((_, _, other)) => Ok(ToolOutput::error(format!("{other:?}"))),
+                        Err(err) => Ok(ToolOutput::error(err)),
+                    }
+                }
+            },
+        )) as Arc<dyn Tool>
+    };
+
+    let t_navigate = {
+        let rt = rt.clone();
+        let node_id = node_id.clone();
+        let profile = profile.clone();
+        Arc::new(FnTool::new(
+            ToolSpec::new(
+                "cdp_navigate",
+                "Navigate the managed Chromium tab to a URL and return the updated screenshot + page metadata.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Target URL to navigate to." }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args, _ctx| {
+                let rt = rt.clone();
+                let node_id = node_id.clone();
+                let profile = profile.clone();
+                async move {
+                    let url = args
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if url.is_empty() {
+                        return Ok(ToolOutput::error("missing required argument 'url'"));
+                    }
+                    dispatch_cdp_tool_input(rt, node_id, profile, BrowserHandoffInput::Navigate { url }).await
+                }
+            },
+        )) as Arc<dyn Tool>
+    };
+
+    let t_input = {
+        Arc::new(FnTool::new(
+            ToolSpec::new(
+                "cdp_input",
+                "Perform a mouse/keyboard/browser input (`click`, `double_click`, `right_click`, `scroll`, `type_text`, `key_press`, `back`, `forward`, `reload`) on the managed Chromium page and return the updated screenshot.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["click", "double_click", "right_click", "scroll", "type_text", "key_press", "back", "forward", "reload"]
+                        },
+                        "x": { "type": ["number", "null"] },
+                        "y": { "type": ["number", "null"] },
+                        "delta_x": { "type": ["number", "null"] },
+                        "delta_y": { "type": ["number", "null"] },
+                        "text": { "type": ["string", "null"] },
+                        "key": { "type": ["string", "null"] }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args, _ctx| {
+                let rt = rt.clone();
+                let node_id = node_id.clone();
+                let profile = profile.clone();
+                async move {
+                    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+                    let x = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let input = match action {
+                        "click" => BrowserHandoffInput::Click { x, y },
+                        "double_click" => BrowserHandoffInput::DoubleClick { x, y },
+                        "right_click" => BrowserHandoffInput::RightClick { x, y },
+                        "scroll" => BrowserHandoffInput::Scroll {
+                            x,
+                            y,
+                            delta_x: args.get("delta_x").and_then(Value::as_f64).unwrap_or(0.0),
+                            delta_y: args.get("delta_y").and_then(Value::as_f64).unwrap_or(400.0),
+                        },
+                        "type_text" => BrowserHandoffInput::TypeText {
+                            text: args
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        },
+                        "key_press" => BrowserHandoffInput::KeyPress {
+                            key: args
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Enter")
+                                .to_string(),
+                        },
+                        "back" => BrowserHandoffInput::Back,
+                        "forward" => BrowserHandoffInput::Forward,
+                        "reload" => BrowserHandoffInput::Reload,
+                        other => {
+                            return Ok(ToolOutput::error(format!("unsupported cdp_input action '{other}'")));
+                        }
+                    };
+                    dispatch_cdp_tool_input(rt, node_id, profile, input).await
+                }
+            },
+        )) as Arc<dyn Tool>
+    };
+
+    vec![t_screenshot, t_inspect, t_navigate, t_input]
+}
+
+async fn dispatch_cdp_tool_input(
+    rt: AnvilRuntime,
+    node_id: NodeId,
+    profile: String,
+    input: BrowserHandoffInput,
+) -> harness::Result<ToolOutput> {
+    match rt
+        .call_browser_rpc_on_node(
+            Some(node_id.as_str()),
+            PeerBrowserRpcRequest::DispatchCdpInput {
+                profile,
+                session_id: String::new(),
+                input,
+            },
+        )
+        .await
+    {
+        Ok((_, _, PeerBrowserRpcResponse::Frame(frame))) => {
+            let summary = json!({
+                "url": frame.current_url,
+                "title": frame.page_title,
+                "width": frame.width,
+                "height": frame.height,
+            })
+            .to_string();
+            let mut out = ToolOutput::text(summary);
+            if !frame.image_base64.is_empty() {
+                out = out.with_metadata(
+                    META_IMAGE_DATA_URL,
+                    Value::String(format!("data:{};base64,{}", frame.mime_type, frame.image_base64)),
+                );
+            }
+            Ok(out)
+        }
+        Ok((_, _, PeerBrowserRpcResponse::Error { message })) => Ok(ToolOutput::error(message)),
+        Ok((_, _, other)) => Ok(ToolOutput::error(format!("{other:?}"))),
+        Err(err) => Ok(ToolOutput::error(err)),
     }
 }
 

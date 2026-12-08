@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::browser::BrowserHandoffSessionDto;
 use crate::chat::{ChatActivityState, ChatDeliveryItemDto, ChatWidgetDto};
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
 use crate::node::{NodeId, NodeRole, PeerInfo};
@@ -423,6 +424,10 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Durable update whenever a Live Browser Handoff session is opened, updated, completed, or closed.
+    BrowserHandoffUpdated {
+        session: BrowserHandoffSessionDto,
+    },
 
     // --- Viz Topic (Studio / Debugger only) ---
     VizTelemetry {
@@ -473,7 +478,8 @@ impl DaemonEvent {
             | Self::PeerStatusChanged { .. }
             | Self::OpsCodeStarted { .. }
             | Self::OpsCodeChunk { .. }
-            | Self::OpsCodeFinished { .. } => SubscriptionTopic::Cluster,
+            | Self::OpsCodeFinished { .. }
+            | Self::BrowserHandoffUpdated { .. } => SubscriptionTopic::Cluster,
 
             Self::VizTelemetry { .. } | Self::BurstConfigUpdated { .. } => SubscriptionTopic::Viz,
         }

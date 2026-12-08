@@ -952,6 +952,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::OpsCodeStarted { .. } => "ops_code_started",
         DaemonEvent::OpsCodeChunk { .. } => "ops_code_chunk",
         DaemonEvent::OpsCodeFinished { .. } => "ops_code_finished",
+        DaemonEvent::BrowserHandoffUpdated { .. } => "browser_handoff_updated",
         DaemonEvent::VizTelemetry { .. } => "viz_telemetry",
         DaemonEvent::RuntimeReset => "runtime_reset",
         DaemonEvent::BurstConfigUpdated { .. } => "burst_config_updated",

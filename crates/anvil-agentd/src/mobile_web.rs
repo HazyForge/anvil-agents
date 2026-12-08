@@ -372,6 +372,46 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       border: 1px solid rgba(239,68,68,0.42); border-radius: 12px;
       padding: 11px; font-weight: 700; cursor: pointer;
     }
+
+    /* Live Browser Handoff banner & interactive sheet */
+    #handoff-bar {
+      display: none; flex-direction: column; gap: 6px; padding: 8px 10px;
+      background: rgba(124, 58, 237, 0.14); border-top: 1px solid rgba(139, 92, 246, 0.4);
+      flex-shrink: 0;
+    }
+    #handoff-bar.show { display: flex; }
+    .handoff-card { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+    .handoff-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .handoff-pill {
+      font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+      background: rgba(139, 92, 246, 0.25); color: #ddd6fe;
+    }
+    .handoff-btn {
+      background: var(--accent); color: #111; border: none; border-radius: 9px;
+      padding: 6px 10px; font-size: 12px; font-weight: 700; cursor: pointer; text-decoration: none;
+    }
+    .handoff-btn.ghost {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    }
+    #handoff-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.75);
+      display: none; align-items: center; justify-content: center; z-index: 60; padding: 10px;
+    }
+    #handoff-backdrop.show { display: flex; }
+    .handoff-modal {
+      width: 100%; max-width: 780px; max-height: 92vh; overflow-y: auto;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .handoff-img-wrap {
+      background: #0b1120; border: 1px solid var(--border); border-radius: 10px;
+      overflow: hidden; min-height: 220px; display: flex; align-items: center; justify-content: center;
+    }
+    .handoff-img { width: 100%; height: auto; display: block; cursor: crosshair; }
+    .handoff-input {
+      flex: 1; min-width: 140px; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; font-size: 13px;
+    }
   </style>
 </head>
 <body>
@@ -424,6 +464,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       <button id="load-older" type="button">Load earlier messages</button>
       <div id="empty-state" class="empty-state">Connected. Send a message below to chat with your Anvil leader daemon.</div>
     </div>
+    <div id="handoff-bar"></div>
     <div id="ops-stream-bar"></div>
     <div id="activity-bar"><span class="pulse"></span><span id="activity-text">Thinking…</span></div>
     <div id="worker-bar"><span class="worker-label">Work on:</span></div>
@@ -432,6 +473,35 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       <button id="send-btn" type="submit" aria-label="Send">↑</button>
     </form>
   </section>
+</div>
+
+<div id="handoff-backdrop">
+  <div class="handoff-modal">
+    <div class="handoff-row" style="justify-content:space-between;">
+      <strong id="hm-title">Live Browser Handoff</strong>
+      <button id="hm-hide" class="handoff-btn ghost" type="button">Hide</button>
+    </div>
+    <div id="hm-reason" style="font-size:12px;color:var(--muted);"></div>
+    <div class="handoff-img-wrap">
+      <img id="hm-img" class="handoff-img" alt="Remote Browser Viewport" style="display:none;" />
+      <div id="hm-empty" style="font-size:12px;color:var(--muted);padding:20px;text-align:center;">Loading live viewport…</div>
+    </div>
+    <div class="handoff-row">
+      <input id="hm-text" class="handoff-input" type="text" placeholder="Type text into focused field…" />
+      <button id="hm-type" class="handoff-btn" type="button">Type</button>
+      <button id="hm-enter" class="handoff-btn ghost" type="button">Enter</button>
+      <button id="hm-snap" class="handoff-btn ghost" type="button">Snap</button>
+    </div>
+    <div class="handoff-row">
+      <input id="hm-oauth" class="handoff-input" type="text" placeholder="Paste http://localhost:1455/… callback URL" />
+      <button id="hm-relay" class="handoff-btn ghost" type="button">Relay OAuth</button>
+    </div>
+    <div id="hm-status" style="font-size:12px;color:var(--muted);"></div>
+    <div class="handoff-row" style="justify-content:flex-end;">
+      <a id="hm-oauth-link" class="handoff-btn ghost" target="_blank" rel="noreferrer" style="display:none;">Open OAuth URL ↗</a>
+      <button id="hm-done" class="handoff-btn" type="button">I'm Done — Resume</button>
+    </div>
+  </div>
 </div>
 
 <div id="sheet-backdrop">
@@ -472,6 +542,10 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     entries: new Map(), // key -> normalized message
     opsRuns: new Map(), // `${exec_id}:${node_id}` -> live ops stream
     opsDismissedBeforeMs: 0,
+    handoffs: new Map(), // session_id -> BrowserHandoffSessionDto
+    activeHandoffId: null,
+    activeHandoffFrame: null,
+    handoffTimer: null,
     pendingReplies: [],
     cluster: null,
     health: null,
@@ -865,6 +939,139 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     bar.classList.add("show");
   }
 
+  function renderHandoffs() {
+    const bar = $("handoff-bar");
+    if (!bar) return;
+    const waiting = Array.from(state.handoffs.values()).filter((s) => s.status === "waiting_for_user");
+    bar.classList.toggle("show", waiting.length > 0);
+    bar.innerHTML = "";
+    for (const s of waiting) {
+      const card = document.createElement("div");
+      card.className = "handoff-card";
+      card.innerHTML = `<div class="handoff-row"><strong>${escapeHtml(s.title)}</strong><span class="handoff-pill">${escapeHtml(s.node_label)}</span><span class="handoff-pill">${escapeHtml(s.backend)}</span></div><div style="font-size:12px;color:var(--muted);">${escapeHtml(s.reason)}</div>`;
+      const row = document.createElement("div");
+      row.className = "handoff-row";
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "handoff-btn";
+      openBtn.textContent = s.interactive_stream ? "Open Live Browser" : "Open Handoff";
+      openBtn.onclick = () => openHandoffModal(s.session_id);
+      row.appendChild(openBtn);
+      if (s.oauth_url) {
+        const link = document.createElement("a");
+        link.className = "handoff-btn ghost";
+        link.href = s.oauth_url;
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        link.textContent = "OAuth URL ↗";
+        row.appendChild(link);
+      }
+      const doneBtn = document.createElement("button");
+      doneBtn.type = "button";
+      doneBtn.className = "handoff-btn ghost";
+      doneBtn.textContent = "Done";
+      doneBtn.onclick = () => completeMobileHandoff(s.session_id);
+      row.appendChild(doneBtn);
+      card.appendChild(row);
+      bar.appendChild(card);
+    }
+  }
+
+  async function apiPostJson(path, body) {
+    const headers = { "Content-Type": "application/json" };
+    if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+    const res = await fetch(`${state.baseUrl.replace(/\/$/, "")}${path}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function refreshMobileHandoffFrame() {
+    if (!state.activeHandoffId) return;
+    try {
+      const payload = await apiGet(`/v1/browser/handoffs/${encodeURIComponent(state.activeHandoffId)}/frame`);
+      const frame = payload.frame || payload;
+      if (frame && frame.image_base64) {
+        state.activeHandoffFrame = frame;
+        const img = $("hm-img");
+        img.src = `data:${frame.mime_type || "image/jpeg"};base64,${frame.image_base64}`;
+        img.style.display = "block";
+        $("hm-empty").style.display = "none";
+        $("hm-status").textContent = `${frame.page_title || ""} ${frame.current_url || ""}`.trim();
+      }
+    } catch (err) {
+      $("hm-status").textContent = String(err.message || err);
+    }
+  }
+
+  function openHandoffModal(sessionId) {
+    const s = state.handoffs.get(sessionId);
+    if (!s) return;
+    state.activeHandoffId = sessionId;
+    state.activeHandoffFrame = null;
+    $("hm-title").textContent = `${s.title} (${s.node_label})`;
+    $("hm-reason").textContent = s.reason || "";
+    $("hm-img").style.display = "none";
+    $("hm-empty").style.display = "block";
+    $("hm-status").textContent = "";
+    const oauthLink = $("hm-oauth-link");
+    if (s.oauth_url) {
+      oauthLink.href = s.oauth_url;
+      oauthLink.style.display = "inline-block";
+    } else {
+      oauthLink.style.display = "none";
+    }
+    $("handoff-backdrop").classList.add("show");
+    clearInterval(state.handoffTimer);
+    if (s.interactive_stream) {
+      refreshMobileHandoffFrame();
+      state.handoffTimer = setInterval(refreshMobileHandoffFrame, 1800);
+    } else {
+      $("hm-empty").textContent = "Use OAuth link or paste callback URL below.";
+    }
+  }
+
+  function closeHandoffModal() {
+    clearInterval(state.handoffTimer);
+    state.handoffTimer = null;
+    state.activeHandoffId = null;
+    $("handoff-backdrop").classList.remove("show");
+  }
+
+  async function sendMobileHandoffInput(input) {
+    if (!state.activeHandoffId) return;
+    try {
+      const payload = await apiPostJson(`/v1/browser/handoffs/${encodeURIComponent(state.activeHandoffId)}/input`, input);
+      const frame = payload.frame || payload;
+      if (frame && frame.image_base64) {
+        state.activeHandoffFrame = frame;
+        const img = $("hm-img");
+        img.src = `data:${frame.mime_type || "image/jpeg"};base64,${frame.image_base64}`;
+        img.style.display = "block";
+        $("hm-empty").style.display = "none";
+      }
+    } catch (err) {
+      $("hm-status").textContent = String(err.message || err);
+    }
+  }
+
+  async function completeMobileHandoff(sessionId) {
+    try {
+      const payload = await apiPostJson(`/v1/browser/handoffs/${encodeURIComponent(sessionId)}/complete`, {
+        note: "Completed from Mobile PWA",
+      });
+      if (payload && payload.session_id) state.handoffs.set(payload.session_id, payload);
+      renderHandoffs();
+      if (state.activeHandoffId === sessionId) closeHandoffModal();
+    } catch (err) {
+      $("hm-status").textContent = String(err.message || err);
+    }
+  }
+
   function renderOpsStreams() {
     const bar = $("ops-stream-bar");
     if (!bar) return;
@@ -1071,15 +1278,21 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       }
       run.updatedMs = Date.now();
       renderOpsStreams();
+    } else if (ev.event === "browser_handoff_updated" && ev.session) {
+      state.handoffs.set(ev.session.session_id, ev.session);
+      renderHandoffs();
     } else if (ev.event === "peer_status_changed" || ev.event === "leadership_changed") {
       apiGet("/v1/cluster").then((c) => { state.cluster = c; renderTopology(); }).catch(() => {});
     } else if (ev.event === "runtime_reset") {
       state.entries.clear();
       state.opsRuns.clear();
+      state.handoffs.clear();
+      closeHandoffModal();
       state.pendingReplies = [];
       state.headCursor = { term: 0, seq: 0 };
       state.oldestSeq = null;
       state.hasMore = false;
+      renderHandoffs();
       renderOpsStreams();
       renderPending();
       renderTimeline(true);
@@ -1101,11 +1314,12 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     setPhase("connecting");
 
     try {
-      const [health, cluster, page, pending] = await Promise.all([
+      const [health, cluster, page, pending, handoffsResp] = await Promise.all([
         apiGet("/v1/health"),
         apiGet("/v1/cluster"),
         apiGet(`/v1/chat/timeline?destination=${encodeURIComponent(DEST)}&limit=50`),
         apiGet(`/v1/chat/pending?destination=${encodeURIComponent(DEST)}`),
+        apiGet("/v1/browser/handoffs").catch(() => ({ sessions: [] })),
       ]);
       state.health = health;
       state.cluster = cluster;
@@ -1115,8 +1329,13 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       for (const e of page.entries || []) {
         upsertEntry({ ...e, createdMs: Date.parse(e.created_at) || 0, delivery: "sent" });
       }
+      state.handoffs.clear();
+      for (const s of handoffsResp.sessions || []) {
+        state.handoffs.set(s.session_id, s);
+      }
       state.pendingReplies = pending.items || [];
       renderTopology();
+      renderHandoffs();
       renderPending();
       renderTimeline(true);
       openWebSocket();
@@ -1332,6 +1551,42 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       $("load-older").textContent = "Load earlier messages";
     }
   };
+
+  $("hm-hide").onclick = () => closeHandoffModal();
+  $("handoff-backdrop").onclick = (e) => { if (e.target === $("handoff-backdrop")) closeHandoffModal(); };
+  $("hm-snap").onclick = () => refreshMobileHandoffFrame();
+  $("hm-img").onclick = (e) => {
+    const img = $("hm-img");
+    const frame = state.activeHandoffFrame;
+    if (!img || !frame) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = Math.round(((e.clientX - rect.left) / rect.width) * (frame.width || 1280));
+    const y = Math.round(((e.clientY - rect.top) / rect.height) * (frame.height || 800));
+    sendMobileHandoffInput({ action: "click", x, y });
+  };
+  $("hm-type").onclick = () => {
+    const el = $("hm-text");
+    if (!el || !el.value) return;
+    const text = el.value;
+    el.value = "";
+    sendMobileHandoffInput({ action: "type_text", text });
+  };
+  $("hm-enter").onclick = () => sendMobileHandoffInput({ action: "key_press", key: "Enter" });
+  $("hm-relay").onclick = async () => {
+    const el = $("hm-oauth");
+    if (!el || !el.value.trim() || !state.activeHandoffId) return;
+    try {
+      const res = await apiPostJson(`/v1/browser/handoffs/${encodeURIComponent(state.activeHandoffId)}/relay-oauth`, {
+        callback_url: el.value.trim(),
+      });
+      $("hm-status").textContent = res.message || "OAuth callback relayed";
+      el.value = "";
+    } catch (err) {
+      $("hm-status").textContent = String(err.message || err);
+    }
+  };
+  $("hm-done").onclick = () => { if (state.activeHandoffId) completeMobileHandoff(state.activeHandoffId); };
 
   $("settings-btn").onclick = () => { renderTopology(); $("sheet-backdrop").classList.add("show"); };
   $("close-sheet").onclick = () => $("sheet-backdrop").classList.remove("show");

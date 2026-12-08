@@ -5,6 +5,7 @@
 //! device pairing/auth, notification hooks, pluggable `MeshNetworkAdapter`, and symmetric
 //! peer `LeadershipController`) with zero HTTP/UI/simulation coupling.
 
+pub mod browser;
 pub mod capabilities;
 pub mod error;
 pub mod event_log;
@@ -16,7 +17,16 @@ pub mod ops_code;
 pub mod runtime;
 pub mod system_ops;
 
-pub use capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
+pub use browser::{
+    BrowserOsSessionHook, BrowserRuntimeManager, ParsedInstallSummary,
+    build_browser_stack_install_script, connect_local_browseros_neo, parse_install_summary_json,
+    sanitize_profile_slug, validate_loopback_oauth_callback,
+};
+pub use capabilities::{
+    LocalBrowserOsEndpoint, apply_capability_updates, detect_local_browser_binary,
+    detect_local_browseros_neo, detect_local_cua_driver_binary, detect_local_xvfb_binary,
+    normalize_capability_tag, probe_local_platform,
+};
 pub use error::{Result, RuntimeError};
 pub use event_log::DaemonStore;
 pub use identity::{load_or_create_node_identity, resolve_workspace_worker_id};

@@ -1,0 +1,538 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { bridgeApi } from "./client";
+import type {
+  BrowserHandoffFrameDto,
+  BrowserHandoffInput,
+  BrowserHandoffSessionDto,
+} from "./types";
+
+export function upsertBrowserHandoff(
+  prev: BrowserHandoffSessionDto[],
+  session: BrowserHandoffSessionDto
+): BrowserHandoffSessionDto[] {
+  const idx = prev.findIndex((s) => s.session_id === session.session_id);
+  const next =
+    idx >= 0
+      ? [...prev.slice(0, idx), session, ...prev.slice(idx + 1)]
+      : [session, ...prev];
+  return next
+    .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+    .slice(0, 32);
+}
+
+/** Compact inline alert banner shown in Studio Chat whenever a machine awaits human browser handoff. */
+export function BrowserHandoffChatBanner({
+  sessions,
+  onOpenSession,
+  onCompleteSession,
+}: {
+  sessions: BrowserHandoffSessionDto[];
+  onOpenSession: (sessionId: string) => void;
+  onCompleteSession: (sessionId: string) => void;
+}) {
+  const waiting = sessions.filter((s) => s.status === "waiting_for_user");
+  if (waiting.length === 0) return null;
+
+  return (
+    <div className="brw-handoff-banner-stack">
+      {waiting.map((s) => (
+        <div key={s.session_id} className="brw-handoff-banner">
+          <div className="brw-handoff-banner-head">
+            <span className="brw-handoff-dot waiting" />
+            <span className="brw-handoff-title">{s.title}</span>
+            <span className="brw-handoff-badge node">{s.node_label}</span>
+            <span className="brw-handoff-badge backend">{s.backend}</span>
+          </div>
+          <div className="brw-handoff-reason">{s.reason}</div>
+          <div className="brw-handoff-actions">
+            {s.interactive_stream && (
+              <button
+                type="button"
+                className="primary-btn brw-sm-btn"
+                onClick={() => onOpenSession(s.session_id)}
+              >
+                Open Live Browser
+              </button>
+            )}
+            {!s.interactive_stream && (
+              <button
+                type="button"
+                className="primary-btn brw-sm-btn"
+                onClick={() => onOpenSession(s.session_id)}
+              >
+                Open Handoff Controls
+              </button>
+            )}
+            {s.oauth_url && (
+              <a
+                className="mini-btn brw-link-btn"
+                href={s.oauth_url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open OAuth URL ↗
+              </a>
+            )}
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => onCompleteSession(s.session_id)}
+            >
+              Done — Resume
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Studio Ops tab card showing active & recent Live Browser Handoff sessions. */
+export function BrowserHandoffOpsList({
+  sessions,
+  onOpenSession,
+  onCompleteSession,
+  onCloseSession,
+}: {
+  sessions: BrowserHandoffSessionDto[];
+  onOpenSession: (sessionId: string) => void;
+  onCompleteSession: (sessionId: string) => void;
+  onCloseSession: (sessionId: string) => void;
+}) {
+  if (sessions.length === 0) return null;
+
+  return (
+    <div className="card">
+      <div className="card-title">
+        <span>Live Browser Handoffs ({sessions.length})</span>
+      </div>
+      <div className="brw-handoff-list">
+        {sessions.map((s) => (
+          <div key={s.session_id} className={`brw-handoff-row status-${s.status}`}>
+            <div className="brw-handoff-banner-head">
+              <span className={`brw-handoff-dot ${s.status}`} />
+              <span className="brw-handoff-title">{s.title}</span>
+              <span className="brw-handoff-badge node">{s.node_label}</span>
+              <span className="brw-handoff-badge backend">{s.backend}</span>
+              <span className={`brw-handoff-badge status-${s.status}`}>{s.status}</span>
+            </div>
+            <div className="brw-handoff-reason">{s.reason}</div>
+            {s.current_url && <div className="brw-handoff-url">{s.current_url}</div>}
+            <div className="brw-handoff-actions">
+              {s.status !== "closed" && (
+                <button
+                  type="button"
+                  className="primary-btn brw-sm-btn"
+                  onClick={() => onOpenSession(s.session_id)}
+                >
+                  {s.interactive_stream ? "Open Live Browser" : "Open Controls"}
+                </button>
+              )}
+              {s.oauth_url && (
+                <a
+                  className="mini-btn brw-link-btn"
+                  href={s.oauth_url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  OAuth URL ↗
+                </a>
+              )}
+              {s.status === "waiting_for_user" && (
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => onCompleteSession(s.session_id)}
+                >
+                  Done
+                </button>
+              )}
+              {s.status !== "closed" && (
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => onCloseSession(s.session_id)}
+                >
+                  Close
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Interactive Live Browser Takeover Modal (remote Chromium CDP screenshot + mouse/keyboard + OAuth callback relay). */
+export function BrowserHandoffModal({
+  session,
+  onCloseModal,
+  onSessionUpdated,
+}: {
+  session: BrowserHandoffSessionDto | null;
+  onCloseModal: () => void;
+  onSessionUpdated: (session: BrowserHandoffSessionDto) => void;
+}) {
+  const [frame, setFrame] = useState<BrowserHandoffFrameDto | null>(null);
+  const [loadingFrame, setLoadingFrame] = useState(false);
+  const [busyAction, setBusyAction] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [urlInput, setUrlInput] = useState("");
+  const [textInput, setTextInput] = useState("");
+  const [oauthCallbackInput, setOauthCallbackInput] = useState("");
+  const [oauthStatus, setOauthStatus] = useState<string | null>(null);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  const sessionId = session?.session_id ?? null;
+
+  const refreshFrame = useCallback(async () => {
+    if (!sessionId) return;
+    setLoadingFrame(true);
+    try {
+      const res = await bridgeApi.captureBrowserHandoffFrame(sessionId);
+      setFrame(res.frame);
+      if (res.frame.current_url) {
+        setUrlInput((prev) => (prev ? prev : res.frame.current_url ?? ""));
+      }
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingFrame(false);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    setFrame(null);
+    setErrorMsg(null);
+    setOauthStatus(null);
+    setUrlInput(session?.current_url ?? session?.target_url ?? session?.oauth_url ?? "");
+    if (session?.interactive_stream) {
+      void refreshFrame();
+    }
+  }, [session?.session_id, session?.interactive_stream, refreshFrame]);
+
+  useEffect(() => {
+    if (!session || !session.interactive_stream || !autoRefresh || session.status === "closed") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshFrame();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [session, autoRefresh, refreshFrame]);
+
+  if (!session) return null;
+
+  const sendInput = async (input: BrowserHandoffInput) => {
+    if (busyAction) return;
+    setBusyAction(true);
+    setErrorMsg(null);
+    try {
+      const res = await bridgeApi.dispatchBrowserHandoffInput(session.session_id, input);
+      setFrame(res.frame);
+      if (res.frame.current_url) {
+        setUrlInput(res.frame.current_url);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const mapPointerCoords = (e: React.MouseEvent<HTMLImageElement>) => {
+    const el = imgRef.current;
+    if (!el || !frame) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const x = ((e.clientX - rect.left) / rect.width) * (frame.width || 1280);
+    const y = ((e.clientY - rect.top) / rect.height) * (frame.height || 800);
+    return { x: Math.round(x), y: Math.round(y) };
+  };
+
+  const handleImageClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    const coords = mapPointerCoords(e);
+    if (!coords) return;
+    void sendInput({ action: "click", x: coords.x, y: coords.y });
+  };
+
+  const handleImageDoubleClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    const coords = mapPointerCoords(e);
+    if (!coords) return;
+    void sendInput({ action: "double_click", x: coords.x, y: coords.y });
+  };
+
+  const handleImageContextMenu = (e: React.MouseEvent<HTMLImageElement>) => {
+    e.preventDefault();
+    const coords = mapPointerCoords(e);
+    if (!coords) return;
+    void sendInput({ action: "right_click", x: coords.x, y: coords.y });
+  };
+
+  const handleImageWheel = (e: React.WheelEvent<HTMLImageElement>) => {
+    const coords = mapPointerCoords(e);
+    if (!coords) return;
+    void sendInput({
+      action: "scroll",
+      x: coords.x,
+      y: coords.y,
+      delta_x: Math.round(e.deltaX),
+      delta_y: Math.round(e.deltaY),
+    });
+  };
+
+  const handleNavigate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!urlInput.trim()) return;
+    void sendInput({ action: "navigate", url: urlInput.trim() });
+  };
+
+  const handleTypeText = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!textInput) return;
+    const toSend = textInput;
+    setTextInput("");
+    void sendInput({ action: "type_text", text: toSend });
+  };
+
+  const handleRelayOAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!oauthCallbackInput.trim()) return;
+    setBusyAction(true);
+    setOauthStatus(null);
+    setErrorMsg(null);
+    try {
+      const res = await bridgeApi.relayBrowserOAuthCallback(
+        session.session_id,
+        oauthCallbackInput.trim()
+      );
+      setOauthStatus(res.message);
+      setOauthCallbackInput("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleComplete = async () => {
+    setBusyAction(true);
+    try {
+      const res = await bridgeApi.completeBrowserHandoff(
+        session.session_id,
+        "Completed by user in Studio Live Browser Handoff"
+      );
+      onSessionUpdated(res.session);
+      onCloseModal();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleCloseSession = async () => {
+    setBusyAction(true);
+    try {
+      const res = await bridgeApi.closeBrowserHandoff(session.session_id);
+      onSessionUpdated(res.session);
+      onCloseModal();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  return (
+    <div className="brw-modal-backdrop" onClick={onCloseModal}>
+      <div className="brw-modal-shell" onClick={(e) => e.stopPropagation()}>
+        <div className="brw-modal-header">
+          <div className="brw-handoff-banner-head">
+            <span className={`brw-handoff-dot ${session.status}`} />
+            <strong>{session.title}</strong>
+            <span className="brw-handoff-badge node">{session.node_label}</span>
+            <span className="brw-handoff-badge backend">{session.backend}</span>
+            {session.cdp_port && (
+              <span className="brw-handoff-badge">CDP :{session.cdp_port}</span>
+            )}
+          </div>
+          <button type="button" className="mini-btn" onClick={onCloseModal}>
+            Hide
+          </button>
+        </div>
+
+        <div className="brw-modal-subbar">{session.reason}</div>
+
+        <form className="brw-nav-bar" onSubmit={handleNavigate}>
+          <button
+            type="button"
+            className="mini-btn"
+            disabled={busyAction}
+            onClick={() => void sendInput({ action: "back" })}
+            title="Back"
+          >
+            ←
+          </button>
+          <button
+            type="button"
+            className="mini-btn"
+            disabled={busyAction}
+            onClick={() => void sendInput({ action: "forward" })}
+            title="Forward"
+          >
+            →
+          </button>
+          <button
+            type="button"
+            className="mini-btn"
+            disabled={busyAction}
+            onClick={() => void sendInput({ action: "reload" })}
+            title="Reload page"
+          >
+            ↻
+          </button>
+          <input
+            type="text"
+            className="brw-url-input"
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            placeholder="https://…"
+          />
+          <button type="submit" className="mini-btn" disabled={busyAction || !urlInput.trim()}>
+            Go
+          </button>
+          <button
+            type="button"
+            className="mini-btn"
+            disabled={loadingFrame}
+            onClick={() => void refreshFrame()}
+          >
+            {loadingFrame ? "…" : "Snap"}
+          </button>
+          <label className="brw-live-toggle">
+            <input
+              type="checkbox"
+              checked={autoRefresh}
+              onChange={(e) => setAutoRefresh(e.target.checked)}
+            />
+            Live
+          </label>
+        </form>
+
+        <div className="brw-viewport-wrap">
+          {frame && frame.image_base64 ? (
+            <img
+              ref={imgRef}
+              className="brw-viewport-img"
+              src={`data:${frame.mime_type};base64,${frame.image_base64}`}
+              alt={frame.page_title || session.title}
+              onClick={handleImageClick}
+              onDoubleClick={handleImageDoubleClick}
+              onContextMenu={handleImageContextMenu}
+              onWheel={handleImageWheel}
+              draggable={false}
+            />
+          ) : (
+            <div className="brw-viewport-empty">
+              {loadingFrame
+                ? `Capturing live Chromium viewport from ${session.node_label}…`
+                : `Click "Snap" to load live Chromium viewport from ${session.node_label}, or use the OAuth link & callback relay below.`}
+            </div>
+          )}
+        </div>
+
+        <form className="brw-input-bar" onSubmit={handleTypeText}>
+          <input
+            type="text"
+            className="brw-text-input"
+            value={textInput}
+            onChange={(e) => setTextInput(e.target.value)}
+            placeholder="Type text into focused field (click field on screen first)…"
+          />
+          <button type="submit" className="mini-btn" disabled={busyAction || !textInput}>
+            Send Text
+          </button>
+          {["Enter", "Tab", "Backspace", "Escape", "Ctrl+a"].map((k) => (
+            <button
+              key={k}
+              type="button"
+              className="mini-btn"
+              disabled={busyAction}
+              onClick={() => void sendInput({ action: "key_press", key: k })}
+            >
+              {k}
+            </button>
+          ))}
+        </form>
+
+        <form className="brw-oauth-bar" onSubmit={handleRelayOAuth}>
+          <div className="brw-oauth-head">
+            <span>
+              OAuth Callback Relay → <strong>{session.node_label}</strong>
+              {session.callback_port ? ` (127.0.0.1:${session.callback_port})` : " (loopback)"}
+            </span>
+            {session.oauth_url && (
+              <a
+                className="mini-btn brw-link-btn"
+                href={session.oauth_url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open OAuth URL in BrowserOS / Host Browser ↗
+              </a>
+            )}
+          </div>
+          <div className="brw-oauth-row">
+            <input
+              type="text"
+              className="brw-text-input"
+              value={oauthCallbackInput}
+              onChange={(e) => setOauthCallbackInput(e.target.value)}
+              placeholder={`Paste http://localhost:${session.callback_port ?? 1455}/auth/callback?code=…`}
+            />
+            <button
+              type="submit"
+              className="mini-btn"
+              disabled={busyAction || !oauthCallbackInput.trim()}
+            >
+              Relay to {session.node_label}
+            </button>
+          </div>
+          {oauthStatus && <div className="brw-oauth-ok">{oauthStatus}</div>}
+        </form>
+
+        {errorMsg && <div className="ops-runner-error">{errorMsg}</div>}
+
+        <div className="brw-modal-footer">
+          <span className="ops-runner-hint">
+            {frame?.page_title
+              ? `${frame.page_title} · ${frame.width}×${frame.height}`
+              : `Session ${session.session_id}`}
+          </span>
+          <div className="brw-handoff-actions">
+            <button
+              type="button"
+              className="mini-btn"
+              disabled={busyAction}
+              onClick={() => void handleCloseSession()}
+            >
+              Close Session
+            </button>
+            <button
+              type="button"
+              className="primary-btn brw-sm-btn"
+              disabled={busyAction}
+              onClick={() => void handleComplete()}
+            >
+              I'm Done — Resume Ops
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -3730,6 +3730,9 @@ fn system_ops_gate_renders_building_eight_tool_board_and_live_tool_pulse_without
         "manage_node_capabilities",
         "generate_node_join_guide",
         "run_ops_code",
+        "install_browser_stack",
+        "run_browser_cua",
+        "browser_handoff",
     ] {
         let expected_id = format!("ftool_system_ops_{tool_name}");
         assert!(

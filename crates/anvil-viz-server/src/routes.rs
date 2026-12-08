@@ -33,6 +33,27 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/ops/runs", get(list_ops_runs))
         .route("/api/ops/run", post(run_ops_code))
         .route("/api/ops/cancel", post(cancel_ops_code))
+        .route("/api/browser/handoffs", get(list_browser_handoffs))
+        .route(
+            "/api/browser/handoffs/{id}/frame",
+            get(browser_handoff_frame),
+        )
+        .route(
+            "/api/browser/handoffs/{id}/input",
+            post(browser_handoff_input),
+        )
+        .route(
+            "/api/browser/handoffs/{id}/relay-oauth",
+            post(browser_handoff_relay_oauth),
+        )
+        .route(
+            "/api/browser/handoffs/{id}/complete",
+            post(browser_handoff_complete),
+        )
+        .route(
+            "/api/browser/handoffs/{id}/close",
+            post(browser_handoff_close),
+        )
         .route("/api/harnesses", get(list_harnesses))
         .route("/api/harnesses/persist-sessions", post(set_harness_persist_sessions))
         .route("/api/editors", get(list_editors))
@@ -258,6 +279,81 @@ async fn cancel_ops_code(
 ) -> impl IntoResponse {
     match bridge.cancel_ops_code(&req.exec_id).await {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn list_browser_handoffs(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let sessions = bridge.browser_handoffs_snapshot().await;
+    Json(json!({ "ok": true, "sessions": sessions }))
+}
+
+async fn browser_handoff_frame(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.capture_browser_handoff_frame(&id).await {
+        Ok(frame) => (StatusCode::OK, Json(json!({ "ok": true, "frame": frame }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn browser_handoff_input(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    Json(input): Json<anvil_protocol::BrowserHandoffInput>,
+) -> impl IntoResponse {
+    match bridge.dispatch_browser_handoff_input(&id, input).await {
+        Ok(frame) => (StatusCode::OK, Json(json!({ "ok": true, "frame": frame }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct StudioRelayOAuthReq {
+    callback_url: String,
+}
+
+async fn browser_handoff_relay_oauth(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    Json(req): Json<StudioRelayOAuthReq>,
+) -> impl IntoResponse {
+    match bridge
+        .relay_browser_oauth_callback(&id, &req.callback_url)
+        .await
+    {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct StudioCompleteHandoffReq {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn browser_handoff_complete(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    body: Option<Json<StudioCompleteHandoffReq>>,
+) -> impl IntoResponse {
+    match bridge
+        .complete_browser_handoff(&id, body.and_then(|Json(b)| b.note))
+        .await
+    {
+        Ok(session) => (StatusCode::OK, Json(json!({ "ok": true, "session": session }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn browser_handoff_close(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.close_browser_handoff(&id).await {
+        Ok(session) => (StatusCode::OK, Json(json!({ "ok": true, "session": session }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

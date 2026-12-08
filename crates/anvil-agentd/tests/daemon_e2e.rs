@@ -2063,3 +2063,156 @@ async fn project_manager_delegates_archlinux_env_blocker_to_system_ops_sync_and_
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_across_cluster() {
+    use anvil_protocol::{
+        BrowserBackendKind, BrowserHandoffStatus, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir_wsl = temp_dir("brw-ops-wsl");
+    let dir_arch = temp_dir("brw-ops-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let cluster_token = "brw-cua-handoff-secret-99".to_string();
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-wsl-brw",
+        port_wsl,
+        vec![],
+        Some(cluster_token.clone()),
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-brw",
+        port_arch,
+        vec![addr_wsl.clone()],
+        Some(cluster_token.clone()),
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch peer");
+
+    let mut ready = false;
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        if cluster
+            .peers
+            .iter()
+            .any(|p| p.label == "archlinux" && p.online)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(ready, "archlinux peer must connect online");
+
+    // 1. Verify Leader can invoke `/v1/peer/browser/rpc` (`InspectStatus`) on `archlinux`.
+    let (nid, nlabel, status_resp) = daemon_wsl
+        .runtime
+        .call_browser_rpc_on_node(Some("archlinux"), PeerBrowserRpcRequest::InspectStatus)
+        .await
+        .expect("call peer browser InspectStatus");
+    assert_eq!(nlabel, "archlinux");
+    assert_eq!(nid.as_str(), "node-arch-brw");
+    match status_resp {
+        PeerBrowserRpcResponse::Status(st) => {
+            assert_eq!(st.node_label, "archlinux");
+            assert!(!st.capabilities.is_empty());
+        }
+        other => panic!("expected Status from archlinux peer, got {other:?}"),
+    }
+
+    // 2. Start a simulated CLI loopback OAuth listener (like `pi /login` or `codex login`).
+    let oauth_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback oauth listener");
+    let oauth_port = oauth_listener.local_addr().unwrap().port();
+    let oauth_srv = tokio::spawn(async move {
+        let (mut sock, _) = oauth_listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 17\r\n\r\nOAuth login saved",
+        )
+        .await
+        .unwrap();
+        req
+    });
+
+    // 3. Open a Live Browser Handoff targeting `archlinux` (with callback_port).
+    let session = daemon_wsl
+        .runtime
+        .open_browser_handoff(
+            Some("archlinux"),
+            BrowserBackendKind::BrowserOsNeo,
+            "Sign in to OpenAI Codex on archlinux",
+            "Complete browser OAuth login and relay callback to archlinux",
+            None,
+            Some("https://auth.openai.com/oauth/authorize?client_id=test"),
+            Some(oauth_port),
+            "default",
+        )
+        .await
+        .expect("open browser handoff");
+    assert_eq!(session.node_label, "archlinux");
+    assert_eq!(session.status, BrowserHandoffStatus::WaitingForUser);
+    assert_eq!(session.callback_port, Some(oauth_port));
+
+    // 4. Follower client lists handoffs & relays OAuth callback transparently through Leader -> archlinux!
+    let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+    let listed = arch_client
+        .list_browser_handoffs()
+        .await
+        .expect("list handoffs from follower");
+    assert!(
+        listed.iter().any(|s| s.session_id == session.session_id),
+        "expected handoff session to be listed from follower: {listed:?}"
+    );
+
+    let relay_msg = arch_client
+        .relay_browser_oauth_callback(
+            &session.session_id,
+            &format!("http://localhost:{oauth_port}/auth/callback?code=anvil_e2e_ok&state=s1"),
+        )
+        .await
+        .expect("relay oauth callback via follower -> leader -> archlinux");
+    assert!(relay_msg.contains("HTTP 200"), "unexpected relay msg: {relay_msg}");
+    assert!(relay_msg.contains("OAuth login saved"));
+
+    let raw_oauth_req = oauth_srv.await.expect("oauth listener completed");
+    assert!(raw_oauth_req.contains("GET /auth/callback?code=anvil_e2e_ok&state=s1"));
+
+    // 5. Reject non-loopback SSRF attempts cleanly.
+    let ssrf_err = arch_client
+        .relay_browser_oauth_callback(&session.session_id, "https://example.com/steal")
+        .await;
+    assert!(ssrf_err.is_err(), "non-loopback callback must be rejected");
+
+    // 6. Complete the handoff from Follower -> Leader and verify updated status.
+    let done = arch_client
+        .complete_browser_handoff(&session.session_id, Some("Signed in via BrowserOS neo".into()))
+        .await
+        .expect("complete handoff");
+    assert_eq!(done.status, BrowserHandoffStatus::Completed);
+    assert_eq!(
+        done.completion_note.as_deref(),
+        Some("Signed in via BrowserOS neo")
+    );
+
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

@@ -33,6 +33,7 @@ Every scenario below is grounded in real, sanitized verbatim software-workflow u
 | **8** | Decoupled Agent Daemon, Protocol, Mesh & Peer Leader | `anvil-protocol` + `anvil-runtime` + `anvil-agentd` (UDS/WS, NetBird/Tailscale, Elected Leader) | [08-daemon-protocol-and-peer-leader.md](08-daemon-protocol-and-peer-leader.md) |
 | **9** | System Ops Primitive Gate & Capability-Aware Node Placement | `lane_ops` (`SystemOpsTool`) + `NodePlatform` Probing + Smooth `Auto` Machine Routing (e.g. iOS → Mac) | [09-system-ops-gate-and-node-capabilities.md](09-system-ops-gate-and-node-capabilities.md) |
 | **10** | Seamless JIT Peer-to-Peer Project Replication | Incremental Git Bundle Mesh Sync (`/v1/peer/repo/*`) + Dirty-Tree Sync Ref + Multi-Node Replicas | [10-seamless-jit-project-replication.md](10-seamless-jit-project-replication.md) |
+| **11** | System Ops Browser & CUA Provisioning + Live Browser Handoff | `lane_ops` (`install_browser_stack`, `run_browser_cua`, `browser_handoff`) + Hybrid BrowserOS neo & `cua-driver` MCP + Studio/Mobile Takeover | [11-browser-cua-and-live-handoff.md](11-browser-cua-and-live-handoff.md) |
 
 ## Design Invariants Across All Scenarios
 

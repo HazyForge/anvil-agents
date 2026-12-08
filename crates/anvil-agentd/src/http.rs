@@ -5,15 +5,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anvil_protocol::{
-    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface, DaemonWireFrame,
-    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatRequest,
-    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
-    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse, PeerVoteRequest,
-    SubscriptionTopic, WireError, WireErrorCode,
+    BrowserHandoffInput, ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface,
+    DaemonWireFrame, PeerBrowserRpcRequest, PeerEventsResponse, PeerForwardRequest,
+    PeerForwardResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
+    PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
+    PeerRepoStateRequest, PeerRepoStateResponse, PeerVoteRequest, SubscriptionTopic, WireError,
+    WireErrorCode,
 };
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -96,6 +97,18 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/chat/timeline", get(chat_timeline))
         .route("/v1/chat/pending", get(chat_pending))
         .route("/v1/projects", get(list_projects))
+        .route("/v1/browser/handoffs", get(list_browser_handoffs))
+        .route("/v1/browser/handoffs/{id}/frame", get(browser_handoff_frame))
+        .route("/v1/browser/handoffs/{id}/input", post(browser_handoff_input))
+        .route(
+            "/v1/browser/handoffs/{id}/relay-oauth",
+            post(browser_handoff_relay_oauth),
+        )
+        .route(
+            "/v1/browser/handoffs/{id}/complete",
+            post(browser_handoff_complete),
+        )
+        .route("/v1/browser/handoffs/{id}/close", post(browser_handoff_close))
         .route("/v1/ws", get(ws_upgrade))
         // Symmetric Peer Mesh RPC endpoints
         .route("/v1/peer/vote", post(peer_vote))
@@ -107,6 +120,7 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/peer/worker/ws", get(peer_worker_ws))
         .route("/v1/peer/ops/ws", get(peer_ops_ws))
         .route("/v1/peer/ops/events/ws", get(peer_ops_events_ws))
+        .route("/v1/peer/browser/rpc", post(peer_browser_rpc))
         // Peer-to-peer JIT Git bundle & dirty working-tree workspace replication
         .route("/v1/peer/repo/state", post(peer_repo_state))
         .route(
@@ -758,6 +772,200 @@ async fn peer_ops_events_ws(
     }
     let rt = state.mesh.runtime().clone();
     ws.on_upgrade(move |socket| serve_peer_ops_events_ws(rt, socket))
+}
+
+async fn peer_browser_rpc(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerBrowserRpcRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let resp = state.mesh.runtime().browser().handle_local_rpc(req).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenOnlyQuery {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RelayOAuthBody {
+    callback_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompleteHandoffBody {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn call_browser_rpc_for_client(
+    state: &Arc<HttpState>,
+    remote: SocketAddr,
+    headers: &HeaderMap,
+    token: Option<&str>,
+    request: ClientRequest,
+) -> (StatusCode, Json<Value>) {
+    let auth = match authorize_client(state, remote, headers, token) {
+        Ok(lvl) => lvl,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let trusted_local = auth == ClientAuthLevel::Admin;
+    let frame = ClientRequestFrame {
+        request_id: format!("http-brw-{}", uuid::Uuid::new_v4().simple()),
+        idempotency_key: None,
+        request,
+    };
+    match state
+        .mesh
+        .execute_or_forward(frame, trusted_local)
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(payload),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(payload).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(err),
+            ..
+        } => {
+            let status = match err.code {
+                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+                WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+                WireErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({ "error": err.message })))
+        }
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("unexpected response: {other:?}") })),
+        ),
+    }
+}
+
+async fn list_browser_handoffs(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TokenOnlyQuery>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        ClientRequest::ListBrowserHandoffs,
+    )
+    .await
+}
+
+async fn browser_handoff_frame(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenOnlyQuery>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        ClientRequest::CaptureBrowserHandoffFrame { session_id: id },
+    )
+    .await
+}
+
+async fn browser_handoff_input(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenOnlyQuery>,
+    Json(input): Json<BrowserHandoffInput>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        ClientRequest::DispatchBrowserHandoffInput {
+            session_id: id,
+            input,
+        },
+    )
+    .await
+}
+
+async fn browser_handoff_relay_oauth(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenOnlyQuery>,
+    Json(body): Json<RelayOAuthBody>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        ClientRequest::RelayBrowserOAuthCallback {
+            session_id: id,
+            callback_url: body.callback_url,
+        },
+    )
+    .await
+}
+
+async fn browser_handoff_complete(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenOnlyQuery>,
+    body: Option<Json<CompleteHandoffBody>>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        ClientRequest::CompleteBrowserHandoff {
+            session_id: id,
+            note: body.and_then(|Json(b)| b.note),
+        },
+    )
+    .await
+}
+
+async fn browser_handoff_close(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenOnlyQuery>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        ClientRequest::CloseBrowserHandoff { session_id: id },
+    )
+    .await
 }
 
 fn resolve_peer_repo_path(

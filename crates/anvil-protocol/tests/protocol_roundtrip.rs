@@ -183,3 +183,73 @@ fn ops_code_frames_and_events_roundtrip() {
     assert_eq!(ev_chunk.topic(), SubscriptionTopic::Cluster);
     assert!(!ev_chunk.is_durable());
 }
+
+#[test]
+fn browser_cua_handoff_and_peer_rpc_roundtrip() {
+    use anvil_protocol::{
+        BrowserBackendKind, BrowserHandoffInput, BrowserHandoffSessionDto, BrowserHandoffStatus,
+        PeerBrowserRpcRequest, PeerBrowserRpcResponse,
+    };
+
+    assert_eq!(
+        BrowserBackendKind::parse_loose("browseros"),
+        Some(BrowserBackendKind::BrowserOsNeo)
+    );
+    assert_eq!(
+        BrowserBackendKind::parse_loose("cua-driver"),
+        Some(BrowserBackendKind::CuaDriver)
+    );
+    assert_eq!(
+        BrowserBackendKind::parse_loose("cdp"),
+        Some(BrowserBackendKind::ChromiumCdp)
+    );
+
+    let session = BrowserHandoffSessionDto {
+        session_id: "brw-handoff-test1".into(),
+        node_id: NodeId::new("node-arch"),
+        node_label: "archlinux".into(),
+        backend: BrowserBackendKind::CuaDriver,
+        title: "Sign in to OpenAI Codex".into(),
+        reason: "Complete OAuth consent in browser".into(),
+        target_url: Some("https://auth.openai.com/oauth/authorize".into()),
+        current_url: Some("https://auth.openai.com/oauth/authorize".into()),
+        page_title: Some("Sign in".into()),
+        oauth_url: Some("https://auth.openai.com/oauth/authorize".into()),
+        callback_port: Some(1455),
+        profile: "default".into(),
+        cdp_port: Some(9222),
+        interactive_stream: true,
+        status: BrowserHandoffStatus::WaitingForUser,
+        completion_note: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let ev = DaemonEvent::BrowserHandoffUpdated {
+        session: session.clone(),
+    };
+    assert_eq!(ev.topic(), SubscriptionTopic::Cluster);
+    assert!(ev.is_durable());
+    let ev_json = serde_json::to_string(&ev).expect("encode handoff event");
+    let ev_back: DaemonEvent = serde_json::from_str(&ev_json).expect("decode handoff event");
+    assert_eq!(ev_back, ev);
+
+    let rpc_req = PeerBrowserRpcRequest::DispatchCdpInput {
+        profile: "default".into(),
+        session_id: "brw-handoff-test1".into(),
+        input: BrowserHandoffInput::Click { x: 420.0, y: 310.0 },
+    };
+    let rjson = serde_json::to_string(&rpc_req).expect("encode peer browser rpc");
+    let rback: PeerBrowserRpcRequest =
+        serde_json::from_str(&rjson).expect("decode peer browser rpc");
+    assert_eq!(rback, rpc_req);
+
+    let rpc_resp = PeerBrowserRpcResponse::OAuthCallbackRelayed {
+        status_code: 200,
+        target_url: "http://127.0.0.1:1455/auth/callback?code=ok".into(),
+        body_excerpt: "Signed in".into(),
+    };
+    let resp_json = serde_json::to_string(&rpc_resp).expect("encode rpc resp");
+    let resp_back: PeerBrowserRpcResponse =
+        serde_json::from_str(&resp_json).expect("decode rpc resp");
+    assert_eq!(resp_back, rpc_resp);
+}

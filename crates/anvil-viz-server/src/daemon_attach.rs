@@ -16,8 +16,9 @@ use anvil_iso::{
 };
 use anvil_projects::GlobalProjectContext;
 use anvil_protocol::{
-    ChatWidgetDto, ClientRequest, ClientResponsePayload, ClientSurface, DaemonEvent,
-    DaemonEventEnvelope, DaemonWireFrame, EventCursor, SubscriptionTopic, WorkspaceHostStatus,
+    BrowserHandoffSessionDto, ChatWidgetDto, ClientRequest, ClientResponsePayload, ClientSurface,
+    DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, EventCursor, SubscriptionTopic,
+    WorkspaceHostStatus,
 };
 
 use serde::{Deserialize, Serialize};
@@ -676,6 +677,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
 pub enum DaemonPumpUpdate {
     Viz(VizEvent),
     OpsCode(OpsCodeStreamEventDto),
+    BrowserHandoff(BrowserHandoffSessionDto),
     RuntimeReset,
     ClusterChanged,
     BurstConfigUpdated {
@@ -814,6 +816,12 @@ where
                                     },
                                 ))
                                 .await;
+                            }
+                            DaemonEvent::BrowserHandoffUpdated { session } => {
+                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                    cursor = envelope.cursor;
+                                }
+                                on_update(DaemonPumpUpdate::BrowserHandoff(session.clone())).await;
                             }
                             DaemonEvent::WorkspaceReplicated { .. } => {
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
