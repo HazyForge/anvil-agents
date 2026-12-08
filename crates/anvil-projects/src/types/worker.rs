@@ -343,17 +343,35 @@ impl ProjectProperties {
             + 1
     }
 
-    pub fn upsert_replica(&mut self, replica: WorkspaceReplica) {
-        if let Some(existing) = self.workspace_replicas.iter_mut().find(|r| {
-            r.worker_id == replica.worker_id
-                || (!replica.worker_label.is_empty()
+    pub fn upsert_replica(&mut self, mut replica: WorkspaceReplica) {
+        let same_replica = |r: &WorkspaceReplica, incoming: &WorkspaceReplica| -> bool {
+            r.worker_id == incoming.worker_id
+                || (!incoming.worker_label.is_empty()
                     && !r.worker_label.is_empty()
-                    && r.worker_label.eq_ignore_ascii_case(&replica.worker_label))
-        }) {
-            *existing = replica;
-        } else {
-            self.workspace_replicas.push(replica);
+                    && r.worker_label.eq_ignore_ascii_case(&incoming.worker_label))
+                || ((r.worker_id.is_local() || incoming.worker_id.is_local())
+                    && !r.path.is_empty()
+                    && r.path == incoming.path)
+        };
+
+        // Preserve canonical non-"local" worker_id & non-empty worker_label across any matching aliases.
+        let mut canonical_id = replica.worker_id.clone();
+        let mut canonical_label = replica.worker_label.clone();
+        for existing in &self.workspace_replicas {
+            if same_replica(existing, &replica) {
+                if canonical_id.is_local() && !existing.worker_id.is_local() {
+                    canonical_id = existing.worker_id.clone();
+                }
+                if canonical_label.is_empty() && !existing.worker_label.is_empty() {
+                    canonical_label = existing.worker_label.clone();
+                }
+            }
         }
+        replica.worker_id = canonical_id;
+        replica.worker_label = canonical_label;
+
+        self.workspace_replicas.retain(|r| !same_replica(r, &replica));
+        self.workspace_replicas.push(replica);
     }
 
     pub fn replica_for_worker(&self, worker: &str) -> Option<&WorkspaceReplica> {
@@ -951,5 +969,52 @@ pub struct HarnessEventRecord {
     pub summary: String,
     pub raw_json: String,
     pub timestamp: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replica(worker_id: &str, label: &str, path: &str, sync_generation: u64) -> WorkspaceReplica {
+        WorkspaceReplica {
+            worker_id: WorkerId::new(worker_id),
+            worker_label: label.to_string(),
+            path: path.to_string(),
+            branch: Some("main".to_string()),
+            head_commit: None,
+            sync_commit: None,
+            has_dirty_snapshot: false,
+            sync_generation,
+            last_synced_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn upsert_replica_deduplicates_local_alias_into_canonical_node_id() {
+        let mut props = ProjectProperties::default();
+        // Initial bind_workspace records a "local" alias before cluster sync resolves the node ID.
+        props.upsert_replica(replica("local", "", "/ws/pulse-echo", 1));
+        // JIT sync records the canonical node_id + host label for the same path.
+        props.upsert_replica(replica("node-wsl", "ubuntu-wsl", "/ws/pulse-echo", 2));
+        // A distinct peer node using the exact same filesystem path must remain separate.
+        props.upsert_replica(replica("node-arch", "archlinux", "/ws/pulse-echo", 3));
+
+        assert_eq!(props.workspace_replicas.len(), 2);
+        let wsl = props
+            .replica_for_worker("ubuntu-wsl")
+            .expect("ubuntu-wsl replica present");
+        assert_eq!(wsl.worker_id.as_str(), "node-wsl");
+        assert_eq!(wsl.sync_generation, 2);
+
+        // Subsequent "local" re-bind for the same path preserves canonical node_id and label.
+        props.upsert_replica(replica("local", "", "/ws/pulse-echo", 4));
+        assert_eq!(props.workspace_replicas.len(), 2);
+        let wsl_after = props
+            .replica_for_worker("ubuntu-wsl")
+            .expect("ubuntu-wsl replica preserved");
+        assert_eq!(wsl_after.worker_id.as_str(), "node-wsl");
+        assert_eq!(wsl_after.worker_label, "ubuntu-wsl");
+        assert_eq!(wsl_after.sync_generation, 4);
+    }
 }
 
