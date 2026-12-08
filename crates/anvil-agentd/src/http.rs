@@ -1,7 +1,7 @@
 //! Authenticated HTTP + WebSocket transport for mobile apps (chat slice), remote TUIs,
 //! desktop apps, Iso Studio, and peer-to-peer daemon replication & election RPCs.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anvil_protocol::{
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::config::DaemonAuthMode;
 use crate::mobile_web::{mobile_chat_html, mobile_manifest_json};
 use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
 use crate::remote_ops::{serve_peer_ops_events_ws, serve_peer_ops_exec_ws};
@@ -34,7 +35,38 @@ use crate::remote_worker::{
 pub struct HttpState {
     pub mesh: PeerMeshManager,
     pub admin_token: Option<String>,
+    pub auth_mode: DaemonAuthMode,
     pub allow_unauthenticated_loopback: bool,
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                // CGNAT / Tailscale / NetBird overlay space (100.64.0.0/10)
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_or_private_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00 // Unique Local Address (fc00::/7)
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local (fe80::/10)
+        }
+    }
+}
+
+fn allows_unauthenticated_client(state: &HttpState, remote: SocketAddr) -> bool {
+    match state.auth_mode {
+        DaemonAuthMode::Local => is_local_or_private_ip(remote.ip()),
+        DaemonAuthMode::Paired => state.allow_unauthenticated_loopback && remote.ip().is_loopback(),
+        DaemonAuthMode::Strict => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +162,7 @@ fn authorize_client(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    if state.allow_unauthenticated_loopback && remote.ip().is_loopback() {
+    if allows_unauthenticated_client(state, remote) {
         return Ok(ClientAuthLevel::Admin);
     }
 
@@ -159,9 +191,20 @@ fn authorize_peer(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCo
     }
 }
 
-async fn health(State(state): State<Arc<HttpState>>) -> Json<Value> {
+async fn health(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+) -> Json<Value> {
     let h = state.mesh.runtime().health().await;
-    Json(serde_json::to_value(h).unwrap_or_else(|_| json!({"ok": true})))
+    let mut val = serde_json::to_value(h).unwrap_or_else(|_| json!({"ok": true}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("auth_mode".to_string(), json!(state.auth_mode.as_str()));
+        obj.insert(
+            "local_open_auth".to_string(),
+            json!(allows_unauthenticated_client(&state, remote)),
+        );
+    }
+    Json(val)
 }
 
 #[derive(Deserialize)]
@@ -418,7 +461,7 @@ async fn handle_ws(
                                     } else if state.mesh.runtime().store().verify_device_token(tok).ok().flatten().is_some() {
                                         auth_level = Some(ClientAuthLevel::PairedDevice);
                                     }
-                                } else if state.allow_unauthenticated_loopback && remote.ip().is_loopback() {
+                                } else if allows_unauthenticated_client(&state, remote) {
                                     auth_level = Some(ClientAuthLevel::Admin);
                                 }
                             }

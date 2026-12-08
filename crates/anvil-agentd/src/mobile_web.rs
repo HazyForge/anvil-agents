@@ -460,6 +460,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   const state = {
     baseUrl: window.location.origin,
     token: "",
+    localOpenAuth: false,
     deviceLabel: "iPhone",
     ws: null,
     reconnectTimer: null,
@@ -546,7 +547,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
 
   function renderTopology() {
     const topo = $("topology");
-    if (!state.token) {
+    if (!state.token && !state.localOpenAuth) {
       topo.textContent = "Pair to connect";
       return;
     }
@@ -573,7 +574,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     $("info-leader").textContent = roleName === "leader" ? `${selfLabel} (this node)` : (leaderLabel || state.cluster?.leader_addr || "-");
     $("info-cursor").textContent = `t${state.headCursor.term}:s${state.headCursor.seq}`;
     $("info-llm").textContent = state.health ? `${state.health.llm_provider} / ${state.health.llm_model}` : "-";
-    $("info-device").textContent = state.deviceLabel || "-";
+    $("info-device").textContent = state.token
+      ? (state.deviceLabel || "-")
+      : (state.localOpenAuth ? `Local mode (${state.health?.auth_mode || "local"})` : "-");
     renderWorkerBar();
   }
 
@@ -1131,7 +1134,10 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
 
   function openWebSocket() {
     const wsBase = state.baseUrl.replace(/\/$/, "").replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-    const ws = new WebSocket(`${wsBase}/v1/ws?token=${encodeURIComponent(state.token)}`);
+    const wsUrl = state.token
+      ? `${wsBase}/v1/ws?token=${encodeURIComponent(state.token)}`
+      : `${wsBase}/v1/ws`;
+    const ws = new WebSocket(wsUrl);
     state.ws = ws;
 
     ws.onopen = () => {
@@ -1141,7 +1147,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         op: "hello",
         protocol_version: 1,
         client: { client_id: "pwa-" + uuid().slice(0, 8), surface: "mobile", label: state.deviceLabel },
-        token: state.token,
+        ...(state.token ? { token: state.token } : {}),
       }));
     };
 
@@ -1172,7 +1178,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     ws.onclose = () => {
       if (state.ws !== ws) return;
       state.ws = null;
-      if (state.token) {
+      if (state.token || state.localOpenAuth) {
         setPhase("reconnecting");
         scheduleReconnect();
       }
@@ -1185,7 +1191,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     const delay = state.reconnectDelay;
     state.reconnectDelay = Math.min(delay * 1.7, 15000);
     state.reconnectTimer = setTimeout(() => {
-      if (state.token) hydrateAndConnect();
+      if (state.token || state.localOpenAuth) hydrateAndConnect();
     }, delay);
   }
 
@@ -1342,13 +1348,29 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     setView("pair");
   };
 
-  // Boot
-  const hasCodeInHash = loadCreds();
-  if (state.token && !hasCodeInHash) {
-    hydrateAndConnect();
-  } else {
+  // Boot: auto-connect directly when daemon is running in frictionless `--auth-mode local`.
+  async function boot() {
+    const hasCodeInHash = loadCreds();
+    if (state.token && !hasCodeInHash) {
+      await hydrateAndConnect();
+      return;
+    }
+    if (!hasCodeInHash) {
+      try {
+        const res = await fetch(state.baseUrl.replace(/\/$/, "") + "/v1/health");
+        if (res.ok) {
+          const h = await res.json();
+          if (h && h.local_open_auth === true) {
+            state.localOpenAuth = true;
+            await hydrateAndConnect();
+            return;
+          }
+        }
+      } catch {}
+    }
     setView("pair");
   }
+  boot();
 })();
 </script>
 </body>

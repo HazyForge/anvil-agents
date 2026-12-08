@@ -1711,3 +1711,66 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn auth_mode_local_allows_frictionless_access_while_strict_requires_token() {
+    use anvil_agentd::DaemonAuthMode;
+
+    let dir_local = temp_dir("auth-local");
+    let dir_strict = temp_dir("auth-strict");
+    let port_local = free_local_port();
+    let port_strict = free_local_port();
+
+    let mut cfg_local = fast_node_config(dir_local.clone(), "node-local-auth", port_local, vec![], None);
+    cfg_local.auth_mode = DaemonAuthMode::Local;
+    cfg_local.allow_unauthenticated_loopback = false;
+
+    let mut cfg_strict = fast_node_config(dir_strict.clone(), "node-strict-auth", port_strict, vec![], None);
+    cfg_strict.auth_mode = DaemonAuthMode::Strict;
+    cfg_strict.allow_unauthenticated_loopback = true;
+
+    let d_local = DaemonServer::start(cfg_local).await.expect("start local-mode daemon");
+    let d_strict = DaemonServer::start(cfg_strict).await.expect("start strict-mode daemon");
+
+    let local_url = d_local.http_url().unwrap();
+    let strict_url = d_strict.http_url().unwrap();
+
+    // Local mode advertises local_open_auth=true and accepts unauthenticated HTTP + WS!
+    let health_local: serde_json::Value = reqwest::get(format!("{local_url}/v1/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_local["auth_mode"], "local");
+    assert_eq!(health_local["local_open_auth"], true);
+
+    let local_client = DaemonClient::remote(&local_url, None);
+    let cluster = local_client
+        .cluster_status()
+        .await
+        .expect("local mode accepts unauthenticated /v1/rpc");
+    assert_eq!(cluster.self_node.node_id.as_str(), "node-local-auth");
+
+    // Explicit bogus token is STILL rejected even in local mode.
+    let bad_tok_client = DaemonClient::remote(&local_url, Some("bogus-token".into()));
+    assert!(bad_tok_client.cluster_status().await.is_err());
+
+    // Strict mode rejects unauthenticated calls even on loopback!
+    let health_strict: serde_json::Value = reqwest::get(format!("{strict_url}/v1/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_strict["auth_mode"], "strict");
+    assert_eq!(health_strict["local_open_auth"], false);
+
+    let strict_unauth = DaemonClient::remote(&strict_url, None);
+    assert!(strict_unauth.cluster_status().await.is_err());
+
+    d_strict.shutdown().await;
+    d_local.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_local);
+    let _ = std::fs::remove_dir_all(&dir_strict);
+}

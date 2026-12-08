@@ -112,7 +112,7 @@ Wants=anvil-netbird.service
 Type=simple
 WorkingDirectory=$DATA_DIR
 Environment=PATH=$SERVICE_PATH
-ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind 0.0.0.0:4180 --advertise http://${LEADER_IP}:4180 --node-label ubuntu-wsl --mesh static --failover availability --peer http://${LEADER_IP}:4181
+ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind 0.0.0.0:4180 --advertise http://${LEADER_IP}:4180 --node-label ubuntu-wsl --mesh static --failover availability --auth-mode local --peer http://${LEADER_IP}:4181
 Restart=always
 RestartSec=2
 

@@ -116,6 +116,7 @@ impl DaemonServer {
             let state = HttpState {
                 mesh: mesh.clone(),
                 admin_token: config.admin_token.clone(),
+                auth_mode: config.auth_mode,
                 allow_unauthenticated_loopback: config.allow_unauthenticated_loopback,
             };
             let app = build_http_router(state);

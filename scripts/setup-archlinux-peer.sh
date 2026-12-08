@@ -110,7 +110,7 @@ Wants=network-online.target
 Type=simple
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/anvil-agentd run --data-dir ${DATA_DIR} --socket ${SOCKET_PATH} --http-bind ${HTTP_BIND} --advertise ${ADVERTISE_URL} --node-label ${NODE_LABEL} --mesh static --failover availability --peer ${LEADER_URL}
+ExecStart=/usr/local/bin/anvil-agentd run --data-dir ${DATA_DIR} --socket ${SOCKET_PATH} --http-bind ${HTTP_BIND} --advertise ${ADVERTISE_URL} --node-label ${NODE_LABEL} --mesh static --failover availability --auth-mode local --peer ${LEADER_URL}
 Restart=always
 RestartSec=2
 

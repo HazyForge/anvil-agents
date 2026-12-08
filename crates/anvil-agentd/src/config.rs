@@ -10,6 +10,43 @@ use anvil_runtime::{AnvilRuntimeConfig, OpsCodePolicy};
 /// Default HTTP/WS port for `anvil-agentd` (distinct from `anvil-viz-server`'s 4177).
 pub const DEFAULT_HTTP_PORT: u16 = 4180;
 
+/// Client HTTP/WS authentication posture for `anvil-agentd`.
+///
+/// - `Paired` (default): requires admin or paired-device bearer tokens for non-loopback HTTP/WS
+///   calls (loopback remains frictionless when `allow_unauthenticated_loopback` is true).
+/// - `Local`: frictionless local/LAN/mesh experimentation mode — allows unauthenticated HTTP/WS
+///   requests from loopback and private/RFC1918/overlay networks (e.g. `10.0.0.x`, `100.64.x.x`,
+///   `192.168.x.x`) so `/mobile`, Studio, and remote CLIs connect without pairing while still
+///   rejecting explicit invalid/revoked bearer tokens and non-private public IPs.
+/// - `Strict`: requires a valid bearer/OIDC token on every HTTP/WS call including loopback
+///   (target posture once ZITADEL OIDC is attached).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DaemonAuthMode {
+    #[default]
+    Paired,
+    Local,
+    Strict,
+}
+
+impl DaemonAuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Paired => "paired",
+            Self::Local => "local",
+            Self::Strict => "strict",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "paired" | "default" | "token" => Some(Self::Paired),
+            "local" | "dev" | "open" | "insecure" | "none" => Some(Self::Local),
+            "strict" | "oidc" | "zitadel" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
 /// Full configuration for launching an `anvil-agentd` server instance.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -27,6 +64,7 @@ pub struct DaemonConfig {
     pub failover_policy: FailoverPolicy,
     pub cluster_token: Option<String>,
     pub admin_token: Option<String>,
+    pub auth_mode: DaemonAuthMode,
     pub allow_unauthenticated_loopback: bool,
     pub heartbeat_interval: Duration,
     pub election_timeout: Duration,
@@ -62,6 +100,10 @@ impl Default for DaemonConfig {
             admin_token: std::env::var("ANVIL_ADMIN_TOKEN")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            auth_mode: std::env::var("ANVIL_AUTH_MODE")
+                .ok()
+                .and_then(|raw| DaemonAuthMode::parse_loose(&raw))
+                .unwrap_or(DaemonAuthMode::Paired),
             allow_unauthenticated_loopback: true,
             heartbeat_interval: Duration::from_millis(1500),
             election_timeout: Duration::from_millis(5000),

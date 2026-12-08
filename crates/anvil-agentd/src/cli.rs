@@ -14,7 +14,9 @@ use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::client::DaemonClient;
-use crate::config::{DEFAULT_HTTP_PORT, DaemonConfig, default_data_dir, default_socket_path};
+use crate::config::{
+    DEFAULT_HTTP_PORT, DaemonAuthMode, DaemonConfig, default_data_dir, default_socket_path,
+};
 use crate::server::DaemonServer;
 
 pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
@@ -100,6 +102,7 @@ COMMON DAEMON RUN/START OPTIONS:
   --failover POLICY         Leader failover policy: auto | availability | quorum (default: auto)
   --cluster-token SECRET    Shared cluster secret for /v1/peer/* RPCs (or ANVIL_CLUSTER_TOKEN)
   --admin-token SECRET      Operator bearer token for remote admin RPCs (or ANVIL_ADMIN_TOKEN)
+  --auth-mode MODE          HTTP/WS auth posture: paired | local | strict (or ANVIL_AUTH_MODE)
   --checkpoint-secs N       Periodic builder checkpoint interval in seconds (default: 90, 0=off)
   --ops-code-mode MODE      Ops code execution mode: cluster | local_only | disabled (default: cluster)
   --ops-languages LIST      Comma-separated allowed ops script languages (default: all)
@@ -200,6 +203,16 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 i += 1;
                 let v = args.get(i).ok_or("--admin-token requires a value")?;
                 cfg.admin_token = Some(v.clone());
+            }
+            "--auth-mode" => {
+                i += 1;
+                let v = args.get(i).ok_or("--auth-mode requires a value")?;
+                cfg.auth_mode = DaemonAuthMode::parse_loose(v).ok_or_else(|| {
+                    format!("unknown --auth-mode '{v}' (use paired|local|strict)")
+                })?;
+                if matches!(cfg.auth_mode, DaemonAuthMode::Strict) {
+                    cfg.allow_unauthenticated_loopback = false;
+                }
             }
             "--checkpoint-secs" => {
                 i += 1;
