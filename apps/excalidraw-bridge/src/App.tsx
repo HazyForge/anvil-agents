@@ -412,18 +412,30 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         detail: s("action_summary") || `${s("title")} → ${s("project_id") || s("lane")}`,
         color: "#0284c7",
       };
-    case "responder_started":
+    case "responder_started": {
+      const lane = s("lane");
+      const pid = s("project_id");
+      const isOps = lane === "system_ops";
       return {
-        badge: `${(s("project_id") || s("lane")).toUpperCase()} CALLING`,
-        detail: `AI building calling ${s("model") || "unknown"}`,
-        color: "#15803d",
+        badge: isOps ? "SYSTEM OPS CALLING" : `${(pid || lane).toUpperCase()} CALLING`,
+        detail: isOps && pid
+          ? `System Ops calling ${s("model") || "unknown"} (delegated by ${pid})`
+          : `AI building calling ${s("model") || "unknown"}`,
+        color: isOps ? "#0891b2" : "#15803d",
       };
-    case "responder_completed":
+    }
+    case "responder_completed": {
+      const lane = s("lane");
+      const pid = s("project_id");
+      const isOps = lane === "system_ops";
       return {
-        badge: `${(s("project_id") || s("lane")).toUpperCase()} DONE`,
-        detail: `${s("model") || "unknown"} answered (${n("output_tokens")} out tokens)`,
-        color: "#15803d",
+        badge: isOps ? "SYSTEM OPS DONE" : `${(pid || lane).toUpperCase()} DONE`,
+        detail: isOps && pid
+          ? `System Ops answered for ${pid} on ${s("model") || "unknown"} (${n("output_tokens")} out tokens)`
+          : `${s("model") || "unknown"} answered (${n("output_tokens")} out tokens)`,
+        color: isOps ? "#0891b2" : "#15803d",
       };
+    }
     case "project_tool_call_started":
       return {
         badge: `AI TOOL · ${s("tool_name")}`,

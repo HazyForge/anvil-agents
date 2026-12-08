@@ -157,6 +157,7 @@ pub struct AnvilRuntime {
     data_dir: Option<PathBuf>,
     default_peer_port: u16,
     enable_live_llm: bool,
+    extra_capabilities: Vec<String>,
     outbound_batch_config: OutboundBatchConfig,
     ai_components: ResolvedAiComponents,
     daemon_store: Arc<DaemonStore>,
@@ -360,6 +361,7 @@ impl AnvilRuntime {
             data_dir: config.data_dir,
             default_peer_port: config.default_peer_port,
             enable_live_llm: config.enable_live_llm,
+            extra_capabilities: config.extra_capabilities,
             outbound_batch_config: config.outbound_batch_config,
             ai_components: ai_components.clone(),
             daemon_store,
@@ -930,6 +932,9 @@ impl AnvilRuntime {
                             )
                             .await;
                         let _ = pump.await;
+                        if res.ok {
+                            rt.refresh_local_platform_capabilities().await;
+                        }
 
                         let excerpt = build_ops_output_excerpt(&res);
                         let _ = rt.emit_event(DaemonEvent::OpsCodeFinished {
@@ -1067,6 +1072,33 @@ impl AnvilRuntime {
     /// Categorizer, General Q, System Ops, and Project Manager context.
     pub async fn cluster_node_summaries(&self) -> Vec<ClusterNodeSummary> {
         self.leadership.cluster_node_summaries()
+    }
+
+    /// Re-probe local host capabilities (`cargo`, `node`, `python`, etc.), re-apply persisted
+    /// operator overrides, and propagate immediately to `LeadershipController` + `WorkerRegistry`
+    /// so newly installed toolchains appear live across heartbeats without restarting the daemon.
+    pub async fn refresh_local_platform_capabilities(&self) -> NodePlatform {
+        let mut probed = probe_local_platform(&self.extra_capabilities);
+        let persisted_add = load_meta_string_list(&self.daemon_store, "node:capabilities_add");
+        let persisted_remove =
+            load_meta_string_list(&self.daemon_store, "node:capabilities_remove");
+        if !persisted_add.is_empty() || !persisted_remove.is_empty() {
+            probed = apply_capability_updates(probed, &persisted_add, &persisted_remove);
+        }
+        self.leadership.set_self_platform(probed.clone());
+        self.workers()
+            .register_worker_host_with_platform(
+                WorkerId::new(self.identity.node_id.as_str()),
+                self.identity.label.clone(),
+                true,
+                true,
+                probed.os.clone(),
+                probed.environment.clone(),
+                probed.arch.clone(),
+                probed.capabilities.clone(),
+            )
+            .await;
+        probed
     }
 
     /// Add or remove custom capability tags on this daemon node (persisted in `daemon.db`) and

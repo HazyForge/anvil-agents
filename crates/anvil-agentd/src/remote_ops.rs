@@ -145,7 +145,11 @@ pub async fn serve_peer_ops_exec_ws(
         }
     }
 
-    let _ = exec_task.await;
+    if let Ok(res) = exec_task.await
+        && res.ok
+    {
+        runtime.refresh_local_platform_capabilities().await;
+    }
 }
 
 /// Connect from Leader to a target peer's `GET /v1/peer/ops/ws`, stream live chunks into

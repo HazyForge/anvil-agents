@@ -3280,3 +3280,249 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
     assert_eq!(disp.len(), 1);
     assert_eq!(disp[0].0, "node-mac");
 }
+
+#[tokio::test]
+async fn failed_builder_start_rolls_back_active_work_item_and_releases_phantom_lease() {
+    use anvil_projects::{LeaseState, TrackedThread, WorkItemStatus};
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerError, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+
+    struct FailingStartBuilder {
+        worker_id: WorkerId,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for FailingStartBuilder {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Pi
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Pi,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: "gpt-6.2-sol".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: !path.is_empty(),
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc1234".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            Err(WorkerError::Process(
+                "spawn pi failed: No such file or directory".into(),
+            ))
+        }
+        async fn dispatch(
+            &self,
+            _project_id: &ProjectId,
+            _mode: DispatchMode,
+            _message: &str,
+        ) -> anvil_workers::Result<String> {
+            unreachable!("dispatch must not run when ensure_managed_thread fails")
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("hazy-trade");
+    let proj = Project::new("hazy-trade", "Hazy Trade")
+        .with_preferred_harness(HarnessKind::Pi, "gpt-6.2-sol")
+        .with_workspace(
+            WorkspaceBinding::on_worker("node-arch", "/var/lib/anvil-agentd/workspaces/hazy-trade")
+                .with_git_verified(true),
+        );
+    registry.register_project(proj).await.unwrap();
+
+    let workers = WorkerRegistry::new(std::env::temp_dir().join("anvil-pm-rollback-test"));
+    workers
+        .register_worker_host_with_platform(
+            WorkerId::new("node-arch"),
+            "archlinux".into(),
+            false,
+            true,
+            "linux".into(),
+            "wsl".into(),
+            "x86_64".into(),
+            vec!["archlinux".into(), "linux".into(), "wsl".into()],
+        )
+        .await;
+    let (ev_tx_stub, _) = broadcast::channel(16);
+    let (raw_tx_stub, _) = broadcast::channel(16);
+    workers
+        .register(Arc::new(FailingStartBuilder {
+            worker_id: WorkerId::new("node-arch"),
+            ev_tx: ev_tx_stub,
+            raw_tx: raw_tx_stub,
+        }))
+        .await;
+
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-1",
+            "add_todo",
+            json!({
+                "title": "Add State Summary Helper",
+                "prompt": "Implement describe_state_summary and run cargo test",
+                "priority": 0
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-2",
+            "feed_builder",
+            json!({
+                "work_ids": ["wi-1"],
+                "worker_id": "node-arch",
+                "prompt": "Implement describe_state_summary and run cargo test"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text(
+        "Builder failed to start on archlinux; rolled back cleanly.",
+    ));
+
+    let organizer = HarnessProjectOrganizer::new(mock).with_workers(workers);
+    let (ev_tx, _) = broadcast::channel(64);
+    let _out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-rollback".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Add State Summary Helper".into(),
+                directive: "Implement describe_state_summary on archlinux".into(),
+                priority: 0,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize should complete cleanly after builder start error");
+
+    // 1. Work item wi-1 MUST be rolled back to Queued (not stuck Active!).
+    let stack = registry.project_stack(&pid).await.unwrap();
+    let wi1 = stack
+        .queued
+        .iter()
+        .find(|i| i.id == WorkItemId::new("wi-1"))
+        .expect("wi-1 must be rolled back into queued");
+    assert_eq!(
+        wi1.status,
+        WorkItemStatus::Queued,
+        "failed feed_builder must roll back newly activated work item to Queued"
+    );
+
+    // 2. Zero open leases may remain (newly created lease must be Released!).
+    let active_leases = registry.list_active_leases(&pid).await.unwrap();
+    assert!(
+        active_leases.is_empty(),
+        "failed feed_builder must NOT leave a phantom ACTIVE StackLease behind: {active_leases:?}"
+    );
+    let recent_leases = registry.list_leases(&pid, 5).await.unwrap();
+    assert_eq!(recent_leases.len(), 1);
+    assert_eq!(recent_leases[0].state, LeaseState::Released);
+}

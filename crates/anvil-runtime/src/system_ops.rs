@@ -30,7 +30,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::runtime::AnvilRuntime;
 
-const SYSTEM_OPS_MAX_TURNS: usize = 8;
+const SYSTEM_OPS_MAX_TURNS: usize = 20;
 
 const SYSTEM_OPS_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' System Ops & Cluster Agent (`OPS` primitive gate).
 
@@ -50,11 +50,11 @@ Core Principles:
    - Use `generate_node_join_guide` when the remote machine doesn't have `anvil-agentd` running yet (e.g. setting up Arch Linux or a Mac for iOS builds). NEVER leak raw secret tokens — always use `$ANVIL_CLUSTER_TOKEN`.
 4. Live Host & Peer Diagnostics via `run_ops_code`:
    - Use `run_ops_code` to execute a concise, self-contained script (`python` by default, or `bash`, `sh`, `node`, `ruby`, `powershell`) on the local daemon (`target_node` omitted/`"local"`), a specific peer (`target_node: "archlinux"`), or `"all"` online cluster nodes in parallel!
-   - Prefer ONE focused script that gathers, filters, and prints clean structured output (e.g. systemd service status/logs, listening ports, disk/memory/CPU, installed tools/versions, PATH, git/repo status, network routes) rather than chaining many noisy calls. Check node capabilities first — if a node like `archlinux` doesn't have `python` installed yet, use `bash` or `sh`!
+   - **Batch related checks/installs into 1-2 clean scripts** (instead of 6+ separate tiny `run_ops_code` calls) so work finishes quickly and leaves turns to summarize cleanly. Check node capabilities first — if a node like `archlinux` doesn't have `python` installed yet, use `bash` or `sh`!
    - Output streams live to connected cluster surfaces (CLI/Studio/Peers) while running, so keep stdout concise and readable. NEVER print secrets or raw tokens, and avoid destructive mutations unless the user explicitly requested them.
 5. Delegated Project Manager Ops Packets (Autonomous Environment & Node Prep):
    - Requests may be delegated internally by a Project Manager AI (`[Delegated from Project Manager: <project_id>]`, e.g. `hazy-trade` needing `archlinux` prepared to build/test a project) instead of interrupting the human user.
-   - When handling a PM-delegated packet: inspect the target node (`inspect_cluster_nodes` + `run_ops_code`), diagnose what is missing or broken (toolchains like `cargo`/`rustc`/`python`/`node`/`git`, `PATH`, packages, permissions, peer connection), fix/install safe non-destructive local dev prerequisites when feasible on the target machine, verify readiness with a concrete check command, and return a crisp report starting with `READY:` (including verified tool paths/versions) or `MANUAL_BLOCKER:` (only if something genuinely requires human credentials, missing hardware like macOS for iOS builds, or destructive confirmation).
+   - When handling a PM-delegated packet: inspect the target node (`inspect_cluster_nodes` + 1 batched `run_ops_code` diagnostic script), diagnose what is missing or broken (toolchains like `cargo`/`rustc`/`python`/`node`/`git`, `PATH`, packages, permissions, peer connection, AND builder CLI availability + auth status such as `codex login status` vs `pi` auth!), fix/install safe non-destructive local dev prerequisites when feasible on the target machine, verify readiness with a concrete check command, and return a crisp report starting with `READY:` (including verified tool paths/versions AND which coding harness — e.g. `codex` or `pi` — is both installed AND authenticated to run immediately!) or `MANUAL_BLOCKER:` (only if something genuinely requires human credentials, missing hardware like macOS for iOS builds, or destructive confirmation). Always leave your final turn to emit that concise report!
 6. Internal Runtime Configuration & Capabilities:
    - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
@@ -964,7 +964,8 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
         let mut builder = Harness::builder(self.model.clone())
             .system_prompt(SYSTEM_OPS_SYSTEM_PROMPT)
             .hook(hook)
-            .max_turns(SYSTEM_OPS_MAX_TURNS);
+            .max_turns(SYSTEM_OPS_MAX_TURNS)
+            .tool_timeout(Some(Duration::from_secs(300)));
         for tool in self.build_tools() {
             builder = builder.tool_arc(tool);
         }

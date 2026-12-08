@@ -151,12 +151,12 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
      3. **Evaluating Review / `grill-me` Findings:** When a `read_only` review or `grill-me` builder finishes (`agent_settled`), read its output (`inspect_working_thread` + `read_thread_entries`), mark the review item `completed` and settle its lease, and evaluate whether its findings should be acted on: summarize the key findings and your recommendation concisely in Chat (`publish_update(kind="result")`, or `kind="question", requires_reply=true` when adopting the review's changes needs the user's decision unless the user already told you to apply fixes automatically).
 
 10. Autonomous System Ops Delegation (`consult_system_ops` — Do NOT Bounce Fixable Host/Env Issues To The User):
-    - Whenever preparing, syncing, building, or running work on a target machine (e.g. `archlinux`, `ubuntu-wsl`, or a peer node) hits an **environment, toolchain, package, service, or peer-connectivity problem** — such as `"the environment isn't set up on archlinux"`, missing `cargo`/`rustc`/`python`/`node`/`git`, broken PATH, unhealthy daemon/peer, or missing host setup — **DO NOT immediately send a blocker to the user via `publish_update`!**
+    - Whenever preparing, syncing, building, or running work on a target machine (e.g. `archlinux`, `ubuntu-wsl`, or a peer node) hits an **environment, toolchain, package, service, or peer-connectivity problem** — such as `"the environment isn't set up on archlinux"`, missing `cargo`/`rustc`/`python`/`node`/`git`, missing/unauthenticated builder CLI, broken PATH, unhealthy daemon/peer, or missing host setup — **DO NOT immediately send a blocker to the user via `publish_update`!**
     - Instead, proactively decide at the edge to dispatch an internal ops packet to the **System Ops & Cluster Gate (`lane_ops`)** via `consult_system_ops(topic, target_node, directive, delivery_mode)`:
-      - `delivery_mode="sync"` *(default)*: System Ops immediately inspects and fixes/prepares the target machine (using `run_ops_code` and cluster tools, streaming live output to Studio/Mobile/CLI) and hands its verified report straight back to you in this turn so you can immediately proceed to `feed_builder`!
-      - `delivery_mode="async_packet"`: schedules an asynchronous ops packet to `lane_ops` and returns immediately; once System Ops completes, a return `OPS` packet (`source_kind="system_ops"`) automatically lands at your Docking Pad (`DOCK`) and wakes your PM Inbox Queue so you can dispatch/resume the blocked task automatically!
+      - `delivery_mode="async_packet"`: **PREFER THIS for package installs, toolchain setup, or multi-step host provisioning!** It schedules an asynchronous ops packet to `lane_ops` and returns immediately so live Ops output streams cleanly to Studio/Mobile/CLI and you can emit a brief progress update; once System Ops finishes, a return `OPS` packet (`source_kind="system_ops"`) automatically docks at your Docking Pad (`DOCK`) and wakes your PM Inbox Queue so you can immediately launch `feed_builder`!
+      - `delivery_mode="sync"`: best for quick (<30s) probes/checks where System Ops returns its verified report straight back to you in this same turn so you can immediately proceed to `feed_builder`.
     - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms the issue genuinely requires manual user action (for example: private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval).
-    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), act on its findings directly (proceed to `feed_builder` if ready, or escalate cleanly if unfixable) — never re-delegate the exact same ops request in a loop.
+    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if ready (and no builder is `Busy`), immediately call `feed_builder` (using an installed + authenticated harness noted by System Ops, e.g. `harness="codex"` if `pi` lacks auth on that node) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -506,6 +506,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let mut builder = Harness::builder(self.model.clone())
             .system_prompt(PROJECT_FLOOR_SYSTEM_PROMPT)
             .max_turns(PROJECT_FLOOR_MAX_TURNS)
+            .tool_timeout(Some(std::time::Duration::from_secs(240)))
             .tool_error_as_result(true)
             .hook(hook);
 
@@ -1768,7 +1769,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "delivery_mode": {
                                 "type": ["string", "null"],
                                 "enum": ["sync", "async_packet", "packet", null],
-                                "description": "'sync' (default) waits for System Ops' live fix/report in this turn; 'async_packet' schedules an asynchronous ops packet whose return report docks back into this project's PM Inbox Queue automatically."
+                                "description": "'async_packet' (RECOMMENDED for package/toolchain installs or multi-step host provisioning) schedules an asynchronous ops packet whose return report docks back into this project's PM Inbox Queue automatically; 'sync' (default) waits for quick (<30s) probes/checks in this same turn."
                             }
                         },
                         "required": ["directive"],
@@ -4343,14 +4344,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let prompt = if is_system_ops_return {
                     format!(
                         "## Trigger: System Ops Agent Return Packet (`lane_ops` -> `{project_id}` DOCK · {} · source=`{}`)\n\
-                         You previously delegated a host/environment/peer ops packet to the System Ops & Cluster Gate (`lane_ops`) instead of interrupting the user. System Ops has now finished and delivered its verified report back to your Docking Pad!\n\
+                         You previously delegated a host/environment/peer ops packet to the System Ops & Cluster Gate (`lane_ops`) instead of interrupting the user. System Ops has now finished and delivered its report back to your Docking Pad!\n\
                          - Packet label: {}\n\
                          - System Ops Report:\n{}\n\n\
                          ## Instructions For Project Manager\n\
-                         1. FIRST call `inspect_working_thread` to verify open work items, workspace bindings, and active leases.\n\
-                         2. If System Ops confirmed the target environment/node is now ready, immediately proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user!\n\
-                         3. If System Ops explicitly reported an unfixable manual blocker (e.g. missing credentials or physical hardware), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` summarizing what System Ops already verified.\n\
-                         4. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host issue emerged.\n\n\
+                         1. FIRST call `inspect_working_thread` to verify open/queued work items, workspace bindings, active leases, AND whether any builder thread is actually `busy` vs `idle`.\n\
+                         2. CRITICAL: NEVER call `leave_undisturbed` if no builder is actually `busy` and queued/pending work still needs to run!\n\
+                         3. If System Ops confirmed the target environment/node is now ready (or prepared the needed toolchains/harnesses), IMMEDIATELY proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user! If System Ops noted that a specific harness (e.g. `codex`) is installed AND authenticated on that node while the project's default harness (`pi`) is unauthenticated, explicitly pass `harness=\"codex\"` (the authenticated harness) to `feed_builder`.\n\
+                         4. If System Ops reported an unfixable manual blocker OR failed before the target environment was ready and no builder is running, either verify/attempt dispatch if the prerequisite is already installed, or escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` summarizing what System Ops already completed and what remains.\n\
+                         5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host issue emerged.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                          ## GlobalProjectContext\n{}\n",
                         signal.trigger_reason,
@@ -5056,6 +5058,10 @@ async fn dispatch_to_builder(
         None
     };
 
+    // Preserve pre-dispatch lease snapshot so we can cleanly roll back if starting or
+    // dispatching to the builder fails (never leave phantom ACTIVE leases or stuck Active items!).
+    let prior_lease = existing_for_harness.clone();
+
     // Build candidate lease & run deterministic conflict guard BEFORE activating items or spawning!
     let candidate_lease: Option<StackLease> = match existing_for_harness {
         Some(mut existing) => {
@@ -5136,17 +5142,30 @@ async fn dispatch_to_builder(
         }
     }
 
-    // Mark fed queued item(s) `Active` on our Outside Stack when dispatching fresh work.
+    // Mark fed queued item(s) `Active` on our Outside Stack when dispatching fresh work,
+    // remembering which items we transitioned from `Queued` so we can roll them back on failure.
+    let mut newly_activated_work_ids: Vec<WorkItemId> = Vec::new();
     if mode == DispatchMode::Prompt {
+        let current_stack = reg.project_stack(pid).await.ok();
         for wid in &work_ids {
-            let _ = reg
+            let item_id = WorkItemId::new(wid.clone());
+            let was_queued = current_stack
+                .as_ref()
+                .map(|s| s.queued.iter().any(|i| i.id == item_id))
+                .unwrap_or(false);
+            if reg
                 .sync_work_status(
                     pid,
-                    &WorkItemId::new(wid.clone()),
+                    &item_id,
                     WorkItemStatus::Active,
                     Some(format!("dispatched to {harness} ({})", binding.worker_id)),
                 )
-                .await;
+                .await
+                .is_ok()
+                && was_queued
+            {
+                newly_activated_work_ids.push(item_id);
+            }
         }
     }
 
@@ -5187,6 +5206,18 @@ async fn dispatch_to_builder(
     {
         Ok(t) => t,
         Err(e) => {
+            rollback_failed_dispatch(
+                reg,
+                workers,
+                pid,
+                &base_binding,
+                harness,
+                &newly_activated_work_ids,
+                active_lease.as_ref(),
+                prior_lease.as_ref(),
+                &format!("builder start failed: {e}"),
+            )
+            .await;
             return Ok(ToolOutput::error(format!(
                 "failed to start managed {harness} builder thread on `{}`: {e}",
                 binding.compact_label()
@@ -5218,12 +5249,13 @@ async fn dispatch_to_builder(
         .unwrap_or_default();
 
     // Bind the authoritative `thread_id` onto the lease if it changed from the initial placeholder.
-    if let Some(mut lease) = active_lease
+    let mut final_lease = active_lease;
+    if let Some(ref mut lease) = final_lease
         && lease.thread_id != tracked.thread_id
     {
         lease.thread_id = tracked.thread_id.clone();
         lease.updated_at = chrono::Utc::now();
-        let _ = reg.upsert_lease(lease).await;
+        let _ = reg.upsert_lease(lease.clone()).await;
     }
 
     match workers
@@ -5260,8 +5292,56 @@ async fn dispatch_to_builder(
                 }
             )))
         }
-        Err(e) => Ok(ToolOutput::error(format!("builder dispatch failed: {e}"))),
+        Err(e) => {
+            rollback_failed_dispatch(
+                reg,
+                workers,
+                pid,
+                &base_binding,
+                harness,
+                &newly_activated_work_ids,
+                final_lease.as_ref(),
+                prior_lease.as_ref(),
+                &format!("builder dispatch failed: {e}"),
+            )
+            .await;
+            Ok(ToolOutput::error(format!("builder dispatch failed: {e}")))
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_failed_dispatch(
+    reg: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    pid: &ProjectId,
+    base_binding: &WorkspaceBinding,
+    harness: HarnessKind,
+    newly_activated_work_ids: &[WorkItemId],
+    created_or_updated_lease: Option<&StackLease>,
+    prior_lease: Option<&StackLease>,
+    reason: &str,
+) {
+    for wid in newly_activated_work_ids {
+        let _ = reg
+            .sync_work_status(
+                pid,
+                wid,
+                WorkItemStatus::Queued,
+                Some(format!("returned to queue ({reason})")),
+            )
+            .await;
+    }
+    if let Some(prev) = prior_lease {
+        let _ = reg.upsert_lease(prev.clone()).await;
+    } else if let Some(created) = created_or_updated_lease {
+        let mut released = created.clone();
+        released.state = LeaseState::Released;
+        released.note = Some(format!("aborted: {}", truncate_str(reason, 180)));
+        released.updated_at = chrono::Utc::now();
+        let _ = reg.upsert_lease(released).await;
+    }
+    sync_all_active_stack_contracts(reg, workers, pid, base_binding, Some(harness)).await;
 }
 
 pub(crate) async fn render_completed_work_history(
