@@ -10,14 +10,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anvil_projects::{HarnessKind, WorkerId};
+use anvil_projects::{HarnessKind, ProjectId, WorkerId};
 use anvil_protocol::{
     ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodePlatform,
     PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatResponse,
+    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
+    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse,
     PeerRuntimeSnapshot, PeerVoteResponse, WireError, WireErrorCode,
 };
 use anvil_runtime::{
     AnvilRuntime, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
+};
+use anvil_workers::{
+    WorkerError, WorkspaceReplicationPort, WorkspaceReplicationReport, apply_local_repo_bundle,
+    decode_bundle_base64, export_local_repo_bundle, inspect_local_repo_state,
 };
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -980,6 +986,335 @@ impl PeerOpsPort for PeerMeshManager {
 
     fn has_cluster_token(&self) -> bool {
         self.cluster_token.is_some()
+    }
+}
+
+impl PeerMeshManager {
+    async fn resolve_peer_for_worker(
+        &self,
+        worker: &WorkerId,
+    ) -> std::result::Result<(WorkerId, String, String), WorkerError> {
+        let cluster = self.runtime.cluster_status().await;
+        let query = worker.as_str().trim();
+        let peer = cluster
+            .peers
+            .iter()
+            .find(|p| {
+                p.node_id.as_str().eq_ignore_ascii_case(query)
+                    || p.label.eq_ignore_ascii_case(query)
+            })
+            .ok_or_else(|| {
+                WorkerError::Process(format!(
+                    "target worker `{query}` is not a known peer in the cluster"
+                ))
+            })?;
+        if !peer.online {
+            return Err(WorkerError::Process(format!(
+                "peer `{}` ({}) is currently offline — cannot sync workspace",
+                peer.label, peer.node_id
+            )));
+        }
+        let addr = peer.advertise_addr.trim().trim_end_matches('/').to_string();
+        if addr.is_empty() {
+            return Err(WorkerError::Process(format!(
+                "peer `{}` has no advertise_addr for git bundle sync",
+                peer.label
+            )));
+        }
+        Ok((WorkerId::new(peer.node_id.as_str()), peer.label.clone(), addr))
+    }
+
+    fn with_cluster_token(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(ref tok) = self.cluster_token {
+            req.header(CLUSTER_TOKEN_HEADER, tok)
+        } else {
+            req
+        }
+    }
+
+    fn repo_http_client(&self) -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| self.http.clone())
+    }
+
+    async fn fetch_remote_repo_state(
+        &self,
+        peer_addr: &str,
+        req: &PeerRepoStateRequest,
+    ) -> std::result::Result<PeerRepoStateResponse, WorkerError> {
+        let client = self.repo_http_client();
+        let url = format!("{}/v1/peer/repo/state", peer_addr.trim_end_matches('/'));
+        let resp = self
+            .with_cluster_token(client.post(&url).json(req))
+            .send()
+            .await
+            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Process(format!(
+                "POST {url} returned HTTP {status}: {text}"
+            )));
+        }
+        resp.json::<PeerRepoStateResponse>()
+            .await
+            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))
+    }
+
+    async fn fetch_remote_repo_export(
+        &self,
+        peer_addr: &str,
+        req: &PeerRepoBundleExportRequest,
+    ) -> std::result::Result<PeerRepoBundleExportResponse, WorkerError> {
+        let client = self.repo_http_client();
+        let url = format!("{}/v1/peer/repo/export", peer_addr.trim_end_matches('/'));
+        let resp = self
+            .with_cluster_token(client.post(&url).json(req))
+            .send()
+            .await
+            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Process(format!(
+                "POST {url} returned HTTP {status}: {text}"
+            )));
+        }
+        let body = resp
+            .json::<PeerRepoBundleExportResponse>()
+            .await
+            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        if !body.ok {
+            return Err(WorkerError::Process(
+                body.error
+                    .unwrap_or_else(|| "remote git bundle export failed".into()),
+            ));
+        }
+        Ok(body)
+    }
+
+    async fn post_remote_repo_apply(
+        &self,
+        peer_addr: &str,
+        req: &PeerRepoBundleApplyRequest,
+    ) -> std::result::Result<PeerRepoBundleApplyResponse, WorkerError> {
+        let client = self.repo_http_client();
+        let url = format!("{}/v1/peer/repo/apply", peer_addr.trim_end_matches('/'));
+        let resp = self
+            .with_cluster_token(client.post(&url).json(req))
+            .send()
+            .await
+            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Process(format!(
+                "POST {url} returned HTTP {status}: {text}"
+            )));
+        }
+        let body = resp
+            .json::<PeerRepoBundleApplyResponse>()
+            .await
+            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        if !body.ok {
+            return Err(WorkerError::Process(
+                body.error
+                    .unwrap_or_else(|| "remote git bundle apply failed".into()),
+            ));
+        }
+        Ok(body)
+    }
+}
+
+#[async_trait]
+impl WorkspaceReplicationPort for PeerMeshManager {
+    async fn replicate_workspace(
+        &self,
+        project_id: &ProjectId,
+        source_worker: &WorkerId,
+        source_path: &str,
+        target_worker: &WorkerId,
+        target_path: Option<&str>,
+    ) -> anvil_workers::Result<WorkspaceReplicationReport> {
+        let workers = self.runtime.workers();
+        let source_is_local = workers.is_local_worker(source_worker).await;
+        let target_is_local = workers.is_local_worker(target_worker).await;
+        let self_id = WorkerId::new(self.runtime.identity().node_id.as_str());
+        let self_label = self.runtime.identity().label.clone();
+
+        if workers.is_same_worker(source_worker, target_worker).await {
+            let resolved_local = source_path.trim().to_string();
+            return Ok(WorkspaceReplicationReport {
+                project_id: project_id.to_string(),
+                source_worker: if source_is_local {
+                    self_id.clone()
+                } else {
+                    source_worker.clone()
+                },
+                source_path: resolved_local.clone(),
+                target_worker: if target_is_local {
+                    self_id
+                } else {
+                    target_worker.clone()
+                },
+                target_label: if target_is_local {
+                    self_label
+                } else {
+                    workers.worker_label_for(target_worker).await
+                },
+                target_path: resolved_local,
+                branch: None,
+                head_commit: None,
+                sync_commit: None,
+                has_dirty_snapshot: false,
+                bytes_transferred: 0,
+                incremental: true,
+                skipped_up_to_date: true,
+                restored_files_count: 0,
+            });
+        }
+
+        // Resolve canonical endpoints for remote source / target peers.
+        let (canonical_src, src_addr_opt) = if source_is_local {
+            (self_id.clone(), None)
+        } else {
+            let (wid, _label, addr) = self.resolve_peer_for_worker(source_worker).await?;
+            (wid, Some(addr))
+        };
+        let (canonical_dst, dst_label, dst_addr_opt) = if target_is_local {
+            (self_id.clone(), self_label.clone(), None)
+        } else {
+            let (wid, label, addr) = self.resolve_peer_for_worker(target_worker).await?;
+            (wid, label, Some(addr))
+        };
+
+        // 1. Inspect target node's existing git OIDs so we can negotiate an incremental delta bundle.
+        let (resolved_target_path_hint, known_oids) = if let Some(ref dst_addr) = dst_addr_opt {
+            let st = self
+                .fetch_remote_repo_state(
+                    dst_addr,
+                    &PeerRepoStateRequest {
+                        project_id: project_id.to_string(),
+                        path: target_path.map(ToString::to_string),
+                    },
+                )
+                .await?;
+            (Some(st.resolved_path), st.known_oids)
+        } else {
+            let local_dst = target_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| workers.scratch_workspace_path(project_id));
+            let st = inspect_local_repo_state(&local_dst).await?;
+            (Some(st.resolved_path), st.known_oids)
+        };
+
+        // 2. Export bundle + dirty working-tree snapshot from source node.
+        let exported = if let Some(ref src_addr) = src_addr_opt {
+            self.fetch_remote_repo_export(
+                src_addr,
+                &PeerRepoBundleExportRequest {
+                    project_id: project_id.to_string(),
+                    path: Some(source_path.to_string()),
+                    source_node_id: canonical_src.to_string(),
+                    exclude_oids: known_oids,
+                    include_dirty: true,
+                },
+            )
+            .await?
+        } else {
+            let local_exp = export_local_repo_bundle(
+                source_path,
+                canonical_src.as_str(),
+                &known_oids,
+                true,
+            )
+            .await?;
+            let bundle_base64 = local_exp.bundle_base64();
+            let bundle_bytes_len = local_exp.bundle_bytes.len();
+            PeerRepoBundleExportResponse {
+                ok: true,
+                resolved_path: local_exp.resolved_path,
+                branch: local_exp.branch,
+                head_commit: local_exp.head_commit,
+                sync_ref: local_exp.sync_ref,
+                sync_commit: local_exp.sync_commit,
+                has_dirty_snapshot: local_exp.has_dirty_snapshot,
+                empty_repo: local_exp.empty_repo,
+                incremental: local_exp.incremental,
+                skipped_up_to_date: local_exp.skipped_up_to_date,
+                bundle_bytes_len,
+                bundle_base64,
+                changed_files: local_exp.changed_files,
+                error: None,
+            }
+        };
+
+        // 3. Apply bundle + restore branch/dirty tree onto target node.
+        let applied = if let Some(ref dst_addr) = dst_addr_opt {
+            self.post_remote_repo_apply(
+                dst_addr,
+                &PeerRepoBundleApplyRequest {
+                    project_id: project_id.to_string(),
+                    target_path: resolved_target_path_hint.clone(),
+                    source_node_id: canonical_src.to_string(),
+                    branch: exported.branch.clone(),
+                    head_commit: exported.head_commit.clone(),
+                    sync_ref: exported.sync_ref.clone(),
+                    sync_commit: exported.sync_commit.clone(),
+                    has_dirty_snapshot: exported.has_dirty_snapshot,
+                    empty_repo: exported.empty_repo,
+                    bundle_base64: exported.bundle_base64.clone(),
+                },
+            )
+            .await?
+        } else {
+            let local_dst = resolved_target_path_hint
+                .unwrap_or_else(|| workers.scratch_workspace_path(project_id));
+            let raw_bytes = decode_bundle_base64(&exported.bundle_base64)?;
+            let res = apply_local_repo_bundle(
+                &local_dst,
+                exported.branch.as_deref(),
+                exported.head_commit.as_deref(),
+                exported.sync_ref.as_deref(),
+                exported.sync_commit.as_deref(),
+                exported.has_dirty_snapshot,
+                exported.empty_repo,
+                &raw_bytes,
+            )
+            .await?;
+            PeerRepoBundleApplyResponse {
+                ok: true,
+                resolved_path: res.resolved_path,
+                branch: res.branch,
+                head_commit: res.head_commit,
+                sync_commit: res.sync_commit,
+                dirty_restored: res.dirty_restored,
+                restored_files_count: res.restored_files_count,
+                error: None,
+            }
+        };
+
+        Ok(WorkspaceReplicationReport {
+            project_id: project_id.to_string(),
+            source_worker: canonical_src,
+            source_path: exported.resolved_path,
+            target_worker: canonical_dst,
+            target_label: dst_label,
+            target_path: applied.resolved_path,
+            branch: applied.branch.or(exported.branch),
+            head_commit: applied.head_commit.or(exported.head_commit),
+            sync_commit: applied.sync_commit.or(exported.sync_commit),
+            has_dirty_snapshot: exported.has_dirty_snapshot && applied.dirty_restored,
+            bytes_transferred: exported.bundle_bytes_len,
+            incremental: exported.incremental,
+            skipped_up_to_date: exported.skipped_up_to_date,
+            restored_files_count: applied.restored_files_count,
+        })
     }
 }
 

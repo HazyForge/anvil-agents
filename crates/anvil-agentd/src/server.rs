@@ -95,6 +95,10 @@ impl DaemonServer {
             config.mesh_discovery_interval,
         );
         runtime.attach_peer_ops(Arc::new(mesh.clone()) as Arc<dyn PeerOpsPort>);
+        runtime
+            .workers()
+            .attach_workspace_replicator(Arc::new(mesh.clone()))
+            .await;
 
         let mut tasks = mesh.spawn_background_loops();
 

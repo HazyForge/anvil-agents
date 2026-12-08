@@ -313,6 +313,30 @@ pub enum DaemonEvent {
         host_id: NodeId,
         status: WorkspaceHostStatus,
     },
+    /// Emitted whenever a project's git workspace (and optional dirty working-tree snapshot)
+    /// is replicated Just-In-Time between cluster nodes over Anvil's peer mesh.
+    WorkspaceReplicated {
+        project_id: String,
+        source_worker: String,
+        target_worker: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        target_label: String,
+        target_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_commit: Option<String>,
+        #[serde(default)]
+        has_dirty_snapshot: bool,
+        #[serde(default)]
+        bytes_transferred: usize,
+        #[serde(default)]
+        incremental: bool,
+        #[serde(default)]
+        promoted_primary: bool,
+    },
     KbDocWritten {
         project_id: String,
         slug: String,
@@ -398,6 +422,7 @@ impl DaemonEvent {
             | Self::PmInboxUpdated { .. }
             | Self::ReadOnlyPmConsultUpdated { .. }
             | Self::WorkspaceHostStatusChanged { .. }
+            | Self::WorkspaceReplicated { .. }
             | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
 
             Self::BuilderThreadChanged { .. }

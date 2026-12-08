@@ -976,3 +976,286 @@ async fn system_ops_gate_diagnoses_connects_archlinux_and_checks_ios_mac_capabil
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn jit_peer_to_peer_project_replication_roundtrips_dirty_edits_and_replicates_control_plane() {
+    use tokio::process::Command;
+
+    async fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "test@anvil.local")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "test@anvil.local")
+            .args(args)
+            .output()
+            .await
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    let dir_wsl = temp_dir("jit-rep-wsl");
+    let dir_arch = temp_dir("jit-rep-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let token = Some("jit-rep-secret-token".to_string());
+
+    // 1. Start ubuntu-wsl Leader + archlinux Follower (dynamic join).
+    let mut cfg_wsl = fast_node_config(dir_wsl.clone(), "node-wsl-rep", port_wsl, vec![], token.clone());
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-rep",
+        port_arch,
+        vec![addr_wsl.clone()],
+        token.clone(),
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch follower");
+
+    // Wait for archlinux to join as follower and appear online on leader.
+    let mut peered = false;
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        let arch_is_follower = matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        );
+        if arch_is_follower && cluster.peers.iter().any(|p| p.label == "archlinux" && p.online) {
+            peered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(peered, "archlinux must attach online to ubuntu-wsl leader");
+
+    // 2. On Leader: register `cross-app`, add a ScheduledTask + AgentProfile, init git workspace on ubuntu-wsl,
+    //    commit v1 + .gitignore, then create dirty tracked edit + new untracked file + gitignored cache!
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let _ = wsl_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "cross-app".into(),
+                name: Some("Cross App".into()),
+                summary: Some("Cross-platform app replicated JIT across nodes".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("register cross-app");
+
+    let task = anvil_projects::ScheduledTask::new_interval(
+        "cross-app",
+        "Nightly health check",
+        "Verify build health",
+        3600,
+        anvil_projects::ScheduleTarget::PingProject,
+    );
+    daemon_wsl
+        .runtime
+        .registry()
+        .upsert_scheduled_task(task)
+        .await
+        .expect("upsert scheduled task");
+    let profile = anvil_projects::AgentProfile::new(
+        "cross-app",
+        "code-auditor",
+        "Code Auditor",
+        "Inspect code quality",
+        "Audit diffs concisely.",
+    );
+    daemon_wsl
+        .runtime
+        .registry()
+        .upsert_agent_profile(profile)
+        .await
+        .expect("upsert agent profile");
+
+    let _ = wsl_client
+        .call(
+            ClientRequest::InitScratchWorkspace {
+                project_id: "cross-app".into(),
+                path: None,
+                worker_id: Some("ubuntu-wsl".into()),
+            },
+            None,
+        )
+        .await
+        .expect("init scratch workspace on ubuntu-wsl");
+
+    let wsl_repo = dir_wsl.join("workspaces").join("cross-app");
+    let arch_repo = dir_arch.join("workspaces").join("cross-app");
+    assert!(wsl_repo.join(".git").is_dir());
+
+    std::fs::write(wsl_repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::create_dir_all(wsl_repo.join("src")).unwrap();
+    std::fs::write(wsl_repo.join("src/lib.rs"), "pub fn version() -> u32 { 1 }\n").unwrap();
+    run_git(&wsl_repo, &["add", "-A"]).await;
+    run_git(&wsl_repo, &["commit", "-m", "initial commit"]).await;
+    let orig_head = run_git(&wsl_repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+
+    // Dirty tracked edit + untracked file + gitignored cache on ubuntu-wsl
+    std::fs::write(wsl_repo.join("src/lib.rs"), "pub fn version() -> u32 { 2 }\n").unwrap();
+    std::fs::write(wsl_repo.join("src/wip_feature.rs"), "pub fn wip() -> &'static str { \"dirty\" }\n").unwrap();
+    std::fs::create_dir_all(wsl_repo.join("target")).unwrap();
+    std::fs::write(wsl_repo.join("target/wsl_cache.bin"), "keep-local-cache").unwrap();
+
+    // 3. Verify JIT discipline: BEFORE targeting archlinux, archlinux has ZERO cloned repo on disk!
+    //    AND verify control-plane snapshot replication (canonical host ID, schedules, specialists)!
+    assert!(
+        !arch_repo.exists(),
+        "JIT replication must NOT eagerly clone cross-app onto archlinux before work targets it"
+    );
+    let snap = daemon_wsl.runtime.export_snapshot().await.expect("export snapshot");
+    assert!(!snap.schedules_json.is_empty(), "snapshot must include scheduled tasks");
+    assert!(!snap.agent_profiles_json.is_empty(), "snapshot must include agent profiles");
+    daemon_arch.runtime.apply_snapshot(snap).await.expect("apply snapshot on arch");
+    let arch_proj = daemon_arch
+        .runtime
+        .registry()
+        .get_project(&anvil_projects::ProjectId::new("cross-app"))
+        .await
+        .unwrap()
+        .expect("arch follower has replicated project metadata");
+    assert_eq!(
+        arch_proj
+            .properties
+            .git_repo
+            .as_acquired()
+            .map(|b| b.worker_id.as_str()),
+        Some("node-wsl-rep"),
+        "snapshot must canonicalize leader local worker_id to persistent node_id"
+    );
+    assert_eq!(
+        daemon_arch
+            .runtime
+            .registry()
+            .list_scheduled_tasks(Some(&anvil_projects::ProjectId::new("cross-app")))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        daemon_arch
+            .runtime
+            .registry()
+            .list_agent_profiles(&anvil_projects::ProjectId::new("cross-app"))
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.id == "code-auditor")
+    );
+
+    // 4. Trigger JIT peer-to-peer git bundle sync: ubuntu-wsl -> archlinux (with promote_primary=true)!
+    let sync_rep = wsl_client
+        .sync_project_workspace("cross-app", "archlinux", None, None, true)
+        .await
+        .expect("sync cross-app from ubuntu-wsl to archlinux");
+    assert_eq!(sync_rep["target_label"].as_str(), Some("archlinux"));
+    assert_eq!(sync_rep["has_dirty_snapshot"].as_bool(), Some(true));
+    assert!(sync_rep["bytes_transferred"].as_u64().unwrap_or(0) > 0);
+
+    // Verify archlinux now has the exact repo + dirty edits + ZERO WIP commits + NO gitignored bloat!
+    assert!(arch_repo.join(".git").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(arch_repo.join("src/lib.rs")).unwrap(),
+        "pub fn version() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(arch_repo.join("src/wip_feature.rs")).unwrap(),
+        "pub fn wip() -> &'static str { \"dirty\" }\n"
+    );
+    assert!(
+        !arch_repo.join("target/wsl_cache.bin").exists(),
+        "gitignored cache must not transfer over mesh"
+    );
+    let arch_head = run_git(&arch_repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+    assert_eq!(arch_head, orig_head, "archlinux HEAD must match source cleanly");
+    let arch_log = run_git(&arch_repo, &["log", "--oneline"]).await;
+    assert_eq!(arch_log.lines().count(), 1, "zero WIP commits allowed in git log: {arch_log}");
+    assert_eq!(
+        run_git(&wsl_repo, &["rev-parse", "HEAD"]).await.trim(),
+        orig_head,
+        "source HEAD must stay untouched"
+    );
+
+    // ProjectOverviewDto exposes BOTH replicas!
+    let projects = wsl_client.list_projects().await.expect("list projects");
+    let cross = projects
+        .iter()
+        .find(|p| p.project_id == "cross-app")
+        .expect("cross-app overview");
+    assert_eq!(
+        cross.workspace_host.as_ref().map(|h| h.as_str()),
+        Some("node-arch-rep")
+    );
+    assert!(
+        cross.replicas.iter().any(|r| r.label == "ubuntu-wsl")
+            && cross.replicas.iter().any(|r| r.label == "archlinux"),
+        "expected both ubuntu-wsl and archlinux replicas in ProjectOverviewDto: {:?}",
+        cross.replicas
+    );
+
+    // 5. Repeat unchanged sync -> 0 bytes transferred!
+    let noop = wsl_client
+        .sync_project_workspace(
+            "cross-app",
+            "archlinux",
+            Some("ubuntu-wsl".into()),
+            None,
+            false,
+        )
+        .await
+        .expect("repeat noop sync");
+    assert_eq!(noop["skipped_up_to_date"].as_bool(), Some(true));
+    assert_eq!(noop["bytes_transferred"].as_u64(), Some(0));
+
+    // 6. Edit + commit on archlinux AND add a new dirty file, then sync BACK to ubuntu-wsl!
+    std::fs::write(arch_repo.join("src/arch_commit.rs"), "pub fn built_on_arch() {}\n").unwrap();
+    run_git(&arch_repo, &["add", "src/arch_commit.rs"]).await;
+    run_git(&arch_repo, &["commit", "-m", "arch build commit"]).await;
+    std::fs::write(arch_repo.join("src/arch_dirty.txt"), "mid-work handoff back\n").unwrap();
+
+    let back_rep = wsl_client
+        .sync_project_workspace("cross-app", "ubuntu-wsl", None, None, true)
+        .await
+        .expect("incremental return sync archlinux -> ubuntu-wsl");
+    assert_eq!(back_rep["incremental"].as_bool(), Some(true));
+    assert_eq!(back_rep["has_dirty_snapshot"].as_bool(), Some(true));
+
+    assert_eq!(
+        std::fs::read_to_string(wsl_repo.join("src/arch_commit.rs")).unwrap(),
+        "pub fn built_on_arch() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wsl_repo.join("src/arch_dirty.txt")).unwrap(),
+        "mid-work handoff back\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wsl_repo.join("target/wsl_cache.bin")).unwrap(),
+        "keep-local-cache",
+        "local gitignored build cache on ubuntu-wsl must survive return sync!"
+    );
+
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

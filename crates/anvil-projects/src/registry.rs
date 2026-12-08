@@ -198,7 +198,52 @@ impl ProjectRegistry {
             .await?
             .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
         let mut props = project.properties;
+        let sync_gen = props.next_sync_generation();
+        let existing_label = props
+            .replica_for_worker(binding.worker_id.as_str())
+            .map(|r| r.worker_label.clone())
+            .unwrap_or_default();
+        props.upsert_replica(crate::types::WorkspaceReplica::from_binding(
+            &binding,
+            existing_label,
+            sync_gen,
+        ));
         props.git_repo = PropertyState::Acquired(binding);
+        self.update_properties(project_id, props).await
+    }
+
+    /// Record a freshly synced workspace replica on a target node (and optionally promote it to
+    /// the project's primary active `git_repo` binding when handing off execution across nodes).
+    pub async fn record_workspace_replica(
+        &self,
+        project_id: &ProjectId,
+        mut replica: crate::types::WorkspaceReplica,
+        promote_primary: bool,
+    ) -> Result<Project> {
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = project.properties;
+        if replica.sync_generation == 0 {
+            replica.sync_generation = props.next_sync_generation();
+        }
+        let promoted_binding = if promote_primary {
+            let mut b = replica.to_binding();
+            if let Some(prev) = props.git_repo.as_acquired()
+                && b.git_remote.is_none()
+            {
+                b.git_remote = prev.git_remote.clone();
+            }
+            Some(b)
+        } else {
+            None
+        };
+        props.upsert_replica(replica);
+        if let Some(b) = promoted_binding {
+            props.git_repo = PropertyState::Acquired(b);
+        }
         self.update_properties(project_id, props).await
     }
 

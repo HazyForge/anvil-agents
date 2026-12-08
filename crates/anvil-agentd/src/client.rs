@@ -494,6 +494,41 @@ impl DaemonClient {
         }
     }
 
+    pub async fn sync_project_workspace(
+        &self,
+        project_id: &str,
+        target_worker: &str,
+        source_worker: Option<String>,
+        target_path: Option<String>,
+        promote_primary: bool,
+    ) -> Result<serde_json::Value, String> {
+        match self
+            .call(
+                ClientRequest::SyncProjectWorkspace {
+                    project_id: project_id.to_string(),
+                    target_worker: target_worker.to_string(),
+                    source_worker,
+                    target_path,
+                    promote_primary,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Json(v)),
+                ..
+            } => Ok(v),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected sync response: {other:?}")),
+        }
+    }
+
     pub async fn collect_next_event(
         stream: &mut EventStreamHandle,
         timeout: Duration,

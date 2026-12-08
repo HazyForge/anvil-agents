@@ -179,6 +179,76 @@ impl WorkspaceBinding {
     }
 }
 
+/// Recorded replica of a project's git workspace on a specific cluster node.
+///
+/// Tracks per-node filesystem paths, last-synced git commit/branch, and whether uncommitted
+/// dirty working-tree edits were mirrored via Anvil's internal sync ref (`refs/anvil/sync/*`),
+/// enabling zero-friction Just-In-Time (JIT) cross-node handoffs and safe offline failover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReplica {
+    /// Persistent worker / node identifier (e.g. `"node-5375..."`, `"archlinux"`, or `"local"`).
+    pub worker_id: WorkerId,
+    /// Human-readable host label when last synced (e.g. `"ubuntu-wsl"`, `"archlinux"`, `"mac-studio"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker_label: String,
+    /// Filesystem path of the replicated git workspace on `worker_id`.
+    pub path: String,
+    /// Active git branch synced onto this node (e.g. `"main"`, `"master"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Full 40-char `HEAD` commit SHA when last synced (or `None` for an unborn empty repo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    /// Internal Anvil sync commit SHA (`refs/anvil/sync/*`) if uncommitted edits were captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_commit: Option<String>,
+    /// True when uncommitted tracked/untracked edits were synced into this replica's working tree.
+    #[serde(default)]
+    pub has_dirty_snapshot: bool,
+    /// Monotonic replication generation on this project (higher = fresher).
+    #[serde(default)]
+    pub sync_generation: u64,
+    pub last_synced_at: DateTime<Utc>,
+}
+
+impl WorkspaceReplica {
+    pub fn from_binding(
+        binding: &WorkspaceBinding,
+        worker_label: impl Into<String>,
+        sync_generation: u64,
+    ) -> Self {
+        Self {
+            worker_id: binding.worker_id.clone(),
+            worker_label: worker_label.into(),
+            path: binding.path.clone(),
+            branch: binding.default_branch.clone(),
+            head_commit: None,
+            sync_commit: None,
+            has_dirty_snapshot: false,
+            sync_generation,
+            last_synced_at: Utc::now(),
+        }
+    }
+
+    pub fn to_binding(&self) -> WorkspaceBinding {
+        let mut b = WorkspaceBinding::on_worker(self.worker_id.clone(), self.path.clone())
+            .with_git_verified(true);
+        if let Some(ref br) = self.branch {
+            b = b.with_branch(br.clone());
+        }
+        b
+    }
+
+    pub fn matches_worker(&self, candidate: &str) -> bool {
+        let c = candidate.trim();
+        if c.is_empty() {
+            return false;
+        }
+        self.worker_id.as_str().eq_ignore_ascii_case(c)
+            || (!self.worker_label.is_empty() && self.worker_label.eq_ignore_ascii_case(c))
+    }
+}
+
 /// Lifecycle state for a dedicated acquirable project property managed by the Property Steward.
 ///
 /// - `Missing`: property has not been acquired yet; Property Steward may check/ask when needed.
@@ -258,6 +328,49 @@ pub struct ProjectProperties {
     /// Internal rationale recorded if the Project Manager took a rare silent +1 soft override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_worktree_override_reason: Option<String>,
+    /// Per-node workspace replicas created via Just-In-Time peer-to-peer git bundle sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_replicas: Vec<WorkspaceReplica>,
+}
+
+impl ProjectProperties {
+    pub fn next_sync_generation(&self) -> u64 {
+        self.workspace_replicas
+            .iter()
+            .map(|r| r.sync_generation)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    pub fn upsert_replica(&mut self, replica: WorkspaceReplica) {
+        if let Some(existing) = self.workspace_replicas.iter_mut().find(|r| {
+            r.worker_id == replica.worker_id
+                || (!replica.worker_label.is_empty()
+                    && !r.worker_label.is_empty()
+                    && r.worker_label.eq_ignore_ascii_case(&replica.worker_label))
+        }) {
+            *existing = replica;
+        } else {
+            self.workspace_replicas.push(replica);
+        }
+    }
+
+    pub fn replica_for_worker(&self, worker: &str) -> Option<&WorkspaceReplica> {
+        self.workspace_replicas
+            .iter()
+            .find(|r| r.matches_worker(worker))
+    }
+
+    pub fn freshest_replica(&self) -> Option<&WorkspaceReplica> {
+        self.workspace_replicas
+            .iter()
+            .max_by(|a, b| {
+                a.sync_generation
+                    .cmp(&b.sync_generation)
+                    .then_with(|| a.last_synced_at.cmp(&b.last_synced_at))
+            })
+    }
 }
 
 impl Default for ProjectProperties {
@@ -270,6 +383,7 @@ impl Default for ProjectProperties {
             desired_worktree_limit: default_desired_worktree_limit(),
             consecutive_worktree_overrides: 0,
             last_worktree_override_reason: None,
+            workspace_replicas: Vec::new(),
         }
     }
 }

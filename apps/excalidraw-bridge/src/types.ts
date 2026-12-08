@@ -609,6 +609,18 @@ export type PropertyStateSnapshot<T> =
   | { state: "dismissed" }
   | { state: "acquired"; value: T };
 
+export interface WorkspaceReplicaSnapshot {
+  worker_id: string;
+  worker_label?: string;
+  path: string;
+  branch?: string | null;
+  head_commit?: string | null;
+  sync_commit?: string | null;
+  has_dirty_snapshot?: boolean;
+  sync_generation?: number;
+  last_synced_at?: string;
+}
+
 export interface ProjectPropertiesSnapshot {
   git_repo: PropertyStateSnapshot<WorkspaceBindingSnapshot>;
   preferred_harness: string;
@@ -617,6 +629,7 @@ export interface ProjectPropertiesSnapshot {
   desired_worktree_limit?: number;
   consecutive_worktree_overrides?: number;
   last_worktree_override_reason?: string | null;
+  workspace_replicas?: WorkspaceReplicaSnapshot[];
 }
 
 export interface TrackedThreadSnapshot {

@@ -23,6 +23,7 @@ use crate::workspace::{
     create_local_git_worktree, inspect_local_worktrees, remove_local_git_worktree,
     sanitize_worktree_slug,
 };
+use crate::workspace_sync::{WorkspaceReplicationPort, WorkspaceReplicationReport};
 
 type AdapterKey = (WorkerId, HarnessKind);
 type AdapterMap = HashMap<AdapterKey, Arc<dyn WorkerHarnessAdapter>>;
@@ -92,6 +93,7 @@ pub struct WorkerRegistry {
     local_events_tx: broadcast::Sender<CanonicalThreadEvent>,
     local_raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     scratch_workspaces_root: PathBuf,
+    replicator: Arc<RwLock<Option<Arc<dyn WorkspaceReplicationPort>>>>,
 }
 
 impl WorkerRegistry {
@@ -111,6 +113,7 @@ impl WorkerRegistry {
             local_events_tx,
             local_raw_events_tx,
             scratch_workspaces_root,
+            replicator: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -253,6 +256,108 @@ impl WorkerRegistry {
             return true;
         }
         self.local_worker_ids.read().await.contains(worker_id)
+    }
+
+    /// Resolve a worker label, alias, `"local"`, or node ID to its canonical registered [`WorkerId`].
+    pub async fn resolve_worker_id(&self, candidate: &str) -> WorkerId {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(LOCAL_WORKER_ID) {
+            // Prefer the local node's persistent NodeId if registered; otherwise `"local"`.
+            let hosts = self.worker_hosts.read().await;
+            if let Some((wid, _)) = hosts.iter().find(|(_, meta)| meta.is_local) {
+                return wid.clone();
+            }
+            return WorkerId::local();
+        }
+        let hosts = self.worker_hosts.read().await;
+        for (wid, meta) in hosts.iter() {
+            if wid.as_str().eq_ignore_ascii_case(trimmed)
+                || (!meta.label.is_empty() && meta.label.eq_ignore_ascii_case(trimmed))
+            {
+                return wid.clone();
+            }
+        }
+        WorkerId::new(trimmed)
+    }
+
+    /// Return the human label (e.g. `"ubuntu-wsl"`, `"archlinux"`) for a worker ID if known.
+    pub async fn worker_label_for(&self, worker_id: &WorkerId) -> String {
+        if self.is_local_worker(worker_id).await {
+            let hosts = self.worker_hosts.read().await;
+            if let Some((_, meta)) = hosts.iter().find(|(_, meta)| meta.is_local)
+                && !meta.label.is_empty()
+            {
+                return meta.label.clone();
+            }
+        }
+        let hosts = self.worker_hosts.read().await;
+        if let Some(meta) = hosts.get(worker_id)
+            && !meta.label.is_empty()
+        {
+            return meta.label.clone();
+        }
+        for (wid, meta) in hosts.iter() {
+            if wid.as_str().eq_ignore_ascii_case(worker_id.as_str())
+                || meta.label.eq_ignore_ascii_case(worker_id.as_str())
+            {
+                return if meta.label.is_empty() {
+                    wid.to_string()
+                } else {
+                    meta.label.clone()
+                };
+            }
+        }
+        worker_id.to_string()
+    }
+
+    /// True if `a` and `b` refer to the exact same cluster machine (accounting for `"local"`,
+    /// persistent `NodeId`, and human host labels).
+    pub async fn is_same_worker(&self, a: &WorkerId, b: &WorkerId) -> bool {
+        if a == b || a.as_str().eq_ignore_ascii_case(b.as_str()) {
+            return true;
+        }
+        if self.is_local_worker(a).await && self.is_local_worker(b).await {
+            return true;
+        }
+        let ra = self.resolve_worker_id(a.as_str()).await;
+        let rb = self.resolve_worker_id(b.as_str()).await;
+        ra == rb
+    }
+
+    /// Attach a pluggable peer-to-peer workspace replicator (implemented by `anvil-agentd::PeerMeshManager`).
+    pub async fn attach_workspace_replicator(&self, replicator: Arc<dyn WorkspaceReplicationPort>) {
+        *self.replicator.write().await = Some(replicator);
+    }
+
+    /// True when cross-node peer-to-peer workspace replication is wired on this runtime.
+    pub async fn has_workspace_replicator(&self) -> bool {
+        self.replicator.read().await.is_some()
+    }
+
+    /// Replicate a project's git repository (plus dirty working-tree snapshot) Just-In-Time from
+    /// `source_worker` to `target_worker` via the attached [`WorkspaceReplicationPort`].
+    pub async fn replicate_workspace(
+        &self,
+        project_id: &ProjectId,
+        source_worker: &WorkerId,
+        source_path: &str,
+        target_worker: &WorkerId,
+        target_path: Option<&str>,
+    ) -> Result<WorkspaceReplicationReport> {
+        let port = self.replicator.read().await.clone().ok_or_else(|| {
+            WorkerError::Process(
+                "cross-node workspace replication is unavailable in standalone single-node mode"
+                    .into(),
+            )
+        })?;
+        port.replicate_workspace(
+            project_id,
+            source_worker,
+            source_path,
+            target_worker,
+            target_path,
+        )
+        .await
     }
 
     /// List all registered worker machines (local first, then connected remote peers sorted by label).

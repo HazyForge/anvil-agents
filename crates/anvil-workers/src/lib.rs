@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod skills;
 pub mod types;
 pub mod workspace;
+pub mod workspace_sync;
 
 pub use agy_local::{
     AgyLocalAdapter, AgyStreamParserState, DEFAULT_AGY_MODEL, normalize_agy_model,
@@ -67,4 +68,9 @@ pub use workspace::{
     inspect_local_worktrees, parse_git_status_changed_files, remove_local_git_worktree,
     resolve_cli_binary, sanitize_worktree_slug, summarize_touched_areas, validate_git_branch_name,
     verify_local_workspace,
+};
+pub use workspace_sync::{
+    AppliedRepoBundle, ExportedRepoBundle, LocalRepoSyncState, WorkspaceReplicationPort,
+    WorkspaceReplicationReport, apply_local_repo_bundle, decode_bundle_base64,
+    export_local_repo_bundle, inspect_local_repo_state, sanitize_sync_ref_segment,
 };

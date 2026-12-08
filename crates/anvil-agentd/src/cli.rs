@@ -36,6 +36,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "chat" => cmd_chat(rest).await,
         "watch" => cmd_watch(rest).await,
         "projects" => cmd_projects(rest).await,
+        "sync" => cmd_sync(rest).await,
         "cluster" => cmd_cluster(rest).await,
         "pair" => cmd_pair(rest).await,
         "devices" => cmd_devices(rest).await,
@@ -65,7 +66,8 @@ MESSAGE & CLIENT COMMANDS:
                             Send a message to the daemon (optionally targeting a host or waiting)
   chat [conn-opts]          Interactive terminal chat attached to the `chat` topic stream
   watch [--topics LIST]     Stream live events with optional `--since-seq N` cursor replay
-  projects [conn-opts]      List tracked projects, stack counts, and workspace host status
+  projects [conn-opts]      List tracked projects, stack counts, and workspace host/replica status
+  sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
   cluster [conn-opts]       Inspect elected leader, peers, and NetBird/Tailscale mesh status
 
 AUTH & PAIRING COMMANDS:
@@ -667,16 +669,110 @@ async fn cmd_projects(args: Vec<String>) -> Result<(), String> {
                 format!("HOST_OFFLINE@{host_id}")
             }
         };
+        let replicas_tag = if p.replicas.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = p
+                .replicas
+                .iter()
+                .map(|r| {
+                    let lbl = if r.label.is_empty() {
+                        r.worker_id.as_str()
+                    } else {
+                        r.label.as_str()
+                    };
+                    if r.has_dirty_snapshot {
+                        format!("{lbl}*")
+                    } else {
+                        lbl.to_string()
+                    }
+                })
+                .collect();
+            format!("  replicas=[{}]", names.join(","))
+        };
         println!(
-            "{:<20} {:<18} queued={:<3} harness={:<8} paused={}  {}",
+            "{:<20} {:<18} queued={:<3} harness={:<8} paused={}  {}{}",
             p.project_id,
             host,
             p.queued_count,
             p.preferred_harness,
             p.builder_paused,
-            p.workspace_path.as_deref().unwrap_or("-")
+            p.workspace_path.as_deref().unwrap_or("-"),
+            replicas_tag
         );
     }
+    Ok(())
+}
+
+async fn cmd_sync(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let mut project_id: Option<String> = None;
+    let mut target_worker: Option<String> = None;
+    let mut source_worker: Option<String> = None;
+    let mut target_path: Option<String> = None;
+    let mut promote_primary = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--to" | "--target" | "--node" => {
+                i += 1;
+                target_worker = rest.get(i).cloned();
+            }
+            "--from" | "--source" => {
+                i += 1;
+                source_worker = rest.get(i).cloned();
+            }
+            "--path" => {
+                i += 1;
+                target_path = rest.get(i).cloned();
+            }
+            "--promote" => {
+                promote_primary = true;
+            }
+            other if !other.starts_with('-') && project_id.is_none() => {
+                project_id = Some(other.to_string());
+            }
+            other => {
+                return Err(format!(
+                    "unknown sync flag '{other}'. Usage: anvil-agentd sync <project-id> --to <node> [--from <node>] [--path <dir>] [--promote]"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let pid = project_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "usage: anvil-agentd sync <project-id> --to <node> [--promote]".to_string())?;
+    let to = target_worker
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing required `--to <node>` target host label or node_id".to_string())?;
+
+    let report = client
+        .sync_project_workspace(&pid, &to, source_worker, target_path, promote_primary)
+        .await?;
+    let bytes = report["bytes_transferred"].as_u64().unwrap_or(0);
+    let target_label = report["target_label"]
+        .as_str()
+        .or_else(|| report["target_worker"].as_str())
+        .unwrap_or(&to);
+    let resolved_path = report["target_path"].as_str().unwrap_or("-");
+    let dirty = report["has_dirty_snapshot"].as_bool().unwrap_or(false);
+    let skipped = report["skipped_up_to_date"].as_bool().unwrap_or(false);
+    let inc = report["incremental"].as_bool().unwrap_or(false);
+    println!(
+        "synced `{pid}` -> `{target_label}` ({resolved_path}) | {} | dirty={} | promoted={}",
+        if skipped {
+            "already up-to-date (0 B)".to_string()
+        } else if inc {
+            format!("{bytes} B delta bundle")
+        } else {
+            format!("{bytes} B bundle")
+        },
+        dirty,
+        promote_primary
+    );
     Ok(())
 }
 

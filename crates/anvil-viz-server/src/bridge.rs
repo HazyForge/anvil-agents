@@ -3904,6 +3904,30 @@ impl LiveBridge {
         Ok(binding)
     }
 
+    /// Replicate a project's git repository + dirty edits Just-In-Time to another online cluster node.
+    pub async fn sync_workspace(
+        &self,
+        project_id: String,
+        target_worker: String,
+        source_worker: Option<String>,
+        target_path: Option<String>,
+        promote_primary: bool,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("cross-node workspace sync requires Studio attached to anvil-agentd".into());
+        };
+        let report = cli
+            .sync_project_workspace(
+                &project_id,
+                &target_worker,
+                source_worker,
+                target_path,
+                promote_primary,
+            )
+            .await?;
+        Ok(report)
+    }
+
     /// Permanently dismiss the `git_repo` Property Steward check ("shut up permanently").
     pub async fn dismiss_git_repo(&self, project_id: String) -> Result<(), String> {
         let reg = self.registry().await;

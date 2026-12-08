@@ -28,10 +28,12 @@ pub use node::{
 };
 pub use peer::{
     PeerChatActivity, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
-    PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRuntimeSnapshot, PeerVoteRequest,
+    PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRepoBundleApplyRequest,
+    PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
+    PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteRequest,
     PeerVoteResponse, ReplicatedKbDoc,
 };
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,
-    ProjectOverviewDto, WireError, WireErrorCode,
+    ProjectOverviewDto, WireError, WireErrorCode, WorkspaceReplicaDto,
 };

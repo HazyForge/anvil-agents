@@ -4891,6 +4891,34 @@ export default function App() {
                                         {paused ? " (PAUSED)" : ""}
                                       </span>
                                     </div>
+                                    {(project.properties?.workspace_replicas?.length ?? 0) > 1 && (
+                                      <div
+                                        style={{
+                                          fontSize: 10.5,
+                                          color: "#475569",
+                                          display: "flex",
+                                          gap: 6,
+                                          flexWrap: "wrap",
+                                        }}
+                                      >
+                                        <span style={{ fontWeight: 600 }}>replicas:</span>
+                                        {project.properties?.workspace_replicas?.map((rep) => (
+                                          <span
+                                            key={rep.worker_id}
+                                            title={`${rep.worker_label || rep.worker_id}:${rep.path}${rep.branch ? ` @ ${rep.branch}` : ""}`}
+                                            style={{
+                                              background: "#f1f5f9",
+                                              border: "1px solid #cbd5e1",
+                                              borderRadius: 4,
+                                              padding: "0 5px",
+                                            }}
+                                          >
+                                            {rep.worker_label || rep.worker_id}
+                                            {rep.has_dirty_snapshot ? " · dirty" : ""}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
 
                                     <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
                                       {gitState !== "acquired" && (
@@ -4971,6 +4999,45 @@ export default function App() {
                                           >
                                             Abort
                                           </button>
+                                          {availableChatNodes
+                                            .filter((n) => {
+                                              if (!n.online) return false;
+                                              const curWid = (binding?.worker_id ?? "local").toLowerCase();
+                                              if (curWid === "local" && n.isSelf) return false;
+                                              return (
+                                                n.nodeId.toLowerCase() !== curWid &&
+                                                n.label.toLowerCase() !== curWid
+                                              );
+                                            })
+                                            .map((node) => (
+                                              <button
+                                                key={node.nodeId}
+                                                className="mini-btn"
+                                                disabled={!connectedToRustServer}
+                                                onClick={() =>
+                                                  runServerAction(async () => {
+                                                    const res = await bridgeApi.syncWorkspace(
+                                                      project.id,
+                                                      node.label,
+                                                      true
+                                                    );
+                                                    const r = res.report;
+                                                    const sizeText = r.skipped_up_to_date
+                                                      ? "up-to-date"
+                                                      : `${r.bytes_transferred} B${r.incremental ? " delta" : ""}`;
+                                                    const dirtyText = r.has_dirty_snapshot
+                                                      ? ` · ${r.restored_files_count} dirty file(s)`
+                                                      : "";
+                                                    showToast(
+                                                      `Synced ${project.id} → ${r.target_label} (${sizeText}${dirtyText})`
+                                                    );
+                                                  })
+                                                }
+                                                title={`Replicate git repo + dirty edits Just-In-Time to ${node.label} and switch active host`}
+                                              >
+                                                Sync → {node.label}
+                                              </button>
+                                            ))}
                                         </>
                                       )}
                                       <button

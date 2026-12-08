@@ -33,18 +33,19 @@ use anvil_projects::{
     MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
     ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ScheduleKind, ScheduleTarget,
     ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
-    WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
+    WorkItemId, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
 };
 use anvil_protocol::{
     ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatWidgetDto,
-    ClientRequest,
-    ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent, DaemonEventEnvelope,
-    DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor, FailoverPolicy,
-    MeshProviderKind, NodeId, NodeIdentity, NodePlatform, PeerChatActivity, PeerRuntimeSnapshot,
-    PmInboxItemDto, ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError,
-    WireErrorCode, WorkspaceHostStatus,
+    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent,
+    DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor,
+    FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, PeerChatActivity,
+    PeerRuntimeSnapshot, PmInboxItemDto, ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc,
+    WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
 };
-use anvil_workers::{CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry};
+use anvil_workers::{
+    CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::json;
@@ -864,6 +865,139 @@ impl AnvilRuntime {
     }
 
     /// Remove a configured peer by URL, node ID, or label (and remove from persisted connected peers).
+    /// Replicate a project's git repository (plus dirty working-tree edits via internal sync ref)
+    /// Just-In-Time onto `target_worker` over Anvil's peer-to-peer git bundle protocol, recording
+    /// per-node [`WorkspaceReplica`] entries and optionally promoting `target_worker` as primary.
+    pub async fn sync_project_workspace(
+        &self,
+        project_id: &ProjectId,
+        target_worker: &str,
+        source_worker: Option<&str>,
+        target_path: Option<&str>,
+        promote_primary: bool,
+    ) -> Result<WorkspaceReplicationReport> {
+        let reg = self.registry();
+        let workers = self.workers();
+        let proj = reg
+            .get_project(project_id)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!("project '{project_id}' not found"))
+            })?;
+
+        let target_wid = self.leadership.resolve_worker_id(Some(target_worker));
+
+        // Resolve source worker & source path: explicit -> current primary git_repo -> freshest replica.
+        let (source_wid, source_path) = if let Some(explicit_src) = source_worker
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let resolved_src = self.leadership.resolve_worker_id(Some(explicit_src));
+            let path = if let Some(rep) = proj
+                .properties
+                .replica_for_worker(resolved_src.as_str())
+                .or_else(|| proj.properties.replica_for_worker(explicit_src))
+            {
+                rep.path.clone()
+            } else if let Some(b) = proj.properties.git_repo.as_acquired()
+                && workers.is_same_worker(&b.worker_id, &resolved_src).await
+            {
+                b.path.clone()
+            } else {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "project '{project_id}' has no workspace replica on source node '{explicit_src}'"
+                )));
+            };
+            (resolved_src, path)
+        } else if let Some(b) = proj.properties.git_repo.as_acquired() {
+            let canonical = if b.worker_id.is_local() {
+                WorkerId::new(self.identity.node_id.as_str())
+            } else {
+                b.worker_id.clone()
+            };
+            (canonical, b.path.clone())
+        } else if let Some(rep) = proj.properties.freshest_replica() {
+            (rep.worker_id.clone(), rep.path.clone())
+        } else {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "project '{project_id}' has no bound git workspace yet — bind or initialize one first"
+            )));
+        };
+
+        // Reuse existing replica path on target_worker when present so incremental builds stay warm!
+        let existing_target_path = target_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                proj.properties
+                    .replica_for_worker(target_wid.as_str())
+                    .or_else(|| proj.properties.replica_for_worker(target_worker))
+                    .map(|r| r.path.clone())
+            });
+
+        let report = workers
+            .replicate_workspace(
+                project_id,
+                &source_wid,
+                &source_path,
+                &target_wid,
+                existing_target_path.as_deref(),
+            )
+            .await
+            .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+
+        let sync_gen = proj.properties.next_sync_generation();
+        let src_label = workers.worker_label_for(&report.source_worker).await;
+        let source_replica = WorkspaceReplica {
+            worker_id: report.source_worker.clone(),
+            worker_label: src_label,
+            path: report.source_path.clone(),
+            branch: report.branch.clone(),
+            head_commit: report.head_commit.clone(),
+            sync_commit: report.sync_commit.clone(),
+            has_dirty_snapshot: report.has_dirty_snapshot,
+            sync_generation: sync_gen,
+            last_synced_at: Utc::now(),
+        };
+        let target_replica = WorkspaceReplica {
+            worker_id: report.target_worker.clone(),
+            worker_label: report.target_label.clone(),
+            path: report.target_path.clone(),
+            branch: report.branch.clone(),
+            head_commit: report.head_commit.clone(),
+            sync_commit: report.sync_commit.clone(),
+            has_dirty_snapshot: report.has_dirty_snapshot,
+            sync_generation: sync_gen,
+            last_synced_at: Utc::now(),
+        };
+
+        let _ = reg
+            .record_workspace_replica(project_id, source_replica, false)
+            .await;
+        let _ = reg
+            .record_workspace_replica(project_id, target_replica, promote_primary)
+            .await;
+
+        let _ = self.emit_event(DaemonEvent::WorkspaceReplicated {
+            project_id: project_id.to_string(),
+            source_worker: report.source_worker.to_string(),
+            target_worker: report.target_worker.to_string(),
+            target_label: report.target_label.clone(),
+            target_path: report.target_path.clone(),
+            branch: report.branch.clone(),
+            head_commit: report.head_commit.clone(),
+            sync_commit: report.sync_commit.clone(),
+            has_dirty_snapshot: report.has_dirty_snapshot,
+            bytes_transferred: report.bytes_transferred,
+            incremental: report.incremental,
+            promoted_primary: promote_primary,
+        });
+        self.refresh_workspace_host_statuses().await;
+        Ok(report)
+    }
+
     pub async fn remove_peer(&self, addr_or_node: &str) -> std::result::Result<String, String> {
         let res = if let Some(ops) = self.peer_ops() {
             ops.remove_peer(addr_or_node).await
@@ -1643,6 +1777,36 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::SyncProjectWorkspace {
+                project_id,
+                target_worker,
+                source_worker,
+                target_path,
+                promote_primary,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match self
+                    .sync_project_workspace(
+                        &pid,
+                        &target_worker,
+                        source_worker.as_deref(),
+                        target_path.as_deref(),
+                        promote_primary,
+                    )
+                    .await
+                {
+                    Ok(report) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(
+                            serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::EnqueueWork {
                 project_id,
                 title,
@@ -2355,6 +2519,29 @@ impl AnvilRuntime {
             .as_ref()
             .and_then(|s| s.active.as_ref().map(|w| w.title.clone()));
         let queued_count = stack.as_ref().map(|s| s.queued.len()).unwrap_or(0);
+        let mut replicas = Vec::with_capacity(p.properties.workspace_replicas.len());
+        for rep in &p.properties.workspace_replicas {
+            let wid = if rep.worker_id.is_local() {
+                self.identity.node_id.to_string()
+            } else {
+                rep.worker_id.to_string()
+            };
+            let label = if !rep.worker_label.is_empty() {
+                rep.worker_label.clone()
+            } else {
+                self.workers().worker_label_for(&rep.worker_id).await
+            };
+            replicas.push(WorkspaceReplicaDto {
+                worker_id: wid,
+                label,
+                path: rep.path.clone(),
+                branch: rep.branch.clone(),
+                head_commit: rep.head_commit.clone(),
+                has_dirty_snapshot: rep.has_dirty_snapshot,
+                sync_generation: rep.sync_generation,
+                last_synced_at: rep.last_synced_at,
+            });
+        }
 
         ProjectOverviewDto {
             project_id: p.id.to_string(),
@@ -2370,13 +2557,14 @@ impl AnvilRuntime {
             stack_revision: p.stack_revision,
             active_work_title,
             queued_count,
+            replicas,
         }
     }
 
     // --- Peer State Snapshot & Incremental Event Replication ---
 
     /// Export full portable state snapshot from this peer (typically the Leader) so a newly joined
-    /// or lagging peer can hydrate its local SQLite + Markdown KB + event ledger completely.
+    /// or lagging peer can hydrate its local SQLite + Markdown KB + schedules + specialists + event ledger completely.
     pub async fn export_snapshot(&self) -> Result<PeerRuntimeSnapshot> {
         let head = self.head_cursor();
         let messages = self
@@ -2393,8 +2581,50 @@ impl AnvilRuntime {
         let mut work_items_json = Vec::new();
         let mut leases_json = Vec::new();
         let mut kb_docs = Vec::new();
+        let mut projects_json = Vec::with_capacity(projects.len());
+        let mut agent_profiles_json = Vec::new();
+        let mut seen_profiles: HashSet<(String, String)> = HashSet::new();
+
+        // Export reusable global specialist agent profiles (`*`).
+        if let Ok(global_profiles) = self
+            .registry()
+            .store()
+            .list_agent_profiles(&ProjectId::new(GLOBAL_AGENT_SCOPE))
+            .await
+        {
+            for prof in global_profiles {
+                let key = (prof.project_id.to_string(), prof.id.clone());
+                if seen_profiles.insert(key)
+                    && let Ok(v) = serde_json::to_value(prof)
+                {
+                    agent_profiles_json.push(v);
+                }
+            }
+        }
 
         for p in &projects {
+            // Canonicalize `"local"` worker references to this node's persistent NodeId so followers
+            // never misinterpret Leader's local workspace path as existing on the follower disk!
+            let mut portable = p.clone();
+            if let anvil_projects::PropertyState::Acquired(ref mut b) = portable.properties.git_repo
+                && b.worker_id.is_local()
+            {
+                b.worker_id = WorkerId::new(self.identity.node_id.as_str());
+            }
+            for rep in &mut portable.properties.workspace_replicas {
+                if rep.worker_id.is_local() {
+                    rep.worker_id = WorkerId::new(self.identity.node_id.as_str());
+                }
+                if rep.worker_label.is_empty()
+                    && rep.worker_id.as_str() == self.identity.node_id.as_str()
+                {
+                    rep.worker_label = self.identity.label.clone();
+                }
+            }
+            if let Ok(v) = serde_json::to_value(&portable) {
+                projects_json.push(v);
+            }
+
             if let Ok(items) = self.registry().store().list_work_items(&p.id).await {
                 for wi in items {
                     if let Ok(v) = serde_json::to_value(wi) {
@@ -2419,7 +2649,26 @@ impl AnvilRuntime {
                     });
                 }
             }
+            if let Ok(profiles) = self.registry().store().list_agent_profiles(&p.id).await {
+                for prof in profiles {
+                    let key = (prof.project_id.to_string(), prof.id.clone());
+                    if seen_profiles.insert(key)
+                        && let Ok(v) = serde_json::to_value(prof)
+                    {
+                        agent_profiles_json.push(v);
+                    }
+                }
+            }
         }
+
+        let schedules_json = self
+            .registry()
+            .list_scheduled_tasks(None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect();
 
         let events = self.daemon_store.all_events_after(0, 2000)?;
         let pending_replies = self.daemon_store.list_pending_replies(None)?;
@@ -2433,19 +2682,18 @@ impl AnvilRuntime {
                 .into_iter()
                 .filter_map(|m| serde_json::to_value(m).ok())
                 .collect(),
-            projects_json: projects
-                .into_iter()
-                .filter_map(|p| serde_json::to_value(p).ok())
-                .collect(),
+            projects_json,
             work_items_json,
             leases_json,
             kb_docs,
             events,
             pending_replies,
+            schedules_json,
+            agent_profiles_json,
         })
     }
 
-    /// Hydrate this Follower's local SQLite stores + Markdown KB + durable event log from a Leader snapshot.
+    /// Hydrate this Follower's local SQLite stores + Markdown KB + schedules + specialists + durable event log from a Leader snapshot.
     pub async fn apply_snapshot(&self, snapshot: PeerRuntimeSnapshot) -> Result<()> {
         let local_head = self.head_cursor();
         if snapshot.seq < local_head.seq {
@@ -2482,6 +2730,18 @@ impl AnvilRuntime {
         for raw_lease in snapshot.leases_json {
             if let Ok(lease) = serde_json::from_value::<StackLease>(raw_lease) {
                 let _ = self.registry().store().upsert_lease(&lease).await;
+            }
+        }
+
+        for raw_profile in snapshot.agent_profiles_json {
+            if let Ok(profile) = serde_json::from_value::<AgentProfile>(raw_profile) {
+                let _ = self.registry().store().upsert_agent_profile(&profile).await;
+            }
+        }
+
+        for raw_task in snapshot.schedules_json {
+            if let Ok(task) = serde_json::from_value::<ScheduledTask>(raw_task) {
+                let _ = self.registry().store().upsert_scheduled_task(&task).await;
             }
         }
 
@@ -2665,6 +2925,45 @@ impl AnvilRuntime {
                     }
                     item.updated_at = envelope.timestamp;
                     let _ = self.registry().store().upsert_work_item(&item).await;
+                }
+            }
+            DaemonEvent::WorkspaceReplicated {
+                project_id,
+                target_worker,
+                target_label,
+                target_path,
+                branch,
+                head_commit,
+                sync_commit,
+                has_dirty_snapshot,
+                promoted_primary,
+                ..
+            } => {
+                let pid = ProjectId::new(project_id.clone());
+                if self
+                    .registry()
+                    .store()
+                    .get_project(&pid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let replica = WorkspaceReplica {
+                        worker_id: WorkerId::new(target_worker.as_str()),
+                        worker_label: target_label.clone(),
+                        path: target_path.clone(),
+                        branch: branch.clone(),
+                        head_commit: head_commit.clone(),
+                        sync_commit: sync_commit.clone(),
+                        has_dirty_snapshot: *has_dirty_snapshot,
+                        sync_generation: 0,
+                        last_synced_at: envelope.timestamp,
+                    };
+                    let _ = self
+                        .registry()
+                        .record_workspace_replica(&pid, replica, *promoted_primary)
+                        .await;
                 }
             }
             DaemonEvent::KbDocWritten {
@@ -4576,6 +4875,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::RegisterProject { .. }
             | ClientRequest::BindWorkspace { .. }
             | ClientRequest::InitScratchWorkspace { .. }
+            | ClientRequest::SyncProjectWorkspace { .. }
             | ClientRequest::EnqueueWork { .. }
             | ClientRequest::SteerWork { .. }
             | ClientRequest::CancelWork { .. }

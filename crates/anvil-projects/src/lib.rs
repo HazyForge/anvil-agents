@@ -30,7 +30,7 @@ pub use types::{
     ProjectSignalSourceKind, ProjectSnapshot, ProjectStack, PropertyState, ProposedWorkItem,
     ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
     StackLease, SteeringNote, ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
-    WorkItemStatus, WorkerId, WorkspaceBinding, infer_required_capabilities,
+    WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, infer_required_capabilities,
     lease_scope_paths_overlap, normalize_lease_scope_path, resolve_node_placement,
     sanitize_profile_id,
 };

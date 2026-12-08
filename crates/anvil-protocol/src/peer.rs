@@ -120,6 +120,135 @@ pub struct PeerRuntimeSnapshot {
     pub events: Vec<DaemonEventEnvelope>,
     #[serde(default)]
     pub pending_replies: Vec<PendingReplyItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_profiles_json: Vec<Value>,
+}
+
+/// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and
+/// collect existing commit OIDs (`known_oids`) for incremental delta bundle export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRepoStateRequest {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Response from `POST /v1/peer/repo/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRepoStateResponse {
+    pub resolved_path: String,
+    pub exists: bool,
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_commit: Option<String>,
+    #[serde(default)]
+    pub is_dirty: bool,
+    #[serde(default)]
+    pub changed_files_count: usize,
+    /// Commit OIDs already present in this peer's repo (used as `^<oid>` exclusions for delta bundles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_oids: Vec<String>,
+}
+
+/// Request sent to `POST /v1/peer/repo/export` to package a project's git repository (plus an
+/// optional clean internal sync snapshot of dirty tracked/untracked edits) as a portable git bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRepoBundleExportRequest {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub source_node_id: String,
+    /// Existing commit OIDs on the target peer so the bundle can be an incremental delta.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_oids: Vec<String>,
+    /// When true, capture tracked + untracked non-ignored edits into `refs/anvil/sync/<node>`
+    /// without mutating `HEAD` or `.git/index`.
+    #[serde(default = "default_true")]
+    pub include_dirty: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Response from `POST /v1/peer/repo/export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRepoBundleExportResponse {
+    pub ok: bool,
+    pub resolved_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_commit: Option<String>,
+    #[serde(default)]
+    pub has_dirty_snapshot: bool,
+    #[serde(default)]
+    pub empty_repo: bool,
+    #[serde(default)]
+    pub incremental: bool,
+    #[serde(default)]
+    pub skipped_up_to_date: bool,
+    #[serde(default)]
+    pub bundle_bytes_len: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bundle_base64: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request sent to `POST /v1/peer/repo/apply` to unpack a git bundle onto the target peer and
+/// restore the active branch plus any dirty working-tree snapshot cleanly without WIP commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRepoBundleApplyRequest {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    pub source_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_commit: Option<String>,
+    #[serde(default)]
+    pub has_dirty_snapshot: bool,
+    #[serde(default)]
+    pub empty_repo: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bundle_base64: String,
+}
+
+/// Response from `POST /v1/peer/repo/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRepoBundleApplyResponse {
+    pub ok: bool,
+    pub resolved_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_commit: Option<String>,
+    #[serde(default)]
+    pub dirty_restored: bool,
+    #[serde(default)]
+    pub restored_files_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Transparent Follower -> Leader request forwarding envelope so mobile/TUI clients connected

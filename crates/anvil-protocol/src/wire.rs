@@ -72,7 +72,25 @@ pub struct DaemonHealthDto {
     pub platform: NodePlatform,
 }
 
-/// Compact project overview with live host availability status.
+/// Summary of one per-node workspace replica of a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReplicaDto {
+    pub worker_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub has_dirty_snapshot: bool,
+    #[serde(default)]
+    pub sync_generation: u64,
+    pub last_synced_at: DateTime<Utc>,
+}
+
+/// Compact project overview with live host availability status and replicated copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectOverviewDto {
     pub project_id: String,
@@ -91,6 +109,8 @@ pub struct ProjectOverviewDto {
     pub stack_revision: u64,
     pub active_work_title: Option<String>,
     pub queued_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<WorkspaceReplicaDto>,
 }
 
 /// Request wrapper sent by clients over UDS (JSONL), WebSocket, or `POST /v1/rpc`.
@@ -227,6 +247,18 @@ pub enum ClientRequest {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_id: Option<String>,
+    },
+    /// Explicitly replicate a project's git repository (plus dirty working-tree edits) onto
+    /// `target_worker` via peer-to-peer git bundle sync.
+    SyncProjectWorkspace {
+        project_id: String,
+        target_worker: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_worker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_path: Option<String>,
+        #[serde(default)]
+        promote_primary: bool,
     },
     EnqueueWork {
         project_id: String,

@@ -942,6 +942,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::PmInboxUpdated { .. } => "pm_inbox_updated",
         DaemonEvent::ReadOnlyPmConsultUpdated { .. } => "read_only_pm_consult_updated",
         DaemonEvent::WorkspaceHostStatusChanged { .. } => "workspace_host_status_changed",
+        DaemonEvent::WorkspaceReplicated { .. } => "workspace_replicated",
         DaemonEvent::KbDocWritten { .. } => "kb_doc_written",
         DaemonEvent::BuilderThreadChanged { .. } => "builder_thread_changed",
         DaemonEvent::BuilderToolActivity { .. } => "builder_tool_activity",

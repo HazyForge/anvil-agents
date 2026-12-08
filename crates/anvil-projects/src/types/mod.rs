@@ -27,5 +27,6 @@ pub use worker::{
     ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, HarnessEventRecord,
     HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict, LeaseState, NewHarnessEvent,
     ProjectProperties, PropertyState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread,
-    WorkerId, WorkspaceBinding, lease_scope_paths_overlap, normalize_lease_scope_path,
+    WorkerId, WorkspaceBinding, WorkspaceReplica, lease_scope_paths_overlap,
+    normalize_lease_scope_path,
 };

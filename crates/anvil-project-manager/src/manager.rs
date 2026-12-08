@@ -14,7 +14,7 @@ use anvil_projects::{
     NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry, ProjectSignalPacket,
     ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask, StackLease,
     ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
-    WorkspaceBinding, resolve_node_placement,
+    WorkspaceBinding, WorkspaceReplica, resolve_node_placement,
 };
 use anvil_tools::ProjectManagerTool;
 use anvil_workers::{
@@ -58,7 +58,8 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
    - Check `connected_worker_hosts` under `Workspace & Builder Harness State` AND the `Node Placement Advisory` under `Categorized Request From Burst Belt` (every connected host advertises its OS/environment, capabilities such as `macos`/`ios`/`xcode`/`linux`/`wsl`/`archlinux`/`gpu`, online status, and harnesses).
    - **Smooth Experience by Default (Zero Machine Friction):** Do NOT ask the user which machine to run on for normal cross-platform tasks. When `Node Placement Advisory` shows `AUTO_MATCHED` (e.g. an iOS/Xcode/SwiftUI task auto-matched to an online `macos` node), smoothly pass that exact `worker_id` to `init_git_workspace` / `bind_workspace` without bothering the user.
    - **Hard Platform Constraints (e.g. iOS requires macOS):** If `Node Placement Advisory` shows `UNSATISFIED_PLATFORM_REQUIREMENT` (for example, the user asks to build/compile an iOS/Xcode app while only Linux/WSL/Arch nodes are online and NO macOS node is connected), **DO NOT** initialize or attempt the iOS build on a Linux node! Queue or hold the task and call `publish_update(kind="question", requires_reply=true)` explaining concisely that iOS/Xcode builds require a macOS node, listing the currently online nodes, and offering either to connect a Mac node via Chat or to work on cross-platform/shared code on Linux in the meantime.
-   - **Explicit User Host Target:** If the user explicitly asks to work/build on a specific connected worker machine (or a `Target Worker Machine Requested by User` hint is present, e.g. `archlinux`), **ALWAYS pass that exact `worker_id` (e.g. `worker_id="archlinux"`)** to `init_git_workspace(worker_id=..., path=null)` or `bind_workspace(worker_id=..., path=...)`! Never silently fall back to `local` when the user requested a connected remote peer (and if `Node Placement Advisory` warns of an OS mismatch like iOS on Linux, warn the user concisely before proceeding).
+   - **Explicit User Host Target:** If the user explicitly asks to work/build on a specific connected worker machine (or a `Target Worker Machine Requested by User` hint is present, e.g. `archlinux`), **ALWAYS pass that exact `worker_id` (e.g. `worker_id="archlinux"`)** to `init_git_workspace(worker_id=..., path=null)`, `bind_workspace(worker_id=..., path=...)`, or `feed_builder(worker_id=...)`! Never silently fall back to `local` when the user requested a connected remote peer (and if `Node Placement Advisory` warns of an OS mismatch like iOS on Linux, warn the user concisely before proceeding).
+   - **Seamless Just-In-Time Cross-Node Project Replication:** Existing projects ALREADY bound to one node (e.g. `ubuntu-wsl`) seamlessly replicate **Just-In-Time** to another online node (`archlinux`, `mac-studio`, etc.) whenever `feed_builder` targets that node (via `worker_id` or `AUTO_MATCHED` capability placement like iOS -> macOS). Anvil transfers an incremental peer-to-peer git bundle PLUS any uncommitted dirty edits transparently (zero external git remote or manual `git push`/`git clone` required). Never ask the user to manually copy/push a repo between connected Anvil nodes—just dispatch with `worker_id`!
    - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id=<advised_or_requested_host_or_"auto">, path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
 
 3. 2-Stage Inspect-Thread-First Funnel & Asynchronous Dispatch (NEVER Poll):
@@ -422,6 +423,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         source_message_ids: Vec<String>,
         user_prompt: String,
         is_user_directive: bool,
+        default_target_worker: Option<String>,
         registry: &ProjectRegistry,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> Result<ProjectOrganizerOutput> {
@@ -1912,6 +1914,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 let pid = project_id.clone();
                 let w = workers.clone();
                 let ev_tx = events.clone();
+                let default_wid_for_turn = default_target_worker.clone();
                 builder = builder.tool_fn(
                     spec_for(
                         ProjectManagerTool::FeedBuilder,
@@ -1924,6 +1927,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "description": "1..N Outside Stack work item IDs (e.g. [\"wi-1\"]) being fed together"
                                 },
                                 "prompt": { "type": "string", "description": "Clear self-contained coding prompt for the builder harness" },
+                                "worker_id": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional target cluster node label or ID (e.g. 'archlinux', 'mac-studio', 'ubuntu-wsl'). If different from the project's current workspace host, Anvil automatically replicates the git repo + dirty edits Just-In-Time before starting the builder."
+                                },
                                 "harness": {
                                     "type": ["string", "null"],
                                     "enum": ["pi", "codex", "claude", "agy", null],
@@ -1971,6 +1978,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let pid = pid.clone();
                         let w = w.clone();
                         let ev_tx = ev_tx.clone();
+                        let default_wid = default_wid_for_turn.clone();
                         async move {
                             let work_ids: Vec<String> = args["work_ids"]
                                 .as_array()
@@ -1986,10 +1994,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             if prompt.is_empty() {
                                 return Ok(ToolOutput::error("feed_builder prompt must not be empty"));
                             }
-                            let target = match parse_dispatch_target_from_args(&args) {
+                            let mut target = match parse_dispatch_target_from_args(&args) {
                                 Ok(t) => t,
                                 Err(msg) => return Ok(ToolOutput::error(msg)),
                             };
+                            if target.worker_id.is_none() {
+                                target.worker_id = default_wid;
+                            }
                             dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Prompt, work_ids, prompt, target).await
                         }
                     },
@@ -3187,6 +3198,32 @@ pub(crate) async fn render_builder_context_snapshot(
             ));
         }
     }
+    if !proj.properties.workspace_replicas.is_empty() {
+        let rep_desc: Vec<String> = proj
+            .properties
+            .workspace_replicas
+            .iter()
+            .map(|r| {
+                let lbl = if r.worker_label.is_empty() {
+                    r.worker_id.as_str()
+                } else {
+                    r.worker_label.as_str()
+                };
+                let dirty = if r.has_dirty_snapshot { " +dirty" } else { "" };
+                let br = r
+                    .branch
+                    .as_deref()
+                    .map(|b| format!("@{b}"))
+                    .unwrap_or_default();
+                format!("`{lbl}`:{}{} (gen #{}{dirty})", r.path, br, r.sync_generation)
+            })
+            .collect();
+        out.push_str(&format!(
+            "- workspace_replicas ({}): {}\n",
+            rep_desc.len(),
+            rep_desc.join("; ")
+        ));
+    }
 
     let desired_limit = proj.properties.desired_worktree_limit as usize;
     let mut override_streak = proj.properties.consecutive_worktree_overrides;
@@ -3487,9 +3524,53 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         // inbox lock so earlier queued turns (e.g. timers/checkpoints) are never overwritten
         // by a stale pre-lock view.
         req.project_context = render_project_plinth(registry, &req.project_id).await;
-        if let Ok(live_global) = registry.global_context().await {
-            req.global_context = live_global;
+        let mut preserved_nodes = std::mem::take(&mut req.global_context.nodes);
+        if preserved_nodes.is_empty()
+            && let Some(ref w) = self.workers
+        {
+            let hosts = w.list_worker_hosts().await;
+            preserved_nodes = hosts
+                .into_iter()
+                .map(|h| h.to_cluster_node_summary(if h.is_local { "leader" } else { "follower" }))
+                .collect();
         }
+        if let Ok(mut live_global) = registry.global_context().await {
+            live_global.nodes = preserved_nodes;
+            req.global_context = live_global;
+        } else {
+            req.global_context.nodes = preserved_nodes;
+        }
+
+        let requested_worker = req
+            .history_tail
+            .iter()
+            .rev()
+            .find(|m| {
+                req.source_message_ids
+                    .iter()
+                    .any(|sid| sid == m.id.as_str())
+                    && m.metadata.get("target_worker").and_then(|v| v.as_str()).is_some()
+            })
+            .and_then(|m| m.metadata.get("target_worker").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let advised_target_worker = if !req.global_context.nodes.is_empty() {
+            let hint = format!("{} {}", req.title, req.directive);
+            match resolve_node_placement(
+                &req.global_context.nodes,
+                requested_worker.as_deref(),
+                &hint,
+            ) {
+                NodePlacementDecision::Explicit { node, .. }
+                | NodePlacementDecision::AutoMatched { node, .. } => Some(node.node_id),
+                NodePlacementDecision::AutoDefault { .. }
+                | NodePlacementDecision::UnsatisfiedRequirement { .. } => None,
+            }
+        } else {
+            requested_worker
+        };
+
         let builder_ctx = self.render_builder_context(&req.project_id, registry).await;
         let user_prompt = build_user_directive_prompt(&req, &builder_ctx);
         self.execute_floor_run(
@@ -3499,6 +3580,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             req.source_message_ids,
             user_prompt,
             true,
+            advised_target_worker,
             registry,
             events,
         )
@@ -3579,6 +3661,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        None,
                         registry,
                         events,
                     )
@@ -3804,6 +3887,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        None,
                         registry,
                         events,
                     )
@@ -3917,6 +4001,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        None,
                         registry,
                         events,
                     )
@@ -4135,6 +4220,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        None,
                         registry,
                         events,
                     )
@@ -4390,6 +4476,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
 
 #[derive(Debug, Clone, Default)]
 struct BuilderDispatchTarget {
+    worker_id: Option<String>,
     harness: Option<HarnessKind>,
     model: Option<String>,
     role: Option<String>,
@@ -4401,6 +4488,11 @@ struct BuilderDispatchTarget {
 }
 
 fn parse_dispatch_target_from_args(args: &Value) -> std::result::Result<BuilderDispatchTarget, String> {
+    let worker_id = args["worker_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_string);
     let harness = match args["harness"].as_str() {
         Some(raw) if !raw.trim().is_empty() => match HarnessKind::parse_loose(raw) {
             Some(h) => Some(h),
@@ -4464,6 +4556,7 @@ fn parse_dispatch_target_from_args(args: &Value) -> std::result::Result<BuilderD
         _ => None,
     };
     Ok(BuilderDispatchTarget {
+        worker_id,
         harness,
         model,
         role,
@@ -4533,12 +4626,127 @@ async fn dispatch_to_builder(
             "builder on `{pid}` is currently PAUSED by the user"
         )));
     }
-    let Some(base_binding) = proj.properties.git_repo.as_acquired().cloned() else {
+    let Some(mut base_binding) = proj.properties.git_repo.as_acquired().cloned() else {
         return Ok(ToolOutput::error(format!(
             "project `{pid}` has no bound `git_repo` workspace yet (state={}). Bind or initialize a workspace first.",
             proj.properties.git_repo.state_label()
         )));
     };
+
+    // Seamless Just-In-Time (JIT) Cross-Node Workspace Replication:
+    // If dispatch targets a DIFFERENT node (explicitly like `archlinux` or via `Auto` capability
+    // placement like iOS -> `mac-studio`), transfer an incremental peer-to-peer git bundle PLUS
+    // any uncommitted dirty working-tree edits right before starting the builder!
+    let mut jit_sync_note = String::new();
+    if let Some(ref req_worker_raw) = target.worker_id
+        && !req_worker_raw.trim().is_empty()
+    {
+        let desired_wid = workers.resolve_worker_id(req_worker_raw).await;
+        if !workers.is_same_worker(&desired_wid, &base_binding.worker_id).await {
+            let existing_target_path = proj
+                .properties
+                .replica_for_worker(desired_wid.as_str())
+                .or_else(|| proj.properties.replica_for_worker(req_worker_raw))
+                .map(|r| r.path.clone());
+            match workers
+                .replicate_workspace(
+                    pid,
+                    &base_binding.worker_id,
+                    &base_binding.path,
+                    &desired_wid,
+                    existing_target_path.as_deref(),
+                )
+                .await
+            {
+                Ok(report) => {
+                    let sync_gen = proj.properties.next_sync_generation();
+                    let src_label = workers.worker_label_for(&report.source_worker).await;
+                    let src_rep = WorkspaceReplica {
+                        worker_id: report.source_worker.clone(),
+                        worker_label: src_label.clone(),
+                        path: report.source_path.clone(),
+                        branch: report.branch.clone(),
+                        head_commit: report.head_commit.clone(),
+                        sync_commit: report.sync_commit.clone(),
+                        has_dirty_snapshot: report.has_dirty_snapshot,
+                        sync_generation: sync_gen,
+                        last_synced_at: chrono::Utc::now(),
+                    };
+                    let dst_rep = WorkspaceReplica {
+                        worker_id: report.target_worker.clone(),
+                        worker_label: report.target_label.clone(),
+                        path: report.target_path.clone(),
+                        branch: report.branch.clone(),
+                        head_commit: report.head_commit.clone(),
+                        sync_commit: report.sync_commit.clone(),
+                        has_dirty_snapshot: report.has_dirty_snapshot,
+                        sync_generation: sync_gen,
+                        last_synced_at: chrono::Utc::now(),
+                    };
+                    let _ = reg.record_workspace_replica(pid, src_rep, false).await;
+                    let _ = reg.record_workspace_replica(pid, dst_rep.clone(), true).await;
+                    base_binding = dst_rep.to_binding();
+                    let dirty_tag = if report.has_dirty_snapshot {
+                        format!(", {} dirty file(s) preserved", report.restored_files_count)
+                    } else {
+                        String::new()
+                    };
+                    let xfer_tag = if report.skipped_up_to_date {
+                        "up-to-date (0 B)".to_string()
+                    } else if report.incremental {
+                        format!("{} B delta", report.bytes_transferred)
+                    } else {
+                        format!("{} B bundle", report.bytes_transferred)
+                    };
+                    jit_sync_note = format!(
+                        " [JIT-replicated `{src_label}` → `{}`: {xfer_tag}{dirty_tag}]",
+                        report.target_label
+                    );
+                }
+                Err(sync_err) => {
+                    // Graceful failover if the previous host is offline but `desired_wid` ALREADY
+                    // holds a verified local replica!
+                    if let Some(existing) = proj
+                        .properties
+                        .replica_for_worker(desired_wid.as_str())
+                        .or_else(|| proj.properties.replica_for_worker(req_worker_raw))
+                        .cloned()
+                    {
+                        let check_h = target.harness.unwrap_or(proj.properties.preferred_harness);
+                        if let Ok(chk) = workers
+                            .verify_workspace(&desired_wid, check_h, &existing.path)
+                            .await
+                            && chk.exists
+                        {
+                            let mut promoted = existing.clone();
+                            promoted.last_synced_at = chrono::Utc::now();
+                            let _ = reg.record_workspace_replica(pid, promoted.clone(), true).await;
+                            base_binding = promoted.to_binding();
+                            jit_sync_note = format!(
+                                " [Previous host unreachable ({sync_err}); resumed from existing replica on `{}` (gen #{})]",
+                                if existing.worker_label.is_empty() {
+                                    existing.worker_id.as_str()
+                                } else {
+                                    existing.worker_label.as_str()
+                                },
+                                existing.sync_generation
+                            );
+                        } else {
+                            return Ok(ToolOutput::error(format!(
+                                "JIT workspace replication from `{}` to `{req_worker_raw}` failed: {sync_err}",
+                                base_binding.worker_id
+                            )));
+                        }
+                    } else {
+                        return Ok(ToolOutput::error(format!(
+                            "JIT workspace replication from `{}` to `{req_worker_raw}` failed: {sync_err}",
+                            base_binding.worker_id
+                        )));
+                    }
+                }
+            }
+        }
+    }
 
     // Enforce HARD `required_harness` / `required_model` constraints on all targeted work items!
     let mut work_item_harness: Option<HarnessKind> = None;
@@ -4857,7 +5065,7 @@ async fn dispatch_to_builder(
             });
 
             Ok(ToolOutput::text(format!(
-                "Dispatched ({}, disposition={disposition}) to {} [{} @ {}] for [{}]{lease_info}. Builder is now running asynchronously in the background and Anvil will automatically trigger a fresh checkpoint run (`agent_settled`) when it finishes. Do NOT poll `inspect_working_thread` — finish your turn now with a concise confirmation.",
+                "Dispatched ({}, disposition={disposition}) to {} [{} @ {}] for [{}]{lease_info}{jit_sync_note}. Builder is now running asynchronously in the background and Anvil will automatically trigger a fresh checkpoint run (`agent_settled`) when it finishes. Do NOT poll `inspect_working_thread` — finish your turn now with a concise confirmation.",
                 mode.as_str(),
                 harness,
                 tracked.model,

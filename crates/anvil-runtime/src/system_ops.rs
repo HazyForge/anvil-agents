@@ -252,6 +252,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                 "workspace_path": p.workspace_path,
                                 "host_status": p.host_status,
                                 "preferred_harness": p.preferred_harness,
+                                "replicas": p.replicas,
                             })).collect::<Vec<_>>(),
                         });
                         Ok(ToolOutput::text(

@@ -184,6 +184,34 @@ export const bridgeApi = {
       "/api/projects/workspace/init-scratch",
       { project_id, worker_id, path: path || null }
     ),
+  syncWorkspace: (
+    project_id: string,
+    target_worker: string,
+    promote_primary = true,
+    source_worker?: string
+  ) =>
+    postJson<{
+      ok: boolean;
+      report: {
+        project_id: string;
+        source_worker: string;
+        target_worker: string;
+        target_label: string;
+        target_path: string;
+        branch?: string | null;
+        head_commit?: string | null;
+        has_dirty_snapshot: boolean;
+        bytes_transferred: number;
+        incremental: boolean;
+        skipped_up_to_date: boolean;
+        restored_files_count: number;
+      };
+    }>("/api/projects/workspace/sync", {
+      project_id,
+      target_worker,
+      source_worker: source_worker || null,
+      promote_primary,
+    }),
   dismissGitRepo: (project_id: string) =>
     postJson("/api/projects/workspace/dismiss", { project_id }),
   setBuilderPaused: (project_id: string, paused: boolean) =>

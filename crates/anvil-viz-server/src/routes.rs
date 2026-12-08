@@ -65,6 +65,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/projects/kb", post(write_kb))
         .route("/api/projects/workspace/bind", post(bind_workspace))
         .route("/api/projects/workspace/init-scratch", post(init_scratch_workspace))
+        .route("/api/projects/workspace/sync", post(sync_workspace))
         .route("/api/projects/workspace/dismiss", post(dismiss_git_repo))
         .route("/api/projects/builder/pause", post(set_builder_paused))
         .route("/api/projects/builder/harness", post(set_builder_harness))
@@ -680,6 +681,40 @@ async fn init_scratch_workspace(
         Ok(binding) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "binding": binding })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncWorkspaceReq {
+    project_id: String,
+    target_worker: String,
+    #[serde(default)]
+    source_worker: Option<String>,
+    #[serde(default)]
+    target_path: Option<String>,
+    #[serde(default)]
+    promote_primary: bool,
+}
+
+async fn sync_workspace(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SyncWorkspaceReq>,
+) -> impl IntoResponse {
+    match bridge
+        .sync_workspace(
+            req.project_id,
+            req.target_worker,
+            req.source_worker,
+            req.target_path,
+            req.promote_primary,
+        )
+        .await
+    {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "report": report })),
         ),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }

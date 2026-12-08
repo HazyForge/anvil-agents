@@ -667,6 +667,12 @@ where
                             | DaemonEvent::LeadershipChanged { .. } => {
                                 on_update(DaemonPumpUpdate::ClusterChanged).await;
                             }
+                            DaemonEvent::WorkspaceReplicated { .. } => {
+                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                    cursor = envelope.cursor;
+                                }
+                                on_update(DaemonPumpUpdate::ClusterChanged).await;
+                            }
                             _ => {
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                     cursor = envelope.cursor;

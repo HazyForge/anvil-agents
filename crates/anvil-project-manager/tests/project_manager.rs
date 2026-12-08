@@ -2928,3 +2928,355 @@ async fn ask_project_manager_runs_simultaneously_without_blocking_active_working
         "expected ReadOnlyPmConsultUpdated(completed) containing KB answer"
     );
 }
+
+#[tokio::test]
+async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node() {
+    use anvil_projects::{
+        ClusterNodeSummary, GlobalProjectContext, HarnessKind, ThreadOwnership, ThreadStatus,
+        TrackedThread, WorkerId, WorkspaceBinding,
+    };
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence, WorkspaceReplicationPort, WorkspaceReplicationReport,
+    };
+    use async_trait::async_trait;
+
+    struct StubMacBuilder {
+        worker_id: WorkerId,
+        dispatched_on: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for StubMacBuilder {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: "gpt-6.2-sol".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: !path.is_empty(),
+                is_git_repo: true,
+                default_branch: Some("main".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("main".into()),
+                head_commit: Some("abc1234".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            binding: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread {
+                thread_id: format!("codex-{project_id}-mac"),
+                project_id: project_id.clone(),
+                worker_id: self.worker_id.clone(),
+                harness_kind: HarnessKind::Codex,
+                session_ref: binding.path.clone(),
+                model: model.to_string(),
+                ownership: ThreadOwnership::Managed,
+                status: ThreadStatus::Idle,
+                active_tool: None,
+                cursor: 0,
+                rolling_summary: String::new(),
+                active_work_ids: Vec::new(),
+                updated_at: chrono::Utc::now(),
+            })
+        }
+        async fn dispatch(
+            &self,
+            project_id: &ProjectId,
+            _mode: DispatchMode,
+            message: &str,
+        ) -> anvil_workers::Result<String> {
+            self.dispatched_on
+                .lock()
+                .unwrap()
+                .push((self.worker_id.to_string(), format!("{project_id}:{message}")));
+            Ok("dispatched_on_mac".into())
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingReplicator {
+        calls: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    }
+    #[async_trait]
+    impl WorkspaceReplicationPort for RecordingReplicator {
+        async fn replicate_workspace(
+            &self,
+            project_id: &ProjectId,
+            source_worker: &WorkerId,
+            source_path: &str,
+            target_worker: &WorkerId,
+            _target_path: Option<&str>,
+        ) -> anvil_workers::Result<WorkspaceReplicationReport> {
+            self.calls.lock().unwrap().push((
+                project_id.to_string(),
+                source_worker.to_string(),
+                target_worker.to_string(),
+            ));
+            Ok(WorkspaceReplicationReport {
+                project_id: project_id.to_string(),
+                source_worker: source_worker.clone(),
+                source_path: source_path.to_string(),
+                target_worker: target_worker.clone(),
+                target_label: "mac-studio".into(),
+                target_path: "/Users/dev/anvil/workspaces/ios-demo".into(),
+                branch: Some("main".into()),
+                head_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+                sync_commit: Some("fedcba9876543210fedcba9876543210fedcba98".into()),
+                has_dirty_snapshot: true,
+                bytes_transferred: 1842,
+                incremental: false,
+                skipped_up_to_date: false,
+                restored_files_count: 2,
+            })
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("ios-demo");
+    let proj = Project::new("ios-demo", "iOS Demo")
+        .with_preferred_harness(HarnessKind::Codex, "gpt-6.2-sol")
+        .with_workspace(
+            WorkspaceBinding::on_worker("node-wsl", "/home/dev/workspaces/ios-demo")
+                .with_git_verified(true),
+        );
+    registry.register_project(proj).await.unwrap();
+
+    let workers = WorkerRegistry::new(std::env::temp_dir().join("anvil-pm-jit-test"));
+    workers
+        .register_worker_host_with_platform(
+            WorkerId::new("node-wsl"),
+            "ubuntu-wsl".into(),
+            true,
+            true,
+            "linux".into(),
+            "wsl".into(),
+            "x86_64".into(),
+            vec!["linux".into(), "wsl".into(), "rust".into()],
+        )
+        .await;
+    workers
+        .register_worker_host_with_platform(
+            WorkerId::new("node-mac"),
+            "mac-studio".into(),
+            false,
+            true,
+            "macos".into(),
+            "macos".into(),
+            "aarch64".into(),
+            vec!["macos".into(), "xcode".into(), "ios".into(), "swift".into()],
+        )
+        .await;
+
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (ev_tx_stub, _) = broadcast::channel(16);
+    let (raw_tx_stub, _) = broadcast::channel(16);
+    workers
+        .register(Arc::new(StubMacBuilder {
+            worker_id: WorkerId::new("node-mac"),
+            dispatched_on: Arc::clone(&dispatched),
+            ev_tx: ev_tx_stub,
+            raw_tx: raw_tx_stub,
+        }))
+        .await;
+
+    let rep_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    workers
+        .attach_workspace_replicator(Arc::new(RecordingReplicator {
+            calls: Arc::clone(&rep_calls),
+        }))
+        .await;
+
+    // Scripted PM calls add_todo + feed_builder WITHOUT manually specifying `worker_id`:
+    // Auto capability placement must automatically JIT-sync from node-wsl -> node-mac and dispatch on Mac!
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-1",
+            "add_todo",
+            json!({
+                "title": "Build iOS SwiftUI archive",
+                "prompt": "Build and archive the iOS SwiftUI app in Xcode"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-2",
+            "feed_builder",
+            json!({
+                "work_ids": ["wi-1"],
+                "prompt": "Archive the iOS SwiftUI app with xcodebuild"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text(
+        "Synced ios-demo to mac-studio and started the iOS archive build.",
+    ));
+
+    let organizer = HarnessProjectOrganizer::new(mock).with_workers(workers);
+    let (ev_tx, _) = broadcast::channel(64);
+    let mut gctx = GlobalProjectContext::default();
+    gctx.nodes = vec![
+        ClusterNodeSummary {
+            node_id: "node-wsl".into(),
+            label: "ubuntu-wsl".into(),
+            role: "leader".into(),
+            online: true,
+            is_local: true,
+            os: "linux".into(),
+            environment: "wsl".into(),
+            arch: "x86_64".into(),
+            capabilities: vec!["linux".into(), "wsl".into(), "rust".into()],
+            harnesses: vec!["codex".into()],
+            advertise_addr: None,
+        },
+        ClusterNodeSummary {
+            node_id: "node-mac".into(),
+            label: "mac-studio".into(),
+            role: "follower".into(),
+            online: true,
+            is_local: false,
+            os: "macos".into(),
+            environment: "macos".into(),
+            arch: "aarch64".into(),
+            capabilities: vec!["macos".into(), "xcode".into(), "ios".into(), "swift".into()],
+            harnesses: vec!["codex".into()],
+            advertise_addr: None,
+        },
+    ];
+
+    let _out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "jit-ios-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Build iOS SwiftUI archive".into(),
+                directive: "Build and archive the iOS SwiftUI app in Xcode".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: gctx,
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize ios auto-matched JIT handoff");
+
+    // 1. JIT replication fired automatically from node-wsl -> node-mac!
+    let recorded = rep_calls.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![("ios-demo".to_string(), "node-wsl".to_string(), "node-mac".to_string())],
+        "expected automatic JIT replication from node-wsl to node-mac"
+    );
+
+    // 2. Project primary git_repo promoted to mac-studio while preserving both replicas!
+    let updated = registry.get_project(&pid).await.unwrap().unwrap();
+    let active_binding = updated.properties.git_repo.as_acquired().unwrap();
+    assert_eq!(active_binding.worker_id.as_str(), "node-mac");
+    assert_eq!(active_binding.path, "/Users/dev/anvil/workspaces/ios-demo");
+    assert_eq!(updated.properties.workspace_replicas.len(), 2);
+
+    // 3. Builder actually dispatched onto node-mac!
+    let disp = dispatched.lock().unwrap().clone();
+    assert_eq!(disp.len(), 1);
+    assert_eq!(disp[0].0, "node-mac");
+}

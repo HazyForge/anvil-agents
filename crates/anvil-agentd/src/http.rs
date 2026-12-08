@@ -7,8 +7,11 @@ use std::sync::Arc;
 use anvil_protocol::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface, DaemonWireFrame,
     PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatRequest,
-    PeerVoteRequest, SubscriptionTopic, WireError, WireErrorCode,
+    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
+    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse, PeerVoteRequest,
+    SubscriptionTopic, WireError, WireErrorCode,
 };
+use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -69,6 +72,16 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/peer/forward", post(peer_forward))
         .route("/v1/peer/worker/rpc", post(peer_worker_rpc))
         .route("/v1/peer/worker/ws", get(peer_worker_ws))
+        // Peer-to-peer JIT Git bundle & dirty working-tree workspace replication
+        .route("/v1/peer/repo/state", post(peer_repo_state))
+        .route(
+            "/v1/peer/repo/export",
+            post(peer_repo_export).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/peer/repo/apply",
+            post(peer_repo_apply).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .layer(cors)
         .with_state(Arc::new(state))
 }
@@ -670,4 +683,204 @@ async fn peer_worker_ws(
     }
     let rt = state.mesh.runtime().clone();
     ws.on_upgrade(move |socket| serve_peer_worker_events_ws(rt, socket))
+}
+
+fn resolve_peer_repo_path(
+    state: &HttpState,
+    project_id: &str,
+    requested: Option<&str>,
+) -> String {
+    let pid = anvil_projects::ProjectId::new(project_id);
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(slug) = raw.strip_prefix(anvil_workers::REMOTE_SCRATCH_PREFIX) {
+            return state
+                .mesh
+                .runtime()
+                .workers()
+                .scratch_workspace_path(&anvil_projects::ProjectId::new(slug.trim()));
+        }
+        return raw.to_string();
+    }
+    state.mesh.runtime().workers().scratch_workspace_path(&pid)
+}
+
+async fn peer_repo_state(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerRepoStateRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let resolved = resolve_peer_repo_path(&state, &req.project_id, req.path.as_deref());
+    match anvil_workers::inspect_local_repo_state(&resolved).await {
+        Ok(st) => {
+            let body = PeerRepoStateResponse {
+                resolved_path: st.resolved_path,
+                exists: st.exists,
+                is_git_repo: st.is_git_repo,
+                branch: st.branch,
+                head_commit: st.head_commit,
+                sync_commit: st.sync_commit,
+                is_dirty: st.is_dirty,
+                changed_files_count: st.changed_files_count,
+                known_oids: st.known_oids,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn peer_repo_export(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerRepoBundleExportRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let resolved = resolve_peer_repo_path(&state, &req.project_id, req.path.as_deref());
+    let src_node = if req.source_node_id.trim().is_empty() {
+        state.mesh.runtime().identity().node_id.to_string()
+    } else {
+        req.source_node_id.clone()
+    };
+    match anvil_workers::export_local_repo_bundle(
+        &resolved,
+        &src_node,
+        &req.exclude_oids,
+        req.include_dirty,
+    )
+    .await
+    {
+        Ok(exp) => {
+            let bundle_base64 = exp.bundle_base64();
+            let bundle_bytes_len = exp.bundle_bytes.len();
+            let body = PeerRepoBundleExportResponse {
+                ok: true,
+                resolved_path: exp.resolved_path,
+                branch: exp.branch,
+                head_commit: exp.head_commit,
+                sync_ref: exp.sync_ref,
+                sync_commit: exp.sync_commit,
+                has_dirty_snapshot: exp.has_dirty_snapshot,
+                empty_repo: exp.empty_repo,
+                incremental: exp.incremental,
+                skipped_up_to_date: exp.skipped_up_to_date,
+                bundle_bytes_len,
+                bundle_base64,
+                changed_files: exp.changed_files,
+                error: None,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => {
+            let body = PeerRepoBundleExportResponse {
+                ok: false,
+                resolved_path: resolved,
+                branch: None,
+                head_commit: None,
+                sync_ref: None,
+                sync_commit: None,
+                has_dirty_snapshot: false,
+                empty_repo: false,
+                incremental: false,
+                skipped_up_to_date: false,
+                bundle_bytes_len: 0,
+                bundle_base64: String::new(),
+                changed_files: Vec::new(),
+                error: Some(err.to_string()),
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
+}
+
+async fn peer_repo_apply(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerRepoBundleApplyRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let resolved = resolve_peer_repo_path(&state, &req.project_id, req.target_path.as_deref());
+    let bundle_bytes = match anvil_workers::decode_bundle_base64(&req.bundle_base64) {
+        Ok(b) => b,
+        Err(err) => {
+            let body = PeerRepoBundleApplyResponse {
+                ok: false,
+                resolved_path: resolved,
+                branch: None,
+                head_commit: None,
+                sync_commit: None,
+                dirty_restored: false,
+                restored_files_count: 0,
+                error: Some(err.to_string()),
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            );
+        }
+    };
+
+    match anvil_workers::apply_local_repo_bundle(
+        &resolved,
+        req.branch.as_deref(),
+        req.head_commit.as_deref(),
+        req.sync_ref.as_deref(),
+        req.sync_commit.as_deref(),
+        req.has_dirty_snapshot,
+        req.empty_repo,
+        &bundle_bytes,
+    )
+    .await
+    {
+        Ok(applied) => {
+            let body = PeerRepoBundleApplyResponse {
+                ok: true,
+                resolved_path: applied.resolved_path,
+                branch: applied.branch,
+                head_commit: applied.head_commit,
+                sync_commit: applied.sync_commit,
+                dirty_restored: applied.dirty_restored,
+                restored_files_count: applied.restored_files_count,
+                error: None,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => {
+            let body = PeerRepoBundleApplyResponse {
+                ok: false,
+                resolved_path: resolved,
+                branch: None,
+                head_commit: None,
+                sync_commit: None,
+                dirty_restored: false,
+                restored_files_count: 0,
+                error: Some(err.to_string()),
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
 }
