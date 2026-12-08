@@ -1353,3 +1353,361 @@ async fn follower_falls_back_to_configured_peer_when_leader_advertise_unresolvab
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authorizer() {
+    use anvil_categorizer::{SystemOpsAgent, SystemOpsRequest};
+    use anvil_protocol::{
+        OpsCallerPrincipal, OpsCodeExecRequest, OpsCodeLanguage, OpsStreamKind,
+    };
+    use anvil_runtime::{HarnessSystemOpsAgent, OpsAuthDenied, OpsCodeAuthorizer};
+    use async_trait::async_trait;
+    use harness::adapters::MockModel;
+    use harness::prelude::{ModelResponse, ToolCall};
+    use serde_json::json;
+
+    let dir_wsl = temp_dir("ops-code-wsl");
+    let dir_arch = temp_dir("ops-code-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let cluster_token = "ops-stream-cluster-secret-42".to_string();
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-wsl-ops",
+        port_wsl,
+        vec![],
+        Some(cluster_token.clone()),
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-ops",
+        port_arch,
+        vec![addr_wsl.clone()],
+        Some(cluster_token.clone()),
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch peer");
+
+    // Wait for peering & leader election.
+    let mut ready = false;
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        let arch_is_follower = matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        );
+        if daemon_wsl.runtime.leadership().is_leader()
+            && arch_is_follower
+            && cluster
+                .peers
+                .iter()
+                .any(|p| p.label == "archlinux" && p.online)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(ready, "cluster must elect wsl leader and connect archlinux follower");
+
+    // Give the follower ops chunk relay WS a moment to connect to the leader.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+
+    let wsl_head = wsl_client.health().await.unwrap().head_cursor;
+    let arch_head = arch_client.health().await.unwrap().head_cursor;
+    let mut wsl_stream = wsl_client
+        .subscribe(
+            vec![SubscriptionTopic::Cluster],
+            Some(wsl_head),
+            None,
+            ClientSurface::Cli,
+        )
+        .await
+        .expect("subscribe wsl cluster stream");
+    let mut arch_stream = arch_client
+        .subscribe(
+            vec![SubscriptionTopic::Cluster],
+            Some(arch_head),
+            None,
+            ClientSurface::Cli,
+        )
+        .await
+        .expect("subscribe arch follower cluster stream");
+
+    // 1. Drive HarnessSystemOpsAgent with `run_ops_code` targeting `all` (ubuntu-wsl + archlinux in parallel).
+    let model = MockModel::new();
+    model
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-ops-1",
+                "run_ops_code",
+                json!({
+                    "language": "python",
+                    "target_node": "all",
+                    "code": "import os, sys\nprint('HELLO_FROM=' + os.environ.get('ANVIL_OPS_NODE_LABEL', '?'))\nprint('TOKEN_LEAK=' + str(os.environ.get('ANVIL_CLUSTER_TOKEN')))\nprint('STDERR_NOTE', file=sys.stderr)\n"
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text(
+            "Ran Python diagnostic across ubuntu-wsl and archlinux successfully.",
+        ));
+
+    let mut gctx = daemon_wsl.runtime.registry().global_context().await.unwrap();
+    gctx.nodes = daemon_wsl.runtime.cluster_node_summaries().await;
+    let agent = HarnessSystemOpsAgent::new(model, daemon_wsl.runtime.clone());
+    let agent_out = agent
+        .handle(
+            SystemOpsRequest {
+                call_id: "ops-code-e2e-1".into(),
+                burst_id: anvil_messages::BurstId::generate(),
+                topic: "host_ops".into(),
+                directive: "Run a python check across all nodes".into(),
+                global_context: gctx,
+                history_tail: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("ops agent run_ops_code");
+    assert_eq!(agent_out.tool_calls_executed, 1);
+    assert!(agent_out.content.contains("archlinux"));
+
+    // Verify Leader client received live OpsCodeStarted + OpsCodeChunk (from BOTH nodes) + OpsCodeFinished!
+    let mut leader_chunk_nodes = std::collections::HashSet::new();
+    let mut leader_finished_nodes = std::collections::HashSet::new();
+    let mut saw_stderr_chunk = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline
+        && (leader_chunk_nodes.len() < 2 || leader_finished_nodes.len() < 2 || !saw_stderr_chunk)
+    {
+        if let Some(env) =
+            DaemonClient::collect_next_event(&mut wsl_stream, Duration::from_millis(300)).await
+        {
+            match env.event {
+                DaemonEvent::OpsCodeChunk {
+                    target_node_label,
+                    stream,
+                    data,
+                    ..
+                } => {
+                    assert!(
+                        !data.contains(&cluster_token),
+                        "cluster token must never leak in streamed output"
+                    );
+                    if data.contains("HELLO_FROM=") {
+                        leader_chunk_nodes.insert(target_node_label);
+                    }
+                    if stream == OpsStreamKind::Stderr && data.contains("STDERR_NOTE") {
+                        saw_stderr_chunk = true;
+                    }
+                }
+                DaemonEvent::OpsCodeFinished {
+                    target_node_label,
+                    ok,
+                    ..
+                } => {
+                    assert!(ok, "expected ok ops finish for {target_node_label}");
+                    leader_finished_nodes.insert(target_node_label);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        leader_chunk_nodes.contains("ubuntu-wsl") && leader_chunk_nodes.contains("archlinux"),
+        "expected live OpsCodeChunk from both ubuntu-wsl and archlinux on leader stream, got {leader_chunk_nodes:?}"
+    );
+    assert!(saw_stderr_chunk, "expected streamed stderr chunk on leader");
+    assert_eq!(leader_finished_nodes.len(), 2);
+
+    // Verify Follower client ALSO received live relayed OpsCodeChunk frames from the Leader!
+    let mut follower_chunk_nodes = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && follower_chunk_nodes.len() < 2 {
+        if let Some(env) =
+            DaemonClient::collect_next_event(&mut arch_stream, Duration::from_millis(300)).await
+            && let DaemonEvent::OpsCodeChunk {
+                target_node_label,
+                data,
+                ..
+            } = env.event
+            && data.contains("HELLO_FROM=")
+        {
+            follower_chunk_nodes.insert(target_node_label);
+        }
+    }
+    assert!(
+        follower_chunk_nodes.contains("ubuntu-wsl") && follower_chunk_nodes.contains("archlinux"),
+        "expected follower relay to stream OpsCodeChunk from both nodes, got {follower_chunk_nodes:?}"
+    );
+
+    // 2. Sending RunOpsCode directly to the FOLLOWER forwards transparently to Leader and executes on archlinux!
+    let forwarded_batch = arch_client
+        .run_ops_code(OpsCodeExecRequest {
+            exec_id: "ops-fwd-1".into(),
+            language: OpsCodeLanguage::Bash,
+            code: "echo \"FWD_OK:$ANVIL_OPS_NODE_LABEL\"".into(),
+            args: vec![],
+            cwd: None,
+            timeout_secs: Some(15),
+            target_node: Some("archlinux".into()),
+            principal: OpsCallerPrincipal::local_admin(Some(ClientSurface::Cli), None),
+        })
+        .await
+        .expect("follower-forwarded RunOpsCode");
+    assert!(
+        forwarded_batch.all_ok,
+        "expected forwarded batch ok: {forwarded_batch:?}"
+    );
+    assert_eq!(forwarded_batch.results.len(), 1);
+    assert_eq!(forwarded_batch.results[0].node_label, "archlinux");
+    assert!(forwarded_batch.results[0].stdout.contains("FWD_OK:archlinux"));
+
+    // 3. ZITADEL-ready OpsCodeAuthorizer attached on remote peer enforces role checks cleanly!
+    struct PeerRoleGate;
+    #[async_trait]
+    impl OpsCodeAuthorizer for PeerRoleGate {
+        async fn authorize(
+            &self,
+            principal: &OpsCallerPrincipal,
+            _request: &OpsCodeExecRequest,
+            is_remote_peer: bool,
+        ) -> Result<(), OpsAuthDenied> {
+            if !is_remote_peer || principal.has_role("zitadel:ops:exec") {
+                Ok(())
+            } else {
+                Err(OpsAuthDenied::new(
+                    "zitadel_role_required",
+                    "missing required zitadel:ops:exec role",
+                ))
+            }
+        }
+    }
+    daemon_arch
+        .runtime
+        .attach_ops_authorizer(std::sync::Arc::new(PeerRoleGate));
+
+    let denied_batch = wsl_client
+        .run_ops_code(OpsCodeExecRequest {
+            exec_id: "ops-auth-deny".into(),
+            language: OpsCodeLanguage::Sh,
+            code: "echo should_not_run".into(),
+            args: vec![],
+            cwd: None,
+            timeout_secs: Some(10),
+            target_node: Some("archlinux".into()),
+            principal: OpsCallerPrincipal {
+                subject: "user-123".into(),
+                issuer: Some("https://auth.example.com".into()),
+                roles: vec!["viewer".into()],
+                surface: Some(ClientSurface::Cli),
+                origin_node: None,
+            },
+        })
+        .await
+        .expect("rpc succeeds with per-node denial");
+    assert!(!denied_batch.all_ok);
+    assert!(
+        denied_batch.results[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("zitadel_role_required"),
+        "expected authorizer denial, got {:?}",
+        denied_batch.results[0]
+    );
+
+    let allowed_batch = wsl_client
+        .run_ops_code(OpsCodeExecRequest {
+            exec_id: "ops-auth-allow".into(),
+            language: OpsCodeLanguage::Sh,
+            code: "echo AUTHORIZED_OK".into(),
+            args: vec![],
+            cwd: None,
+            timeout_secs: Some(10),
+            target_node: Some("archlinux".into()),
+            principal: OpsCallerPrincipal {
+                subject: "user-123".into(),
+                issuer: Some("https://auth.example.com".into()),
+                roles: vec!["zitadel:ops:exec".into()],
+                surface: Some(ClientSurface::Cli),
+                origin_node: None,
+            },
+        })
+        .await
+        .expect("rpc succeeds with authorized principal");
+    assert!(
+        allowed_batch.all_ok,
+        "expected authorized run to succeed: {allowed_batch:?}"
+    );
+    assert!(allowed_batch.results[0].stdout.contains("AUTHORIZED_OK"));
+
+    // 4. Live remote cancellation kills a slow script on archlinux quickly!
+    let cancel_exec_id = "ops-remote-cancel-1".to_string();
+    let wsl_client_bg = wsl_client.clone();
+    let cancel_exec_id_bg = cancel_exec_id.clone();
+    let started_cancel = std::time::Instant::now();
+    let slow_handle = tokio::spawn(async move {
+        wsl_client_bg
+            .run_ops_code(OpsCodeExecRequest {
+                exec_id: cancel_exec_id_bg,
+                language: OpsCodeLanguage::Python,
+                code: "import time\nprint('STARTED_SLEEP')\ntime.sleep(30)\n".into(),
+                args: vec![],
+                cwd: None,
+                timeout_secs: Some(30),
+                target_node: Some("archlinux".into()),
+                principal: OpsCallerPrincipal {
+                    subject: "user-123".into(),
+                    issuer: None,
+                    roles: vec!["zitadel:ops:exec".into()],
+                    surface: Some(ClientSurface::Cli),
+                    origin_node: None,
+                },
+            })
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let cancel_msg = wsl_client
+        .cancel_ops_code(&cancel_exec_id)
+        .await
+        .expect("cancel ops code rpc");
+    assert!(
+        cancel_msg.contains("cancelled"),
+        "unexpected cancel ack: {cancel_msg}"
+    );
+    let slow_res = slow_handle
+        .await
+        .expect("join slow task")
+        .expect("run_ops_code returned result");
+    assert!(
+        slow_res.results[0].cancelled,
+        "expected cancelled=true: {slow_res:?}"
+    );
+    assert!(
+        started_cancel.elapsed() < Duration::from_secs(6),
+        "remote cancel must terminate promptly, took {:?}",
+        started_cancel.elapsed()
+    );
+
+    wsl_stream.close();
+    arch_stream.close();
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

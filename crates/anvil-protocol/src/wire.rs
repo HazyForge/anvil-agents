@@ -10,6 +10,9 @@ use crate::chat::{ChatTimelinePage, PendingReplyItem};
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
 use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform, NodeRole};
+use crate::ops::{
+    OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
+};
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +155,17 @@ pub enum ClientRequest {
         #[serde(default)]
         remove: Vec<String>,
     },
+    /// Execute a short scripting-language diagnostic snippet on the Leader, a specific peer
+    /// (e.g. `"archlinux"`), or `"all"` online nodes, streaming live `OpsCodeChunk` events.
+    RunOpsCode {
+        request: OpsCodeExecRequest,
+    },
+    /// Cancel an active local or remote-peer Ops code execution by `exec_id`.
+    CancelOpsCode {
+        exec_id: String,
+    },
+    /// Inspect this node's active Ops code execution policy, mode, and detected script interpreters.
+    GetOpsPolicy,
 
     // --- Conversational Message Passing ---
     SendMessage {
@@ -419,6 +433,8 @@ pub enum ClientResponsePayload {
     NotificationHooks {
         hooks: Vec<NotificationHookDto>,
     },
+    OpsCodeResult(OpsCodeBatchResult),
+    OpsPolicy(OpsPolicySummary),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

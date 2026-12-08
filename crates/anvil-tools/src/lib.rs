@@ -146,6 +146,7 @@ pub enum ToolGroup {
     Routing,
     Cluster,
     Config,
+    Terminal,
 }
 
 impl ToolGroup {
@@ -163,6 +164,7 @@ impl ToolGroup {
             Self::Routing => "Clause Parsing & Output",
             Self::Cluster => "Cluster & Mesh Nodes",
             Self::Config => "Runtime Config & Debug",
+            Self::Terminal => "Ops Code & Terminal",
         }
     }
 }
@@ -185,6 +187,7 @@ pub enum ToolTarget {
     ChatOutput,
     ClusterMesh,
     RuntimeConfig,
+    HostTerminal,
 }
 
 /// Compile-time metadata record generated for every variant of an `AnvilToolCatalog` enum.
@@ -733,6 +736,19 @@ pub enum SystemOpsTool {
         desc = "Generate an exact, secret-safe `anvil-agentd run` / systemd-unit onboarding command to connect a remote machine (e.g. Arch Linux, macOS for iOS builds) to this cluster."
     )]
     GenerateNodeJoinGuide,
+
+    // Row 2 — Streaming Host & Peer Ops Code Execution
+    #[tool(
+        name = "run_ops_code",
+        label = "code",
+        group = Terminal,
+        target = HostTerminal,
+        row = 2,
+        col = 0,
+        mutates_stack = true,
+        desc = "Execute a self-contained script (`python`, `bash`, `sh`, `node`, `ruby`, or `powershell`) on the local daemon, a specific peer node (e.g. `archlinux`, `mac`), or `all` online nodes, streaming stdout/stderr live across the cluster."
+    )]
+    RunOpsCode,
 }
 
 #[cfg(test)]
@@ -811,20 +827,21 @@ mod tests {
     }
 
     #[test]
-    fn system_ops_catalog_has_eight_real_tools_and_valid_slots() {
+    fn system_ops_catalog_has_nine_real_tools_and_valid_slots() {
         assert_eq!(SystemOpsTool::ALL.len(), SystemOpsTool::CATALOG.len());
-        assert_eq!(SystemOpsTool::ALL.len(), 8);
+        assert_eq!(SystemOpsTool::ALL.len(), 9);
         assert_catalog_well_formed(SystemOpsTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("system_ops"),
             Some(HarnessFactoryId::SystemOps)
         );
-        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 8);
+        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 9);
         for tool in SystemOpsTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(SystemOpsTool::from_name(tool.name()), Some(*tool));
         }
         assert!(SystemOpsTool::ConnectPeerNode.mutates_stack());
+        assert!(SystemOpsTool::RunOpsCode.mutates_stack());
         assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
     }
 }

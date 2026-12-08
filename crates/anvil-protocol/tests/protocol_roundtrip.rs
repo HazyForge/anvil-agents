@@ -114,3 +114,72 @@ fn request_and_wire_frames_roundtrip() {
     let pparsed: DaemonWireFrame = serde_json::from_str(&pjson).expect("decode pong");
     assert_eq!(pparsed, pong);
 }
+
+#[test]
+fn ops_code_frames_and_events_roundtrip() {
+    use anvil_protocol::{
+        OpsCallerPrincipal, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeMode, OpsStreamKind,
+        PeerOpsWsClientFrame, PeerOpsWsServerFrame,
+    };
+
+    assert_eq!(OpsCodeMode::parse_loose("cluster"), Some(OpsCodeMode::Cluster));
+    assert_eq!(OpsCodeMode::parse_loose("local_only"), Some(OpsCodeMode::LocalOnly));
+    assert_eq!(OpsCodeMode::parse_loose("disabled"), Some(OpsCodeMode::Disabled));
+    assert_eq!(OpsCodeLanguage::parse_loose("py"), Some(OpsCodeLanguage::Python));
+    assert_eq!(OpsCodeLanguage::parse_loose("pwsh"), Some(OpsCodeLanguage::Powershell));
+
+    let req = OpsCodeExecRequest {
+        exec_id: "ops-rt-1".into(),
+        language: OpsCodeLanguage::Python,
+        code: "print('ok')".into(),
+        args: vec!["--flag".into()],
+        cwd: Some("/tmp".into()),
+        timeout_secs: Some(20),
+        target_node: Some("archlinux".into()),
+        principal: OpsCallerPrincipal {
+            subject: "sub-1".into(),
+            issuer: Some("https://zitadel.example".into()),
+            roles: vec!["anvil:ops:exec".into()],
+            surface: Some(ClientSurface::Cli),
+            origin_node: Some(NodeId::new("node-wsl")),
+        },
+    };
+    let client_frame = PeerOpsWsClientFrame::Start { request: req.clone() };
+    let cf_json = serde_json::to_string(&client_frame).expect("encode start");
+    let cf_back: PeerOpsWsClientFrame = serde_json::from_str(&cf_json).expect("decode start");
+    assert_eq!(cf_back, client_frame);
+
+    let chunk_frame = PeerOpsWsServerFrame::Chunk {
+        exec_id: "ops-rt-1".into(),
+        node_id: NodeId::new("node-arch"),
+        node_label: "archlinux".into(),
+        stream: OpsStreamKind::Stdout,
+        seq: 1,
+        data: "ok\n".into(),
+    };
+    let sf_json = serde_json::to_string(&chunk_frame).expect("encode chunk");
+    let sf_back: PeerOpsWsServerFrame = serde_json::from_str(&sf_json).expect("decode chunk");
+    assert_eq!(sf_back, chunk_frame);
+
+    let ev_start = DaemonEvent::OpsCodeStarted {
+        exec_id: "ops-rt-1".into(),
+        target_node_id: NodeId::new("node-arch"),
+        target_node_label: "archlinux".into(),
+        language: OpsCodeLanguage::Python,
+        caller: "sub-1".into(),
+        code_preview: "print('ok')".into(),
+        cwd: Some("/tmp".into()),
+    };
+    let ev_chunk = DaemonEvent::OpsCodeChunk {
+        exec_id: "ops-rt-1".into(),
+        target_node_id: NodeId::new("node-arch"),
+        target_node_label: "archlinux".into(),
+        stream: OpsStreamKind::Stdout,
+        seq: 1,
+        data: "ok\n".into(),
+    };
+    assert_eq!(ev_start.topic(), SubscriptionTopic::Cluster);
+    assert!(ev_start.is_durable());
+    assert_eq!(ev_chunk.topic(), SubscriptionTopic::Cluster);
+    assert!(!ev_chunk.is_durable());
+}

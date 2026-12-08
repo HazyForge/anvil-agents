@@ -3729,6 +3729,7 @@ fn system_ops_gate_renders_building_eight_tool_board_and_live_tool_pulse_without
         "update_runtime_config",
         "manage_node_capabilities",
         "generate_node_join_guide",
+        "run_ops_code",
     ] {
         let expected_id = format!("ftool_system_ops_{tool_name}");
         assert!(

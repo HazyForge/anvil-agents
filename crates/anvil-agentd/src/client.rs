@@ -8,8 +8,9 @@ use std::time::Duration;
 use anvil_protocol::{
     ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest, ClientRequestFrame,
     ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope, DaemonHealthDto,
-    DaemonWireFrame, EventCursor, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto,
-    PendingReplyItem, ProjectOverviewDto, SubscriptionTopic,
+    DaemonWireFrame, EventCursor, OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
+    PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PendingReplyItem, ProjectOverviewDto,
+    SubscriptionTopic,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -116,6 +117,14 @@ impl DaemonClient {
             } => {
                 let url = format!("{base_url}/v1/rpc");
                 let mut req = self.http.post(&url).json(&frame);
+                if let ClientRequest::RunOpsCode { ref request } = frame.request {
+                    let secs = request
+                        .timeout_secs
+                        .unwrap_or(30)
+                        .saturating_add(20)
+                        .clamp(20, 320);
+                    req = req.timeout(Duration::from_secs(secs));
+                }
                 if let Some(tok) = bearer_token {
                     req = req.bearer_auth(tok);
                 }
@@ -526,6 +535,65 @@ impl DaemonClient {
                 ..
             } => Err(format!("{:?}: {}", err.code, err.message)),
             other => Err(format!("unexpected sync response: {other:?}")),
+        }
+    }
+
+    pub async fn run_ops_code(
+        &self,
+        request: OpsCodeExecRequest,
+    ) -> Result<OpsCodeBatchResult, String> {
+        match self.call(ClientRequest::RunOpsCode { request }, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::OpsCodeResult(batch)),
+                ..
+            } => Ok(batch),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected ops code response: {other:?}")),
+        }
+    }
+
+    pub async fn cancel_ops_code(&self, exec_id: &str) -> Result<String, String> {
+        match self
+            .call(
+                ClientRequest::CancelOpsCode {
+                    exec_id: exec_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Ack { message }),
+                ..
+            } => Ok(message),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected ops cancel response: {other:?}")),
+        }
+    }
+
+    pub async fn ops_policy(&self) -> Result<OpsPolicySummary, String> {
+        match self.call(ClientRequest::GetOpsPolicy, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::OpsPolicy(policy)),
+                ..
+            } => Ok(policy),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected ops policy response: {other:?}")),
         }
     }
 

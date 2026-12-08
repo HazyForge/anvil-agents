@@ -8,6 +8,7 @@ pub mod chat;
 pub mod cursor;
 pub mod events;
 pub mod node;
+pub mod ops;
 pub mod peer;
 pub mod wire;
 
@@ -25,6 +26,10 @@ pub use node::{
     ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS, MeshLocalEndpoint,
     MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PROTOCOL_VERSION,
     PeerInfo,
+};
+pub use ops::{
+    OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeMode,
+    OpsCodeNodeResult, OpsPolicySummary, OpsStreamKind, PeerOpsWsClientFrame, PeerOpsWsServerFrame,
 };
 pub use peer::{
     PeerChatActivity, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,

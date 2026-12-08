@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use anvil_projects::{HarnessKind, ProjectId, WorkerId};
 use anvil_protocol::{
-    ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodePlatform,
-    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerHeartbeatResponse,
-    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
-    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse,
-    PeerRuntimeSnapshot, PeerVoteResponse, WireError, WireErrorCode,
+    ClientRequest, ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodeId,
+    NodePlatform, OpsCodeExecRequest, OpsCodeNodeResult, PeerEventsResponse, PeerForwardRequest,
+    PeerForwardResponse, PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
+    PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
+    PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteResponse, WireError,
+    WireErrorCode,
 };
 use anvil_runtime::{
     AnvilRuntime, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
@@ -26,10 +27,11 @@ use anvil_workers::{
     decode_bundle_base64, export_local_repo_bundle, inspect_local_repo_state,
 };
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::remote_ops::{run_follower_ops_event_relay, stream_ops_code_over_peer_ws};
 use crate::remote_worker::{PeerWorkerEventRelay, RemotePeerWorkerAdapter};
 
 /// Header carrying the shared cluster secret on `/v1/peer/*` RPCs.
@@ -256,6 +258,17 @@ impl PeerMeshManager {
         let primary_base = self
             .resolve_reachable_peer_addr(leader_id.as_deref(), leader_addr)
             .await;
+        let req_timeout = match &frame.request {
+            ClientRequest::RunOpsCode { request } => {
+                let secs = request
+                    .timeout_secs
+                    .unwrap_or(30)
+                    .saturating_add(15)
+                    .clamp(15, 320);
+                Some(Duration::from_secs(secs))
+            }
+            _ => None,
+        };
         let payload = PeerForwardRequest {
             origin_peer: self.runtime.identity().node_id.clone(),
             frame,
@@ -263,6 +276,9 @@ impl PeerMeshManager {
         let try_send = |base: &str| {
             let url = format!("{}/v1/peer/forward", base.trim_end_matches('/'));
             let mut req = self.http.post(&url).json(&payload);
+            if let Some(t) = req_timeout {
+                req = req.timeout(t);
+            }
             if let Some(tok) = &self.cluster_token {
                 req = req.header(CLUSTER_TOKEN_HEADER, tok);
             }
@@ -373,6 +389,15 @@ impl PeerMeshManager {
                         let _ = mgr.replicate_once_from_leader(&leader_addr).await;
                     }
                 }
+            }));
+        }
+
+        // 4. Follower live ops chunk stream relay so clients connected to any Follower receive
+        // real-time `OpsCodeChunk` output from scripts running on the Leader or any peer.
+        {
+            let mgr = self.clone();
+            tasks.push(tokio::spawn(async move {
+                run_follower_ops_event_relay(mgr).await;
             }));
         }
 
@@ -1177,6 +1202,68 @@ impl PeerOpsPort for PeerMeshManager {
 
     fn has_cluster_token(&self) -> bool {
         self.cluster_token.is_some()
+    }
+
+    async fn stream_ops_code_on_peer(
+        &self,
+        target_node_id: &str,
+        target_node_label: &str,
+        request: OpsCodeExecRequest,
+        frame_tx: mpsc::UnboundedSender<PeerOpsWsServerFrame>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> OpsCodeNodeResult {
+        let cluster = self.runtime.cluster_status().await;
+        let peer_info = cluster.peers.iter().find(|p| {
+            p.node_id.as_str().eq_ignore_ascii_case(target_node_id)
+                || p.label.eq_ignore_ascii_case(target_node_label)
+        });
+        let advertised = peer_info
+            .map(|p| p.advertise_addr.clone())
+            .unwrap_or_default();
+        let mut peer_base = self
+            .resolve_reachable_peer_addr(Some(target_node_id), &advertised)
+            .await;
+        if peer_base.is_empty()
+            && let Some(fallback) = self
+                .discover_fallback_peer_addr(Some(target_node_id), &advertised)
+                .await
+        {
+            peer_base = fallback;
+        }
+        if peer_base.is_empty() {
+            let res = OpsCodeNodeResult {
+                exec_id: request.exec_id,
+                node_id: NodeId::new(target_node_id),
+                node_label: target_node_label.to_string(),
+                language: request.language,
+                ok: false,
+                exit_code: -1,
+                timed_out: false,
+                cancelled: false,
+                truncated: false,
+                duration_ms: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: Some(format!(
+                    "no reachable HTTP/WS endpoint resolved for peer '{target_node_label}' ({target_node_id})"
+                )),
+            };
+            let _ = frame_tx.send(PeerOpsWsServerFrame::Finished {
+                result: res.clone(),
+            });
+            return res;
+        }
+
+        stream_ops_code_over_peer_ws(
+            &peer_base,
+            self.cluster_token.as_deref(),
+            target_node_id,
+            target_node_label,
+            request,
+            frame_tx,
+            cancel_rx,
+        )
+        .await
     }
 }
 

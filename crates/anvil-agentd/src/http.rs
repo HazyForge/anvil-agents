@@ -25,6 +25,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::mobile_web::{mobile_chat_html, mobile_manifest_json};
 use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
+use crate::remote_ops::{serve_peer_ops_events_ws, serve_peer_ops_exec_ws};
 use crate::remote_worker::{
     PeerWorkerRpcRequest, execute_peer_worker_rpc, serve_peer_worker_events_ws,
 };
@@ -72,6 +73,8 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/peer/forward", post(peer_forward))
         .route("/v1/peer/worker/rpc", post(peer_worker_rpc))
         .route("/v1/peer/worker/ws", get(peer_worker_ws))
+        .route("/v1/peer/ops/ws", get(peer_ops_ws))
+        .route("/v1/peer/ops/events/ws", get(peer_ops_events_ws))
         // Peer-to-peer JIT Git bundle & dirty working-tree workspace replication
         .route("/v1/peer/repo/state", post(peer_repo_state))
         .route(
@@ -687,6 +690,31 @@ async fn peer_worker_ws(
     }
     let rt = state.mesh.runtime().clone();
     ws.on_upgrade(move |socket| serve_peer_worker_events_ws(rt, socket))
+}
+
+async fn peer_ops_ws(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return code.into_response();
+    }
+    let rt = state.mesh.runtime().clone();
+    let has_token = state.mesh.cluster_token().is_some();
+    ws.on_upgrade(move |socket| serve_peer_ops_exec_ws(rt, has_token, socket))
+}
+
+async fn peer_ops_events_ws(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return code.into_response();
+    }
+    let rt = state.mesh.runtime().clone();
+    ws.on_upgrade(move |socket| serve_peer_ops_events_ws(rt, socket))
 }
 
 fn resolve_peer_repo_path(

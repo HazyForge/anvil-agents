@@ -12,6 +12,7 @@ pub mod identity;
 pub mod leadership;
 pub mod mesh;
 pub mod notifications;
+pub mod ops_code;
 pub mod runtime;
 pub mod system_ops;
 
@@ -26,6 +27,10 @@ pub use mesh::{
     parse_tailscale_status_json,
 };
 pub use notifications::dispatch_notification_hooks;
+pub use ops_code::{
+    OpsAuthDenied, OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner, is_sensitive_env_key,
+    preview_code_snippet, probe_available_interpreters, resolve_interpreter,
+};
 pub use runtime::{AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides};
 pub use system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,

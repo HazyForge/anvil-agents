@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anvil_categorizer::OutboundBatchConfig;
 use anvil_messages::BurstConfig;
-use anvil_protocol::{FailoverPolicy, MeshProviderKind};
-use anvil_runtime::AnvilRuntimeConfig;
+use anvil_protocol::{FailoverPolicy, MeshProviderKind, OpsCodeLanguage, OpsCodeMode};
+use anvil_runtime::{AnvilRuntimeConfig, OpsCodePolicy};
 
 /// Default HTTP/WS port for `anvil-agentd` (distinct from `anvil-viz-server`'s 4177).
 pub const DEFAULT_HTTP_PORT: u16 = 4180;
@@ -35,6 +35,7 @@ pub struct DaemonConfig {
     pub burst_config: BurstConfig,
     pub outbound_batch_config: OutboundBatchConfig,
     pub checkpoint_interval_secs: u64,
+    pub ops_code_policy: OpsCodePolicy,
     pub enable_live_llm: bool,
 }
 
@@ -78,9 +79,39 @@ impl Default for DaemonConfig {
                 compose_timeout_ms: 6000,
             },
             checkpoint_interval_secs: 90,
+            ops_code_policy: default_ops_code_policy_from_env(),
             enable_live_llm: true,
         }
     }
+}
+
+fn default_ops_code_policy_from_env() -> OpsCodePolicy {
+    let mut policy = OpsCodePolicy::default();
+    if let Ok(raw) = std::env::var("ANVIL_OPS_CODE_MODE")
+        && let Some(mode) = OpsCodeMode::parse_loose(&raw)
+    {
+        policy.mode = mode;
+    }
+    if let Ok(raw) = std::env::var("ANVIL_OPS_REQUIRE_CLUSTER_TOKEN") {
+        let low = raw.trim().to_ascii_lowercase();
+        policy.require_cluster_token_for_remote = matches!(low.as_str(), "1" | "true" | "yes" | "on");
+    }
+    if let Ok(raw) = std::env::var("ANVIL_OPS_LANGUAGES") {
+        let langs: Vec<OpsCodeLanguage> = raw
+            .split(',')
+            .filter_map(OpsCodeLanguage::parse_loose)
+            .collect();
+        if !langs.is_empty() {
+            policy.allowed_languages = langs;
+        }
+    }
+    if let Ok(raw) = std::env::var("ANVIL_OPS_MAX_TIMEOUT_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+        && secs > 0
+    {
+        policy.max_timeout_secs = secs;
+    }
+    policy
 }
 
 impl DaemonConfig {
@@ -102,6 +133,7 @@ impl DaemonConfig {
             mesh_tag_or_group: self.mesh_tag_or_group.clone(),
             static_peers: self.peers.clone(),
             extra_capabilities: self.extra_capabilities.clone(),
+            ops_code_policy: self.ops_code_policy.clone(),
             enable_live_llm: self.enable_live_llm,
         }
     }

@@ -34,7 +34,7 @@ fn palette_for_tool_group(group: ToolGroup) -> IsoPalette {
         ToolGroup::Lease | ToolGroup::Builder | ToolGroup::Hook | ToolGroup::Config => {
             IsoPalette::Blue
         }
-        ToolGroup::Control => IsoPalette::Green,
+        ToolGroup::Control | ToolGroup::Terminal => IsoPalette::Green,
     }
 }
 
@@ -6057,13 +6057,13 @@ impl IsoSceneEngine {
             label: "SYSTEM OPS & CLUSTER GATE".into(),
             anchor: lane_ops_cell,
             width: 13.8,
-            depth: 13.0,
+            depth: 15.0,
             bounds: IsoBounds::from_box(
                 lane_ops_cell.x,
                 lane_ops_cell.y,
                 lane_ops_cell.z,
                 13.8,
-                13.0,
+                15.0,
                 0.5,
             ),
             accent: "#0284c7".into(),
@@ -6088,14 +6088,18 @@ impl IsoSceneEngine {
                 badge: if ops_thinking {
                     "CALLING…".into()
                 } else {
-                    format!("{} calls · 8 tools", self.ops_call.total_calls)
+                    format!(
+                        "{} calls · {} tools",
+                        self.ops_call.total_calls,
+                        HarnessFactoryId::SystemOps.catalog().len()
+                    )
                 },
                 accent: "#0284c7".into(),
                 subtitle: Some(
-                    "Primitive agent gate for internal config, mesh debugging, and connecting cluster nodes".into(),
+                    "Primitive agent gate for internal config, mesh debugging, peer nodes, and streaming ops code".into(),
                 ),
                 body: Some(
-                    "Handles chat requests about daemon settings, mesh discovery, diagnosing/connecting peers (e.g. archlinux, macOS/iOS), and capability-aware node placement without touching user project stacks.".into(),
+                    "Handles chat requests about daemon settings, mesh discovery, diagnosing/connecting peers (e.g. archlinux, macOS/iOS), capability-aware node placement, and live streaming ops scripts (`run_ops_code`) across local or remote peers without touching user project stacks.".into(),
                 ),
                 fields: vec![
                     ("Model".into(), self.ops_call.model_label().to_string()),
@@ -6116,14 +6120,14 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::FloorCaption {
             id: "cap_lane_ops".into(),
             node_id: "lane_ops".into(),
-            at: lane_ops_cell.add(2.0, 13.4, 0.0),
+            at: lane_ops_cell.add(2.0, 15.4, 0.0),
             title: "SYSTEM OPS GATE".into(),
             metric: Some(if ops_thinking {
                 format!("CALLING · {}", self.ops_call.model_label())
             } else if self.ops_call.total_calls > 0 {
                 format!("{} · {} ops", self.ops_call.model_label(), self.ops_call.total_calls)
             } else {
-                "nodes · cfg · debug".into()
+                "nodes · cfg · code".into()
             }),
             color: if ops_thinking { "#15803d".into() } else { "#0284c7".into() },
         });
@@ -7447,7 +7451,8 @@ impl IsoSceneEngine {
                 | ToolTarget::ClauseChute
                 | ToolTarget::ChatOutput
                 | ToolTarget::ClusterMesh
-                | ToolTarget::RuntimeConfig => (
+                | ToolTarget::RuntimeConfig
+                | ToolTarget::HostTerminal => (
                     pcell.add(9.8, 3.8, 2.0),
                     format!("{} Stack (kept unchanged)", proj.id),
                 ),

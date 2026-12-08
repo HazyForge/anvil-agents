@@ -39,9 +39,11 @@ use anvil_protocol::{
     ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatWidgetDto,
     ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterStatus, DaemonEvent,
     DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor,
-    FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, PeerChatActivity,
-    PeerRuntimeSnapshot, PmInboxItemDto, ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc,
-    WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
+    FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, OpsCallerPrincipal,
+    OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeNodeResult, OpsPolicySummary,
+    PeerChatActivity, PeerOpsWsServerFrame, PeerRuntimeSnapshot, PmInboxItemDto,
+    ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode,
+    WorkspaceHostStatus, WorkspaceReplicaDto,
 };
 use anvil_workers::{
     CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
@@ -59,6 +61,7 @@ use crate::identity::load_or_create_node_identity;
 use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
 use crate::notifications::dispatch_notification_hooks;
+use crate::ops_code::{OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner, preview_code_snippet};
 use crate::system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
     RuntimeClusterContextProvider,
@@ -81,6 +84,8 @@ pub struct AnvilRuntimeConfig {
     pub static_peers: Vec<String>,
     /// Extra operator capability tags advertised by this node (merged with auto-probed OS/toolchain capabilities).
     pub extra_capabilities: Vec<String>,
+    /// Node-local security & resource policy for `run_ops_code` streaming execution.
+    pub ops_code_policy: OpsCodePolicy,
     /// When `false`, skips auto-probing OpenAI/Codex credentials (useful for deterministic unit tests).
     pub enable_live_llm: bool,
 }
@@ -110,6 +115,7 @@ impl Default for AnvilRuntimeConfig {
             mesh_tag_or_group: None,
             static_peers: Vec::new(),
             extra_capabilities: Vec::new(),
+            ops_code_policy: OpsCodePolicy::default(),
             enable_live_llm: true,
         }
     }
@@ -125,6 +131,7 @@ pub struct AnvilRuntimeOverrides {
     pub discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     pub system_ops: Option<Arc<dyn SystemOpsAgent>>,
     pub mesh_adapter: Option<Arc<dyn MeshNetworkAdapter>>,
+    pub ops_authorizer: Option<Arc<dyn OpsCodeAuthorizer>>,
 }
 
 struct RuntimeCore {
@@ -154,6 +161,7 @@ pub struct AnvilRuntime {
     leadership: Arc<LeadershipController>,
     mesh: Arc<dyn MeshNetworkAdapter>,
     peer_ops: Arc<std::sync::RwLock<Option<Arc<dyn PeerOpsPort>>>>,
+    ops_runner: OpsCodeRunner,
     events_tx: broadcast::Sender<DaemonEventEnvelope>,
     llm_status: LlmProviderStatus,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -334,6 +342,15 @@ impl AnvilRuntime {
             checkpoint_interval_secs: config.checkpoint_interval_secs,
         };
 
+        let ops_runner = OpsCodeRunner::new(
+            identity.node_id.clone(),
+            identity.label.clone(),
+            config.ops_code_policy,
+        );
+        if let Some(auth) = overrides.ops_authorizer {
+            ops_runner.attach_authorizer(auth);
+        }
+
         let runtime = Self {
             identity: identity.clone(),
             data_dir: config.data_dir,
@@ -347,6 +364,7 @@ impl AnvilRuntime {
             leadership,
             mesh,
             peer_ops: Arc::new(std::sync::RwLock::new(None)),
+            ops_runner,
             events_tx,
             llm_status,
             tasks: Arc::new(Mutex::new(Vec::new())),
@@ -681,6 +699,345 @@ impl AnvilRuntime {
 
     pub fn peer_ops(&self) -> Option<Arc<dyn PeerOpsPort>> {
         self.peer_ops.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn ops_runner(&self) -> &OpsCodeRunner {
+        &self.ops_runner
+    }
+
+    /// Attach a custom [`OpsCodeAuthorizer`] (e.g., ZITADEL OIDC/RBAC verifier) onto this node.
+    pub fn attach_ops_authorizer(&self, authorizer: Arc<dyn OpsCodeAuthorizer>) {
+        self.ops_runner.attach_authorizer(authorizer);
+    }
+
+    pub fn ops_policy_summary(&self) -> OpsPolicySummary {
+        self.ops_runner.policy_summary()
+    }
+
+    /// Cancel an active local or remote-peer `run_ops_code` execution by `exec_id`.
+    pub fn cancel_ops_code(&self, exec_id: &str) -> bool {
+        self.ops_runner.cancel(exec_id)
+    }
+
+    /// Execute `request` on the local daemon, a specific cluster peer (e.g. `archlinux`),
+    /// comma-separated targets, or `"all"` online nodes in parallel.
+    ///
+    /// Emits durable `OpsCodeStarted` / `OpsCodeFinished` audit events and real-time ephemeral
+    /// `OpsCodeChunk` events so any connected CLI, Studio, or Follower client watches live output
+    /// from one location.
+    pub async fn execute_ops_code(&self, mut request: OpsCodeExecRequest) -> OpsCodeBatchResult {
+        if request.exec_id.trim().is_empty() {
+            request.exec_id = format!("ops-{}", uuid::Uuid::new_v4().simple());
+        }
+        if request.principal.subject.trim().is_empty() {
+            request.principal = OpsCallerPrincipal::system_ops_agent(Some(self.identity.node_id.clone()));
+        } else if request.principal.origin_node.is_none() {
+            request.principal.origin_node = Some(self.identity.node_id.clone());
+        }
+
+        let batch_exec_id = request.exec_id.clone();
+        let language = request.language;
+        let cluster = self.cluster_status().await;
+
+        #[derive(Clone)]
+        enum ResolvedTarget {
+            Local,
+            Peer { node_id: NodeId, label: String },
+            Error { label: String, message: String },
+        }
+
+        let mut targets: Vec<ResolvedTarget> = Vec::new();
+        let raw_target = request
+            .target_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match raw_target {
+            None => targets.push(ResolvedTarget::Local),
+            Some(sel) if sel.eq_ignore_ascii_case("all") || sel == "*" => {
+                targets.push(ResolvedTarget::Local);
+                for peer in &cluster.peers {
+                    if peer.online {
+                        targets.push(ResolvedTarget::Peer {
+                            node_id: peer.node_id.clone(),
+                            label: peer.label.clone(),
+                        });
+                    }
+                }
+            }
+            Some(sel) => {
+                let mut seen: HashSet<String> = HashSet::new();
+                for token in sel.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if token.eq_ignore_ascii_case("local")
+                        || token.eq_ignore_ascii_case(self.identity.node_id.as_str())
+                        || token.eq_ignore_ascii_case(&self.identity.label)
+                    {
+                        if seen.insert(self.identity.node_id.to_string()) {
+                            targets.push(ResolvedTarget::Local);
+                        }
+                        continue;
+                    }
+                    if let Some(peer) = cluster.peers.iter().find(|p| {
+                        p.label.eq_ignore_ascii_case(token)
+                            || p.node_id.as_str().eq_ignore_ascii_case(token)
+                            || p.advertise_addr.trim_end_matches('/')
+                                == token.trim_end_matches('/')
+                    }) {
+                        if seen.insert(peer.node_id.to_string()) {
+                            if peer.online {
+                                targets.push(ResolvedTarget::Peer {
+                                    node_id: peer.node_id.clone(),
+                                    label: peer.label.clone(),
+                                });
+                            } else {
+                                targets.push(ResolvedTarget::Error {
+                                    label: peer.label.clone(),
+                                    message: format!(
+                                        "target peer '{}' ({}) is currently offline",
+                                        peer.label, peer.node_id
+                                    ),
+                                });
+                            }
+                        }
+                    } else {
+                        targets.push(ResolvedTarget::Error {
+                            label: token.to_string(),
+                            message: format!(
+                                "unknown target node '{token}' (available: local '{}'{})",
+                                self.identity.label,
+                                if cluster.peers.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        ", peers: {}",
+                                        cluster
+                                            .peers
+                                            .iter()
+                                            .map(|p| format!(
+                                                "{} [{}]",
+                                                p.label,
+                                                if p.online { "online" } else { "offline" }
+                                            ))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    )
+                                }
+                            ),
+                        });
+                    }
+                }
+                if targets.is_empty() {
+                    targets.push(ResolvedTarget::Local);
+                }
+            }
+        }
+
+        let cancel_rx = self.ops_runner.register_cancel_handle(&batch_exec_id);
+        let code_preview = preview_code_snippet(&request.code, 140);
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (idx, target) in targets.into_iter().enumerate() {
+            let rt = self.clone();
+            let req = request.clone();
+            let batch_id = batch_exec_id.clone();
+            let preview = code_preview.clone();
+            let c_rx = cancel_rx.clone();
+
+            join_set.spawn(async move {
+                match target {
+                    ResolvedTarget::Error { label, message } => {
+                        let res = OpsCodeNodeResult {
+                            exec_id: batch_id,
+                            node_id: NodeId::new(label.clone()),
+                            node_label: label,
+                            language: req.language,
+                            ok: false,
+                            exit_code: -1,
+                            timed_out: false,
+                            cancelled: false,
+                            truncated: false,
+                            duration_ms: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            error: Some(message),
+                        };
+                        (idx, res)
+                    }
+                    ResolvedTarget::Local => {
+                        let node_id = rt.identity.node_id.clone();
+                        let node_label = rt.identity.label.clone();
+                        let _ = rt.emit_event(DaemonEvent::OpsCodeStarted {
+                            exec_id: batch_id.clone(),
+                            target_node_id: node_id.clone(),
+                            target_node_label: node_label.clone(),
+                            language: req.language,
+                            caller: req.principal.subject.clone(),
+                            code_preview: preview,
+                            cwd: req.cwd.clone(),
+                        });
+
+                        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
+                        let rt_ev = rt.clone();
+                        let pump = tokio::spawn(async move {
+                            while let Some(frame) = frame_rx.recv().await {
+                                if let PeerOpsWsServerFrame::Chunk {
+                                    exec_id,
+                                    node_id,
+                                    node_label,
+                                    stream,
+                                    seq,
+                                    data,
+                                } = frame
+                                {
+                                    let _ = rt_ev.emit_event(DaemonEvent::OpsCodeChunk {
+                                        exec_id,
+                                        target_node_id: node_id,
+                                        target_node_label: node_label,
+                                        stream,
+                                        seq,
+                                        data,
+                                    });
+                                }
+                            }
+                        });
+
+                        let res = rt
+                            .ops_runner
+                            .execute_local_streaming(
+                                req,
+                                false,
+                                rt.has_cluster_token(),
+                                Some(frame_tx),
+                                Some(c_rx),
+                            )
+                            .await;
+                        let _ = pump.await;
+
+                        let excerpt = build_ops_output_excerpt(&res);
+                        let _ = rt.emit_event(DaemonEvent::OpsCodeFinished {
+                            exec_id: res.exec_id.clone(),
+                            target_node_id: res.node_id.clone(),
+                            target_node_label: res.node_label.clone(),
+                            language: res.language,
+                            ok: res.ok,
+                            exit_code: res.exit_code,
+                            timed_out: res.timed_out,
+                            cancelled: res.cancelled,
+                            truncated: res.truncated,
+                            duration_ms: res.duration_ms,
+                            output_excerpt: excerpt,
+                            error: res.error.clone(),
+                        });
+                        (idx, res)
+                    }
+                    ResolvedTarget::Peer { node_id, label } => {
+                        let _ = rt.emit_event(DaemonEvent::OpsCodeStarted {
+                            exec_id: batch_id.clone(),
+                            target_node_id: node_id.clone(),
+                            target_node_label: label.clone(),
+                            language: req.language,
+                            caller: req.principal.subject.clone(),
+                            code_preview: preview,
+                            cwd: req.cwd.clone(),
+                        });
+
+                        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
+                        let rt_ev = rt.clone();
+                        let pump = tokio::spawn(async move {
+                            while let Some(frame) = frame_rx.recv().await {
+                                if let PeerOpsWsServerFrame::Chunk {
+                                    exec_id,
+                                    node_id,
+                                    node_label,
+                                    stream,
+                                    seq,
+                                    data,
+                                } = frame
+                                {
+                                    let _ = rt_ev.emit_event(DaemonEvent::OpsCodeChunk {
+                                        exec_id,
+                                        target_node_id: node_id,
+                                        target_node_label: node_label,
+                                        stream,
+                                        seq,
+                                        data,
+                                    });
+                                }
+                            }
+                        });
+
+                        let res = if let Some(ops) = rt.peer_ops() {
+                            ops.stream_ops_code_on_peer(
+                                node_id.as_str(),
+                                &label,
+                                req,
+                                frame_tx,
+                                c_rx,
+                            )
+                            .await
+                        } else {
+                            drop(frame_tx);
+                            OpsCodeNodeResult {
+                                exec_id: batch_id.clone(),
+                                node_id: node_id.clone(),
+                                node_label: label.clone(),
+                                language: req.language,
+                                ok: false,
+                                exit_code: -1,
+                                timed_out: false,
+                                cancelled: false,
+                                truncated: false,
+                                duration_ms: 0,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                error: Some(
+                                    "PeerMeshManager ops bridge is not attached on this standalone runtime"
+                                        .to_string(),
+                                ),
+                            }
+                        };
+                        let _ = pump.await;
+
+                        let excerpt = build_ops_output_excerpt(&res);
+                        let _ = rt.emit_event(DaemonEvent::OpsCodeFinished {
+                            exec_id: res.exec_id.clone(),
+                            target_node_id: res.node_id.clone(),
+                            target_node_label: res.node_label.clone(),
+                            language: res.language,
+                            ok: res.ok,
+                            exit_code: res.exit_code,
+                            timed_out: res.timed_out,
+                            cancelled: res.cancelled,
+                            truncated: res.truncated,
+                            duration_ms: res.duration_ms,
+                            output_excerpt: excerpt,
+                            error: res.error.clone(),
+                        });
+                        (idx, res)
+                    }
+                }
+            });
+        }
+
+        let mut indexed: Vec<(usize, OpsCodeNodeResult)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                indexed.push(item);
+            }
+        }
+        self.ops_runner.unregister_cancel_handle(&batch_exec_id);
+
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let results: Vec<OpsCodeNodeResult> = indexed.into_iter().map(|(_, r)| r).collect();
+        let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
+
+        OpsCodeBatchResult {
+            exec_id: batch_exec_id,
+            language,
+            all_ok,
+            results,
+        }
     }
 
     pub fn has_cluster_token(&self) -> bool {
@@ -1437,6 +1794,43 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::RunOpsCode { mut request } => {
+                if request.principal.subject.trim().is_empty()
+                    || request.principal.subject == "system_ops_agent"
+                {
+                    request.principal = if trusted_local {
+                        OpsCallerPrincipal::local_admin(
+                            request.principal.surface.clone(),
+                            Some(self.identity.node_id.clone()),
+                        )
+                    } else {
+                        OpsCallerPrincipal::paired_device(
+                            "remote",
+                            request.principal.surface.clone(),
+                            Some(self.identity.node_id.clone()),
+                        )
+                    };
+                }
+                let batch = self.execute_ops_code(request).await;
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::OpsCodeResult(batch))
+            }
+            ClientRequest::CancelOpsCode { exec_id } => {
+                let cancelled = self.cancel_ops_code(&exec_id);
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Ack {
+                        message: if cancelled {
+                            format!("cancelled ops execution {exec_id}")
+                        } else {
+                            format!("no active ops execution matched {exec_id}")
+                        },
+                    },
+                )
+            }
+            ClientRequest::GetOpsPolicy => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::OpsPolicy(self.ops_policy_summary()),
+            ),
             ClientRequest::SendMessage {
                 content,
                 sender,
@@ -4909,6 +5303,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::ResetRuntime
             | ClientRequest::ConnectPeer { .. }
             | ClientRequest::RemovePeer { .. }
+            | ClientRequest::RunOpsCode { .. }
+            | ClientRequest::CancelOpsCode { .. }
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
@@ -5080,4 +5476,22 @@ fn expand_tilde(raw: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(trimmed)
+}
+
+fn build_ops_output_excerpt(res: &OpsCodeNodeResult) -> String {
+    let raw = if !res.stdout.trim().is_empty() {
+        res.stdout.trim()
+    } else if !res.stderr.trim().is_empty() {
+        res.stderr.trim()
+    } else if let Some(ref err) = res.error {
+        err.trim()
+    } else {
+        ""
+    };
+    let clipped: String = raw.chars().take(240).collect();
+    if raw.chars().count() > 240 {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
 }

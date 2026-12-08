@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::chat::{ChatActivityState, ChatDeliveryItemDto, ChatWidgetDto};
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
 use crate::node::{NodeId, NodeRole, PeerInfo};
+use crate::ops::{OpsCodeLanguage, OpsStreamKind};
 
 /// Availability status of the host that owns a project's bound git workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +384,45 @@ pub enum DaemonEvent {
     PeerStatusChanged {
         peer: PeerInfo,
     },
+    /// Durable audit record emitted when an Ops code script starts executing on a cluster node.
+    OpsCodeStarted {
+        exec_id: String,
+        target_node_id: NodeId,
+        target_node_label: String,
+        language: OpsCodeLanguage,
+        caller: String,
+        code_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// Real-time ephemeral stdout/stderr chunk streamed live from local or peer execution.
+    OpsCodeChunk {
+        exec_id: String,
+        target_node_id: NodeId,
+        target_node_label: String,
+        stream: OpsStreamKind,
+        seq: u64,
+        data: String,
+    },
+    /// Durable audit record emitted when an Ops code script completes, times out, or is cancelled.
+    OpsCodeFinished {
+        exec_id: String,
+        target_node_id: NodeId,
+        target_node_label: String,
+        language: OpsCodeLanguage,
+        ok: bool,
+        exit_code: i32,
+        #[serde(default)]
+        timed_out: bool,
+        #[serde(default)]
+        cancelled: bool,
+        #[serde(default)]
+        truncated: bool,
+        duration_ms: u64,
+        output_excerpt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 
     // --- Viz Topic (Studio / Debugger only) ---
     VizTelemetry {
@@ -429,9 +469,11 @@ impl DaemonEvent {
             | Self::BuilderToolActivity { .. }
             | Self::BuilderPlanUpdated { .. } => SubscriptionTopic::Builder,
 
-            Self::LeadershipChanged { .. } | Self::PeerStatusChanged { .. } => {
-                SubscriptionTopic::Cluster
-            }
+            Self::LeadershipChanged { .. }
+            | Self::PeerStatusChanged { .. }
+            | Self::OpsCodeStarted { .. }
+            | Self::OpsCodeChunk { .. }
+            | Self::OpsCodeFinished { .. } => SubscriptionTopic::Cluster,
 
             Self::VizTelemetry { .. } | Self::BurstConfigUpdated { .. } => SubscriptionTopic::Viz,
         }
@@ -458,6 +500,7 @@ impl DaemonEvent {
                 | Self::BurstConfigUpdated { .. }
                 | Self::LeadershipChanged { .. }
                 | Self::PeerStatusChanged { .. }
+                | Self::OpsCodeChunk { .. }
                 | Self::WorkspaceHostStatusChanged { .. }
         )
     }

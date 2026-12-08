@@ -207,8 +207,8 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "lane_q" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
         // ? Lookback AI (13.8 x 11.2) + north `lane_unsure_port_in` (-0.3) + `ftool_deck_lookback`
         "lane_unsure" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 11.4, 4.6),
-        // System Ops & Cluster Gate (13.8 x 13.2) + north `lane_ops_port_in` (-0.3) + 2-row 8-tool `ftool_deck_system_ops`
-        "lane_ops" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 13.2, 4.6),
+        // System Ops & Cluster Gate (13.8 x 15.2) + north `lane_ops_port_in` (-0.3) + 3-row 9-tool `ftool_deck_system_ops`
+        "lane_ops" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 15.2, 4.6),
         // Global Scheduler station (13.0 x 10.6 + north roadside banner)
         "scheduler" => IsoBounds::new(0.0, -0.9, 0.0, 13.0, 11.5, 4.2),
         // Shared Read-Only Agent Hall (minimum 2-bay width; grows dynamically with registered shared agents)

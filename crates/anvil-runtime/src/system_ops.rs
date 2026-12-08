@@ -16,25 +16,28 @@ use anvil_messages::BurstConfig;
 use anvil_projects::{
     ClusterNodeSummary, HarnessKind, NodePlacementDecision, WorkerId, resolve_node_placement,
 };
-use anvil_protocol::NodePlatform;
+use anvil_protocol::{
+    NodeId, NodePlatform, OpsCallerPrincipal, OpsCodeExecRequest, OpsCodeLanguage,
+    OpsCodeNodeResult, PeerOpsWsServerFrame,
+};
 use anvil_tools::{CapabilityKind, HarnessFactoryId, SystemOpsTool};
 use async_trait::async_trait;
 use harness::openai::response_model;
 use harness::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::runtime::AnvilRuntime;
 
-const SYSTEM_OPS_MAX_TURNS: usize = 6;
+const SYSTEM_OPS_MAX_TURNS: usize = 8;
 
 const SYSTEM_OPS_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' System Ops & Cluster Agent (`OPS` primitive gate).
 
-Your sole domain is Anvil Agents' OWN internal configuration, daemon/mesh debugging, connecting and diagnosing cluster nodes (e.g., `ubuntu-wsl`, `archlinux`, `mac-mini`), and capability-aware machine placement — separate from user project coding stacks.
+Your sole domain is Anvil Agents' OWN internal configuration, daemon/mesh debugging, host & peer machine inspection/diagnostics, connecting and diagnosing cluster nodes (e.g., `ubuntu-wsl`, `archlinux`, `mac-mini`), and capability-aware machine placement — separate from user project coding stacks.
 
 Core Principles:
-1. ALWAYS call your live inspection/diagnostic tools FIRST before making claims about connected nodes, mesh status, internal config, or why a peer isn't visible.
+1. ALWAYS call your live inspection/diagnostic tools FIRST before making claims about connected nodes, mesh status, internal config, host state, or why a peer isn't visible.
 2. Smooth User Experience (Zero Machine Friction by Default):
    - Users should NOT have to manually pick a machine for everyday tasks (`Auto` mode handles placement automatically).
    - Platform-locked workloads (for example, iOS / Xcode / SwiftUI / TestFlight builds require a `macos` node) auto-route to an online matching node when available, or explain clearly when no matching node is connected.
@@ -45,10 +48,14 @@ Core Principles:
    - Use `diagnose_node_connection` to actively probe a specific URL/IP/label (checking reachability, `/v1/health`, cluster auth token mismatch, heartbeat state, and remote worker registration).
    - Use `connect_peer_node` when the user gives a peer URL/IP (or you discovered a live `anvil-agentd` mesh peer they want connected) to add, persist, heartbeat, and register it as a visible worker immediately!
    - Use `generate_node_join_guide` when the remote machine doesn't have `anvil-agentd` running yet (e.g. setting up Arch Linux or a Mac for iOS builds). NEVER leak raw secret tokens — always use `$ANVIL_CLUSTER_TOKEN`.
-4. Internal Runtime Configuration & Capabilities:
-   - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, and harness session persistence.
+4. Live Host & Peer Diagnostics via `run_ops_code`:
+   - Use `run_ops_code` to execute a concise, self-contained script (`python` by default, or `bash`, `sh`, `node`, `ruby`, `powershell`) on the local daemon (`target_node` omitted/`"local"`), a specific peer (`target_node: "archlinux"`), or `"all"` online cluster nodes in parallel!
+   - Prefer ONE focused Python script that gathers, filters, and prints clean structured output (e.g. systemd service status/logs, listening ports, disk/memory/CPU, installed tools, git/repo status, network routes) rather than chaining many noisy calls.
+   - Output streams live to connected cluster surfaces (CLI/Studio/Peers) while running, so keep stdout concise and readable. NEVER print secrets or raw tokens, and avoid destructive mutations unless the user explicitly requested them.
+5. Internal Runtime Configuration & Capabilities:
+   - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
-5. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
+6. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
 
 /// Diagnostic probe result returned by [`PeerOpsPort::probe_peer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +116,41 @@ pub trait PeerOpsPort: Send + Sync {
     async fn connect_peer(&self, addr: &str) -> PeerConnectResult;
     async fn remove_peer(&self, addr_or_node: &str) -> std::result::Result<String, String>;
     fn has_cluster_token(&self) -> bool;
+
+    /// Stream an [`OpsCodeExecRequest`] to a remote cluster peer over `/v1/peer/ops/ws`,
+    /// forwarding live [`PeerOpsWsServerFrame`] chunks into `frame_tx` as they arrive and
+    /// relaying cancellation from `cancel_rx`.
+    async fn stream_ops_code_on_peer(
+        &self,
+        target_node_id: &str,
+        target_node_label: &str,
+        request: OpsCodeExecRequest,
+        frame_tx: mpsc::UnboundedSender<PeerOpsWsServerFrame>,
+        _cancel_rx: watch::Receiver<bool>,
+    ) -> OpsCodeNodeResult {
+        let res = OpsCodeNodeResult {
+            exec_id: request.exec_id,
+            node_id: NodeId::new(target_node_id),
+            node_label: target_node_label.to_string(),
+            language: request.language,
+            ok: false,
+            exit_code: -1,
+            timed_out: false,
+            cancelled: false,
+            truncated: false,
+            duration_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: Some(
+                "PeerOpsPort::stream_ops_code_on_peer is not attached on this standalone runtime"
+                    .to_string(),
+            ),
+        };
+        let _ = frame_tx.send(PeerOpsWsServerFrame::Finished {
+            result: res.clone(),
+        });
+        res
+    }
 }
 
 /// Live [`ClusterContextProvider`] backed by [`AnvilRuntime`].
@@ -402,6 +444,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                         let harnesses = rt.workers().list_capabilities(&WorkerId::local()).await;
                         let devices = rt.store().list_devices().unwrap_or_default();
                         let hooks = rt.store().list_notification_hooks().unwrap_or_default();
+                        let ops_policy = rt.ops_policy_summary();
                         let payload = json!({
                             "node": health.node,
                             "role": health.role,
@@ -409,6 +452,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "data_dir": rt.data_dir().map(|p| p.display().to_string()),
                             "default_peer_port": rt.default_peer_port(),
                             "cluster_token_configured": rt.has_cluster_token(),
+                            "ops_code_policy": ops_policy,
                             "burst_config": {
                                 "quiet_window_ms": burst.quiet_window.as_millis() as u64,
                                 "max_window_ms": burst.max_window.as_millis() as u64,
@@ -769,6 +813,118 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        let t_run_ops_code = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::RunOpsCode.name(),
+                    SystemOpsTool::RunOpsCode.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "code": {
+                                "type": "string",
+                                "description": "Self-contained script source to execute (e.g. a Python script that inspects systemd/journalctl, ports, disk/RAM, processes, or files and prints crisp output)."
+                            },
+                            "language": {
+                                "type": ["string", "null"],
+                                "enum": ["python", "bash", "sh", "node", "ruby", "powershell", null],
+                                "description": "Scripting runtime to execute the snippet with (defaults to 'python')."
+                            },
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Optional cluster target: omit or 'local' for Leader, a peer label or node_id (e.g. 'archlinux', 'mac-studio'), comma-separated nodes, or 'all' to stream from every online cluster node in parallel."
+                            },
+                            "cwd": {
+                                "type": ["string", "null"],
+                                "description": "Optional working directory on the target node (defaults to $HOME)."
+                            },
+                            "args": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional positional CLI arguments passed to the script."
+                            },
+                            "timeout_secs": {
+                                "type": ["integer", "null"],
+                                "description": "Optional timeout in seconds (clamped to node policy max; default 30s)."
+                            }
+                        },
+                        "required": ["code"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let code = args
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if code.trim().is_empty() {
+                            return Ok(ToolOutput::error("missing required non-empty argument 'code'"));
+                        }
+                        let language = match args
+                            .get("language")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(raw) => match OpsCodeLanguage::parse_loose(raw) {
+                                Some(lang) => lang,
+                                None => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported language '{raw}'; expected python, bash, sh, node, ruby, or powershell"
+                                    )));
+                                }
+                            },
+                            None => OpsCodeLanguage::Python,
+                        };
+                        let target_node = args
+                            .get("target_node")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let cwd = args
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let script_args: Vec<String> = args
+                            .get("args")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+
+                        let req = OpsCodeExecRequest {
+                            exec_id: format!("ops-{}", uuid::Uuid::new_v4().simple()),
+                            language,
+                            code,
+                            args: script_args,
+                            cwd,
+                            timeout_secs,
+                            target_node,
+                            principal: OpsCallerPrincipal::system_ops_agent(Some(
+                                rt.identity().node_id.clone(),
+                            )),
+                        };
+                        let batch = rt.execute_ops_code(req).await;
+                        Ok(ToolOutput::text(
+                            serde_json::to_string_pretty(&batch).unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_nodes,
             t_discover_mesh,
@@ -778,6 +934,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             t_update_cfg,
             t_caps,
             t_onboard,
+            t_run_ops_code,
         ]
     }
 }

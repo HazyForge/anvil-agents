@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use anvil_protocol::{
     ClientSurface, DaemonEvent, DaemonWireFrame, EventCursor, FailoverPolicy, MeshProviderKind,
+    OpsCallerPrincipal, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeMode, OpsStreamKind,
     SubscriptionTopic,
 };
+use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::client::DaemonClient;
@@ -37,6 +39,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "watch" => cmd_watch(rest).await,
         "projects" => cmd_projects(rest).await,
         "sync" => cmd_sync(rest).await,
+        "ops" => cmd_ops(rest).await,
         "cluster" => cmd_cluster(rest).await,
         "pair" => cmd_pair(rest).await,
         "devices" => cmd_devices(rest).await,
@@ -68,6 +71,8 @@ MESSAGE & CLIENT COMMANDS:
   watch [--topics LIST]     Stream live events with optional `--since-seq N` cursor replay
   projects [conn-opts]      List tracked projects, stack counts, and workspace host/replica status
   sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
+  ops <run|watch|cancel|policy> [options]
+                            Run & stream scripts across local/peer/all cluster nodes from one location
   cluster [conn-opts]       Inspect elected leader, peers, and NetBird/Tailscale mesh status
 
 AUTH & PAIRING COMMANDS:
@@ -96,6 +101,11 @@ COMMON DAEMON RUN/START OPTIONS:
   --cluster-token SECRET    Shared cluster secret for /v1/peer/* RPCs (or ANVIL_CLUSTER_TOKEN)
   --admin-token SECRET      Operator bearer token for remote admin RPCs (or ANVIL_ADMIN_TOKEN)
   --checkpoint-secs N       Periodic builder checkpoint interval in seconds (default: 90, 0=off)
+  --ops-code-mode MODE      Ops code execution mode: cluster | local_only | disabled (default: cluster)
+  --ops-languages LIST      Comma-separated allowed ops script languages (default: all)
+  --ops-max-timeout-secs N  Maximum ops script timeout in seconds (default: 180)
+  --ops-require-cluster-token
+                            Require ANVIL_CLUSTER_TOKEN before accepting remote /v1/peer/ops/ws runs
   --no-llm                  Disable live LLM provider probing (offline/test mode)"#
     );
 }
@@ -197,6 +207,39 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 cfg.checkpoint_interval_secs = v
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --checkpoint-secs '{v}': {e}"))?;
+            }
+            "--ops-code-mode" => {
+                i += 1;
+                let v = args.get(i).ok_or("--ops-code-mode requires a value")?;
+                cfg.ops_code_policy.mode = OpsCodeMode::parse_loose(v).ok_or_else(|| {
+                    format!("unknown --ops-code-mode '{v}' (use cluster|local_only|disabled)")
+                })?;
+            }
+            "--ops-languages" => {
+                i += 1;
+                let v = args.get(i).ok_or("--ops-languages requires a value")?;
+                let langs: Vec<OpsCodeLanguage> = v
+                    .split(',')
+                    .filter_map(OpsCodeLanguage::parse_loose)
+                    .collect();
+                if langs.is_empty() {
+                    return Err(format!("no valid languages in --ops-languages '{v}'"));
+                }
+                cfg.ops_code_policy.allowed_languages = langs;
+            }
+            "--ops-max-timeout-secs" => {
+                i += 1;
+                let v = args.get(i).ok_or("--ops-max-timeout-secs requires a value")?;
+                let secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --ops-max-timeout-secs '{v}': {e}"))?;
+                if secs == 0 {
+                    return Err("--ops-max-timeout-secs must be >= 1".to_string());
+                }
+                cfg.ops_code_policy.max_timeout_secs = secs;
+            }
+            "--ops-require-cluster-token" => {
+                cfg.ops_code_policy.require_cluster_token_for_remote = true;
             }
             "--no-llm" => {
                 cfg.enable_live_llm = false;
@@ -774,6 +817,336 @@ async fn cmd_sync(args: Vec<String>) -> Result<(), String> {
         promote_primary
     );
     Ok(())
+}
+
+async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let Some(sub) = rest.first().map(String::as_str) else {
+        println!(
+            "Usage:\n  anvil-agentd ops run [--node HOST|all] [--lang python|bash|sh|node|ruby|powershell] (--code SRC | --file PATH) [--cwd DIR] [--timeout SECS] [-- ARGS...]\n  anvil-agentd ops watch\n  anvil-agentd ops cancel <exec-id>\n  anvil-agentd ops policy"
+        );
+        return Ok(());
+    };
+    let tail = &rest[1..];
+    match sub {
+        "policy" => {
+            let p = client.ops_policy().await?;
+            let allowed: Vec<&str> = p.allowed_languages.iter().map(|l| l.as_str()).collect();
+            let avail: Vec<&str> = p
+                .available_interpreters
+                .iter()
+                .map(|l| l.as_str())
+                .collect();
+            println!("mode:                     {}", p.mode);
+            println!(
+                "require_cluster_token:    {}",
+                p.require_cluster_token_for_remote
+            );
+            println!(
+                "timeout_secs:             default={}s  max={}s",
+                p.default_timeout_secs, p.max_timeout_secs
+            );
+            println!("max_output_bytes:         {}", p.max_output_bytes);
+            println!("max_concurrent:           {}", p.max_concurrent);
+            println!("allowed_languages:        [{}]", allowed.join(", "));
+            println!("available_interpreters:   [{}]", avail.join(", "));
+            println!(
+                "custom_authorizer:        {}",
+                if p.custom_authorizer_attached {
+                    "attached"
+                } else {
+                    "none (local policy only)"
+                }
+            );
+            Ok(())
+        }
+        "cancel" => {
+            let id = tail
+                .first()
+                .ok_or("usage: anvil-agentd ops cancel <exec-id>")?;
+            let msg = client.cancel_ops_code(id).await?;
+            println!("{msg}");
+            Ok(())
+        }
+        "watch" => {
+            let head = client.health().await?.head_cursor;
+            let mut stream = client
+                .subscribe(
+                    vec![SubscriptionTopic::Cluster],
+                    Some(head),
+                    None,
+                    ClientSurface::Cli,
+                )
+                .await?;
+            println!("Watching live cluster ops streams (Ctrl-C to exit)...");
+            while let Some(frame) = stream.recv().await {
+                if let DaemonWireFrame::Event { envelope } = frame {
+                    match envelope.event {
+                        DaemonEvent::OpsCodeStarted {
+                            exec_id,
+                            target_node_label,
+                            language,
+                            caller,
+                            code_preview,
+                            ..
+                        } => {
+                            println!(
+                                "==> [{target_node_label}] start {exec_id} ({language}, caller={caller}): {code_preview}"
+                            );
+                        }
+                        DaemonEvent::OpsCodeChunk {
+                            target_node_label,
+                            stream: kind,
+                            data,
+                            ..
+                        } => {
+                            for line in data.split_inclusive('\n') {
+                                match kind {
+                                    OpsStreamKind::Stdout => {
+                                        print!("[{target_node_label}] {line}");
+                                        let _ = std::io::stdout().flush();
+                                    }
+                                    OpsStreamKind::Stderr => {
+                                        eprint!("[{target_node_label} stderr] {line}");
+                                        let _ = std::io::stderr().flush();
+                                    }
+                                }
+                            }
+                        }
+                        DaemonEvent::OpsCodeFinished {
+                            exec_id,
+                            target_node_label,
+                            ok,
+                            exit_code,
+                            duration_ms,
+                            timed_out,
+                            cancelled,
+                            error,
+                            ..
+                        } => {
+                            println!(
+                                "<== [{target_node_label}] done {exec_id} ok={ok} exit={exit_code} {duration_ms}ms{}{}{}",
+                                if timed_out { " TIMED_OUT" } else { "" },
+                                if cancelled { " CANCELLED" } else { "" },
+                                error
+                                    .as_deref()
+                                    .map(|e| format!(" err={e}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        "run" => {
+            let mut target_node: Option<String> = None;
+            let mut language = OpsCodeLanguage::Python;
+            let mut code: Option<String> = None;
+            let mut cwd: Option<String> = None;
+            let mut timeout_secs: Option<u64> = None;
+            let mut script_args: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--" => {
+                        script_args.extend(tail[i + 1..].iter().cloned());
+                        break;
+                    }
+                    "--node" | "--target" => {
+                        i += 1;
+                        target_node = Some(
+                            tail.get(i)
+                                .ok_or("--node requires a value (host label, node_id, or 'all')")?
+                                .clone(),
+                        );
+                    }
+                    "--all" => {
+                        target_node = Some("all".to_string());
+                    }
+                    "--lang" | "--language" => {
+                        i += 1;
+                        let raw = tail.get(i).ok_or("--lang requires a value")?;
+                        language = OpsCodeLanguage::parse_loose(raw).ok_or_else(|| {
+                            format!(
+                                "unsupported --lang '{raw}' (use python|bash|sh|node|ruby|powershell)"
+                            )
+                        })?;
+                    }
+                    "--code" | "-c" => {
+                        i += 1;
+                        code = Some(tail.get(i).ok_or("--code requires script text")?.clone());
+                    }
+                    "--file" | "-f" => {
+                        i += 1;
+                        let path = tail.get(i).ok_or("--file requires a file path")?;
+                        code = Some(
+                            std::fs::read_to_string(path)
+                                .map_err(|e| format!("failed reading script '{path}': {e}"))?,
+                        );
+                    }
+                    "--cwd" => {
+                        i += 1;
+                        cwd = Some(tail.get(i).ok_or("--cwd requires a path")?.clone());
+                    }
+                    "--timeout" => {
+                        i += 1;
+                        let raw = tail.get(i).ok_or("--timeout requires seconds")?;
+                        timeout_secs = Some(
+                            raw.parse::<u64>()
+                                .map_err(|e| format!("invalid --timeout '{raw}': {e}"))?,
+                        );
+                    }
+                    other => {
+                        if code.is_none() && !other.starts_with('-') {
+                            code = Some(other.to_string());
+                        } else {
+                            return Err(format!("unrecognized `ops run` option '{other}'"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let code = code
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("`ops run` requires --code '<script>' or --file <path>")?;
+
+            let exec_id = format!("ops-{}", uuid::Uuid::new_v4().simple());
+            let multi_node = target_node
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("all") || t.contains(','));
+
+            // Subscribe before dispatching so streamed stdout/stderr chunks print live in real time.
+            let head = client.health().await?.head_cursor;
+            let mut stream = client
+                .subscribe(
+                    vec![SubscriptionTopic::Cluster],
+                    Some(head),
+                    None,
+                    ClientSurface::Cli,
+                )
+                .await?;
+            let watch_exec_id = exec_id.clone();
+            let streamed_any = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let streamed_flag = std::sync::Arc::clone(&streamed_any);
+            let stream_task = tokio::spawn(async move {
+                while let Some(frame) = stream.recv().await {
+                    if let DaemonWireFrame::Event { envelope } = frame
+                        && let DaemonEvent::OpsCodeChunk {
+                            exec_id,
+                            target_node_label,
+                            stream: kind,
+                            data,
+                            ..
+                        } = envelope.event
+                        && exec_id == watch_exec_id
+                    {
+                        streamed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if multi_node {
+                            for line in data.split_inclusive('\n') {
+                                match kind {
+                                    OpsStreamKind::Stdout => {
+                                        print!("[{target_node_label}] {line}");
+                                        let _ = std::io::stdout().flush();
+                                    }
+                                    OpsStreamKind::Stderr => {
+                                        eprint!("[{target_node_label} stderr] {line}");
+                                        let _ = std::io::stderr().flush();
+                                    }
+                                }
+                            }
+                        } else {
+                            match kind {
+                                OpsStreamKind::Stdout => {
+                                    print!("{data}");
+                                    let _ = std::io::stdout().flush();
+                                }
+                                OpsStreamKind::Stderr => {
+                                    eprint!("{data}");
+                                    let _ = std::io::stderr().flush();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let req = OpsCodeExecRequest {
+                exec_id: exec_id.clone(),
+                language,
+                code,
+                args: script_args,
+                cwd,
+                timeout_secs,
+                target_node,
+                principal: OpsCallerPrincipal::local_admin(Some(ClientSurface::Cli), None),
+            };
+
+            let cancel_client = client.clone();
+            let cancel_id = exec_id.clone();
+            let batch = tokio::select! {
+                res = client.run_ops_code(req) => res?,
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\nCancelling ops execution {cancel_id}...");
+                    let _ = cancel_client.cancel_ops_code(&cancel_id).await;
+                    stream_task.abort();
+                    return Err("cancelled by user".to_string());
+                }
+            };
+
+            // Give the local WS/UDS reader a brief tick to flush trailing chunks, then stop it.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            stream_task.abort();
+
+            let did_stream = streamed_any.load(std::sync::atomic::Ordering::SeqCst);
+            for r in &batch.results {
+                if !did_stream {
+                    if !r.stdout.is_empty() {
+                        if multi_node {
+                            for line in r.stdout.lines() {
+                                println!("[{}] {line}", r.node_label);
+                            }
+                        } else {
+                            print!("{}", r.stdout);
+                        }
+                    }
+                    if !r.stderr.is_empty() {
+                        if multi_node {
+                            for line in r.stderr.lines() {
+                                eprintln!("[{} stderr] {line}", r.node_label);
+                            }
+                        } else {
+                            eprint!("{}", r.stderr);
+                        }
+                    }
+                }
+                if let Some(ref err) = r.error {
+                    eprintln!("[{}] error: {err}", r.node_label);
+                }
+                if multi_node || !r.ok {
+                    eprintln!(
+                        "--- [{}] exit={} ok={} ({}ms{}) ---",
+                        r.node_label,
+                        r.exit_code,
+                        r.ok,
+                        r.duration_ms,
+                        if r.truncated { ", truncated" } else { "" }
+                    );
+                }
+            }
+            if !batch.all_ok {
+                return Err(format!(
+                    "ops execution {} finished with non-zero status on one or more nodes",
+                    batch.exec_id
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `ops` subcommand '{other}' (expected: run | watch | cancel | policy)"
+        )),
+    }
 }
 
 async fn cmd_cluster(args: Vec<String>) -> Result<(), String> {
