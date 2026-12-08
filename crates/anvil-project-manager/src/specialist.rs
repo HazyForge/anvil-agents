@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anvil_categorizer::CategorizerEvent;
+use anvil_categorizer::{
+    CategorizerEvent, format_archive_search_hits, search_past_chats_tool_spec,
+};
+use anvil_messages::HistoryStore;
 use anvil_projects::{
     AgentProfile, LeaseAccess, ProjectId, ProjectRegistry, ProposedWorkItem, ScheduleKind,
     ScheduleTarget, SpecialistAgentReport, SpecialistCommandOutcome,
@@ -23,16 +26,21 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::process_context::{resolve_and_render_process_contexts, run_readonly_pm_consult};
+use crate::process_context::{
+    resolve_and_render_process_contexts_with_history, run_readonly_pm_consult,
+};
 
 /// Runtime dependencies passed to [`run_specialist_agent`] so attached reusable Process Contexts
-/// (`"project-stacks"`, `"pm-confer"`, `"schedule-self-tune"`, ...) can inject live project state
-/// and auto-register tools (`ask_project_manager`, `tune_schedule`, ...).
+/// (`"project-stacks"`, `"pm-confer"`, `"schedule-self-tune"`, `"chat-archive"`, ...) can inject
+/// live project state / archived chat index and auto-register tools (`ask_project_manager`,
+/// `tune_schedule`, `search_past_chats`, ...).
 #[derive(Clone)]
 pub struct SpecialistRuntimeDeps {
     pub registry: ProjectRegistry,
     pub workers: Option<WorkerRegistry>,
     pub calling_schedule_id: Option<String>,
+    pub history: Option<Arc<dyn HistoryStore>>,
+    pub active_destination: Option<String>,
 }
 
 impl SpecialistRuntimeDeps {
@@ -41,6 +49,8 @@ impl SpecialistRuntimeDeps {
             registry,
             workers: None,
             calling_schedule_id: None,
+            history: None,
+            active_destination: None,
         }
     }
 
@@ -51,6 +61,16 @@ impl SpecialistRuntimeDeps {
 
     pub fn with_calling_schedule_id(mut self, schedule_id: Option<String>) -> Self {
         self.calling_schedule_id = schedule_id;
+        self
+    }
+
+    pub fn with_history(mut self, history: Option<Arc<dyn HistoryStore>>) -> Self {
+        self.history = history;
+        self
+    }
+
+    pub fn with_active_destination(mut self, destination: Option<String>) -> Self {
+        self.active_destination = destination;
         self
     }
 }
@@ -69,6 +89,9 @@ struct SpecialistToolVizHook {
     events_tx: broadcast::Sender<CategorizerEvent>,
     turn_seq: AtomicU64,
     model_inflight: AtomicBool,
+    accumulated_input_tokens: Arc<AtomicU64>,
+    accumulated_output_tokens: Arc<AtomicU64>,
+    last_model: Arc<Mutex<Option<String>>>,
 }
 
 impl SpecialistToolVizHook {
@@ -76,6 +99,9 @@ impl SpecialistToolVizHook {
         factory_id: String,
         call_id: String,
         events_tx: broadcast::Sender<CategorizerEvent>,
+        accumulated_input_tokens: Arc<AtomicU64>,
+        accumulated_output_tokens: Arc<AtomicU64>,
+        last_model: Arc<Mutex<Option<String>>>,
     ) -> Self {
         Self {
             factory_id,
@@ -83,6 +109,9 @@ impl SpecialistToolVizHook {
             events_tx,
             turn_seq: AtomicU64::new(0),
             model_inflight: AtomicBool::new(false),
+            accumulated_input_tokens,
+            accumulated_output_tokens,
+            last_model,
         }
     }
 
@@ -130,6 +159,17 @@ impl Hook for SpecialistToolVizHook {
         self.model_inflight.store(false, Ordering::Relaxed);
         let inv_id = self.current_model_invocation_id();
         let model_name = response_model(&response.message).unwrap_or("model");
+        if model_name != "model" && !model_name.trim().is_empty()
+            && let Ok(mut guard) = self.last_model.lock()
+        {
+            *guard = Some(model_name.trim().to_string());
+        }
+        if let Some(u) = response.usage.as_ref() {
+            self.accumulated_input_tokens
+                .fetch_add(u.input_tokens, Ordering::Relaxed);
+            self.accumulated_output_tokens
+                .fetch_add(u.output_tokens, Ordering::Relaxed);
+        }
         let usage = response
             .usage
             .as_ref()
@@ -330,11 +370,15 @@ where
     } else {
         None
     };
-    let rendered_process_contexts = resolve_and_render_process_contexts(
+    let rendered_process_contexts = resolve_and_render_process_contexts_with_history(
         &profile.process_contexts,
         runtime_deps.as_ref().map(|d| &d.registry),
         target_project_id,
         calling_schedule.as_ref(),
+        runtime_deps.as_ref().and_then(|d| d.history.as_ref()),
+        runtime_deps
+            .as_ref()
+            .and_then(|d| d.active_destination.as_deref()),
     )
     .await;
 
@@ -352,6 +396,9 @@ where
         skills: loaded_skill_names.clone(),
         summary: format!("Running {} on {} ({trigger})…", profile.name, target_project_id),
         findings: Vec::new(),
+        model: profile.model.clone(),
+        input_tokens: 0,
+        output_tokens: 0,
     });
 
     let commands_run: Arc<Mutex<Vec<SpecialistCommandOutcome>>> =
@@ -442,12 +489,19 @@ where
         },
     });
 
+    let acc_in_tokens = Arc::new(AtomicU64::new(0));
+    let acc_out_tokens = Arc::new(AtomicU64::new(0));
+    let last_model_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
     let mut builder = Harness::builder(model.clone())
         .system_prompt(system_prompt)
         .hook(SpecialistToolVizHook::new(
             factory_id,
             call_id,
             events_tx.clone(),
+            Arc::clone(&acc_in_tokens),
+            Arc::clone(&acc_out_tokens),
+            Arc::clone(&last_model_seen),
         ))
         .max_turns(MAX_SPECIALIST_TURNS);
 
@@ -1033,6 +1087,44 @@ where
         );
     }
 
+    if rendered_process_contexts.has_auto_tool("search_past_chats")
+        && let Some(ref deps) = runtime_deps
+        && let Some(hist) = deps.history.clone()
+    {
+        let exclude_dest = deps.active_destination.clone();
+        builder = builder.tool_fn(
+            search_past_chats_tool_spec(),
+            move |args: Value, _ctx: RunContext| {
+                let hist = Arc::clone(&hist);
+                let exclude_dest = exclude_dest.clone();
+                async move {
+                    let query = args["query"].as_str().unwrap_or("").trim().to_string();
+                    if query.is_empty() {
+                        return Ok(ToolOutput::error("query must not be empty"));
+                    }
+                    let chat_id = args["chat_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+                    let exclude = if chat_id.is_some() {
+                        None
+                    } else {
+                        exclude_dest.as_deref()
+                    };
+                    match hist
+                        .search_archive(&query, chat_id.as_deref(), exclude, limit)
+                        .await
+                    {
+                        Ok(hits) => Ok(ToolOutput::text(format_archive_search_hits(&query, &hits))),
+                        Err(e) => Ok(ToolOutput::error(format!("search_past_chats failed: {e}"))),
+                    }
+                }
+            },
+        );
+    }
+
     {
         let submitted_ref = Arc::clone(&submitted);
         builder = builder.tool_fn(
@@ -1109,6 +1201,14 @@ where
         user_prompt.push_str(&rendered_process_contexts.live_context_markdown);
     }
 
+    let configured_model = {
+        let name = model.name().trim();
+        if name.is_empty() {
+            profile.model.clone()
+        } else {
+            Some(name.to_string())
+        }
+    };
     let report = match builder.build() {
         Ok(harness) => match harness.run(user_prompt).await {
             Ok(run_out) => {
@@ -1116,6 +1216,20 @@ where
                 let proposed = proposed_items.lock().unwrap().clone();
                 let any_cmd_failed = cmds.iter().any(|c| !c.passed);
                 let verdict = submitted.lock().unwrap().clone();
+                let used_in = run_out
+                    .usage
+                    .input_tokens
+                    .max(acc_in_tokens.load(Ordering::Relaxed));
+                let used_out = run_out
+                    .usage
+                    .output_tokens
+                    .max(acc_out_tokens.load(Ordering::Relaxed));
+                let resolved_model = response_model(&run_out.final_message)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| last_model_seen.lock().ok().and_then(|g| g.clone()))
+                    .or_else(|| configured_model.clone());
                 match verdict {
                     Some(v) => {
                         let outcome = if any_cmd_failed && v.outcome == "pass" {
@@ -1141,6 +1255,9 @@ where
                             commands_run: cmds,
                             skills_loaded: loaded_skill_names.clone(),
                             proposed_work_items: proposed,
+                            model: resolved_model,
+                            input_tokens: used_in,
+                            output_tokens: used_out,
                         }
                     }
                     None => SpecialistAgentReport {
@@ -1165,6 +1282,9 @@ where
                         commands_run: cmds,
                         skills_loaded: loaded_skill_names.clone(),
                         proposed_work_items: proposed,
+                        model: resolved_model,
+                        input_tokens: used_in,
+                        output_tokens: used_out,
                     },
                 }
             }
@@ -1182,6 +1302,13 @@ where
                 commands_run: commands_run.lock().unwrap().clone(),
                 skills_loaded: loaded_skill_names.clone(),
                 proposed_work_items: proposed_items.lock().unwrap().clone(),
+                model: last_model_seen
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| configured_model.clone()),
+                input_tokens: acc_in_tokens.load(Ordering::Relaxed),
+                output_tokens: acc_out_tokens.load(Ordering::Relaxed),
             },
         },
         Err(err) => SpecialistAgentReport {
@@ -1198,6 +1325,9 @@ where
             commands_run: Vec::new(),
             skills_loaded: loaded_skill_names.clone(),
             proposed_work_items: Vec::new(),
+            model: configured_model,
+            input_tokens: 0,
+            output_tokens: 0,
         },
     };
 
@@ -1212,6 +1342,9 @@ where
         skills: report.skills_loaded.clone(),
         summary: report.summary.clone(),
         findings: report.findings.clone(),
+        model: report.model.clone(),
+        input_tokens: report.input_tokens,
+        output_tokens: report.output_tokens,
     });
 
     report

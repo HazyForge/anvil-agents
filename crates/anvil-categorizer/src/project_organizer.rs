@@ -24,6 +24,19 @@ pub struct ProjectOrganizeRequest {
     pub project_context: String,
 }
 
+impl ProjectOrganizeRequest {
+    /// Active chat stack destination that originated this user directive (defaults to `"local_chat"`).
+    pub fn destination(&self) -> &str {
+        self.history_tail
+            .iter()
+            .rev()
+            .find(|m| self.source_message_ids.iter().any(|sid| sid == m.id.as_str()))
+            .or_else(|| self.history_tail.last())
+            .map(StoredMessage::destination)
+            .unwrap_or(anvil_messages::DEFAULT_CHAT_DESTINATION)
+    }
+}
+
 /// Typed wake triggers accepted by the unified Project Floor Agent.
 ///
 /// Coalesced per project in the runtime loop so overlapping user bursts, `agent_settled` events,

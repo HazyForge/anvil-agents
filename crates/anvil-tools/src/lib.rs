@@ -14,9 +14,10 @@ pub mod process_context;
 
 pub use anvil_tool_macros::AnvilToolCatalog;
 pub use process_context::{
-    BUILTIN_PROCESS_CONTEXTS, PM_CONFER_SPEC, PROJECT_STACKS_SPEC, ProcessContextId,
-    ProcessContextSpec, SCHEDULE_SELF_TUNE_SPEC, auto_tools_for_process_contexts,
-    builtin_process_contexts, find_process_context, resolve_process_contexts,
+    BUILTIN_PROCESS_CONTEXTS, CHAT_ARCHIVE_SPEC, PM_CONFER_SPEC, PROJECT_STACKS_SPEC,
+    ProcessContextId, ProcessContextSpec, SCHEDULE_SELF_TUNE_SPEC,
+    auto_tools_for_process_contexts, builtin_process_contexts, find_process_context,
+    resolve_process_contexts,
 };
 use serde::{Deserialize, Serialize};
 

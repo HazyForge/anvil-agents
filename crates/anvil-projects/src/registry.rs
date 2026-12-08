@@ -556,6 +556,18 @@ impl ProjectRegistry {
             .await
     }
 
+    /// Query the latest `limit` stored verbatim harness events for a project (ascending `seq`)
+    /// alongside the true total event count so long-running projects never stall past 200 events.
+    pub async fn list_recent_harness_events(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+    ) -> Result<(Vec<HarnessEventRecord>, u64)> {
+        self.store
+            .list_recent_harness_events(project_id, limit)
+            .await
+    }
+
     /// Reconcile a work item's execution status from observed builder thread progress.
     ///
     /// Supports transitioning `Queued` -> `Active` (with live progress note), updating progress on

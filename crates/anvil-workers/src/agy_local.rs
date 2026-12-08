@@ -904,8 +904,33 @@ fn spawn_agy_stdout_reader(
                 parse_agy_stream_events(&ctx.project_id, &thread_id, &val, &mut parser_state);
 
             for ev in parsed_events {
-                match &ev {
-                    CanonicalThreadEvent::ToolStarted {
+                match ev {
+                    CanonicalThreadEvent::TokenUsageReported {
+                        project_id,
+                        thread_id: ev_tid,
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                        ..
+                    } => {
+                        let model = {
+                            let mut st = ctx.state.write().await;
+                            st.record_token_delta(input_tokens, output_tokens, cached_input_tokens);
+                            st.model.clone()
+                        };
+                        let _ = ctx.events_tx.send(CanonicalThreadEvent::TokenUsageReported {
+                            project_id,
+                            thread_id: ev_tid,
+                            worker_id: ctx.worker_id.clone(),
+                            harness_kind: HarnessKind::Agy,
+                            model,
+                            input_tokens,
+                            output_tokens,
+                            cached_input_tokens,
+                        });
+                    }
+                    ev => match &ev {
+                        CanonicalThreadEvent::ToolStarted {
                         tool_name,
                         args_summary,
                         ..
@@ -1036,6 +1061,7 @@ fn spawn_agy_stdout_reader(
                         let _ = ctx.events_tx.send(ev);
                     }
                 }
+                }
             }
         }
 
@@ -1110,6 +1136,44 @@ pub fn normalize_agy_tool_name(raw: &str) -> String {
         "search_web" => "web_search".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Extract `(total_input_tokens, output_tokens, cached_input_tokens)` from an Antigravity CLI
+/// `stream-json` `"result"` event if it includes a `usage` object.
+pub fn extract_agy_result_usage(val: &Value) -> Option<(u64, u64, u64)> {
+    if val.get("event").and_then(|v| v.as_str()) != Some("result") {
+        return None;
+    }
+    let res = val.get("result").unwrap_or(val);
+    let u = res.get("usage").or_else(|| val.get("usage"))?;
+    let input = u
+        .get("input_tokens")
+        .or_else(|| u.get("prompt_tokens"))
+        .or_else(|| u.get("inputTokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_create = u
+        .get("cache_creation_input_tokens")
+        .or_else(|| u.get("cacheWriteInputTokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cached = u
+        .get("cached_input_tokens")
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .or_else(|| u.get("cachedInputTokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = u
+        .get("output_tokens")
+        .or_else(|| u.get("completion_tokens"))
+        .or_else(|| u.get("outputTokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_input = input.saturating_add(cache_create);
+    if total_input == 0 && output == 0 && cached == 0 {
+        return None;
+    }
+    Some((total_input, output, cached))
 }
 
 /// Pure parser mapping one Antigravity CLI `stream-json` stdout object into zero or more [`CanonicalThreadEvent`]s.
@@ -1260,6 +1324,21 @@ pub fn parse_agy_stream_events(
                     thread_id: thread_id.to_string(),
                     message: error_text
                         .unwrap_or_else(|| format!("agy result error ({status})")),
+                });
+            }
+
+            if let Some((input_tokens, output_tokens, cached_input_tokens)) =
+                extract_agy_result_usage(val)
+            {
+                out.push(CanonicalThreadEvent::TokenUsageReported {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    worker_id: WorkerId::local(),
+                    harness_kind: HarnessKind::Agy,
+                    model: String::new(),
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
                 });
             }
 

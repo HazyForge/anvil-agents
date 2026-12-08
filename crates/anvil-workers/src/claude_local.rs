@@ -926,8 +926,33 @@ fn spawn_claude_stdout_reader(
                 parse_claude_stream_events(&ctx.project_id, &thread_id, &val, &mut tool_names_by_id);
 
             for ev in parsed_events {
-                match &ev {
-                    CanonicalThreadEvent::ToolStarted {
+                match ev {
+                    CanonicalThreadEvent::TokenUsageReported {
+                        project_id,
+                        thread_id: ev_tid,
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                        ..
+                    } => {
+                        let model = {
+                            let mut st = ctx.state.write().await;
+                            st.record_token_delta(input_tokens, output_tokens, cached_input_tokens);
+                            st.model.clone()
+                        };
+                        let _ = ctx.events_tx.send(CanonicalThreadEvent::TokenUsageReported {
+                            project_id,
+                            thread_id: ev_tid,
+                            worker_id: ctx.worker_id.clone(),
+                            harness_kind: HarnessKind::Claude,
+                            model,
+                            input_tokens,
+                            output_tokens,
+                            cached_input_tokens,
+                        });
+                    }
+                    ev => match &ev {
+                        CanonicalThreadEvent::ToolStarted {
                         tool_name,
                         args_summary,
                         ..
@@ -1063,6 +1088,7 @@ fn spawn_claude_stdout_reader(
                         let _ = ctx.events_tx.send(ev);
                     }
                 }
+                }
             }
         }
 
@@ -1124,6 +1150,32 @@ pub fn normalize_claude_tool_name(raw: &str) -> String {
         "WebSearch" => "web_search".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Extract `(total_input_tokens, output_tokens, cached_input_tokens)` from a Claude Code
+/// `stream-json` `"result"` event's `usage` payload.
+pub fn extract_claude_result_usage(val: &Value) -> Option<(u64, u64, u64)> {
+    if val.get("type").and_then(|v| v.as_str()) != Some("result") {
+        return None;
+    }
+    let u = val.get("usage")?;
+    let base_in = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cache_create = u
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total_input = base_in
+        .saturating_add(cache_create)
+        .saturating_add(cache_read);
+    if total_input == 0 && output == 0 {
+        return None;
+    }
+    Some((total_input, output, cache_read))
 }
 
 /// Pure parser mapping one Claude Code `stream-json` stdout object into zero or more [`CanonicalThreadEvent`]s.
@@ -1258,6 +1310,21 @@ pub fn parse_claude_stream_events(
                     message: result_text
                         .clone()
                         .unwrap_or_else(|| format!("claude result error ({subtype})")),
+                });
+            }
+
+            if let Some((input_tokens, output_tokens, cached_input_tokens)) =
+                extract_claude_result_usage(val)
+            {
+                out.push(CanonicalThreadEvent::TokenUsageReported {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    worker_id: WorkerId::local(),
+                    harness_kind: HarnessKind::Claude,
+                    model: String::new(),
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
                 });
             }
 

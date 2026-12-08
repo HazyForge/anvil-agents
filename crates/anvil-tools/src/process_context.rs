@@ -22,6 +22,9 @@ pub enum ProcessContextId {
     /// Informs a scheduled agent about its calling interval/noop cadence and automatically
     /// registers `tune_schedule` (strictly scoped to the calling schedule) so it can self-improve.
     ScheduleSelfTune,
+    /// Exposes older persisted chat stacks as searchable global context without polluting the
+    /// active chat tail, and automatically registers `search_past_chats`.
+    ChatArchive,
 }
 
 impl ProcessContextId {
@@ -29,6 +32,7 @@ impl ProcessContextId {
         Self::ProjectStacks,
         Self::PmConfer,
         Self::ScheduleSelfTune,
+        Self::ChatArchive,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -36,6 +40,7 @@ impl ProcessContextId {
             Self::ProjectStacks => "project-stacks",
             Self::PmConfer => "pm-confer",
             Self::ScheduleSelfTune => "schedule-self-tune",
+            Self::ChatArchive => "chat-archive",
         }
     }
 
@@ -46,6 +51,9 @@ impl ProcessContextId {
             "schedule-self-tune" | "schedule_self_tune" | "self-tune" => {
                 Some(Self::ScheduleSelfTune)
             }
+            "chat-archive" | "chat_archive" | "past-chats" | "past_chats" => {
+                Some(Self::ChatArchive)
+            }
             _ => None,
         }
     }
@@ -55,6 +63,7 @@ impl ProcessContextId {
             Self::ProjectStacks => &PROJECT_STACKS_SPEC,
             Self::PmConfer => &PM_CONFER_SPEC,
             Self::ScheduleSelfTune => &SCHEDULE_SELF_TUNE_SPEC,
+            Self::ChatArchive => &CHAT_ARCHIVE_SPEC,
         }
     }
 }
@@ -104,10 +113,21 @@ pub const SCHEDULE_SELF_TUNE_SPEC: ProcessContextSpec = ProcessContextSpec {
     injects_live_context: true,
 };
 
+pub const CHAT_ARCHIVE_SPEC: ProcessContextSpec = ProcessContextSpec {
+    id: "chat-archive",
+    name: "Searchable Past Chats Archive",
+    short_label: "CHAT·ARCHIVE",
+    description: "Exposes older persisted chat stacks as an indexed, on-demand searchable archive (without polluting the active chat tail) and auto-registers `search_past_chats`.",
+    directive: "Older persisted chat stacks stay outside the active chat tail to prevent context clutter, but remain durably searchable as global context. Whenever prior decisions, preferences, or context from an earlier chat would help, call `search_past_chats(query=..., chat_id?, limit?)` to retrieve ranked snippets from archived chats.",
+    auto_tools: &["search_past_chats"],
+    injects_live_context: true,
+};
+
 pub const BUILTIN_PROCESS_CONTEXTS: &[ProcessContextSpec] = &[
     PROJECT_STACKS_SPEC,
     PM_CONFER_SPEC,
     SCHEDULE_SELF_TUNE_SPEC,
+    CHAT_ARCHIVE_SPEC,
 ];
 
 /// Return all built-in reusable Process Context specifications.
@@ -152,10 +172,11 @@ mod tests {
 
     #[test]
     fn process_context_specs_declare_expected_auto_tools() {
-        assert_eq!(builtin_process_contexts().len(), 3);
+        assert_eq!(builtin_process_contexts().len(), 4);
         assert!(PROJECT_STACKS_SPEC.auto_tools.is_empty());
         assert_eq!(PM_CONFER_SPEC.auto_tools, &["ask_project_manager"]);
         assert_eq!(SCHEDULE_SELF_TUNE_SPEC.auto_tools, &["tune_schedule"]);
+        assert_eq!(CHAT_ARCHIVE_SPEC.auto_tools, &["search_past_chats"]);
 
         let composed = auto_tools_for_process_contexts(&[
             "project-stacks".to_string(),

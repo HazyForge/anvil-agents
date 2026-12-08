@@ -96,6 +96,8 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/rpc", post(rpc_handler))
         .route("/v1/chat/timeline", get(chat_timeline))
         .route("/v1/chat/pending", get(chat_pending))
+        .route("/v1/chats", get(list_chats).post(create_chat))
+        .route("/v1/chats/search", get(search_chat_archive))
         .route("/v1/projects", get(list_projects))
         .route("/v1/browser/handoffs", get(list_browser_handoffs))
         .route("/v1/browser/handoffs/{id}/frame", get(browser_handoff_frame))
@@ -364,6 +366,151 @@ async fn chat_pending(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListChatsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_chats(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<ListChatsQuery>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-list-chats".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::ListChats {
+            limit: q.limit.unwrap_or(40).clamp(1, 200),
+        },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Chats { chats }),
+            ..
+        } => (StatusCode::OK, Json(json!({ "chats": chats }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected list_chats response" })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateChatBody {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn create_chat(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CreateChatBody>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-create-chat".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::CreateChat { title: body.title },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ChatCreated(chat)),
+            ..
+        } => (StatusCode::OK, Json(json!({ "chat": chat }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected create_chat response" })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchChatsQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    exclude_destination: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn search_chat_archive(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<SearchChatsQuery>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-search-chats".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::SearchChatArchive {
+            query: q.q,
+            destination: q.destination,
+            exclude_destination: q.exclude_destination,
+            limit: q.limit.unwrap_or(12).clamp(1, 50),
+        },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ChatArchiveSearch { query, hits }),
+            ..
+        } => (StatusCode::OK, Json(json!({ "query": query, "hits": hits }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected search_chat_archive response" })),
         ),
     }
 }

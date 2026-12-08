@@ -8,8 +8,8 @@ use tokio::task::JoinHandle;
 use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
 use crate::error::Result;
 use crate::outbound::{
-    OutboundBatchConfig, OutboundChatBus, OutboundFacts, OutboundItem, ReceiptActionKind,
-    StackReceiptHint, StackReceiptVerifier,
+    OutboundBatchConfig, OutboundChatBus, OutboundDestination, OutboundFacts, OutboundItem,
+    ReceiptActionKind, StackReceiptHint, StackReceiptVerifier,
 };
 use crate::ports::{BurstCategorizer, ClusterContextProvider, ResponseSpeaker, WorkspaceAdopter};
 use crate::project_organizer::{ProjectOrganizeRequest, ProjectStackOrganizer};
@@ -168,7 +168,16 @@ impl BurstPipeline {
             preview: burst.coalesced_text(),
         });
 
-        let history_tail = self.history.recent(self.history_tail_limit).await?;
+        let active_dest = burst
+            .messages
+            .last()
+            .map(|m| OutboundDestination::from_key(m.destination()))
+            .unwrap_or(OutboundDestination::LocalChat);
+        let active_dest_key = active_dest.key();
+        let history_tail = self
+            .history
+            .recent_for_destination(&active_dest_key, self.history_tail_limit)
+            .await?;
         let mut global_context = self.registry.global_context().await?;
         if let Some(ref provider) = self.cluster_context_provider {
             global_context.nodes = provider.cluster_nodes().await;
@@ -219,6 +228,7 @@ impl BurstPipeline {
         let replies = self
             .emit_outbound_replies(
                 &burst.id,
+                &active_dest,
                 &actions,
                 &history_tail,
                 &global_context_mid,
@@ -241,6 +251,7 @@ impl BurstPipeline {
     async fn emit_outbound_replies(
         &self,
         burst_id: &anvil_messages::BurstId,
+        destination: &OutboundDestination,
         actions: &[RouteAction],
         history_tail: &[StoredMessage],
         global_context: &GlobalProjectContext,
@@ -937,7 +948,9 @@ impl BurstPipeline {
         // SINGLE ENFORCED DELIVERY PATH: every outbound update goes exclusively onto `OutboundChatBus`.
         // `BurstPipeline` has zero direct write access to assistant Chat history.
         for item in outbound_items {
-            self.outbound_bus.publish(item).await?;
+            self.outbound_bus
+                .publish(item.with_destination(destination.clone()))
+                .await?;
         }
 
         if !self.flush_bus_per_burst {

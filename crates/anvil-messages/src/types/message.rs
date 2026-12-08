@@ -7,6 +7,43 @@ use serde_json::Value;
 use super::id::MessageId;
 use super::sender::Sender;
 
+/// Default chat stack destination identifier for the primary chat stream.
+pub const DEFAULT_CHAT_DESTINATION: &str = "local_chat";
+
+/// Normalize an optional chat destination/stack ID, defaulting empty/missing values to `"local_chat"`.
+pub fn normalize_destination(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CHAT_DESTINATION)
+        .to_string()
+}
+
+/// Compact metadata summary of one persisted chat stack (`destination`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStackSummary {
+    pub destination: String,
+    pub title: String,
+    pub message_count: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub last_preview: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One ranked search hit from the persisted global chat archive (`history_messages`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatArchiveSearchHit {
+    pub seq: u64,
+    pub id: MessageId,
+    pub destination: String,
+    pub sender: Sender,
+    pub content: String,
+    pub snippet: String,
+    pub created_at: DateTime<Utc>,
+    pub score: f64,
+}
+
 /// Unpersisted message entering the ingress boundary before being committed to `HistoryStore`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboundMessage {
@@ -48,6 +85,16 @@ impl InboundMessage {
         self.metadata.insert(key.into(), value);
         self
     }
+
+    /// Chat stack destination key for this inbound message (defaults to `"local_chat"`).
+    pub fn destination(&self) -> &str {
+        self.metadata
+            .get("destination")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_CHAT_DESTINATION)
+    }
 }
 
 /// Durably persisted message on the `history stack`, carrying a strictly monotonic `seq`.
@@ -65,4 +112,16 @@ pub struct StoredMessage {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Value>,
+}
+
+impl StoredMessage {
+    /// Chat stack destination key for this persisted message (defaults to `"local_chat"`).
+    pub fn destination(&self) -> &str {
+        self.metadata
+            .get("destination")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_CHAT_DESTINATION)
+    }
 }

@@ -208,6 +208,12 @@ pub enum DaemonEvent {
         summary: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
     },
     ProjectSignalEmitted {
         signal_id: String,
@@ -372,6 +378,34 @@ pub enum DaemonEvent {
         thread_id: String,
         items: Vec<String>,
     },
+    /// Durable incremental token usage delta emitted by a coding builder harness (`codex`, `claude`, `pi`, `agy`).
+    BuilderTokenUsage {
+        project_id: String,
+        thread_id: String,
+        worker_id: String,
+        harness: String,
+        #[serde(default)]
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cached_input_tokens: u64,
+    },
+    /// Durable token usage audit record for control-plane LLM calls (Categorizer, PM, RO-PM, Q, ?, System Ops, Specialists, Outbound Composer).
+    LlmUsageRecorded {
+        call_id: String,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default)]
+        source_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cached_input_tokens: u64,
+    },
 
     // --- Cluster Topic ---
     LeadershipChanged {
@@ -472,7 +506,16 @@ impl DaemonEvent {
 
             Self::BuilderThreadChanged { .. }
             | Self::BuilderToolActivity { .. }
-            | Self::BuilderPlanUpdated { .. } => SubscriptionTopic::Builder,
+            | Self::BuilderPlanUpdated { .. }
+            | Self::BuilderTokenUsage { .. } => SubscriptionTopic::Builder,
+
+            Self::LlmUsageRecorded { project_id, .. } => {
+                if project_id.is_some() {
+                    SubscriptionTopic::Projects
+                } else {
+                    SubscriptionTopic::Chat
+                }
+            }
 
             Self::LeadershipChanged { .. }
             | Self::PeerStatusChanged { .. }

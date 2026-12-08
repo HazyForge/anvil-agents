@@ -54,6 +54,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             content: "redesign hazy chat".into(),
             source_surface: Some("studio".into()),
             origin_node: Some("node-local".into()),
+            destination: None,
         }
     );
     iso_emit!(
@@ -65,6 +66,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             content: "actually use rust gpu".into(),
             source_surface: Some("cli".into()),
             origin_node: Some("node-local".into()),
+            destination: None,
         }
     );
     assert_eq!(engine.telemetry().open_crate_count, 2);
@@ -94,6 +96,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             content: "also check scout runner".into(),
             source_surface: Some("mobile".into()),
             origin_node: Some("node-local".into()),
+            destination: None,
         }
     );
 
@@ -393,6 +396,7 @@ fn outbound_bus_shows_passthrough_idle_composer_and_grouped_composer_model_box()
             content: "Scout preflight passed for 14 leads.".into(),
             widgets: Vec::new(),
             telemetry: None,
+            destination: None,
         }
     );
 
@@ -508,6 +512,7 @@ fn outbound_bus_shows_passthrough_idle_composer_and_grouped_composer_model_box()
             content: "Combined update for scout and hazy-trade.".into(),
             widgets: Vec::new(),
             telemetry: None,
+            destination: None,
         }
     );
 
@@ -2028,6 +2033,7 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             content: "make a script for this repo".into(),
             source_surface: Some("studio".into()),
             origin_node: Some("node-local".into()),
+            destination: None,
         }
     );
     iso_emit!(
@@ -2039,6 +2045,7 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             content: "actually more like a skill".into(),
             source_surface: Some("cli".into()),
             origin_node: Some("node-local".into()),
+            destination: None,
         }
     );
     let buffered = engine.render_scene();
@@ -2341,6 +2348,7 @@ fn outbound_chat_bus_delivers_reply_boxes_exclusively_via_procedural_conveyor_to
             content: "1 project queued.".into(),
             widgets: Vec::new(),
             telemetry: None,
+            destination: None,
         }
     );
     iso_emit!(
@@ -2363,6 +2371,7 @@ fn outbound_chat_bus_delivers_reply_boxes_exclusively_via_procedural_conveyor_to
             content: "Combined update for pulsecheck and stacks.".into(),
             widgets: Vec::new(),
             telemetry: None,
+            destination: None,
         }
     );
 
@@ -2739,6 +2748,9 @@ fn specialist_agent_pods_readonly_bay_and_composed_skills_render_cleanly() {
         skills: vec!["rust-api-rules".into()],
         summary: "Found API contract drift on /api/flags/stats.".into(),
         findings: vec!["docs/API_CONTRACT.md missing response schema".into()],
+        model: None,
+        input_tokens: 0,
+        output_tokens: 0,
     });
 
     let scene = engine.render_scene();
@@ -3164,6 +3176,9 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         skills: vec!["grill-me".into()],
         summary: "Inspecting completed stack".into(),
         findings: Vec::new(),
+        model: None,
+        input_tokens: 0,
+        output_tokens: 0,
     });
     engine.apply(anvil_iso::VizEvent::FactoryCapabilityStarted {
         factory_id: "agent_hall:post-batch-griller".into(),
@@ -4220,6 +4235,214 @@ fn project_manager_consult_system_ops_renders_tool_cube_beam_and_ops_return_dock
         )),
         "expected animated return wire conn_ops_to_dock_hazy-trade from lane_ops to hazy-trade DOCK"
     );
+}
+
+#[test]
+fn run_token_tracker_aggregates_and_deduplicates_control_plane_and_builders() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+
+    // 1. Live BurstCategorized + matching durable LlmUsageRecorded (must NOT double count).
+    let events = vec![
+        anvil_iso::VizEvent::BurstCategorized {
+            burst_id: "burst-1".into(),
+            model: "gpt-6.2-sol".into(),
+            clause_count: 2,
+            input_tokens: 500,
+            output_tokens: 120,
+        },
+        anvil_iso::VizEvent::LlmUsageRecorded {
+            call_id: "cat:burst-1".into(),
+            lane: "categorizer".into(),
+            project_id: None,
+            source_label: "Categorizer".into(),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 500,
+            output_tokens: 120,
+            cached_input_tokens: 0,
+        },
+        // 2. Live ResponderCompleted + matching durable LlmUsageRecorded (must NOT double count).
+        anvil_iso::VizEvent::ResponderCompleted {
+            call_id: "pm-call-7".into(),
+            burst_id: "burst-1".into(),
+            lane: "project".into(),
+            project_id: Some("alpha".into()),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 1200,
+            output_tokens: 300,
+            output_preview: "queued work".into(),
+        },
+        anvil_iso::VizEvent::LlmUsageRecorded {
+            call_id: "resp:pm-call-7".into(),
+            lane: "project".into(),
+            project_id: Some("alpha".into()),
+            source_label: "PM (alpha)".into(),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 1200,
+            output_tokens: 300,
+            cached_input_tokens: 0,
+        },
+        // 3. OutboundComposeCompleted + OutboundDelivered sharing batch_id (must NOT double count).
+        anvil_iso::VizEvent::OutboundComposeCompleted {
+            batch_id: "ob-9".into(),
+            call_id: "ob-call-9".into(),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 400,
+            output_tokens: 80,
+            item_count: 2,
+            output_preview: "combined".into(),
+        },
+        anvil_iso::VizEvent::OutboundDelivered {
+            batch_id: "ob-9".into(),
+            mode: "composed".into(),
+            items: Vec::new(),
+            composed: true,
+            fallback_used: false,
+            fallback_error: None,
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 400,
+            output_tokens: 80,
+            message_id: "m-10".into(),
+            seq: 10,
+            lane: "bus_composed".into(),
+            project_id: Some("alpha".into()),
+            burst_id: Some("burst-1".into()),
+            content: "combined".into(),
+            widgets: Vec::new(),
+            telemetry: None,
+            destination: Some("local_chat".into()),
+        },
+        // 4. Read-only PM consult (running=0 ignored, completed counted once, replay skipped).
+        anvil_iso::VizEvent::ReadOnlyPmConsultUpdated {
+            consult_id: "consult-1".into(),
+            project_id: "alpha".into(),
+            requester_profile_id: "auditor".into(),
+            status: "running".into(),
+            question_preview: "status?".into(),
+            answer_preview: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+        anvil_iso::VizEvent::ReadOnlyPmConsultUpdated {
+            consult_id: "consult-1".into(),
+            project_id: "alpha".into(),
+            requester_profile_id: "auditor".into(),
+            status: "completed".into(),
+            question_preview: "status?".into(),
+            answer_preview: Some("ok".into()),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 600,
+            output_tokens: 150,
+        },
+        // 5. Specialist agent running (0) + completed (real tokens).
+        anvil_iso::VizEvent::SpecialistAgentUpdated {
+            project_id: "alpha".into(),
+            profile_id: "auditor".into(),
+            profile_name: "Auditor".into(),
+            trigger: "manual".into(),
+            access: "read_only".into(),
+            status: "running".into(),
+            target_harness: None,
+            skills: Vec::new(),
+            summary: "running".into(),
+            findings: Vec::new(),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+        anvil_iso::VizEvent::SpecialistAgentUpdated {
+            project_id: "alpha".into(),
+            profile_id: "auditor".into(),
+            profile_name: "Auditor".into(),
+            trigger: "manual".into(),
+            access: "read_only".into(),
+            status: "pass".into(),
+            target_harness: None,
+            skills: Vec::new(),
+            summary: "clean".into(),
+            findings: Vec::new(),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 900,
+            output_tokens: 250,
+        },
+        // 6. Coding builder incremental deltas (codex + claude).
+        anvil_iso::VizEvent::BuilderTokenUsage {
+            project_id: "alpha".into(),
+            thread_id: "codex-t1".into(),
+            worker_id: "local".into(),
+            harness: "codex".into(),
+            model: "gpt-5.4".into(),
+            input_tokens: 10_000,
+            output_tokens: 1_500,
+            cached_input_tokens: 6_000,
+        },
+        anvil_iso::VizEvent::BuilderTokenUsage {
+            project_id: "alpha".into(),
+            thread_id: "codex-t1".into(),
+            worker_id: "local".into(),
+            harness: "codex".into(),
+            model: "gpt-5.4".into(),
+            input_tokens: 4_000,
+            output_tokens: 500,
+            cached_input_tokens: 3_000,
+        },
+        anvil_iso::VizEvent::BuilderTokenUsage {
+            project_id: "beta".into(),
+            thread_id: "claude-t2".into(),
+            worker_id: "archlinux".into(),
+            harness: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            input_tokens: 8_000,
+            output_tokens: 2_000,
+            cached_input_tokens: 5_000,
+        },
+    ];
+
+    for ev in &events {
+        engine.apply(ev.clone());
+    }
+
+    let telemetry = engine.telemetry();
+    let rt = &telemetry.run_tokens;
+
+    // Control plane: 500+1200+400+600+900 = 3600 in; 120+300+80+150+250 = 900 out; total 4500, 5 calls
+    assert_eq!(rt.control_plane.input_tokens, 3_600);
+    assert_eq!(rt.control_plane.output_tokens, 900);
+    assert_eq!(rt.control_plane.total_tokens, 4_500);
+    assert_eq!(rt.control_plane.call_count, 5);
+
+    // Builders: 10000+4000+8000 = 22000 in; 1500+500+2000 = 4000 out; 14000 cached; total 26000, 3 reports
+    assert_eq!(rt.builders.input_tokens, 22_000);
+    assert_eq!(rt.builders.output_tokens, 4_000);
+    assert_eq!(rt.builders.cached_input_tokens, 14_000);
+    assert_eq!(rt.builders.total_tokens, 26_000);
+    assert_eq!(rt.builders.call_count, 3);
+
+    // Grand total: 25600 in + 4900 out = 30500 total
+    assert_eq!(rt.total.input_tokens, 25_600);
+    assert_eq!(rt.total.output_tokens, 4_900);
+    assert_eq!(rt.total.cached_input_tokens, 14_000);
+    assert_eq!(rt.total.total_tokens, 30_500);
+
+    // Per-lane checks
+    assert_eq!(rt.by_lane["categorizer"].total_tokens, 620);
+    assert_eq!(rt.by_lane["project_pm"].total_tokens, 1_500);
+    assert_eq!(rt.by_lane["outbound_composer"].total_tokens, 480);
+    assert_eq!(rt.by_lane["ro_pm"].total_tokens, 750);
+    assert_eq!(rt.by_lane["specialist"].total_tokens, 1_150);
+    assert_eq!(rt.by_lane["builder:codex"].total_tokens, 16_000);
+    assert_eq!(rt.by_lane["builder:claude"].total_tokens, 10_000);
+
+    // Per-project checks: alpha = PM(1500) + RO-PM(750) + Specialist(1150) + codex(16000) = 19400
+    assert_eq!(rt.by_project["alpha"].total_tokens, 19_400);
+    assert_eq!(rt.by_project["beta"].total_tokens, 10_000);
+
+    // Helper matches live engine exactly
+    assert_eq!(anvil_iso::compute_run_tokens_from_events(&events), *rt);
+
+    // reset_state clears token counters completely
+    engine.reset_state();
+    assert_eq!(engine.telemetry().run_tokens.total.total_tokens, 0);
 }
 
 fn assert_unique_ids(elements: &[Value]) {

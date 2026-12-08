@@ -79,6 +79,21 @@ pub enum CanonicalThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_assistant_text: Option<String>,
     },
+    /// Incremental token usage reported by a builder harness turn/message (always positive delta, never cumulative).
+    TokenUsageReported {
+        project_id: ProjectId,
+        thread_id: String,
+        #[serde(default)]
+        worker_id: WorkerId,
+        #[serde(default)]
+        harness_kind: HarnessKind,
+        #[serde(default)]
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cached_input_tokens: u64,
+    },
     Error {
         project_id: ProjectId,
         thread_id: String,
@@ -97,6 +112,7 @@ impl CanonicalThreadEvent {
             | Self::AssistantMessage { project_id, .. }
             | Self::QueueUpdated { project_id, .. }
             | Self::AgentSettled { project_id, .. }
+            | Self::TokenUsageReported { project_id, .. }
             | Self::Error { project_id, .. } => project_id,
         }
     }
@@ -117,6 +133,12 @@ pub struct ThreadSnapshot {
     pub pending_steering: usize,
     pub pending_follow_up: usize,
     pub tool_calls_since_start: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
     pub rolling_summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assistant_text: Option<String>,

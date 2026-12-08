@@ -947,6 +947,8 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::BuilderThreadChanged { .. } => "builder_thread_changed",
         DaemonEvent::BuilderToolActivity { .. } => "builder_tool_activity",
         DaemonEvent::BuilderPlanUpdated { .. } => "builder_plan_updated",
+        DaemonEvent::BuilderTokenUsage { .. } => "builder_token_usage",
+        DaemonEvent::LlmUsageRecorded { .. } => "llm_usage_recorded",
         DaemonEvent::LeadershipChanged { .. } => "leadership_changed",
         DaemonEvent::PeerStatusChanged { .. } => "peer_status_changed",
         DaemonEvent::OpsCodeStarted { .. } => "ops_code_started",

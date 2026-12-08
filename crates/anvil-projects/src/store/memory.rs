@@ -370,6 +370,21 @@ impl ProjectStore for InMemoryProjectStore {
         Ok(out)
     }
 
+    async fn list_recent_harness_events(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+    ) -> Result<(Vec<HarnessEventRecord>, u64)> {
+        let guard = self.inner.read().await;
+        let Some(list) = guard.harness_events.get(project_id) else {
+            return Ok((Vec::new(), 0));
+        };
+        let total = list.len() as u64;
+        let cap = limit.max(1);
+        let start = list.len().saturating_sub(cap);
+        Ok((list[start..].to_vec(), total))
+    }
+
     async fn enqueue_work(
         &self,
         project_id: &ProjectId,

@@ -152,6 +152,12 @@ pub enum CategorizerEvent {
         summary: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
     },
     /// Global Scheduler (or a project lifecycle hook like `on_stack_drained`) pinged a reusable
     /// read-only Specialist Agent on the Shared Agent Hall with target project context and

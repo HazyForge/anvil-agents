@@ -23,8 +23,8 @@ pub mod workspace;
 pub mod workspace_sync;
 
 pub use agy_local::{
-    AgyLocalAdapter, AgyStreamParserState, DEFAULT_AGY_MODEL, normalize_agy_model,
-    normalize_agy_tool_name, parse_agy_json_result, parse_agy_stream_events,
+    AgyLocalAdapter, AgyStreamParserState, DEFAULT_AGY_MODEL, extract_agy_result_usage,
+    normalize_agy_model, normalize_agy_tool_name, parse_agy_json_result, parse_agy_stream_events,
     summarize_agy_raw_event,
 };
 pub use agy_sessions::{
@@ -32,22 +32,26 @@ pub use agy_sessions::{
     workspace_uris_match,
 };
 pub use claude_local::{
-    ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, normalize_claude_model, normalize_claude_tool_name,
-    parse_claude_stream_events, parse_claude_stream_last_result, summarize_claude_raw_event,
+    ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, extract_claude_result_usage, normalize_claude_model,
+    normalize_claude_tool_name, parse_claude_stream_events, parse_claude_stream_last_result,
+    summarize_claude_raw_event,
 };
 pub use claude_sessions::{
     default_claude_projects_root, discover_claude_external_sessions,
     encode_claude_project_dir_name, summarize_claude_session_file,
 };
 pub use codex_local::{
-    CodexLocalAdapter, DEFAULT_CODEX_MODEL, normalize_codex_model,
+    CodexLocalAdapter, DEFAULT_CODEX_MODEL, extract_codex_token_usage, normalize_codex_model,
     parse_codex_exec_last_agent_message, parse_codex_notification, summarize_codex_raw_event,
 };
 pub use codex_sessions::{
     default_codex_sessions_root, discover_codex_external_sessions, summarize_codex_session_file,
 };
 pub use error::{Result, WorkerError};
-pub use pi_local::{PiLocalAdapter, parse_pi_rpc_event, split_provider_model, summarize_pi_raw_event};
+pub use pi_local::{
+    PiLocalAdapter, extract_pi_message_usage, parse_pi_rpc_event, split_provider_model,
+    summarize_pi_raw_event,
+};
 pub use pi_sessions::{
     default_pi_sessions_root, discover_pi_external_sessions, encode_pi_session_dir_name,
     summarize_pi_session_file,

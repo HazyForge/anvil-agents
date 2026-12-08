@@ -9886,6 +9886,8 @@ impl IsoSceneEngine {
                 model: resolved_model,
                 input_tokens: 0,
                 output_tokens: 0,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
                 total_calls: cap_history
                     .iter()
                     .filter(|c| c.capability_name == "llm_turn")

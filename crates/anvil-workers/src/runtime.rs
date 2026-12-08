@@ -55,6 +55,12 @@ pub struct ManagedRuntimeState {
     pub pending_follow_up: usize,
     pub queued_follow_ups: VecDeque<String>,
     pub tool_calls_since_start: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub last_reported_total_input: u64,
+    pub last_reported_total_output: u64,
+    pub last_reported_total_cached: u64,
     pub rolling_lines: VecDeque<String>,
     pub delta_lines: VecDeque<String>,
     pub last_assistant_text: Option<String>,
@@ -83,12 +89,57 @@ impl ManagedRuntimeState {
             pending_follow_up: 0,
             queued_follow_ups: VecDeque::new(),
             tool_calls_since_start: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            last_reported_total_input: 0,
+            last_reported_total_output: 0,
+            last_reported_total_cached: 0,
             rolling_lines: VecDeque::new(),
             delta_lines: VecDeque::new(),
             last_assistant_text: None,
             last_injected_contract: None,
             updated_at: Utc::now(),
         }
+    }
+
+    pub fn record_token_delta(
+        &mut self,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_input_tokens: u64,
+    ) {
+        self.input_tokens = self.input_tokens.saturating_add(input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+        self.cached_input_tokens = self.cached_input_tokens.saturating_add(cached_input_tokens);
+        self.updated_at = Utc::now();
+    }
+
+    /// Compute positive delta from a cumulative thread-total reading (e.g. Codex `thread/tokenUsage/updated`),
+    /// advancing the monotonic high-water mark so duplicate notifications never double-count.
+    pub fn record_cumulative_totals(
+        &mut self,
+        total_input: u64,
+        total_output: u64,
+        total_cached: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let d_in = total_input.saturating_sub(self.last_reported_total_input);
+        let d_out = total_output.saturating_sub(self.last_reported_total_output);
+        let d_cached = total_cached.saturating_sub(self.last_reported_total_cached);
+        if total_input > self.last_reported_total_input {
+            self.last_reported_total_input = total_input;
+        }
+        if total_output > self.last_reported_total_output {
+            self.last_reported_total_output = total_output;
+        }
+        if total_cached > self.last_reported_total_cached {
+            self.last_reported_total_cached = total_cached;
+        }
+        if d_in == 0 && d_out == 0 && d_cached == 0 {
+            return None;
+        }
+        self.record_token_delta(d_in, d_out, d_cached);
+        Some((d_in, d_out, d_cached))
     }
 
     pub fn push_note(&mut self, note: String) {
@@ -135,6 +186,9 @@ impl ManagedRuntimeState {
             pending_steering: self.pending_steering,
             pending_follow_up: self.pending_follow_up.max(self.queued_follow_ups.len()),
             tool_calls_since_start: self.tool_calls_since_start,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_input_tokens: self.cached_input_tokens,
             rolling_summary: self.rolling_summary(),
             last_assistant_text: self.last_assistant_text.clone(),
             updated_at: self.updated_at,

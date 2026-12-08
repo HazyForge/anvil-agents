@@ -3,6 +3,8 @@ import type {
   BrowserHandoffInput,
   BrowserHandoffSessionDto,
   BurstConfigDto,
+  ChatArchiveSearchHit,
+  ChatStackSummary,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
   EditorOption,
@@ -86,7 +88,8 @@ export const bridgeApi = {
     sender = "user",
     source_surface?: string,
     origin_node?: string,
-    target_worker?: string | null
+    target_worker?: string | null,
+    destination?: string | null
   ) =>
     postJson("/api/messages", {
       content,
@@ -94,7 +97,29 @@ export const bridgeApi = {
       ...(source_surface ? { source_surface } : {}),
       ...(origin_node ? { origin_node } : {}),
       ...(target_worker ? { target_worker } : {}),
+      ...(destination ? { destination } : {}),
     }),
+  listChats: (limit = 50) =>
+    getJson<{ ok: boolean; chats: ChatStackSummary[] }>(
+      `/api/chats?limit=${encodeURIComponent(String(limit))}`
+    ),
+  createChat: (title?: string) =>
+    postJson<{ ok: boolean; chat: ChatStackSummary }>(
+      "/api/chats",
+      title && title.trim().length > 0 ? { title: title.trim() } : {}
+    ),
+  searchChatArchive: (
+    q: string,
+    opts?: { destination?: string; exclude_destination?: string; limit?: number }
+  ) => {
+    const params = new URLSearchParams({ q });
+    if (opts?.destination) params.set("destination", opts.destination);
+    if (opts?.exclude_destination) params.set("exclude_destination", opts.exclude_destination);
+    if (opts?.limit) params.set("limit", String(opts.limit));
+    return getJson<{ ok: boolean; query: string; hits: ChatArchiveSearchHit[] }>(
+      `/api/chats/search?${params.toString()}`
+    );
+  },
   connectDaemonPeer: (addr: string) =>
     postJson<{ ok: boolean; result: unknown }>("/api/daemon/peers/connect", { addr }),
   listOpsRuns: () => getJson<{ ok: boolean; runs: OpsCodeRunDto[] }>("/api/ops/runs"),

@@ -17,6 +17,7 @@ pub use store::{HistoryStore, InMemoryHistoryStore};
 #[cfg(feature = "sqlite")]
 pub use store::SqliteHistoryStore;
 pub use types::{
-    BurstId, FlushReason, InboundMessage, IngressEvent, MessageBurst, MessageId, Sender,
-    StoredMessage,
+    BurstId, ChatArchiveSearchHit, ChatStackSummary, DEFAULT_CHAT_DESTINATION, FlushReason,
+    InboundMessage, IngressEvent, MessageBurst, MessageId, Sender, StoredMessage,
+    normalize_destination,
 };

@@ -1,14 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
-    AgentWakeRequest, CategorizerEvent, OutboundFacts, OutboundItem, OutboundPublisher,
-    PmInboxItemSummary, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
-    ProjectStackOrganizer, ReceiptActionKind, Result, StackReceiptHint,
+    AgentWakeRequest, CategorizerEvent, OutboundDestination, OutboundFacts, OutboundItem,
+    OutboundPublisher, PmInboxItemSummary, ProjectFloorTrigger, ProjectOrganizeRequest,
+    ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind, Result, StackReceiptHint,
 };
-use anvil_messages::BurstId;
+use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
     AgentTrigger, ContextPolicy, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
     NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry, ProjectSignalPacket,
@@ -178,12 +178,28 @@ struct ProjectAgentVizHook {
     dispatched_in_run: Arc<AtomicBool>,
     inspect_calls_in_run: Arc<AtomicUsize>,
     last_action_summary: Arc<Mutex<Option<String>>>,
+    accumulated_input_tokens: Arc<AtomicU64>,
+    accumulated_output_tokens: Arc<AtomicU64>,
 }
 
 #[async_trait]
 impl Hook for ProjectAgentVizHook {
     fn name(&self) -> &str {
         "anvil-project-floor-viz-hook"
+    }
+
+    async fn after_model(
+        &self,
+        response: &mut ModelResponse,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        if let Some(u) = response.usage.as_ref() {
+            self.accumulated_input_tokens
+                .fetch_add(u.input_tokens, Ordering::Relaxed);
+            self.accumulated_output_tokens
+                .fetch_add(u.output_tokens, Ordering::Relaxed);
+        }
+        Ok(HookAction::Continue)
     }
 
     async fn before_tool(
@@ -356,6 +372,8 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     workers: Option<WorkerRegistry>,
     outbound: Option<Arc<dyn OutboundPublisher>>,
     system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
+    history: Option<Arc<dyn HistoryStore>>,
+    last_chat_destination: Mutex<HashMap<ProjectId, String>>,
     pm_inboxes: Mutex<HashMap<ProjectId, Arc<PmInboxState>>>,
 }
 
@@ -366,7 +384,28 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             workers: None,
             outbound: None,
             system_ops: None,
+            history: None,
+            last_chat_destination: Mutex::new(HashMap::new()),
             pm_inboxes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn active_destination_for(&self, project_id: &ProjectId) -> String {
+        self.last_chat_destination
+            .lock()
+            .ok()
+            .and_then(|m| m.get(project_id).cloned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CHAT_DESTINATION.to_string())
+    }
+
+    fn set_active_destination_for(&self, project_id: &ProjectId, destination: &str) {
+        let clean = destination.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.last_chat_destination.lock() {
+            map.insert(project_id.clone(), clean.to_string());
         }
     }
 
@@ -465,6 +504,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         self
     }
 
+    /// Attach the durable [`HistoryStore`] so Specialist Agents with the `"chat-archive"` Process
+    /// Context can search archived past chat stacks on demand via `search_past_chats`.
+    pub fn with_history(mut self, history: Arc<dyn HistoryStore>) -> Self {
+        self.history = Some(history);
+        self
+    }
+
     /// Execute one unified Project Floor Agent run (stack tools + property steward + builder feeder).
     #[allow(clippy::too_many_arguments)]
     async fn execute_floor_run(
@@ -487,8 +533,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let inspect_calls_in_run = Arc::new(AtomicUsize::new(0));
         let ops_consults_in_run = Arc::new(AtomicUsize::new(0));
         let last_action_summary = Arc::new(Mutex::new(None));
+        let accumulated_input_tokens = Arc::new(AtomicU64::new(0));
+        let accumulated_output_tokens = Arc::new(AtomicU64::new(0));
         let accepted_mutations: Arc<Mutex<Vec<(String, ReceiptActionKind)>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let active_chat_dest = self.active_destination_for(&project_id);
 
         let hook = ProjectAgentVizHook {
             call_id,
@@ -501,6 +550,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             dispatched_in_run: Arc::clone(&dispatched_in_run),
             inspect_calls_in_run: Arc::clone(&inspect_calls_in_run),
             last_action_summary: Arc::clone(&last_action_summary),
+            accumulated_input_tokens: Arc::clone(&accumulated_input_tokens),
+            accumulated_output_tokens: Arc::clone(&accumulated_output_tokens),
         };
 
         let mut builder = Harness::builder(self.model.clone())
@@ -924,11 +975,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .and_then(HarnessKind::parse_loose);
                         let proj = reg.get_project(&pid).await.ok().flatten();
                         let active_leases = reg.list_active_leases(&pid).await.unwrap_or_default();
-                        let all_events = reg
-                            .list_harness_events(&pid, 0, 200)
+                        let (recent_events, stored_total) = reg
+                            .list_recent_harness_events(&pid, 200)
                             .await
                             .unwrap_or_default();
-                        let filtered_events: Vec<_> = all_events
+                        let filtered_events: Vec<_> = recent_events
                             .iter()
                             .filter(|ev| filter_harness.is_none_or(|h| ev.harness_kind == h))
                             .collect();
@@ -1014,9 +1065,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             }
                         }
                         out.push_str(&format!(
-                            "stored_harness_events (showing last {} of {}):\n",
+                            "stored_harness_events (showing last {} of {} total):\n",
                             total - start,
-                            total
+                            if filter_harness.is_none() {
+                                stored_total as usize
+                            } else {
+                                total
+                            }
                         ));
                         if total == 0 {
                             out.push_str("  (no verbatim harness events recorded yet)\n");
@@ -1423,6 +1478,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let pid = project_id.clone();
             let spec_model = self.model.clone();
             let w_opt = self.workers.clone();
+            let hist_opt = self.history.clone();
+            let spec_dest = active_chat_dest.clone();
             let ev_tx = events.clone();
             builder = builder.tool_fn(
                 spec_for(
@@ -1453,6 +1510,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let pid = pid.clone();
                     let spec_model = spec_model.clone();
                     let w_opt = w_opt.clone();
+                    let hist_opt = hist_opt.clone();
+                    let spec_dest = spec_dest.clone();
                     let ev_tx = ev_tx.clone();
                     async move {
                         let profile_id = args["profile_id"].as_str().unwrap_or("").trim().to_string();
@@ -1512,7 +1571,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "pm_invoke",
                             &task,
                             target_harness.map(|h| h.to_string()),
-                            Some(SpecialistRuntimeDeps::new(reg.clone()).with_workers(w_opt.clone())),
+                            Some(
+                                SpecialistRuntimeDeps::new(reg.clone())
+                                    .with_workers(w_opt.clone())
+                                    .with_history(hist_opt.clone())
+                                    .with_active_destination(Some(spec_dest.clone())),
+                            ),
                             &ev_tx,
                         )
                         .await;
@@ -3100,6 +3164,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let bid = burst_id.to_string();
             let accepted = Arc::clone(&accepted_mutations);
             let completed_flag = Arc::clone(&completed_work_in_run);
+            let pub_dest = OutboundDestination::from_key(&active_chat_dest);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::PublishUpdate,
@@ -3120,6 +3185,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let bid = bid.clone();
                     let accepted = Arc::clone(&accepted);
                     let completed_flag = Arc::clone(&completed_flag);
+                    let pub_dest = pub_dest.clone();
                     async move {
                         let kind = args["kind"].as_str().unwrap_or("progress_report");
                         let content = args["content"].as_str().unwrap_or("").trim().to_string();
@@ -3153,6 +3219,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             _ => OutboundItem::progress_report(source, content),
                         }
                         .with_lane("project")
+                        .with_destination(pub_dest)
                         .with_project(pid.to_string())
                         .with_burst(bid)
                         .with_facts(facts)
@@ -3224,8 +3291,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 return Ok(ProjectOrganizerOutput {
                     summary,
                     model: configured_model,
-                    input_tokens: 0,
-                    output_tokens: 0,
+                    input_tokens: accumulated_input_tokens.load(Ordering::Relaxed),
+                    output_tokens: accumulated_output_tokens.load(Ordering::Relaxed),
                     tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
                     mutated_stack: mutated_stack.load(Ordering::SeqCst),
                     published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
@@ -3261,8 +3328,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 summary
             },
             model,
-            input_tokens: out.usage.input_tokens,
-            output_tokens: out.usage.output_tokens,
+            input_tokens: out
+                .usage
+                .input_tokens
+                .max(accumulated_input_tokens.load(Ordering::Relaxed)),
+            output_tokens: out
+                .usage
+                .output_tokens
+                .max(accumulated_output_tokens.load(Ordering::Relaxed)),
             tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
             mutated_stack: mutated_stack.load(Ordering::SeqCst),
             published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
@@ -3488,10 +3561,10 @@ pub(crate) async fn render_builder_context_snapshot(
         out.push_str("- active_stack_leases: NONE (free to open 1+ disjoint scoped leases)\n");
     }
 
-    if let Ok(stored) = registry.list_harness_events(project_id, 0, 200).await {
+    if let Ok((_, stored_total)) = registry.list_recent_harness_events(project_id, 1).await {
         out.push_str(&format!(
             "- stored_verbatim_harness_events: {} (call `inspect_working_thread` first to inspect directly)\n",
-            stored.len()
+            stored_total
         ));
     }
 
@@ -3673,6 +3746,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         registry: &ProjectRegistry,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> Result<ProjectOrganizerOutput> {
+        self.set_active_destination_for(&req.project_id, req.destination());
         let _inbox_guard = self
             .acquire_pm_inbox_turn(
                 &req.project_id,
@@ -3966,7 +4040,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                                 Some(harness_str.clone()),
                                 Some(
                                     SpecialistRuntimeDeps::new(registry.clone())
-                                        .with_workers(self.workers.clone()),
+                                        .with_workers(self.workers.clone())
+                                        .with_history(self.history.clone())
+                                        .with_active_destination(Some(
+                                            self.active_destination_for(&project_id),
+                                        )),
                                 ),
                                 events,
                             )
@@ -4563,7 +4641,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         };
         let runtime_deps = SpecialistRuntimeDeps::new(registry.clone())
             .with_workers(self.workers.clone())
-            .with_calling_schedule_id(calling_schedule.as_ref().map(|t| t.id.clone()));
+            .with_calling_schedule_id(calling_schedule.as_ref().map(|t| t.id.clone()))
+            .with_history(self.history.clone())
+            .with_active_destination(Some(self.active_destination_for(&req.project_id)));
 
         let spec_ctx = format!(
             "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\

@@ -47,7 +47,10 @@ pub use project_organizer::{
     ProjectStackOrganizer,
 };
 pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
-pub use responder::HarnessResponder;
+pub use responder::{
+    HarnessResponder, format_archive_search_hits, render_archived_chats_index,
+    search_past_chats_tool_spec,
+};
 pub use system_ops::{SystemOpsAgent, SystemOpsOutput, SystemOpsRequest};
 pub use types::{
     AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst,

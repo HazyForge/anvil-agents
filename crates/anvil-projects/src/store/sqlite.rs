@@ -934,6 +934,44 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    async fn list_recent_harness_events(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+    ) -> Result<(Vec<HarnessEventRecord>, u64)> {
+        let pid = project_id.as_str().to_string();
+        let cap = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM harness_events WHERE project_id = ?1",
+                    params![&pid],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_err)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, seq, thread_id, worker_id, harness_kind, lease_id,
+                            stack_revision, event_type, summary, raw_json, timestamp
+                     FROM harness_events
+                     WHERE project_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&pid, cap], map_harness_event_row)
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)??);
+            }
+            out.reverse();
+            Ok((out, total.max(0) as u64))
+        })
+        .await
+    }
+
     async fn enqueue_work(
         &self,
         project_id: &ProjectId,
@@ -1617,4 +1655,40 @@ fn parse_ts(raw: &str) -> Result<DateTime<Utc>> {
 
 fn sqlite_err(err: rusqlite::Error) -> ProjectError {
     ProjectError::Store(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_recent_harness_events_returns_latest_tail_past_200_events() {
+        let store = SqliteProjectStore::in_memory().unwrap();
+        let pid = ProjectId::new("long-run");
+        store
+            .upsert_project(&Project::new(pid.clone(), "Long Run"))
+            .await
+            .unwrap();
+        for i in 1..=260u64 {
+            store
+                .append_harness_event(NewHarnessEvent {
+                    project_id: pid.clone(),
+                    thread_id: "codex-long-run".into(),
+                    worker_id: WorkerId::local(),
+                    harness_kind: HarnessKind::Codex,
+                    lease_id: None,
+                    stack_revision: i,
+                    event_type: "tool_finished".into(),
+                    summary: format!("step {i}"),
+                    raw_json: "{}".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let (tail, total) = store.list_recent_harness_events(&pid, 20).await.unwrap();
+        assert_eq!(total, 260);
+        assert_eq!(tail.len(), 20);
+        assert_eq!(tail.first().unwrap().seq, 241);
+        assert_eq!(tail.last().unwrap().seq, 260);
+    }
 }

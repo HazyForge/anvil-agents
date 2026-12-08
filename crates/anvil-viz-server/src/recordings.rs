@@ -31,6 +31,14 @@ pub struct SavedRecordingMetaDto {
     pub size_bytes: u64,
     pub model: String,
     pub has_remote_worker: bool,
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    #[serde(default)]
+    pub total_output_tokens: u64,
+    #[serde(default)]
+    pub total_cached_input_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
 }
 
 /// Resolve the default persistent directory for saved Studio recordings.
@@ -134,6 +142,7 @@ fn recording_has_remote_worker(rec: &RecordedSimulationDto) -> bool {
 }
 
 fn meta_from_recording(rec: &RecordedSimulationDto, size_bytes: u64) -> SavedRecordingMetaDto {
+    let run_tokens = anvil_iso::compute_run_tokens_from_events(&rec.events);
     SavedRecordingMetaDto {
         id: rec.id.clone(),
         name: rec.name.clone(),
@@ -150,6 +159,10 @@ fn meta_from_recording(rec: &RecordedSimulationDto, size_bytes: u64) -> SavedRec
         size_bytes,
         model: rec.llm_status.model.clone(),
         has_remote_worker: recording_has_remote_worker(rec),
+        total_input_tokens: run_tokens.total.input_tokens,
+        total_output_tokens: run_tokens.total.output_tokens,
+        total_cached_input_tokens: run_tokens.total.cached_input_tokens,
+        total_tokens: run_tokens.total.total_tokens,
     }
 }
 
@@ -341,6 +354,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             content: "On edge-telemetry (running on archlinux-wsl), add a /metrics/peer-latency histogram and run cargo test there.".into(),
             source_surface: Some("cli".into()),
             origin_node: Some(remote_node_id.clone()),
+            destination: Some("local_chat".into()),
         },
     );
     push(
@@ -799,6 +813,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             content: "Completed `wi-1` on remote worker `archlinux-wsl` (`agy · gemini-4-neon-high`): added `/metrics/peer-latency` histogram in `src/metrics.rs` (+18/-2) and verified `cargo test` (12/12 passing).".into(),
             widgets: vec![],
             telemetry: None,
+            destination: Some("local_chat".into()),
         },
     );
 

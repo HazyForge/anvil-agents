@@ -77,6 +77,8 @@ pub enum VizEventKind {
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
     WorkspaceReplicated,
+    LlmUsageRecorded,
+    BuilderTokenUsage,
 }
 
 impl VizEventKind {
@@ -131,6 +133,8 @@ impl VizEventKind {
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
             Self::WorkspaceReplicated => "workspace_replicated",
+            Self::LlmUsageRecorded => "llm_usage_recorded",
+            Self::BuilderTokenUsage => "builder_token_usage",
         }
     }
 }
@@ -316,6 +320,8 @@ pub enum VizEvent {
         source_surface: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_node: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
     },
     /// Prior historical chat turn pre-seeded into `HistoryStore` before live ingress begins
     /// (populates `HISTORY STACK` and Chat Window without entering the open orange Burst Crate).
@@ -533,6 +539,8 @@ pub enum VizEvent {
         widgets: Vec<ChatWidgetViz>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         telemetry: Option<OutboundDeliveryTelemetryViz>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
     },
     /// Real LLM categorization failed (surfaced explicitly — never faked).
     CategorizationFailed {
@@ -717,6 +725,12 @@ pub enum VizEvent {
         summary: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
     },
     /// Internal system signal packet delivered directly into a project's Internal Input Port (`SIG`)
     /// from an Event Listener (`on_stack_drained`), Project Timer, or Specialist Agent.
@@ -876,6 +890,34 @@ pub enum VizEvent {
         #[serde(default)]
         sync_generation: u64,
     },
+    /// Durable control-plane LLM token usage audit record (Categorizer, PM, Q, ?, System Ops, Discovery, etc.).
+    LlmUsageRecorded {
+        call_id: String,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default)]
+        source_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cached_input_tokens: u64,
+    },
+    /// Incremental token usage delta reported by a coding builder harness (`codex`, `claude`, `pi`, `agy`).
+    BuilderTokenUsage {
+        project_id: String,
+        thread_id: String,
+        worker_id: String,
+        harness: String,
+        #[serde(default)]
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cached_input_tokens: u64,
+    },
 }
 
 impl VizEvent {
@@ -930,6 +972,8 @@ impl VizEvent {
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,
             Self::WorkspaceReplicated { .. } => VizEventKind::WorkspaceReplicated,
+            Self::LlmUsageRecorded { .. } => VizEventKind::LlmUsageRecorded,
+            Self::BuilderTokenUsage { .. } => VizEventKind::BuilderTokenUsage,
         }
     }
 }

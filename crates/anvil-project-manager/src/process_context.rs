@@ -4,7 +4,10 @@
 //! Static Process Context metadata & `auto_tools` declarations live canonically in
 //! `anvil_tools::process_context` so runtime and WASM visualizers stay zero-drift.
 
-use anvil_categorizer::CategorizerEvent;
+use std::sync::Arc;
+
+use anvil_categorizer::{CategorizerEvent, render_archived_chats_index};
+use anvil_messages::HistoryStore;
 use anvil_projects::{HarnessKind, ProjectId, ProjectRegistry, ScheduleKind, ScheduledTask};
 use anvil_tools::{ProcessContextId, ProcessContextSpec, resolve_process_contexts};
 use anvil_workers::WorkerRegistry;
@@ -41,6 +44,7 @@ pub struct RenderedProcessContexts {
     pub live_context_markdown: String,
     pub includes_full_stacks: bool,
     pub includes_schedule_self_tune: bool,
+    pub includes_chat_archive: bool,
 }
 
 impl RenderedProcessContexts {
@@ -254,6 +258,27 @@ pub async fn resolve_and_render_process_contexts(
     project_id: &ProjectId,
     calling_schedule: Option<&ScheduledTask>,
 ) -> RenderedProcessContexts {
+    resolve_and_render_process_contexts_with_history(
+        attached_ids,
+        registry,
+        project_id,
+        calling_schedule,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Resolve an agent's attached Process Context IDs into prompt directives, live runtime
+/// snapshots (including optional archived past chats index), and auto-registered tools.
+pub async fn resolve_and_render_process_contexts_with_history(
+    attached_ids: &[String],
+    registry: Option<&ProjectRegistry>,
+    project_id: &ProjectId,
+    calling_schedule: Option<&ScheduledTask>,
+    history: Option<&Arc<dyn HistoryStore>>,
+    active_destination: Option<&str>,
+) -> RenderedProcessContexts {
     let mut specs = resolve_process_contexts(attached_ids);
     // Preserve backward compatibility for scheduled agents that have not explicitly listed
     // `"schedule-self-tune"` yet: when woken by a calling schedule, attach it automatically.
@@ -268,6 +293,7 @@ pub async fn resolve_and_render_process_contexts(
     let mut auto_tools: Vec<&'static str> = Vec::new();
     let mut includes_full_stacks = false;
     let mut includes_schedule_self_tune = false;
+    let mut includes_chat_archive = false;
     let mut directives_md = String::new();
     let mut live_md = String::new();
 
@@ -293,6 +319,9 @@ pub async fn resolve_and_render_process_contexts(
                 if tool == "ask_project_manager" && registry.is_none() {
                     continue;
                 }
+                if tool == "search_past_chats" && history.is_none() {
+                    continue;
+                }
                 if !auto_tools.contains(&tool) {
                     auto_tools.push(tool);
                 }
@@ -310,6 +339,16 @@ pub async fn resolve_and_render_process_contexts(
                     live_md.push('\n');
                     live_md.push_str(&render_calling_schedule_markdown(task));
                 }
+            } else if spec.id == ProcessContextId::ChatArchive.as_str() {
+                includes_chat_archive = true;
+                if let Some(hist) = history {
+                    let archived_md =
+                        render_archived_chats_index(hist.as_ref(), active_destination, 10).await;
+                    if !archived_md.is_empty() {
+                        live_md.push('\n');
+                        live_md.push_str(&archived_md);
+                    }
+                }
             }
         }
     }
@@ -321,6 +360,7 @@ pub async fn resolve_and_render_process_contexts(
         live_context_markdown: live_md,
         includes_full_stacks,
         includes_schedule_self_tune,
+        includes_chat_archive,
     }
 }
 
@@ -464,8 +504,11 @@ where
                     let filter_harness = args["harness"].as_str().and_then(HarnessKind::parse_loose);
                     let proj = reg.get_project(&pid).await.ok().flatten();
                     let active_leases = reg.list_active_leases(&pid).await.unwrap_or_default();
-                    let all_events = reg.list_harness_events(&pid, 0, 200).await.unwrap_or_default();
-                    let filtered_events: Vec<_> = all_events
+                    let (recent_events, stored_total) = reg
+                        .list_recent_harness_events(&pid, 200)
+                        .await
+                        .unwrap_or_default();
+                    let filtered_events: Vec<_> = recent_events
                         .iter()
                         .filter(|ev| filter_harness.is_none_or(|h| ev.harness_kind == h))
                         .collect();
@@ -523,9 +566,13 @@ where
                         }
                     }
                     out.push_str(&format!(
-                        "stored_harness_events (showing last {} of {}):\n",
+                        "stored_harness_events (showing last {} of {} total):\n",
                         total - start,
-                        total
+                        if filter_harness.is_none() {
+                            stored_total as usize
+                        } else {
+                            total
+                        }
                     ));
                     for ev in &filtered_events[start..] {
                         out.push_str(&format!(

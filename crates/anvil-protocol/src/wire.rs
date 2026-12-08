@@ -9,7 +9,9 @@ use crate::auth::{
 use crate::browser::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
 };
-use crate::chat::{ChatTimelinePage, PendingReplyItem};
+use crate::chat::{
+    ChatArchiveSearchHitDto, ChatStackSummaryDto, ChatTimelinePage, PendingReplyItem,
+};
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
 use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform, NodeRole};
@@ -254,6 +256,26 @@ pub enum ClientRequest {
     ResolvePendingReply {
         message_id: String,
     },
+    /// List all persisted chat stacks ordered most-recently-active first.
+    ListChats {
+        #[serde(default = "default_chat_list_limit")]
+        limit: usize,
+    },
+    /// Create a fresh isolated chat stack (older chats stay persisted and searchable via archive).
+    CreateChat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Full-text search across persisted global chat history (optionally excluding active chat).
+    SearchChatArchive {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude_destination: Option<String>,
+        #[serde(default = "default_chat_search_limit")]
+        limit: usize,
+    },
 
     // --- Event Subscriptions ---
     Subscribe {
@@ -418,6 +440,14 @@ fn default_timeline_limit() -> usize {
     50
 }
 
+fn default_chat_list_limit() -> usize {
+    40
+}
+
+fn default_chat_search_limit() -> usize {
+    12
+}
+
 fn default_pair_ttl_secs() -> u64 {
     300
 }
@@ -441,6 +471,14 @@ pub enum ClientResponsePayload {
         deduplicated: bool,
     },
     ChatTimeline(ChatTimelinePage),
+    Chats {
+        chats: Vec<ChatStackSummaryDto>,
+    },
+    ChatCreated(ChatStackSummaryDto),
+    ChatArchiveSearch {
+        query: String,
+        hits: Vec<ChatArchiveSearchHitDto>,
+    },
     PendingReplies {
         items: Vec<PendingReplyItem>,
     },

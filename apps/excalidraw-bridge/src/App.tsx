@@ -26,7 +26,9 @@ import type {
   BehaviorRule,
   BrowserHandoffSessionDto,
   BurstConfigDto,
+  ChatArchiveSearchHit,
   ChatMessageItem,
+  ChatStackSummary,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
   DaemonTopologyViz,
@@ -65,6 +67,58 @@ function formatRecordingAge(unixMs: number): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
   return `${diffDay}d old`;
+}
+
+function formatCompactTokens(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "0";
+  if (count < 1_000) return String(Math.round(count));
+  if (count < 10_000) return `${(count / 1_000).toFixed(2)}k`;
+  if (count < 1_000_000) return `${(count / 1_000).toFixed(1)}k`;
+  return `${(count / 1_000_000).toFixed(2)}M`;
+}
+
+function formatExactTokens(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "0";
+  return Math.round(count).toLocaleString();
+}
+
+function formatTokenLaneLabel(lane: string): string {
+  switch (lane) {
+    case "categorizer":
+      return "Categorizer";
+    case "project_pm":
+      return "Project PM";
+    case "ro_pm":
+      return "RO·PM Consult";
+    case "specialist":
+      return "Specialists";
+    case "general_q":
+      return "General Q";
+    case "lookback":
+      return "Lookback ?";
+    case "system_ops":
+      return "System Ops";
+    case "discovery":
+      return "Discovery";
+    case "outbound_composer":
+      return "Outbound Composer";
+    default:
+      if (lane.startsWith("builder:")) {
+        const harness = lane.slice("builder:".length);
+        return `Builder · ${harness.toUpperCase()}`;
+      }
+      return lane;
+  }
+}
+
+function formatChatStackLabel(dest: string, title?: string): string {
+  const cleanTitle = title?.trim();
+  if (cleanTitle && cleanTitle.length > 0 && cleanTitle !== dest) {
+    return cleanTitle;
+  }
+  if (!dest || dest === "local_chat") return "Main Chat";
+  if (dest.startsWith("chat:")) return `Chat · ${dest.slice(5)}`;
+  return dest;
 }
 
 type PlaybackSpeed = "step" | "slow" | "medium" | "fast" | "live";
@@ -859,6 +913,32 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         color: "#ea580c",
       };
     }
+    case "llm_usage_recorded": {
+      const inp = n("input_tokens");
+      const out = n("output_tokens");
+      const cached = n("cached_input_tokens");
+      const label = s("source_label") || formatTokenLaneLabel(s("lane"));
+      const model = s("model") ? ` · ${s("model")}` : "";
+      const cacheStr = cached > 0 ? `, ${formatCompactTokens(cached)} cached` : "";
+      return {
+        badge: "LLM TOK",
+        detail: `${label}${model}: ${formatCompactTokens(inp + out)} tok (${formatCompactTokens(inp)} in / ${formatCompactTokens(out)} out${cacheStr})`,
+        color: "#0284c7",
+      };
+    }
+    case "builder_token_usage": {
+      const inp = n("input_tokens");
+      const out = n("output_tokens");
+      const cached = n("cached_input_tokens");
+      const harness = s("harness") || "builder";
+      const model = s("model") ? ` · ${s("model")}` : "";
+      const cacheStr = cached > 0 ? `, ${formatCompactTokens(cached)} cached` : "";
+      return {
+        badge: `${harness.toUpperCase()} TOK`,
+        detail: `${s("project_id")}${model}: +${formatCompactTokens(inp + out)} tok (${formatCompactTokens(inp)} in / ${formatCompactTokens(out)} out${cacheStr})`,
+        color: "#7c3aed",
+      };
+    }
     default:
       return {
         badge: ev.type.toUpperCase(),
@@ -882,7 +962,11 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
       typeof ev.origin_node === "string" && ev.origin_node.trim().length > 0
         ? ev.origin_node.trim()
         : null;
-    return { id, seq, sender, content, source_surface, origin_node };
+    const destination =
+      typeof ev.destination === "string" && ev.destination.trim().length > 0
+        ? ev.destination.trim()
+        : "local_chat";
+    return { id, seq, sender, content, source_surface, origin_node, destination };
   }
   if (ev.type === "history_message_seeded") {
     const seq = Number(ev.seq ?? 0);
@@ -940,6 +1024,10 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
       ev.telemetry && typeof ev.telemetry === "object"
         ? (ev.telemetry as OutboundDeliveryTelemetry)
         : null;
+    const destination =
+      typeof ev.destination === "string" && ev.destination.trim().length > 0
+        ? ev.destination.trim()
+        : "local_chat";
     return {
       id,
       seq,
@@ -957,6 +1045,7 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
       item_kinds: item_kinds.length > 0 ? item_kinds : undefined,
       widgets: widgets.length > 0 ? widgets : undefined,
       telemetry,
+      destination,
     };
   }
   return null;
@@ -1448,6 +1537,15 @@ export default function App() {
   }, [displayTimeline, eventProjectFilter]);
 
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
+  const [activeChatDestination, setActiveChatDestination] = useState<string>("local_chat");
+  const [chatStacks, setChatStacks] = useState<ChatStackSummary[]>([]);
+  const [creatingChat, setCreatingChat] = useState(false);
+  const [archiveSearchOpen, setArchiveSearchOpen] = useState(false);
+  const [archiveSearchQuery, setArchiveSearchQuery] = useState("");
+  const [archiveSearchHits, setArchiveSearchHits] = useState<ChatArchiveSearchHit[]>([]);
+  const [archiveSearchLoading, setArchiveSearchLoading] = useState(false);
+  const [archiveSearchSubmitted, setArchiveSearchSubmitted] = useState<string | null>(null);
+  const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
   const [opsRuns, setOpsRuns] = useState<OpsCodeRunDto[]>([]);
   const [browserHandoffs, setBrowserHandoffs] = useState<BrowserHandoffSessionDto[]>([]);
   const [activeHandoffId, setActiveHandoffId] = useState<string | null>(null);
@@ -1626,6 +1724,12 @@ export default function App() {
       .listRecordings()
       .then((res) => {
         if (Array.isArray(res?.recordings)) setSavedRecordings(res.recordings);
+      })
+      .catch(() => {});
+    bridgeApi
+      .listChats(50)
+      .then((res) => {
+        if (Array.isArray(res?.chats)) setChatStacks(res.chats);
       })
       .catch(() => {});
 
@@ -2272,6 +2376,10 @@ export default function App() {
             setLlmStatus(msg.llm_status);
             setEventFeed([]);
             setChatMessages([]);
+            setActiveChatDestination("local_chat");
+            setChatStacks([]);
+            setArchiveSearchHits([]);
+            setArchiveSearchSubmitted(null);
             setOpsRuns([]);
             setBrowserHandoffs([]);
             setActiveHandoffId(null);
@@ -2986,9 +3094,22 @@ export default function App() {
       await exitRecordingReplay();
     }
     setMsgInput("");
-    await runServerAction(() =>
-      bridgeApi.sendMessage(content, "user", "studio", undefined, selectedTargetWorker)
-    );
+    await runServerAction(async () => {
+      await bridgeApi.sendMessage(
+        content,
+        "user",
+        "studio",
+        undefined,
+        selectedTargetWorker,
+        activeChatDestination
+      );
+      bridgeApi
+        .listChats(50)
+        .then((res) => {
+          if (Array.isArray(res?.chats)) setChatStacks(res.chats);
+        })
+        .catch(() => {});
+    });
   };
 
   const handleSendQuickReply = async (e?: React.FormEvent) => {
@@ -2998,9 +3119,116 @@ export default function App() {
     setQuickReplyInput("");
     setFloatingReply(null);
     await runServerAction(async () => {
-      await bridgeApi.sendMessage(content, "user", "studio", undefined, selectedTargetWorker);
+      await bridgeApi.sendMessage(
+        content,
+        "user",
+        "studio",
+        undefined,
+        selectedTargetWorker,
+        activeChatDestination
+      );
       await bridgeApi.flushBurst();
     });
+  };
+
+  const availableChatStacks = useMemo(() => {
+    const byDest = new Map<
+      string,
+      { destination: string; title: string; messageCount: number; lastPreview: string }
+    >();
+    byDest.set("local_chat", {
+      destination: "local_chat",
+      title: "Main Chat",
+      messageCount: 0,
+      lastPreview: "",
+    });
+    for (const s of chatStacks) {
+      byDest.set(s.destination, {
+        destination: s.destination,
+        title: formatChatStackLabel(s.destination, s.title),
+        messageCount: s.message_count,
+        lastPreview: s.last_preview ?? "",
+      });
+    }
+    const liveCounts = new Map<string, number>();
+    for (const m of chatMessages) {
+      const d = m.destination || "local_chat";
+      liveCounts.set(d, (liveCounts.get(d) ?? 0) + 1);
+      if (!byDest.has(d)) {
+        byDest.set(d, {
+          destination: d,
+          title: formatChatStackLabel(d),
+          messageCount: 0,
+          lastPreview: m.content.slice(0, 80),
+        });
+      }
+    }
+    if (!byDest.has(activeChatDestination)) {
+      byDest.set(activeChatDestination, {
+        destination: activeChatDestination,
+        title: formatChatStackLabel(activeChatDestination),
+        messageCount: 0,
+        lastPreview: "",
+      });
+    }
+    const list = Array.from(byDest.values()).map((entry) => ({
+      ...entry,
+      messageCount: Math.max(entry.messageCount, liveCounts.get(entry.destination) ?? 0),
+    }));
+    list.sort((a, b) => {
+      if (a.destination === activeChatDestination) return -1;
+      if (b.destination === activeChatDestination) return 1;
+      if (a.destination === "local_chat") return -1;
+      if (b.destination === "local_chat") return 1;
+      return b.destination.localeCompare(a.destination);
+    });
+    return list;
+  }, [chatStacks, chatMessages, activeChatDestination]);
+
+  const visibleChatMessages = useMemo(
+    () => chatMessages.filter((m) => (m.destination || "local_chat") === activeChatDestination),
+    [chatMessages, activeChatDestination]
+  );
+
+  const handleCreateNewChat = async () => {
+    if (creatingChat) return;
+    if (activeRecordingRef.current) {
+      await exitRecordingReplay();
+    }
+    setCreatingChat(true);
+    await runServerAction(async () => {
+      const res = await bridgeApi.createChat();
+      const created = res.chat;
+      setChatStacks((prev) => [
+        created,
+        ...prev.filter((c) => c.destination !== created.destination),
+      ]);
+      setActiveChatDestination(created.destination);
+      setArchiveSearchOpen(false);
+      setStudioOpen(true);
+      setTab("chat");
+      showToast(
+        `Started ${formatChatStackLabel(created.destination, created.title)} (past chats remain searchable via chat-archive)`
+      );
+    });
+    setCreatingChat(false);
+  };
+
+  const handleSearchChatArchive = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const q = archiveSearchQuery.trim();
+    if (!q) {
+      setArchiveSearchHits([]);
+      setArchiveSearchSubmitted(null);
+      return;
+    }
+    setArchiveSearchLoading(true);
+    await runServerAction(async () => {
+      const res = await bridgeApi.searchChatArchive(q, { limit: 15 });
+      setArchiveSearchHits(Array.isArray(res.hits) ? res.hits : []);
+      setArchiveSearchSubmitted(q);
+    });
+    setArchiveSearchLoading(false);
   };
 
   const handleSeedFixtureWorkspace = async () => {
@@ -3366,6 +3594,17 @@ export default function App() {
                 ● {activeCallModel ?? llmStatus?.model ?? "AI ACTIVE"}
               </span>
             )}
+            <button
+              className={`token-metric-pill ${tokenPopoverOpen ? "active" : ""}`}
+              onClick={() => setTokenPopoverOpen((open) => !open)}
+              title={
+                telemetry?.run_tokens
+                  ? `Run Total Tokens: ${formatExactTokens(telemetry.run_tokens.total.total_tokens)} (${formatExactTokens(telemetry.run_tokens.total.input_tokens)} in / ${formatExactTokens(telemetry.run_tokens.total.output_tokens)} out${telemetry.run_tokens.total.cached_input_tokens > 0 ? ` · ${formatExactTokens(telemetry.run_tokens.total.cached_input_tokens)} cached` : ""}) — Click for per-lane & per-project breakdown`
+                  : "Run Total Tokens — Click for breakdown"
+              }
+            >
+              Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)} tok
+            </button>
           </div>
           <div className="live-iso-hud-group">
             <button
@@ -3475,6 +3714,17 @@ export default function App() {
             {telemetry?.total_messages ?? 0} msgs · {telemetry?.total_bursts ?? 0} bursts ·{" "}
             {telemetry?.routed_clauses ?? 0} clauses · {totalOpenTodos} todos
           </span>
+          <button
+            className={`token-metric-pill ${tokenPopoverOpen ? "active" : ""}`}
+            onClick={() => setTokenPopoverOpen((open) => !open)}
+            title={
+              telemetry?.run_tokens
+                ? `Run Total Tokens: ${formatExactTokens(telemetry.run_tokens.total.total_tokens)} (${formatExactTokens(telemetry.run_tokens.total.input_tokens)} in / ${formatExactTokens(telemetry.run_tokens.total.output_tokens)} out${telemetry.run_tokens.total.cached_input_tokens > 0 ? ` · ${formatExactTokens(telemetry.run_tokens.total.cached_input_tokens)} cached` : ""}) — Click for breakdown`
+                : "Run Total Tokens — Click for breakdown"
+            }
+          >
+            Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)} tok
+          </button>
         </div>
 
         <div className="top-bar-group">
@@ -4568,34 +4818,155 @@ export default function App() {
                   </div>
                 )}
 
+                <div className="chat-stack-bar">
+                  <div className="chat-stack-bar-row">
+                    <select
+                      className="chat-stack-select"
+                      value={activeChatDestination}
+                      onChange={(e) => setActiveChatDestination(e.target.value)}
+                      aria-label="Active chat stack"
+                      title="Switch between isolated chat stacks. Agents only read the active chat stack tail; older chats stay durably archived and searchable."
+                    >
+                      {availableChatStacks.map((st) => (
+                        <option key={st.destination} value={st.destination}>
+                          {st.title} ({st.messageCount})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="mini-btn chat-new-btn"
+                      disabled={!connectedToRustServer || creatingChat}
+                      onClick={() => void handleCreateNewChat()}
+                      title="Start a fresh isolated chat stack. Agents won't confuse older chats with this conversation; older chats remain searchable via the chat-archive capability."
+                    >
+                      {creatingChat ? "Starting…" : "+ New Chat"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`mini-btn ${archiveSearchOpen ? "active" : ""}`}
+                      onClick={() => setArchiveSearchOpen((v) => !v)}
+                      title="Full-text search across all persisted chat stacks (FTS5 archive)"
+                    >
+                      Archive
+                    </button>
+                  </div>
+
+                  {archiveSearchOpen && (
+                    <div className="chat-archive-drawer">
+                      <form
+                        className="chat-archive-search-form"
+                        onSubmit={(e) => void handleSearchChatArchive(e)}
+                      >
+                        <input
+                          type="text"
+                          className="chat-archive-input"
+                          value={archiveSearchQuery}
+                          onChange={(e) => setArchiveSearchQuery(e.target.value)}
+                          placeholder="Search past chats (FTS5 keywords, files, decisions)…"
+                        />
+                        <button
+                          type="submit"
+                          className="mini-btn"
+                          disabled={!connectedToRustServer || archiveSearchLoading}
+                        >
+                          {archiveSearchLoading ? "…" : "Search"}
+                        </button>
+                      </form>
+                      {archiveSearchSubmitted !== null && (
+                        <div className="chat-archive-results">
+                          {archiveSearchHits.length === 0 ? (
+                            <div className="chat-archive-empty">
+                              No archived messages matched "{archiveSearchSubmitted}".
+                            </div>
+                          ) : (
+                            archiveSearchHits.map((hit) => {
+                              const stackEntry = availableChatStacks.find(
+                                (s) => s.destination === hit.destination
+                              );
+                              return (
+                                <div
+                                  key={`${hit.destination}-${hit.seq}`}
+                                  className="chat-archive-hit"
+                                >
+                                  <div className="chat-archive-hit-head">
+                                    <span className="chat-archive-stack-pill">
+                                      {formatChatStackLabel(hit.destination, stackEntry?.title)}
+                                    </span>
+                                    <span className="chat-archive-hit-meta">
+                                      {hit.sender} · #{hit.seq}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="chat-archive-jump-btn"
+                                      onClick={() => {
+                                        setActiveChatDestination(hit.destination);
+                                        setArchiveSearchOpen(false);
+                                      }}
+                                    >
+                                      Open chat →
+                                    </button>
+                                  </div>
+                                  <div className="chat-archive-hit-snippet">
+                                    {hit.snippet || hit.content.slice(0, 180)}
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="chat-messages">
-                  {chatMessages.length === 0 ? (
+                  {visibleChatMessages.length === 0 ? (
                     <div className="chat-empty">
-                      <strong>
-                        {daemonAttached ? "Live Daemon Chat (Studio Client)" : "Live Chat Window"}
-                      </strong>
-                      <br />
-                      {daemonAttached ? (
+                      {activeChatDestination !== "local_chat" ? (
                         <>
-                          Connected as the <code>STUDIO</code> client to{" "}
-                          <code>anvil-agentd</code> (
-                          <code>{daemonHealth?.node.label ?? "daemon"}</code>). Messages sent here
-                          get stamped with a <code>STUDIO</code> thumbprint, and messages sent from{" "}
-                          <code>CLI</code>, <code>TUI</code>, or <code>MOBILE</code> stream in live
-                          with their own thumbprints too.
+                          <strong>
+                            Fresh Chat Stack ({formatChatStackLabel(activeChatDestination)})
+                          </strong>
+                          <br />
+                          This chat starts with a clean conversation tail so agents won&apos;t
+                          confuse earlier threads with your current request. Previous chats are
+                          never deleted — search them anytime via <strong>Archive</strong> above, or
+                          attach the <code>chat-archive</code> Process Context to any Specialist
+                          Agent (and <code>General Q</code> / <code>Lookback ?</code> already have{" "}
+                          <code>search_past_chats</code>).
                         </>
                       ) : (
                         <>
-                          Every message you send enters <code>MessageIngress</code>, coalesces in
-                          the Burst Crate, and gets routed by the real LLM. Whenever the system
-                          needs clarification (like asking what to name a new project), answers a{" "}
-                          <code>Q</code> question, or confirms queued tasks, it replies right here —
-                          and your follow-up uses full chat history.
+                          <strong>
+                            {daemonAttached
+                              ? "Live Daemon Chat (Studio Client)"
+                              : "Live Chat Window"}
+                          </strong>
+                          <br />
+                          {daemonAttached ? (
+                            <>
+                              Connected as the <code>STUDIO</code> client to{" "}
+                              <code>anvil-agentd</code> (
+                              <code>{daemonHealth?.node.label ?? "daemon"}</code>). Messages sent
+                              here get stamped with a <code>STUDIO</code> thumbprint, and messages
+                              sent from <code>CLI</code>, <code>TUI</code>, or <code>MOBILE</code>{" "}
+                              stream in live with their own thumbprints too.
+                            </>
+                          ) : (
+                            <>
+                              Every message you send enters <code>MessageIngress</code>, coalesces
+                              in the Burst Crate, and gets routed by the real LLM. Whenever the
+                              system needs clarification (like asking what to name a new project),
+                              answers a <code>Q</code> question, or confirms queued tasks, it
+                              replies right here — and your follow-up uses full chat history.
+                            </>
+                          )}
                         </>
                       )}
                     </div>
                   ) : (
-                    chatMessages.map((m) => {
+                    visibleChatMessages.map((m) => {
                       const isAssistant = m.sender === "assistant";
                       const isClarify =
                         isAssistant &&
@@ -7169,6 +7540,15 @@ export default function App() {
                                 {Math.max(1, Math.round(rec.duration_ms / 1000))}s
                               </span>
                               <span className="badge">{sizeKb} KB</span>
+                              {(rec.total_tokens ?? 0) > 0 && (
+                                <span
+                                  className="badge"
+                                  style={{ background: "#e0f2fe", color: "#0369a1", fontWeight: 700 }}
+                                  title={`Total: ${formatExactTokens(rec.total_tokens ?? 0)} tokens (${formatExactTokens(rec.total_input_tokens ?? 0)} in / ${formatExactTokens(rec.total_output_tokens ?? 0)} out${(rec.total_cached_input_tokens ?? 0) > 0 ? ` · ${formatExactTokens(rec.total_cached_input_tokens ?? 0)} cached` : ""})`}
+                                >
+                                  Σ {formatCompactTokens(rec.total_tokens ?? 0)} tok
+                                </span>
+                              )}
                               {rec.model && <span className="badge">{rec.model}</span>}
                             </div>
 
@@ -7320,6 +7700,181 @@ export default function App() {
           setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, updated))
         }
       />
+      {tokenPopoverOpen && (() => {
+        const rt = telemetry?.run_tokens;
+        const grand = rt?.total ?? {
+          input_tokens: 0,
+          output_tokens: 0,
+          cached_input_tokens: 0,
+          total_tokens: 0,
+          call_count: 0,
+        };
+        const cp = rt?.control_plane ?? {
+          input_tokens: 0,
+          output_tokens: 0,
+          cached_input_tokens: 0,
+          total_tokens: 0,
+          call_count: 0,
+        };
+        const bld = rt?.builders ?? {
+          input_tokens: 0,
+          output_tokens: 0,
+          cached_input_tokens: 0,
+          total_tokens: 0,
+          call_count: 0,
+        };
+        const laneEntries = Object.entries(rt?.by_lane ?? {}).sort(
+          (a, b) => b[1].total_tokens - a[1].total_tokens
+        );
+        const projectEntries = Object.entries(rt?.by_project ?? {}).sort(
+          (a, b) => b[1].total_tokens - a[1].total_tokens
+        );
+        const denom = Math.max(1, grand.total_tokens);
+        return (
+          <div
+            className="token-popover-backdrop"
+            onClick={() => setTokenPopoverOpen(false)}
+          >
+            <div
+              className="token-popover-card"
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-label="Run Total Token Breakdown"
+            >
+              <div className="token-popover-head">
+                <div>
+                  <div className="token-popover-kicker">RUN TOKEN LEDGER</div>
+                  <div className="token-popover-total">
+                    {formatExactTokens(grand.total_tokens)}{" "}
+                    <span className="token-popover-unit">tokens</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => setTokenPopoverOpen(false)}
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="token-summary-grid">
+                <div className="token-summary-box">
+                  <span className="token-summary-label">Grand Total</span>
+                  <strong>{formatCompactTokens(grand.total_tokens)}</strong>
+                  <span className="token-summary-sub">
+                    {formatCompactTokens(grand.input_tokens)} in ·{" "}
+                    {formatCompactTokens(grand.output_tokens)} out
+                    {grand.cached_input_tokens > 0
+                      ? ` · ${formatCompactTokens(grand.cached_input_tokens)} cached`
+                      : ""}
+                  </span>
+                </div>
+                <div className="token-summary-box cp">
+                  <span className="token-summary-label">
+                    Control Plane ({cp.call_count})
+                  </span>
+                  <strong>{formatCompactTokens(cp.total_tokens)}</strong>
+                  <span className="token-summary-sub">
+                    {formatCompactTokens(cp.input_tokens)} in ·{" "}
+                    {formatCompactTokens(cp.output_tokens)} out
+                  </span>
+                </div>
+                <div className="token-summary-box builders">
+                  <span className="token-summary-label">
+                    Builders ({bld.call_count})
+                  </span>
+                  <strong>{formatCompactTokens(bld.total_tokens)}</strong>
+                  <span className="token-summary-sub">
+                    {formatCompactTokens(bld.input_tokens)} in ·{" "}
+                    {formatCompactTokens(bld.output_tokens)} out
+                    {bld.cached_input_tokens > 0
+                      ? ` · ${formatCompactTokens(bld.cached_input_tokens)} cached`
+                      : ""}
+                  </span>
+                </div>
+              </div>
+
+              {laneEntries.length === 0 ? (
+                <div className="token-empty-note">
+                  No token-bearing LLM or coding builder turns recorded yet in this run.
+                </div>
+              ) : (
+                <>
+                  <div className="token-section-title">By Lane / Harness</div>
+                  <div className="token-breakdown-list">
+                    {laneEntries.map(([lane, stats]) => {
+                      const pct = Math.min(100, Math.round((stats.total_tokens / denom) * 100));
+                      const isBuilder = lane.startsWith("builder:");
+                      return (
+                        <div key={lane} className="token-breakdown-row">
+                          <div className="token-breakdown-row-top">
+                            <span className="token-lane-name">
+                              {formatTokenLaneLabel(lane)}{" "}
+                              <span className="token-call-count">({stats.call_count})</span>
+                            </span>
+                            <span className="token-lane-nums">
+                              <strong>{formatExactTokens(stats.total_tokens)}</strong>{" "}
+                              <span className="token-lane-io">
+                                ({formatCompactTokens(stats.input_tokens)} in /{" "}
+                                {formatCompactTokens(stats.output_tokens)} out
+                                {stats.cached_input_tokens > 0
+                                  ? ` · ${formatCompactTokens(stats.cached_input_tokens)} cached`
+                                  : ""}
+                                )
+                              </span>
+                            </span>
+                          </div>
+                          <div className="token-bar-track">
+                            <div
+                              className={`token-bar-fill ${isBuilder ? "builder" : "control"}`}
+                              style={{ width: `${Math.max(2, pct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              {projectEntries.length > 0 && (
+                <>
+                  <div className="token-section-title">By Project</div>
+                  <div className="token-breakdown-list">
+                    {projectEntries.map(([pid, stats]) => {
+                      const pct = Math.min(100, Math.round((stats.total_tokens / denom) * 100));
+                      return (
+                        <div key={pid} className="token-breakdown-row">
+                          <div className="token-breakdown-row-top">
+                            <span className="token-lane-name">
+                              <code>{pid}</code>{" "}
+                              <span className="token-call-count">({stats.call_count})</span>
+                            </span>
+                            <span className="token-lane-nums">
+                              <strong>{formatExactTokens(stats.total_tokens)}</strong>{" "}
+                              <span className="token-lane-io">
+                                ({formatCompactTokens(stats.input_tokens)} in /{" "}
+                                {formatCompactTokens(stats.output_tokens)} out)
+                              </span>
+                            </span>
+                          </div>
+                          <div className="token-bar-track">
+                            <div
+                              className="token-bar-fill project"
+                              style={{ width: `${Math.max(2, pct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
       {showcaseMode && <IsoMotionOverlay store={showcaseStore} />}
     </div>
   );

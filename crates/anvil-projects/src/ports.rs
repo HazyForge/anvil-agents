@@ -112,6 +112,14 @@ pub trait ProjectStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<HarnessEventRecord>>;
 
+    /// Query the latest `limit` stored verbatim harness events for a project (returned oldest -> newest
+    /// in ascending `seq` order) alongside the true total stored event count for that project.
+    async fn list_recent_harness_events(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+    ) -> Result<(Vec<HarnessEventRecord>, u64)>;
+
     /// Atomically allocate the next monotonic `wi-N` ID and enqueue a new `Queued` work item.
     async fn enqueue_work(
         &self,

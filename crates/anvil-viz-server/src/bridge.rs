@@ -463,8 +463,15 @@ where
     None
 }
 
+type ResponderFactory =
+    Arc<dyn Fn(Arc<dyn HistoryStore>) -> Arc<dyn ResponseSpeaker> + Send + Sync>;
+
 type OrganizerFactory = Arc<
-    dyn Fn(WorkerRegistry, Arc<dyn OutboundPublisher>) -> Arc<dyn ProjectStackOrganizer>
+    dyn Fn(
+            WorkerRegistry,
+            Arc<dyn OutboundPublisher>,
+            Arc<dyn HistoryStore>,
+        ) -> Arc<dyn ProjectStackOrganizer>
         + Send
         + Sync,
 >;
@@ -496,7 +503,7 @@ pub struct LiveBridge {
     wire_tx: broadcast::Sender<ServerWireMsg>,
     data_dir: Option<PathBuf>,
     categorizer: Option<Arc<dyn BurstCategorizer>>,
-    responder: Option<Arc<dyn ResponseSpeaker>>,
+    responder_factory: Option<ResponderFactory>,
     organizer_factory: Option<OrganizerFactory>,
     composer: Option<Arc<dyn OutboundComposer>>,
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
@@ -517,22 +524,31 @@ impl LiveBridge {
         data_dir: Option<PathBuf>,
         burst_config: BurstConfigDto,
     ) -> Result<Self, String> {
-        let (categorizer, responder, organizer_factory, composer, project_discoverer, llm_status) =
+        let (categorizer, responder_factory, organizer_factory, composer, project_discoverer, llm_status) =
             match build_live_openai_model() {
                 Ok((model, status)) => {
                     let cat: Arc<dyn BurstCategorizer> =
                         Arc::new(HarnessCategorizer::new(model.clone()));
-                    let resp: Arc<dyn ResponseSpeaker> =
-                        Arc::new(HarnessResponder::new(model.clone()));
+                    let resp_model = model.clone();
+                    let resp_factory: ResponderFactory =
+                        Arc::new(move |history: Arc<dyn HistoryStore>| {
+                            Arc::new(
+                                HarnessResponder::new(resp_model.clone()).with_history(history),
+                            ) as Arc<dyn ResponseSpeaker>
+                        });
                     let org_model = model.clone();
-                    let factory: OrganizerFactory =
-                        Arc::new(move |workers: WorkerRegistry, outbound: Arc<dyn OutboundPublisher>| {
+                    let factory: OrganizerFactory = Arc::new(
+                        move |workers: WorkerRegistry,
+                              outbound: Arc<dyn OutboundPublisher>,
+                              history: Arc<dyn HistoryStore>| {
                             Arc::new(
                                 HarnessProjectOrganizer::new(org_model.clone())
                                     .with_workers(workers)
-                                    .with_outbound(outbound),
+                                    .with_outbound(outbound)
+                                    .with_history(history),
                             ) as Arc<dyn ProjectStackOrganizer>
-                        });
+                        },
+                    );
                     let disc: Option<Arc<dyn ProjectDiscoverer>> =
                         LocalHomeDiscoverySource::from_home().ok().map(|src| {
                             Arc::new(HarnessProjectDiscoverer::new(
@@ -545,7 +561,14 @@ impl LiveBridge {
                         .unwrap_or_else(|_| model.clone());
                     let comp: Arc<dyn OutboundComposer> =
                         Arc::new(HarnessOutboundComposer::new(comp_model));
-                    (Some(cat), Some(resp), Some(factory), Some(comp), disc, status)
+                    (
+                        Some(cat),
+                        Some(resp_factory),
+                        Some(factory),
+                        Some(comp),
+                        disc,
+                        status,
+                    )
                 }
                 Err(err) => (
                     None,
@@ -573,7 +596,7 @@ impl LiveBridge {
             data_dir.as_ref(),
             burst_config,
             categorizer.clone(),
-            responder.clone(),
+            responder_factory.clone(),
             organizer_factory.clone(),
             composer.clone(),
             project_discoverer.clone(),
@@ -594,7 +617,7 @@ impl LiveBridge {
             wire_tx,
             data_dir,
             categorizer,
-            responder,
+            responder_factory,
             organizer_factory,
             composer,
             project_discoverer,
@@ -959,7 +982,7 @@ impl LiveBridge {
             wire_tx,
             data_dir: None,
             categorizer: None,
-            responder: None,
+            responder_factory: None,
             organizer_factory: None,
             composer: None,
             project_discoverer: None,
@@ -1041,7 +1064,7 @@ impl LiveBridge {
         data_dir: Option<&PathBuf>,
         burst_config: BurstConfigDto,
         categorizer: Option<Arc<dyn BurstCategorizer>>,
-        responder: Option<Arc<dyn ResponseSpeaker>>,
+        responder_factory: Option<ResponderFactory>,
         organizer_factory: Option<OrganizerFactory>,
         composer: Option<Arc<dyn OutboundComposer>>,
         project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
@@ -1093,7 +1116,9 @@ impl LiveBridge {
         .map_err(|e| format!("spawn outbound chat bus: {e}"))?;
 
         let outbound_pub: Arc<dyn OutboundPublisher> = Arc::new(outbound_bus.clone());
-        let project_organizer = organizer_factory.map(|f| f(workers.clone(), outbound_pub));
+        let project_organizer =
+            organizer_factory.map(|f| f(workers.clone(), outbound_pub, Arc::clone(&history_store)));
+        let responder = responder_factory.map(|f| f(Arc::clone(&history_store)));
 
         let pipeline = categorizer.map(|cat| {
             let mut pipe = BurstPipeline::new(cat, Arc::clone(&history_store), registry.clone())
@@ -3474,7 +3499,7 @@ impl LiveBridge {
     }
 
     pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
-        self.ingest_message_with_origin(content, sender, None, None, None)
+        self.ingest_message_with_origin(content, sender, None, None, None, None)
             .await
     }
 
@@ -3485,6 +3510,7 @@ impl LiveBridge {
         source_surface: Option<String>,
         origin_node: Option<String>,
         target_worker: Option<String>,
+        destination: Option<String>,
     ) -> Result<(), String> {
         let surface = match source_surface.as_deref().map(str::trim) {
             None | Some("") => anvil_protocol::ClientSurface::Studio,
@@ -3495,6 +3521,9 @@ impl LiveBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
             .map(ToString::to_string);
+        let clean_destination = destination
+            .as_deref()
+            .map(|d| anvil_messages::normalize_destination(Some(d)));
         if let Some(ref cli) = self.daemon_client {
             if sender.as_deref() == Some("assistant") {
                 return Err(
@@ -3502,7 +3531,7 @@ impl LiveBridge {
                         .to_string(),
                 );
             }
-            cli.send_message_targeted(content, None, surface, None, clean_target)
+            cli.send_message_targeted(content, clean_destination, surface, None, clean_target)
                 .await?;
             return Ok(());
         }
@@ -3525,6 +3554,10 @@ impl LiveBridge {
             "source_surface".to_string(),
             serde_json::json!(surface.as_label()),
         );
+        if let Some(dest) = clean_destination {
+            msg.metadata
+                .insert("destination".to_string(), serde_json::json!(dest));
+        }
         if let Some(node) = origin_node.filter(|n| !n.trim().is_empty()) {
             msg.metadata
                 .insert("origin_node".to_string(), serde_json::json!(node));
@@ -3535,6 +3568,104 @@ impl LiveBridge {
         }
         ingress.ingest(msg).await.map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub async fn list_chats(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<anvil_protocol::ChatStackSummaryDto>, String> {
+        let clamped = limit.clamp(1, 200);
+        if let Some(ref cli) = self.daemon_client {
+            return cli.list_chats(clamped).await;
+        }
+        let history = Arc::clone(&self.inner.read().await.history);
+        let stacks = history
+            .list_chat_stacks(clamped)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(stacks
+            .into_iter()
+            .map(|s| anvil_protocol::ChatStackSummaryDto {
+                destination: s.destination,
+                title: s.title,
+                message_count: s.message_count,
+                first_seq: s.first_seq,
+                last_seq: s.last_seq,
+                last_preview: s.last_preview,
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+            })
+            .collect())
+    }
+
+    pub async fn create_chat(
+        &self,
+        title: Option<String>,
+    ) -> Result<anvil_protocol::ChatStackSummaryDto, String> {
+        if let Some(ref cli) = self.daemon_client {
+            return cli.create_chat(title).await;
+        }
+        let history = Arc::clone(&self.inner.read().await.history);
+        let short_id = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect::<String>();
+        let destination = format!("chat:{short_id}");
+        let s = history
+            .register_chat_stack(&destination, title.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(anvil_protocol::ChatStackSummaryDto {
+            destination: s.destination,
+            title: s.title,
+            message_count: s.message_count,
+            first_seq: s.first_seq,
+            last_seq: s.last_seq,
+            last_preview: s.last_preview,
+            created_at: s.created_at,
+            updated_at: s.updated_at,
+        })
+    }
+
+    pub async fn search_chat_archive(
+        &self,
+        query: String,
+        destination: Option<String>,
+        exclude_destination: Option<String>,
+        limit: usize,
+    ) -> Result<(String, Vec<anvil_protocol::ChatArchiveSearchHitDto>), String> {
+        let clamped = limit.clamp(1, 50);
+        if let Some(ref cli) = self.daemon_client {
+            return cli
+                .search_chat_archive(query, destination, exclude_destination, clamped)
+                .await;
+        }
+        let history = Arc::clone(&self.inner.read().await.history);
+        let hits = history
+            .search_archive(
+                &query,
+                destination.as_deref(),
+                exclude_destination.as_deref(),
+                clamped,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let dtos = hits
+            .into_iter()
+            .map(|h| anvil_protocol::ChatArchiveSearchHitDto {
+                seq: h.seq,
+                message_id: h.id.to_string(),
+                destination: h.destination,
+                sender: h.sender.to_string(),
+                content: h.content,
+                snippet: h.snippet,
+                created_at: h.created_at,
+                score: h.score,
+            })
+            .collect();
+        Ok((query, dtos))
     }
 
     pub async fn connect_daemon_peer(&self, addr: String) -> Result<serde_json::Value, String> {
@@ -3756,7 +3887,7 @@ impl LiveBridge {
             self.data_dir.as_ref(),
             burst_config,
             self.categorizer.clone(),
-            self.responder.clone(),
+            self.responder_factory.clone(),
             self.organizer_factory.clone(),
             self.composer.clone(),
             self.project_discoverer.clone(),
@@ -5875,6 +6006,25 @@ fn spawn_wiring_tasks(
                             rolling_summary: last_assistant_text.unwrap_or_default(),
                         })
                     }
+                    CanonicalThreadEvent::TokenUsageReported {
+                        project_id,
+                        thread_id,
+                        worker_id,
+                        harness_kind,
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                    } => Some(VizEvent::BuilderTokenUsage {
+                        project_id: project_id.to_string(),
+                        thread_id,
+                        worker_id: worker_id.to_string(),
+                        harness: harness_kind.to_string(),
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                    }),
                     CanonicalThreadEvent::Error {
                         project_id,
                         thread_id,
@@ -6613,6 +6763,7 @@ async fn map_ingress_event(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .or_else(|| Some("local".to_string()));
+            let destination = Some(message.destination().to_string());
             VizEvent::MessageStored {
                 seq: message.seq,
                 id: message.id.to_string(),
@@ -6620,6 +6771,7 @@ async fn map_ingress_event(
                 content: message.content,
                 source_surface,
                 origin_node,
+                destination,
             }
         }
         IngressEvent::BurstFlushed { burst } => {
@@ -7186,6 +7338,9 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             skills,
             summary,
             findings,
+            model,
+            input_tokens,
+            output_tokens,
         } => VizEvent::SpecialistAgentUpdated {
             project_id,
             profile_id,
@@ -7197,6 +7352,9 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             skills,
             summary,
             findings,
+            model,
+            input_tokens,
+            output_tokens,
         },
         CategorizerEvent::SchedulerPingedAgent {
             wake_id,
@@ -7605,6 +7763,7 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
                 widgets_emitted: d.telemetry.widgets_emitted,
                 requires_reply_preserved: d.telemetry.requires_reply_preserved,
             }),
+            destination: Some(d.destination.key()),
         },
         OutboundBusEvent::FactoryCapabilityStarted {
             factory_id,

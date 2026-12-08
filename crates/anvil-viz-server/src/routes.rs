@@ -77,6 +77,8 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/messages", post(ingest_message))
         .route("/api/messages/flush", post(flush_burst))
         .route("/api/messages/config", post(update_burst_config))
+        .route("/api/chats", get(list_chats).post(create_chat))
+        .route("/api/chats/search", get(search_chat_archive))
         .route("/api/projects", post(register_project))
         .route("/api/projects/seed-workspace", post(seed_workspace))
         .route("/api/projects/enqueue", post(enqueue_work))
@@ -580,6 +582,8 @@ struct MessageReq {
     origin_node: Option<String>,
     #[serde(default)]
     target_worker: Option<String>,
+    #[serde(default)]
+    destination: Option<String>,
 }
 
 async fn ingest_message(
@@ -593,10 +597,75 @@ async fn ingest_message(
             req.source_surface,
             req.origin_node,
             req.target_worker,
+            req.destination,
         )
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListChatsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_chats(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ListChatsQuery>,
+) -> impl IntoResponse {
+    match bridge.list_chats(q.limit.unwrap_or(50)).await {
+        Ok(chats) => (StatusCode::OK, Json(json!({ "ok": true, "chats": chats }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateChatReq {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn create_chat(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<CreateChatReq>,
+) -> impl IntoResponse {
+    match bridge.create_chat(req.title).await {
+        Ok(chat) => (StatusCode::OK, Json(json!({ "ok": true, "chat": chat }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchChatsQuery {
+    q: String,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    exclude_destination: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn search_chat_archive(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<SearchChatsQuery>,
+) -> impl IntoResponse {
+    match bridge
+        .search_chat_archive(
+            q.q,
+            q.destination,
+            q.exclude_destination,
+            q.limit.unwrap_or(12),
+        )
+        .await
+    {
+        Ok((query, hits)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "query": query, "hits": hits })),
+        ),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

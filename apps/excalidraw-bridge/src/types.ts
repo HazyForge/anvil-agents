@@ -534,6 +534,22 @@ export interface CategorizerRunViz {
   error?: string | null;
 }
 
+export interface TokenUsageTotals {
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  total_tokens: number;
+  call_count: number;
+}
+
+export interface RunTokenBreakdown {
+  total: TokenUsageTotals;
+  control_plane: TokenUsageTotals;
+  builders: TokenUsageTotals;
+  by_lane: Record<string, TokenUsageTotals>;
+  by_project: Record<string, TokenUsageTotals>;
+}
+
 export interface SceneTelemetry {
   mode: string;
   show_grid: boolean;
@@ -557,6 +573,7 @@ export interface SceneTelemetry {
   active_timer: BurstTimerViz | null;
   last_cutoff: FlushedBurstViz | null;
   last_categorizer: CategorizerRunViz | null;
+  run_tokens?: RunTokenBreakdown;
 }
 
 export interface LlmProviderStatus {
@@ -832,6 +849,29 @@ export interface ChatMessageItem {
   telemetry?: OutboundDeliveryTelemetry | null;
   source_surface?: string | null;
   origin_node?: string | null;
+  destination?: string | null;
+}
+
+export interface ChatStackSummary {
+  destination: string;
+  title: string;
+  message_count: number;
+  first_seq: number;
+  last_seq: number;
+  last_preview: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatArchiveSearchHit {
+  seq: number;
+  message_id: string;
+  destination: string;
+  sender: string;
+  content: string;
+  snippet: string;
+  created_at: string;
+  score: number;
 }
 
 export interface NodePlatformSnapshot {
@@ -1115,6 +1155,10 @@ export interface SavedRecordingMeta {
   size_bytes: number;
   model: string;
   has_remote_worker: boolean;
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  total_cached_input_tokens?: number;
+  total_tokens?: number;
 }
 
 export interface SimulationStatus {

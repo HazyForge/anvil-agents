@@ -24,8 +24,9 @@ pub use browser::{
     PeerBrowserRpcResponse, RemoteMcpToolSpec,
 };
 pub use chat::{
-    ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatTimelineEntry,
-    ChatTimelinePage, ChatWidgetDto, PendingReplyItem,
+    ChatActivityState, ChatArchiveSearchHitDto, ChatDeliveryItemDto, ChatReceiptDto,
+    ChatReceiptItemDto, ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto,
+    PendingReplyItem,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};

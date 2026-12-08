@@ -42,7 +42,8 @@ use anvil_projects::{
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
     BrowserHandoffStatus, BrowserStackInstallBatchResult, BrowserStackInstallRequest,
-    BrowserStackNodeResult, ChatActivityState, ChatDeliveryItemDto, ChatReceiptDto,
+    BrowserStackNodeResult, ChatActivityState, ChatArchiveSearchHitDto, ChatDeliveryItemDto,
+    ChatReceiptDto, ChatStackSummaryDto,
     ChatReceiptItemDto, ChatWidgetDto, ClientRequest, ClientRequestFrame, ClientResponsePayload,
     ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame,
     DiscoveredMeshPeer, EventCursor, FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity,
@@ -326,6 +327,7 @@ impl AnvilRuntime {
             overrides.composer,
             overrides.discoverer,
             overrides.system_ops,
+            Arc::clone(&history),
             workers.clone(),
         );
         let llm_status = ai_components.llm_status.clone();
@@ -2649,6 +2651,105 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::ListChats { limit } => {
+                match self.history().list_chat_stacks(limit.clamp(1, 200)).await {
+                    Ok(stacks) => {
+                        let chats = stacks
+                            .into_iter()
+                            .map(|s| ChatStackSummaryDto {
+                                destination: s.destination,
+                                title: s.title,
+                                message_count: s.message_count,
+                                first_seq: s.first_seq,
+                                last_seq: s.last_seq,
+                                last_preview: s.last_preview,
+                                created_at: s.created_at,
+                                updated_at: s.updated_at,
+                            })
+                            .collect();
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::Chats { chats })
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::CreateChat { title } => {
+                let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                let dest = format!("chat:{short_id}");
+                let clean_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self.history().register_chat_stack(&dest, clean_title).await {
+                    Ok(s) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::ChatCreated(ChatStackSummaryDto {
+                            destination: s.destination,
+                            title: s.title,
+                            message_count: s.message_count,
+                            first_seq: s.first_seq,
+                            last_seq: s.last_seq,
+                            last_preview: s.last_preview,
+                            created_at: s.created_at,
+                            updated_at: s.updated_at,
+                        }),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::SearchChatArchive {
+                query,
+                destination,
+                exclude_destination,
+                limit,
+            } => {
+                let trimmed = query.trim().to_string();
+                let dest_opt = destination
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let excl_opt = exclude_destination
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self
+                    .history()
+                    .search_archive(&trimmed, dest_opt, excl_opt, limit.clamp(1, 50))
+                    .await
+                {
+                    Ok(found) => {
+                        let hits = found
+                            .into_iter()
+                            .map(|h| ChatArchiveSearchHitDto {
+                                seq: h.seq,
+                                message_id: h.id.to_string(),
+                                destination: h.destination,
+                                sender: h.sender.to_string(),
+                                content: h.content,
+                                snippet: h.snippet,
+                                created_at: h.created_at,
+                                score: h.score,
+                            })
+                            .collect();
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::ChatArchiveSearch {
+                                query: trimmed,
+                                hits,
+                            },
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::Subscribe { .. } | ClientRequest::Unsubscribe => DaemonWireFrame::ok(
                 req_id,
                 ClientResponsePayload::Ack {
@@ -4274,6 +4375,27 @@ impl AnvilRuntime {
                                 items,
                             });
                         }
+                        CanonicalThreadEvent::TokenUsageReported {
+                            project_id,
+                            thread_id,
+                            worker_id,
+                            harness_kind,
+                            model,
+                            input_tokens,
+                            output_tokens,
+                            cached_input_tokens,
+                        } => {
+                            let _ = rt.emit_event(DaemonEvent::BuilderTokenUsage {
+                                project_id: project_id.to_string(),
+                                thread_id,
+                                worker_id: worker_id.to_string(),
+                                harness: harness_kind.to_string(),
+                                model,
+                                input_tokens,
+                                output_tokens,
+                                cached_input_tokens,
+                            });
+                        }
                         CanonicalThreadEvent::AgentSettled {
                             project_id,
                             thread_id,
@@ -4809,6 +4931,54 @@ impl AnvilRuntime {
                     },
                 });
             }
+            CategorizerEvent::BurstCategorized { cut_burst } => {
+                if cut_burst.input_tokens > 0 || cut_burst.output_tokens > 0 {
+                    let _ = self.emit_event(DaemonEvent::LlmUsageRecorded {
+                        call_id: format!("cat:{}", cut_burst.burst_id),
+                        lane: "categorizer".to_string(),
+                        project_id: None,
+                        source_label: "Categorizer".to_string(),
+                        model: (!cut_burst.model.trim().is_empty())
+                            .then(|| cut_burst.model.clone()),
+                        input_tokens: cut_burst.input_tokens,
+                        output_tokens: cut_burst.output_tokens,
+                        cached_input_tokens: 0,
+                    });
+                }
+            }
+            CategorizerEvent::ResponderCompleted {
+                call_id,
+                lane,
+                project_id,
+                model,
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                if *input_tokens > 0 || *output_tokens > 0 {
+                    let source_label = match lane.as_str() {
+                        "project" => project_id
+                            .as_deref()
+                            .map(|p| format!("PM ({p})"))
+                            .unwrap_or_else(|| "Project PM".to_string()),
+                        "general" => "General Q".to_string(),
+                        "unsure" => "Lookback ?".to_string(),
+                        "system_ops" => "System Ops".to_string(),
+                        "discovery" => "Project Discovery".to_string(),
+                        other => other.to_string(),
+                    };
+                    let _ = self.emit_event(DaemonEvent::LlmUsageRecorded {
+                        call_id: format!("resp:{call_id}"),
+                        lane: lane.clone(),
+                        project_id: project_id.clone(),
+                        source_label,
+                        model: model.clone(),
+                        input_tokens: *input_tokens,
+                        output_tokens: *output_tokens,
+                        cached_input_tokens: 0,
+                    });
+                }
+            }
             CategorizerEvent::SpecialistAgentUpdated {
                 project_id,
                 profile_id,
@@ -4820,6 +4990,9 @@ impl AnvilRuntime {
                 skills,
                 summary,
                 findings,
+                model,
+                input_tokens,
+                output_tokens,
             } => {
                 if status == "running" {
                     let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
@@ -4841,6 +5014,9 @@ impl AnvilRuntime {
                     skills: skills.clone(),
                     summary: summary.clone(),
                     findings: findings.clone(),
+                    model: model.clone(),
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
                 });
                 return;
             }
@@ -5629,6 +5805,7 @@ fn build_pipeline_on_existing_bus(
                 build_live_openai_model().ok().map(|(model, _)| {
                     let mut org = HarnessProjectOrganizer::new(model)
                         .with_workers(workers)
+                        .with_history(Arc::clone(&history))
                         .with_outbound(
                             Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
                         );
@@ -5725,6 +5902,7 @@ fn resolve_ai_components(
     comp_ov: Option<Arc<dyn OutboundComposer>>,
     disc_ov: Option<Arc<dyn ProjectDiscoverer>>,
     ops_ov: Option<Arc<dyn SystemOpsAgent>>,
+    history: Arc<dyn HistoryStore>,
     _workers: WorkerRegistry,
 ) -> ResolvedAiComponents {
     if !enable_live_llm {
@@ -5749,8 +5927,9 @@ fn resolve_ai_components(
         Ok((model, status)) => {
             let cat = cat_ov
                 .unwrap_or_else(|| Arc::new(HarnessCategorizer::new(model.clone())));
-            let resp = resp_ov
-                .unwrap_or_else(|| Arc::new(HarnessResponder::new(model.clone())));
+            let resp = resp_ov.unwrap_or_else(|| {
+                Arc::new(HarnessResponder::new(model.clone()).with_history(Arc::clone(&history)))
+            });
             let comp = comp_ov.unwrap_or_else(|| {
                 let comp_model = build_outbound_instant_model()
                     .map(|(m, _)| m)

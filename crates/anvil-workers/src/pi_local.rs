@@ -804,6 +804,46 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
     }
 }
 
+/// Extract `(total_input_tokens, output_tokens, cached_input_tokens)` from a `pi --mode rpc`
+/// assistant `message_end` event.
+pub fn extract_pi_message_usage(val: &Value) -> Option<(u64, u64, u64)> {
+    if val.get("type").and_then(|v| v.as_str()) != Some("message_end") {
+        return None;
+    }
+    let msg = val.get("message")?;
+    if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        return None;
+    }
+    let u = msg.get("usage")?;
+    let base_in = u
+        .get("input")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_read = u
+        .get("cacheRead")
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_write = u
+        .get("cacheWrite")
+        .or_else(|| u.get("cache_creation_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = u
+        .get("output")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_input = base_in
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    if total_input == 0 && output == 0 {
+        return None;
+    }
+    Some((total_input, output, cache_read))
+}
+
 /// Pure JSONL parser mapping one `pi --mode rpc` stdout line into a canonical event (or `None` for responses/deltas).
 pub fn parse_pi_rpc_event(
     project_id: &ProjectId,
@@ -1073,6 +1113,24 @@ fn spawn_pi_stdout_reader(
                     let _ = tx.send(val);
                 }
                 continue;
+            }
+
+            if let Some((d_in, d_out, d_cached)) = extract_pi_message_usage(&val) {
+                let model = {
+                    let mut st = state.write().await;
+                    st.record_token_delta(d_in, d_out, d_cached);
+                    st.model.clone()
+                };
+                let _ = events_tx.send(CanonicalThreadEvent::TokenUsageReported {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    worker_id: worker_id.clone(),
+                    harness_kind: HarnessKind::Pi,
+                    model,
+                    input_tokens: d_in,
+                    output_tokens: d_out,
+                    cached_input_tokens: d_cached,
+                });
             }
 
             let Some(mut canonical) = parse_pi_rpc_event(&project_id, &thread_id, &val) else {

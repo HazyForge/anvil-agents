@@ -353,8 +353,12 @@ pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: Axum
             res = canonical_rx.recv() => {
                 match res {
                     Ok(mut ev) => {
-                        if let CanonicalThreadEvent::ThreadStarted { ref mut worker_id, .. } = ev {
-                            *worker_id = self_wid.clone();
+                        match &mut ev {
+                            CanonicalThreadEvent::ThreadStarted { worker_id, .. }
+                            | CanonicalThreadEvent::TokenUsageReported { worker_id, .. } => {
+                                *worker_id = self_wid.clone();
+                            }
+                            _ => {}
                         }
                         let frame = PeerWorkerEventFrame::Canonical { event: ev };
                         let Ok(txt) = serde_json::to_string(&frame) else { continue };

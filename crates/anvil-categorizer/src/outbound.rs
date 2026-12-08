@@ -100,6 +100,23 @@ impl OutboundDestination {
             Self::Chat(id) => format!("chat:{id}"),
         }
     }
+
+    /// Parse a persisted chat destination key (`"local_chat"` or `"chat:<id>"`) losslessly.
+    pub fn from_key(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "local_chat" {
+            Self::LocalChat
+        } else if let Some(rest) = trimmed.strip_prefix("chat:") {
+            let clean = rest.trim();
+            if clean.is_empty() {
+                Self::LocalChat
+            } else {
+                Self::Chat(clean.to_string())
+            }
+        } else {
+            Self::Chat(trimmed.to_string())
+        }
+    }
 }
 
 /// Structured fact record published by an agent onto the Output Bus.
@@ -1313,17 +1330,10 @@ impl BusChatDeliverySink {
         limit: usize,
     ) -> Vec<StoredMessage> {
         let dest_key = destination.key();
-        let raw_recent = self.history.recent(limit).await.unwrap_or_default();
-        raw_recent
-            .into_iter()
-            .filter(|m| {
-                m.metadata
-                    .get("destination")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|d| d == dest_key)
-                    .unwrap_or(*destination == OutboundDestination::LocalChat)
-            })
-            .collect()
+        self.history
+            .recent_for_destination(&dest_key, limit)
+            .await
+            .unwrap_or_default()
     }
 
     async fn deliver_assistant_message(

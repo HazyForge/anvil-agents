@@ -143,6 +143,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             message_id,
             history_seq,
             sender,
+            destination,
             content,
             source_surface,
             ..
@@ -155,6 +156,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 content: content.clone(),
                 source_surface: surface_str,
                 origin_node: Some(env.origin_node.to_string()),
+                destination: Some(destination.clone()),
             }]
         }
         DaemonEvent::BurstFlushed {
@@ -186,6 +188,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             delivery_id,
             message_id,
             history_seq,
+            destination,
             project_id,
             lane,
             content,
@@ -267,6 +270,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 content: content.clone(),
                 widgets: viz_widgets,
                 telemetry: None,
+                destination: Some(destination.clone()),
             }]
         }
         DaemonEvent::ProjectUpserted {
@@ -415,6 +419,9 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             skills,
             summary,
             findings,
+            model,
+            input_tokens,
+            output_tokens,
         } => vec![VizEvent::SpecialistAgentUpdated {
             project_id: project_id.clone(),
             profile_id: profile_id.clone(),
@@ -426,6 +433,9 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             skills: skills.clone(),
             summary: summary.clone(),
             findings: findings.clone(),
+            model: model.clone(),
+            input_tokens: *input_tokens,
+            output_tokens: *output_tokens,
         }],
         DaemonEvent::ProjectSignalEmitted {
             signal_id,
@@ -635,6 +645,44 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             phase: "finished".to_string(),
             is_error: false,
             summary: items.join(" | "),
+        }],
+        DaemonEvent::BuilderTokenUsage {
+            project_id,
+            thread_id,
+            worker_id,
+            harness,
+            model,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+        } => vec![VizEvent::BuilderTokenUsage {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: worker_id.clone(),
+            harness: harness.clone(),
+            model: model.clone(),
+            input_tokens: *input_tokens,
+            output_tokens: *output_tokens,
+            cached_input_tokens: *cached_input_tokens,
+        }],
+        DaemonEvent::LlmUsageRecorded {
+            call_id,
+            lane,
+            project_id,
+            source_label,
+            model,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+        } => vec![VizEvent::LlmUsageRecorded {
+            call_id: call_id.clone(),
+            lane: lane.clone(),
+            project_id: project_id.clone(),
+            source_label: source_label.clone(),
+            model: model.clone(),
+            input_tokens: *input_tokens,
+            output_tokens: *output_tokens,
+            cached_input_tokens: *cached_input_tokens,
         }],
         DaemonEvent::WorkspaceReplicated {
             project_id,

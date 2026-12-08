@@ -975,6 +975,41 @@ pub fn parse_codex_exec_last_agent_message(stdout: &str) -> Option<String> {
     last
 }
 
+/// Extract cumulative `(total_input_tokens, total_output_tokens, total_cached_input_tokens)` from a
+/// `codex app-server` `thread/tokenUsage/updated` JSON-RPC notification.
+pub fn extract_codex_token_usage(val: &Value) -> Option<(u64, u64, u64)> {
+    if val.get("method").and_then(|v| v.as_str()) != Some("thread/tokenUsage/updated") {
+        return None;
+    }
+    let tu = val.get("params")?.get("tokenUsage")?;
+    let total = tu.get("total").or_else(|| tu.get("last"))?;
+    let input = total
+        .get("inputTokens")
+        .or_else(|| total.get("input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_write = total
+        .get("cacheWriteInputTokens")
+        .or_else(|| total.get("cache_write_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cached = total
+        .get("cachedInputTokens")
+        .or_else(|| total.get("cached_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = total
+        .get("outputTokens")
+        .or_else(|| total.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_input = input.saturating_add(cache_write);
+    if total_input == 0 && output == 0 && cached == 0 {
+        return None;
+    }
+    Some((total_input, output, cached))
+}
+
 /// Pure parser mapping one `codex app-server` JSON-RPC 2.0 notification into a [`CanonicalThreadEvent`].
 pub fn parse_codex_notification(
     project_id: &ProjectId,
@@ -1431,6 +1466,29 @@ fn spawn_codex_stdout_reader(
                     .and_then(|v| v.as_str())
             {
                 ctx.state.write().await.active_turn_id = Some(tid.to_string());
+            }
+
+            // Capture real monotonic Codex token usage deltas from `thread/tokenUsage/updated`.
+            if let Some((total_in, total_out, total_cached)) = extract_codex_token_usage(&val) {
+                let maybe_ev = {
+                    let mut st = ctx.state.write().await;
+                    st.record_cumulative_totals(total_in, total_out, total_cached).map(
+                        |(d_in, d_out, d_cached)| CanonicalThreadEvent::TokenUsageReported {
+                            project_id: ctx.project_id.clone(),
+                            thread_id: st.thread_id.clone(),
+                            worker_id: ctx.worker_id.clone(),
+                            harness_kind: HarnessKind::Codex,
+                            model: st.model.clone(),
+                            input_tokens: d_in,
+                            output_tokens: d_out,
+                            cached_input_tokens: d_cached,
+                        },
+                    )
+                };
+                if let Some(ev) = maybe_ev {
+                    let _ = ctx.events_tx.send(ev);
+                }
+                continue;
             }
 
             let Some(mut canonical) = parse_codex_notification(&ctx.project_id, &thread_id, &val)

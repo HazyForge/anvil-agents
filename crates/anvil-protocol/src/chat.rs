@@ -128,3 +128,30 @@ pub enum ChatActivityState {
     Thinking { summary: String },
     Composing,
 }
+
+/// Summary of one persisted chat stack (`destination`) returned by `ListChats` / `CreateChat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStackSummaryDto {
+    pub destination: String,
+    pub title: String,
+    pub message_count: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    #[serde(default)]
+    pub last_preview: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Ranked full-text search hit across persisted archived chat stacks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatArchiveSearchHitDto {
+    pub seq: u64,
+    pub message_id: String,
+    pub destination: String,
+    pub sender: String,
+    pub content: String,
+    pub snippet: String,
+    pub created_at: DateTime<Utc>,
+    pub score: f64,
+}

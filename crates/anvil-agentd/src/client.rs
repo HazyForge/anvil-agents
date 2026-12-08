@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anvil_protocol::{
-    BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto, ChatTimelinePage,
-    ClaimedDeviceTokenDto, ClientIdentity, ClientRequest, ClientRequestFrame,
-    ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope, DaemonHealthDto,
-    DaemonWireFrame, EventCursor, OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
-    PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PendingReplyItem, ProjectOverviewDto,
-    SubscriptionTopic,
+    BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto, ChatArchiveSearchHitDto,
+    ChatStackSummaryDto, ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest,
+    ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope,
+    DaemonHealthDto, DaemonWireFrame, EventCursor, OpsCodeBatchResult, OpsCodeExecRequest,
+    OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PendingReplyItem,
+    ProjectOverviewDto, SubscriptionTopic,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -299,6 +299,65 @@ impl DaemonClient {
                 ..
             } => Ok(h),
             other => Err(format!("unexpected health response: {other:?}")),
+        }
+    }
+
+    pub async fn list_chats(&self, limit: usize) -> Result<Vec<ChatStackSummaryDto>, String> {
+        match self.call(ClientRequest::ListChats { limit }, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Chats { chats }),
+                ..
+            } => Ok(chats),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected list_chats response: {other:?}")),
+        }
+    }
+
+    pub async fn create_chat(&self, title: Option<String>) -> Result<ChatStackSummaryDto, String> {
+        match self.call(ClientRequest::CreateChat { title }, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ChatCreated(chat)),
+                ..
+            } => Ok(chat),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected create_chat response: {other:?}")),
+        }
+    }
+
+    pub async fn search_chat_archive(
+        &self,
+        query: String,
+        destination: Option<String>,
+        exclude_destination: Option<String>,
+        limit: usize,
+    ) -> Result<(String, Vec<ChatArchiveSearchHitDto>), String> {
+        match self
+            .call(
+                ClientRequest::SearchChatArchive {
+                    query,
+                    destination,
+                    exclude_destination,
+                    limit,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ChatArchiveSearch { query, hits }),
+                ..
+            } => Ok((query, hits)),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected search_chat_archive response: {other:?}")),
         }
     }
 

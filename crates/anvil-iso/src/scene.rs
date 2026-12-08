@@ -49,6 +49,9 @@ pub struct StoredMessageViz {
     /// Originating daemon node identifier (`NodeId`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_node: Option<String>,
+    /// Chat stack destination key (`"local_chat"` or `"chat:<id>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
 }
 
 /// Conveyor lifecycle state of a sealed [`FlushedBurstViz`].
@@ -149,6 +152,12 @@ pub struct BuilderSlotViz {
     pub stack_revision: u64,
     #[serde(default)]
     pub last_active_tick: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,6 +531,10 @@ pub struct LlmCallSiteState {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    #[serde(default)]
+    pub total_output_tokens: u64,
     pub total_calls: usize,
     pub input_preview: Option<String>,
     pub output_preview: Option<String>,
@@ -538,6 +551,8 @@ impl Default for LlmCallSiteState {
             model: None,
             input_tokens: 0,
             output_tokens: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
             total_calls: 0,
             input_preview: None,
             output_preview: None,
@@ -635,6 +650,256 @@ pub struct OutboundDeliveryViz {
     pub project_id: Option<String>,
     pub burst_id: Option<String>,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+/// Aggregated token usage counters for a run, lane, or project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    pub total_tokens: u64,
+    pub call_count: u64,
+}
+
+impl TokenUsageTotals {
+    pub fn add(&mut self, input: u64, output: u64, cached_input: u64) {
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        self.cached_input_tokens = self.cached_input_tokens.saturating_add(cached_input);
+        self.total_tokens = self.input_tokens.saturating_add(self.output_tokens);
+        self.call_count = self.call_count.saturating_add(1);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_tokens == 0 && self.cached_input_tokens == 0 && self.call_count == 0
+    }
+}
+
+/// Complete run-wide token accounting across control-plane LLMs and coding builder harnesses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTokenBreakdown {
+    pub total: TokenUsageTotals,
+    pub control_plane: TokenUsageTotals,
+    pub builders: TokenUsageTotals,
+    /// Per-lane breakdown (`"categorizer"`, `"project_pm"`, `"ro_pm"`, `"specialist"`,
+    /// `"general_q"`, `"lookback"`, `"system_ops"`, `"outbound_composer"`, `"builder:codex"`, etc.).
+    #[serde(default)]
+    pub by_lane: BTreeMap<String, TokenUsageTotals>,
+    /// Per-project breakdown keyed by `project_id`.
+    #[serde(default)]
+    pub by_project: BTreeMap<String, TokenUsageTotals>,
+}
+
+fn normalize_token_lane(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "categorizer" => "categorizer".to_string(),
+        "project" | "project_pm" | "pm" => "project_pm".to_string(),
+        "ro_pm" | "read_only_pm" => "ro_pm".to_string(),
+        "general" | "general_q" | "q" => "general_q".to_string(),
+        "unsure" | "lookback" | "?" => "lookback".to_string(),
+        "system_ops" | "ops" => "system_ops".to_string(),
+        "discovery" => "discovery".to_string(),
+        "specialist" => "specialist".to_string(),
+        "outbound" | "outbound_composer" | "composer" => "outbound_composer".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "other".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunTokenTracker {
+    breakdown: RunTokenBreakdown,
+    seen_keys: BTreeSet<String>,
+}
+
+impl RunTokenTracker {
+    pub fn reset(&mut self) {
+        self.breakdown = RunTokenBreakdown::default();
+        self.seen_keys.clear();
+    }
+
+    pub fn snapshot(&self) -> RunTokenBreakdown {
+        self.breakdown.clone()
+    }
+
+    fn record_entry(
+        &mut self,
+        dedup_key: Option<String>,
+        lane: String,
+        project_id: Option<&str>,
+        is_builder: bool,
+        input: u64,
+        output: u64,
+        cached_input: u64,
+    ) -> bool {
+        if input == 0 && output == 0 && cached_input == 0 {
+            return false;
+        }
+        if let Some(key) = dedup_key
+            && !self.seen_keys.insert(key)
+        {
+            return false;
+        }
+        self.breakdown.total.add(input, output, cached_input);
+        if is_builder {
+            self.breakdown.builders.add(input, output, cached_input);
+        } else {
+            self.breakdown.control_plane.add(input, output, cached_input);
+        }
+        self.breakdown
+            .by_lane
+            .entry(lane)
+            .or_default()
+            .add(input, output, cached_input);
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.breakdown
+                .by_project
+                .entry(pid.to_string())
+                .or_default()
+                .add(input, output, cached_input);
+        }
+        true
+    }
+
+    /// Record any token-bearing [`VizEvent`]. Returns `true` if newly counted (not a duplicate).
+    pub fn record_event(&mut self, event: &VizEvent) -> bool {
+        match event {
+            VizEvent::BurstCategorized {
+                burst_id,
+                input_tokens,
+                output_tokens,
+                ..
+            } => self.record_entry(
+                (!burst_id.trim().is_empty()).then(|| format!("cat:{burst_id}")),
+                "categorizer".to_string(),
+                None,
+                false,
+                *input_tokens,
+                *output_tokens,
+                0,
+            ),
+            VizEvent::ResponderCompleted {
+                call_id,
+                lane,
+                project_id,
+                input_tokens,
+                output_tokens,
+                ..
+            } => self.record_entry(
+                (!call_id.trim().is_empty()).then(|| format!("resp:{call_id}")),
+                normalize_token_lane(lane),
+                project_id.as_deref(),
+                false,
+                *input_tokens,
+                *output_tokens,
+                0,
+            ),
+            VizEvent::OutboundComposeCompleted {
+                batch_id,
+                input_tokens,
+                output_tokens,
+                ..
+            } => self.record_entry(
+                (!batch_id.trim().is_empty()).then(|| format!("ob:{batch_id}")),
+                "outbound_composer".to_string(),
+                None,
+                false,
+                *input_tokens,
+                *output_tokens,
+                0,
+            ),
+            VizEvent::OutboundDelivered {
+                batch_id,
+                input_tokens,
+                output_tokens,
+                ..
+            } => self.record_entry(
+                (!batch_id.trim().is_empty()).then(|| format!("ob:{batch_id}")),
+                "outbound_composer".to_string(),
+                None,
+                false,
+                *input_tokens,
+                *output_tokens,
+                0,
+            ),
+            VizEvent::ReadOnlyPmConsultUpdated {
+                consult_id,
+                project_id,
+                input_tokens,
+                output_tokens,
+                ..
+            } => self.record_entry(
+                (!consult_id.trim().is_empty()).then(|| format!("ropm:{consult_id}")),
+                "ro_pm".to_string(),
+                Some(project_id.as_str()),
+                false,
+                *input_tokens,
+                *output_tokens,
+                0,
+            ),
+            VizEvent::SpecialistAgentUpdated {
+                project_id,
+                input_tokens,
+                output_tokens,
+                ..
+            } => self.record_entry(
+                None,
+                "specialist".to_string(),
+                Some(project_id.as_str()),
+                false,
+                *input_tokens,
+                *output_tokens,
+                0,
+            ),
+            VizEvent::LlmUsageRecorded {
+                call_id,
+                lane,
+                project_id,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                ..
+            } => self.record_entry(
+                (!call_id.trim().is_empty()).then(|| call_id.clone()),
+                normalize_token_lane(lane),
+                project_id.as_deref(),
+                false,
+                *input_tokens,
+                *output_tokens,
+                *cached_input_tokens,
+            ),
+            VizEvent::BuilderTokenUsage {
+                project_id,
+                harness,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                ..
+            } => self.record_entry(
+                None,
+                format!("builder:{}", normalize_harness_key(harness)),
+                Some(project_id.as_str()),
+                true,
+                *input_tokens,
+                *output_tokens,
+                *cached_input_tokens,
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// Compute deduplicated run-wide token totals directly from a slice of recorded [`VizEvent`]s.
+pub fn compute_run_tokens_from_events(events: &[VizEvent]) -> RunTokenBreakdown {
+    let mut tracker = RunTokenTracker::default();
+    for ev in events {
+        tracker.record_event(ev);
+    }
+    tracker.snapshot()
 }
 
 /// Summary telemetry snapshot exposed alongside Excalidraw elements for HUD gauges.
@@ -662,6 +927,8 @@ pub struct SceneTelemetry {
     pub active_timer: Option<BurstTimerViz>,
     pub last_cutoff: Option<FlushedBurstViz>,
     pub last_categorizer: Option<CategorizerRunViz>,
+    #[serde(default)]
+    pub run_tokens: RunTokenBreakdown,
 }
 
 /// Default Houdini-style isometric graph coordinates for core static stations declared via [`iso_graph!`].
@@ -785,6 +1052,7 @@ pub struct IsoSceneEngine {
     pub(crate) last_event_kind: Option<VizEventKind>,
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
     pub(crate) recent_replications: Vec<WorkspaceReplicationViz>,
+    pub(crate) run_tokens: RunTokenTracker,
 }
 
 impl IsoSceneEngine {
@@ -844,6 +1112,7 @@ impl IsoSceneEngine {
             last_event_kind: None,
             daemon_topology: None,
             recent_replications: Vec::new(),
+            run_tokens: RunTokenTracker::default(),
         })
     }
 
@@ -1324,6 +1593,7 @@ impl IsoSceneEngine {
         self.agent_wake_pings.clear();
         self.bin_entries.clear();
         self.recent_replications.clear();
+        self.run_tokens.reset();
         self.last_event_kind = None;
         self.fs_folded_by_project.clear();
         self.worktree_scroll_by_project.clear();
@@ -1389,6 +1659,7 @@ impl IsoSceneEngine {
             active_timer: self.active_timer.clone(),
             last_cutoff: self.flushed_bursts.last().cloned(),
             last_categorizer: self.last_categorizer.clone(),
+            run_tokens: self.run_tokens.snapshot(),
         }
     }
 
@@ -1396,6 +1667,7 @@ impl IsoSceneEngine {
     pub fn apply(&mut self, event: VizEvent) {
         self.event_count += 1;
         let tick = self.event_count;
+        let tokens_newly_recorded = self.run_tokens.record_event(&event);
         if !matches!(event, VizEvent::BurstWindowTick { .. }) {
             self.last_event_kind = Some(event.kind());
         }
@@ -1448,6 +1720,7 @@ impl IsoSceneEngine {
                 content,
                 source_surface,
                 origin_node,
+                destination,
             } => {
                 if !self.history_messages.iter().any(|m| m.seq == seq) {
                     self.history_messages.push(StoredMessageViz {
@@ -1459,6 +1732,7 @@ impl IsoSceneEngine {
                         cutoff_after: None,
                         source_surface,
                         origin_node,
+                        destination,
                     });
                 }
                 if !self.open_crate_seqs.contains(&seq) {
@@ -1482,6 +1756,7 @@ impl IsoSceneEngine {
                         cutoff_after: None,
                         source_surface: None,
                         origin_node: None,
+                        destination: None,
                     });
                 }
             }
@@ -1588,6 +1863,16 @@ impl IsoSceneEngine {
                 self.categorizer_call.model = clean_model;
                 self.categorizer_call.input_tokens = input_tokens;
                 self.categorizer_call.output_tokens = output_tokens;
+                if tokens_newly_recorded {
+                    self.categorizer_call.total_input_tokens = self
+                        .categorizer_call
+                        .total_input_tokens
+                        .saturating_add(input_tokens);
+                    self.categorizer_call.total_output_tokens = self
+                        .categorizer_call
+                        .total_output_tokens
+                        .saturating_add(output_tokens);
+                }
                 self.categorizer_call.total_calls += 1;
                 self.categorizer_call.output_preview =
                     Some(format!("{clause_count} clause(s) extracted"));
@@ -1739,6 +2024,11 @@ impl IsoSceneEngine {
                 site.model = clean_model.or_else(|| site.model.clone());
                 site.input_tokens = input_tokens;
                 site.output_tokens = output_tokens;
+                if tokens_newly_recorded {
+                    site.total_input_tokens = site.total_input_tokens.saturating_add(input_tokens);
+                    site.total_output_tokens =
+                        site.total_output_tokens.saturating_add(output_tokens);
+                }
                 site.total_calls += 1;
                 site.output_preview = Some(output_preview.clone());
                 site.error = None;
@@ -1937,6 +2227,7 @@ impl IsoSceneEngine {
                         cutoff_after: None,
                         source_surface: None,
                         origin_node: None,
+                        destination: None,
                     });
                 }
             }
@@ -1988,6 +2279,16 @@ impl IsoSceneEngine {
                     .or_else(|| self.outbound_composer_call.model.clone());
                 self.outbound_composer_call.input_tokens = input_tokens;
                 self.outbound_composer_call.output_tokens = output_tokens;
+                if tokens_newly_recorded {
+                    self.outbound_composer_call.total_input_tokens = self
+                        .outbound_composer_call
+                        .total_input_tokens
+                        .saturating_add(input_tokens);
+                    self.outbound_composer_call.total_output_tokens = self
+                        .outbound_composer_call
+                        .total_output_tokens
+                        .saturating_add(output_tokens);
+                }
                 self.outbound_composer_call.total_calls += 1;
                 self.outbound_composer_call.output_preview = Some(output_preview);
                 self.outbound_composer_call.error = None;
@@ -2026,6 +2327,7 @@ impl IsoSceneEngine {
                 content,
                 widgets: _,
                 telemetry: _,
+                destination,
             } => {
                 if let Some(r) = &mut self.responder_state {
                     r.active = false;
@@ -2042,6 +2344,25 @@ impl IsoSceneEngine {
                     self.outbound_total_fallback += 1;
                 } else {
                     self.outbound_total_passthrough += 1;
+                }
+
+                if tokens_newly_recorded && (input_tokens > 0 || output_tokens > 0) {
+                    self.outbound_composer_call.input_tokens = input_tokens;
+                    self.outbound_composer_call.output_tokens = output_tokens;
+                    self.outbound_composer_call.total_input_tokens = self
+                        .outbound_composer_call
+                        .total_input_tokens
+                        .saturating_add(input_tokens);
+                    self.outbound_composer_call.total_output_tokens = self
+                        .outbound_composer_call
+                        .total_output_tokens
+                        .saturating_add(output_tokens);
+                    self.outbound_composer_call.total_calls += 1;
+                    if let Some(ref m) = model
+                        && !m.trim().is_empty()
+                    {
+                        self.outbound_composer_call.model = Some(m.clone());
+                    }
                 }
 
                 if let Some(ref bid) = burst_id {
@@ -2061,6 +2382,7 @@ impl IsoSceneEngine {
                         cutoff_after: None,
                         source_surface: None,
                         origin_node: None,
+                        destination: destination.clone(),
                     });
                 }
 
@@ -2080,6 +2402,7 @@ impl IsoSceneEngine {
                     project_id,
                     burst_id,
                     content,
+                    destination,
                 });
                 if self.outbound_deliveries.len() > 12 {
                     let drop_n = self.outbound_deliveries.len() - 12;
@@ -2866,6 +3189,9 @@ impl IsoSceneEngine {
                 skills,
                 summary,
                 findings,
+                model,
+                input_tokens: _,
+                output_tokens: _,
             } => {
                 let prev_count = self
                     .global_agents
@@ -2931,6 +3257,9 @@ impl IsoSceneEngine {
                 entry.last_trigger = trigger;
                 if !skills.is_empty() {
                     entry.skills = skills;
+                }
+                if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                    entry.model = Some(m);
                 }
                 entry.summary = summary;
                 entry.findings = findings;
@@ -3459,6 +3788,77 @@ impl IsoSceneEngine {
                     let drop_n = self.recent_replications.len() - 24;
                     self.recent_replications.drain(0..drop_n);
                 }
+            }
+            VizEvent::LlmUsageRecorded {
+                call_id: _,
+                lane,
+                project_id,
+                source_label: _,
+                model,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens: _,
+            } => {
+                if tokens_newly_recorded {
+                    let clean_model = model.filter(|s| !s.trim().is_empty());
+                    let norm = normalize_token_lane(&lane);
+                    let site_opt: Option<&mut LlmCallSiteState> = match norm.as_str() {
+                        "categorizer" => Some(&mut self.categorizer_call),
+                        "general_q" => Some(&mut self.q_call),
+                        "lookback" => Some(&mut self.unsure_call),
+                        "system_ops" => Some(&mut self.ops_call),
+                        "outbound_composer" => Some(&mut self.outbound_composer_call),
+                        "project_pm" => project_id.as_deref().map(|pid| {
+                            self.project_calls.entry(pid.to_string()).or_default()
+                        }),
+                        _ => None,
+                    };
+                    if let Some(site) = site_opt {
+                        site.input_tokens = input_tokens;
+                        site.output_tokens = output_tokens;
+                        site.total_input_tokens =
+                            site.total_input_tokens.saturating_add(input_tokens);
+                        site.total_output_tokens =
+                            site.total_output_tokens.saturating_add(output_tokens);
+                        site.total_calls += 1;
+                        if let Some(m) = clean_model {
+                            site.model = Some(m);
+                        }
+                        if site.status == "idle" {
+                            site.status = "completed".to_string();
+                        }
+                    }
+                }
+            }
+            VizEvent::BuilderTokenUsage {
+                project_id,
+                thread_id,
+                worker_id,
+                harness,
+                model,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let slot_h = normalize_harness_key(&harness);
+                let slot = ensure_builder_slot(proj, &slot_h, tick);
+                if !worker_id.trim().is_empty() {
+                    slot.worker_id = worker_id;
+                }
+                if !thread_id.trim().is_empty() {
+                    slot.thread_id = Some(thread_id);
+                }
+                if !model.trim().is_empty() {
+                    slot.model = model;
+                }
+                slot.input_tokens = slot.input_tokens.saturating_add(input_tokens);
+                slot.output_tokens = slot.output_tokens.saturating_add(output_tokens);
+                slot.cached_input_tokens = slot
+                    .cached_input_tokens
+                    .saturating_add(cached_input_tokens);
+                slot.last_active_tick = tick;
+                proj.last_touched_tick = tick;
             }
         }
     }
@@ -4958,6 +5358,9 @@ fn ensure_builder_slot<'a>(
             lease_note: None,
             stack_revision: 0,
             last_active_tick: tick,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
         })
 }
 
@@ -5011,6 +5414,9 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
             lease_note: proj.active_lease_note.clone(),
             stack_revision: proj.stack_revision,
             last_active_tick: proj.last_touched_tick,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
         }];
     }
     let mut slots: Vec<BuilderSlotViz> = proj.builder_slots.values().cloned().collect();

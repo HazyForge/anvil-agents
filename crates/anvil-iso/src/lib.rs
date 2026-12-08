@@ -57,8 +57,9 @@ pub use render_ir::{
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};
 pub use scene::{
     BuilderSlotViz, ConfiguredTriggerViz, DaemonPeerViz, DaemonTopologyViz, GlobalAgentViz,
-    IsoSceneEngine, ProjectSignalViz, ReadOnlyPmConsultViz, SceneMode, SceneTelemetry,
-    ScheduledTaskViz, SpecialistAgentViz, WORLD_ORIGIN, default_node_anchors,
+    IsoSceneEngine, ProjectSignalViz, ReadOnlyPmConsultViz, RunTokenBreakdown, SceneMode,
+    SceneTelemetry, ScheduledTaskViz, SpecialistAgentViz, TokenUsageTotals, WORLD_ORIGIN,
+    compute_run_tokens_from_events, default_node_anchors,
 };
 pub use sop::{IsoPalette, IsoSopBuilder, NodeTag};
 #[cfg(feature = "wasm")]

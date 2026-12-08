@@ -686,6 +686,12 @@ pub struct SpecialistAgentReport {
     pub skills_loaded: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposed_work_items: Vec<ProposedWorkItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
 }
 
 impl SpecialistAgentReport {
