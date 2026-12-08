@@ -47,6 +47,10 @@ pub struct PeerMeshManager {
     snapshot_synced: Arc<AtomicBool>,
     missed_heartbeats: Arc<Mutex<HashMap<String, u32>>>,
     remote_worker_relays: Arc<Mutex<HashMap<String, Arc<PeerWorkerEventRelay>>>>,
+    /// Verified reachable HTTP base URLs keyed by peer `node_id` (e.g. from `--peer` or live
+    /// heartbeats/votes), used as a resilient fallback when a peer's advertised hostname does not
+    /// resolve in this node's network environment (such as a private LAN DNS name inside WSL).
+    reachable_peer_addrs: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl PeerMeshManager {
@@ -73,7 +77,117 @@ impl PeerMeshManager {
             snapshot_synced: Arc::new(AtomicBool::new(false)),
             missed_heartbeats: Arc::new(Mutex::new(HashMap::new())),
             remote_worker_relays: Arc::new(Mutex::new(HashMap::new())),
+            reachable_peer_addrs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Record a verified directly reachable base URL for `node_id`.
+    pub async fn remember_reachable_peer_addr(&self, node_id: &str, addr: &str) {
+        let clean_id = node_id.trim();
+        let clean_addr = addr.trim().trim_end_matches('/');
+        if clean_id.is_empty() || clean_addr.is_empty() {
+            return;
+        }
+        self.reachable_peer_addrs
+            .lock()
+            .await
+            .insert(clean_id.to_string(), clean_addr.to_string());
+    }
+
+    /// Return our cached directly-reachable base URL for `target_node_id` when available,
+    /// falling back to `advertised_addr`.
+    pub async fn resolve_reachable_peer_addr(
+        &self,
+        target_node_id: Option<&str>,
+        advertised_addr: &str,
+    ) -> String {
+        if let Some(nid) = target_node_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(cached) = self.reachable_peer_addrs.lock().await.get(nid).cloned()
+            && !cached.is_empty()
+        {
+            return cached;
+        }
+        advertised_addr.trim().trim_end_matches('/').to_string()
+    }
+
+    /// Probe configured `--peer` endpoints via `/v1/health` to discover a working base URL for
+    /// `target_node_id` (or the current leader) whenever the advertised URL fails to resolve or connect.
+    async fn discover_fallback_peer_addr(
+        &self,
+        target_node_id: Option<&str>,
+        failed_addr: &str,
+    ) -> Option<String> {
+        let failed_norm = failed_addr.trim().trim_end_matches('/');
+        let candidates = self.runtime.leadership().configured_peer_addrs();
+        for cand in candidates {
+            let base = cand.trim().trim_end_matches('/').to_string();
+            if base.is_empty() || base == failed_norm {
+                continue;
+            }
+            let url = format!("{base}/v1/health");
+            let Ok(resp) = self
+                .http
+                .get(&url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(health) = resp.json::<DaemonHealthDto>().await else {
+                continue;
+            };
+            let matched = match target_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(expected) => health.node.node_id.as_str() == expected,
+                None => health.role.is_leader(),
+            };
+            if matched {
+                self.remember_reachable_peer_addr(health.node.node_id.as_str(), &base)
+                    .await;
+                return Some(base);
+            }
+        }
+        None
+    }
+
+    /// Resolve a peer's effective reachable base URL (using cached working endpoints first,
+    /// verifying `advertised_addr` only if needed, and falling back to configured `--peer` URLs).
+    pub async fn resolve_effective_peer_addr(&self, node_id: &str, advertised_addr: &str) -> String {
+        let clean_id = node_id.trim();
+        let adv = advertised_addr.trim().trim_end_matches('/');
+        if !clean_id.is_empty()
+            && let Some(cached) = self.reachable_peer_addrs.lock().await.get(clean_id).cloned()
+            && !cached.is_empty()
+        {
+            return cached;
+        }
+        if !adv.is_empty() {
+            let health_url = format!("{adv}/v1/health");
+            if let Ok(resp) = self
+                .http
+                .get(&health_url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                && resp.status().is_success()
+            {
+                self.remember_reachable_peer_addr(clean_id, adv).await;
+                return adv.to_string();
+            }
+        }
+        if let Some(fallback) = self
+            .discover_fallback_peer_addr(
+                (!clean_id.is_empty()).then_some(clean_id),
+                adv,
+            )
+            .await
+        {
+            return fallback;
+        }
+        adv.to_string()
     }
 
     pub fn runtime(&self) -> &AnvilRuntime {
@@ -134,16 +248,42 @@ impl PeerMeshManager {
         leader_addr: &str,
         frame: ClientRequestFrame,
     ) -> Result<DaemonWireFrame, String> {
-        let url = format!("{}/v1/peer/forward", leader_addr.trim_end_matches('/'));
+        let leader_id = self
+            .runtime
+            .leadership()
+            .leader_id()
+            .map(|id| id.to_string());
+        let primary_base = self
+            .resolve_reachable_peer_addr(leader_id.as_deref(), leader_addr)
+            .await;
         let payload = PeerForwardRequest {
             origin_peer: self.runtime.identity().node_id.clone(),
             frame,
         };
-        let mut req = self.http.post(&url).json(&payload);
-        if let Some(tok) = &self.cluster_token {
-            req = req.header(CLUSTER_TOKEN_HEADER, tok);
-        }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let try_send = |base: &str| {
+            let url = format!("{}/v1/peer/forward", base.trim_end_matches('/'));
+            let mut req = self.http.post(&url).json(&payload);
+            if let Some(tok) = &self.cluster_token {
+                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+            }
+            req.send()
+        };
+
+        let resp = match try_send(&primary_base).await {
+            Ok(r) => r,
+            Err(primary_err) => {
+                if let Some(fallback_base) = self
+                    .discover_fallback_peer_addr(leader_id.as_deref(), &primary_base)
+                    .await
+                {
+                    try_send(&fallback_base)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    return Err(primary_err.to_string());
+                }
+            }
+        };
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }
@@ -313,6 +453,7 @@ impl PeerMeshManager {
                 Some(ack) => {
                     self.missed_heartbeats.lock().await.remove(&addr);
                     let peer_id_str = ack.follower_id.to_string();
+                    self.remember_reachable_peer_addr(&peer_id_str, &addr).await;
                     let peer_label = ack.follower_label.clone();
                     let peer_harnesses = ack.follower_harnesses.clone();
                     let peer_platform = ack.follower_platform.clone();
@@ -510,7 +651,9 @@ impl PeerMeshManager {
                     req = req.header(CLUSTER_TOKEN_HEADER, t);
                 }
                 match req.send().await {
-                    Ok(r) if r.status().is_success() => r.json::<PeerVoteResponse>().await.ok(),
+                    Ok(r) if r.status().is_success() => {
+                        r.json::<PeerVoteResponse>().await.ok().map(|v| (addr_owned, v))
+                    }
                     _ => None,
                 }
             }));
@@ -521,8 +664,10 @@ impl PeerMeshManager {
         let mut highest_seen_term = election_term;
 
         for f in futs {
-            if let Ok(Some(vresp)) = f.await {
+            if let Ok(Some((addr_used, vresp))) = f.await {
                 reachable_peers += 1;
+                self.remember_reachable_peer_addr(vresp.voter_id.as_str(), &addr_used)
+                    .await;
                 if vresp.term > highest_seen_term {
                     highest_seen_term = vresp.term;
                 }
@@ -552,17 +697,41 @@ impl PeerMeshManager {
     }
 
     pub async fn replicate_once_from_leader(&self, leader_addr: &str) -> Result<usize, String> {
-        let base = leader_addr.trim_end_matches('/');
+        let leader_id = self
+            .runtime
+            .leadership()
+            .leader_id()
+            .map(|id| id.to_string());
+        let mut base = self
+            .resolve_reachable_peer_addr(leader_id.as_deref(), leader_addr)
+            .await;
         let head = self.runtime.head_cursor();
 
         // First join or empty local log: pull a full portable snapshot to hydrate projects, KB, messages, and events.
         if !self.snapshot_synced.load(Ordering::SeqCst) || head.seq == 0 {
-            let snap_url = format!("{base}/v1/peer/snapshot");
-            let mut req = self.http.get(&snap_url).timeout(Duration::from_secs(5));
-            if let Some(tok) = &self.cluster_token {
-                req = req.header(CLUSTER_TOKEN_HEADER, tok);
-            }
-            match req.send().await {
+            let fetch_snap = |target_base: &str| {
+                let snap_url = format!("{target_base}/v1/peer/snapshot");
+                let mut req = self.http.get(&snap_url).timeout(Duration::from_secs(5));
+                if let Some(tok) = &self.cluster_token {
+                    req = req.header(CLUSTER_TOKEN_HEADER, tok);
+                }
+                req.send()
+            };
+            let snap_res = match fetch_snap(&base).await {
+                Ok(r) => Ok(r),
+                Err(err) => {
+                    if let Some(fallback) = self
+                        .discover_fallback_peer_addr(leader_id.as_deref(), &base)
+                        .await
+                    {
+                        base = fallback;
+                        fetch_snap(&base).await
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+            match snap_res {
                 Ok(r) if r.status().is_success() => {
                     let snap: PeerRuntimeSnapshot = r.json().await.map_err(|e| e.to_string())?;
                     let count = snap.events.len();
@@ -581,12 +750,28 @@ impl PeerMeshManager {
         }
 
         // Incremental `(term, seq)` tail replication.
-        let events_url = format!("{base}/v1/peer/events?after_seq={}&limit=500", head.seq);
-        let mut req = self.http.get(&events_url).timeout(Duration::from_secs(5));
-        if let Some(tok) = &self.cluster_token {
-            req = req.header(CLUSTER_TOKEN_HEADER, tok);
-        }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let fetch_events = |target_base: &str| {
+            let events_url = format!("{target_base}/v1/peer/events?after_seq={}&limit=500", head.seq);
+            let mut req = self.http.get(&events_url).timeout(Duration::from_secs(5));
+            if let Some(tok) = &self.cluster_token {
+                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+            }
+            req.send()
+        };
+        let resp = match fetch_events(&base).await {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(fallback) = self
+                    .discover_fallback_peer_addr(leader_id.as_deref(), &base)
+                    .await
+                {
+                    base = fallback;
+                    fetch_events(&base).await.map_err(|e| e.to_string())?
+                } else {
+                    return Err(err.to_string());
+                }
+            }
+        };
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }
@@ -885,6 +1070,8 @@ impl PeerOpsPort for PeerMeshManager {
                 Ok(ack) => {
                     heartbeat_ok = true;
                     let pid_str = ack.follower_id.to_string();
+                    self.remember_reachable_peer_addr(&pid_str, &normalized)
+                        .await;
                     let plabel = ack.follower_label.clone();
                     let pharnesses = ack.follower_harnesses.clone();
                     let pplat = ack.follower_platform.clone();
@@ -970,6 +1157,10 @@ impl PeerOpsPort for PeerMeshManager {
             .remove_peer(addr_or_node)
             .ok_or_else(|| format!("peer '{addr_or_node}' not found in cluster configuration"))?;
         if let Some(peer) = matched {
+            self.reachable_peer_addrs
+                .lock()
+                .await
+                .remove(peer.node_id.as_str());
             self.runtime
                 .workers()
                 .set_worker_host_online(&WorkerId::new(peer.node_id.as_str()), false)
@@ -1014,10 +1205,12 @@ impl PeerMeshManager {
                 peer.label, peer.node_id
             )));
         }
-        let addr = peer.advertise_addr.trim().trim_end_matches('/').to_string();
+        let addr = self
+            .resolve_effective_peer_addr(peer.node_id.as_str(), &peer.advertise_addr)
+            .await;
         if addr.is_empty() {
             return Err(WorkerError::Process(format!(
-                "peer `{}` has no advertise_addr for git bundle sync",
+                "peer `{}` has no reachable address for git bundle sync",
                 peer.label
             )));
         }

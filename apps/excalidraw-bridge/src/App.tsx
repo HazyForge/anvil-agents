@@ -809,6 +809,21 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         color: "#1d4ed8",
       };
     }
+    case "workspace_replicated": {
+      const bytes = n("bytes_transferred");
+      const sizeStr =
+        bytes === 0
+          ? "0 B (up-to-date)"
+          : bytes < 1024
+            ? `${bytes} B`
+            : `${(bytes / 1024).toFixed(1)} KB`;
+      const dirty = ev.dirty_snapshot ? " · dirty" : "";
+      return {
+        badge: "JIT SYNC",
+        detail: `${s("project_id")}: ${s("source_worker_id")} → ${s("target_worker_id")} (${sizeStr}${dirty})`,
+        color: "#7c3aed",
+      };
+    }
     case "workspace_file_edited": {
       const paths = Array.isArray(ev.paths) ? (ev.paths as string[]) : [];
       const add = n("added_lines");
@@ -1710,6 +1725,12 @@ export default function App() {
             node_id: daemonHealth.node.node_id,
             node_label: daemonHealth.node.label,
             mesh_provider: daemonHealth.mesh_provider,
+            self_os: daemonCluster?.self_platform?.os ?? daemonHealth.platform?.os ?? "",
+            self_environment:
+              daemonCluster?.self_platform?.environment ?? daemonHealth.platform?.environment ?? "",
+            self_capabilities:
+              daemonCluster?.self_platform?.capabilities ?? daemonHealth.platform?.capabilities ?? [],
+            self_harnesses: daemonCluster?.self_harnesses ?? [],
             peers: (daemonCluster?.peers ?? []).map((p) => ({
               node_id: p.node_id,
               label: p.label,

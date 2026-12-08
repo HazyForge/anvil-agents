@@ -410,6 +410,24 @@ pub struct ProjectVizState {
     pub fs_entries_by_worktree: BTreeMap<String, Vec<FsTreeEntryViz>>,
     #[serde(default = "default_desired_worktree_limit")]
     pub desired_worktree_limit: u8,
+    /// Cluster node IDs/labels that currently hold a JIT-replicated checkout of this project.
+    #[serde(default)]
+    pub replicas: Vec<String>,
+}
+
+/// Recent Just-In-Time peer-to-peer git bundle replication event between two cluster nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceReplicationViz {
+    pub project_id: String,
+    pub source_worker_id: String,
+    pub target_worker_id: String,
+    pub target_path: String,
+    pub branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub dirty_snapshot: bool,
+    pub bytes_transferred: u64,
+    pub sync_generation: u64,
+    pub tick: u64,
 }
 
 fn default_desired_worktree_limit() -> u8 {
@@ -662,6 +680,7 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "lane_q"          @ ( 10,  23, 0),
         node "lane_unsure"     @ ( -6,  33, 0),
         node "lane_ops"        @ ( 28,  24, 0),
+        node "cluster_mesh"    @ ( 36, -42, 0),
     }
 }
 
@@ -701,6 +720,14 @@ pub struct DaemonTopologyViz {
     pub node_label: String,
     #[serde(default)]
     pub mesh_provider: String,
+    #[serde(default)]
+    pub self_os: String,
+    #[serde(default)]
+    pub self_environment: String,
+    #[serde(default)]
+    pub self_capabilities: Vec<String>,
+    #[serde(default)]
+    pub self_harnesses: Vec<String>,
     #[serde(default)]
     pub peers: Vec<DaemonPeerViz>,
 }
@@ -757,6 +784,7 @@ pub struct IsoSceneEngine {
     pub(crate) bin_entries: Vec<BinEntryViz>,
     pub(crate) last_event_kind: Option<VizEventKind>,
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
+    pub(crate) recent_replications: Vec<WorkspaceReplicationViz>,
 }
 
 impl IsoSceneEngine {
@@ -815,6 +843,7 @@ impl IsoSceneEngine {
             bin_entries: Vec::new(),
             last_event_kind: None,
             daemon_topology: None,
+            recent_replications: Vec::new(),
         })
     }
 
@@ -1014,6 +1043,20 @@ impl IsoSceneEngine {
             let (w, d) = crate::floor_layout::agent_hall_dimensions(self.global_agents.len());
             let bounds = crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, w, d, 5.2).at_anchor(anchor);
             placer.add_occupied("agent_hall", bounds);
+        }
+        if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached)
+            && exclude_node_id != Some("cluster_mesh")
+        {
+            let anchor = self
+                .node_anchors
+                .get("cluster_mesh")
+                .copied()
+                .or_else(|| defaults.get("cluster_mesh").copied())
+                .unwrap_or_else(|| IsoCoord::new(36.0, -42.0, 0.0));
+            let (w, d) = crate::floor_layout::cluster_mesh_dimensions(1 + topo.peers.len());
+            let bounds =
+                crate::render_ir::IsoBounds::new(0.0, -1.2, 0.0, w, d + 1.2, 5.4).at_anchor(anchor);
+            placer.add_occupied("cluster_mesh", bounds);
         }
 
         // 2. Active registered projects + pending reserved slots
@@ -1280,6 +1323,7 @@ impl IsoSceneEngine {
         self.scheduled_tasks.clear();
         self.agent_wake_pings.clear();
         self.bin_entries.clear();
+        self.recent_replications.clear();
         self.last_event_kind = None;
         self.fs_folded_by_project.clear();
         self.worktree_scroll_by_project.clear();
@@ -2130,6 +2174,7 @@ impl IsoSceneEngine {
                         staged_worktree_path: None,
                         fs_entries_by_worktree: BTreeMap::new(),
                         desired_worktree_limit: default_desired_worktree_limit(),
+                        replicas: Vec::new(),
                     });
                     let slot = self.projects.len() - 1;
                     self.ensure_project_anchor(slot);
@@ -3343,6 +3388,58 @@ impl IsoSceneEngine {
                 );
                 if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
                     self.ensure_fs_anchor(slot_idx, &project_id);
+                }
+            }
+            VizEvent::WorkspaceReplicated {
+                project_id,
+                source_worker_id,
+                target_worker_id,
+                target_path,
+                branch,
+                commit_sha,
+                dirty_snapshot,
+                bytes_transferred,
+                sync_generation,
+            } => {
+                let proj = self.ensure_project(&project_id, tick);
+                let src_clean = source_worker_id.trim().to_string();
+                let dst_clean = target_worker_id.trim().to_string();
+                if !src_clean.is_empty() && !proj.replicas.iter().any(|r| r == &src_clean) {
+                    proj.replicas.push(src_clean.clone());
+                }
+                if !dst_clean.is_empty() && !proj.replicas.iter().any(|r| r == &dst_clean) {
+                    proj.replicas.push(dst_clean.clone());
+                }
+                if !dst_clean.is_empty() {
+                    proj.worker_id = dst_clean.clone();
+                }
+                if !target_path.trim().is_empty() {
+                    proj.workspace_path = Some(target_path.clone());
+                    if proj.git_repo_state == "missing" {
+                        proj.git_repo_state = "acquired".to_string();
+                    }
+                }
+                proj.last_event_note = Some(format!(
+                    "JIT sync g{sync_generation}: {src_clean} → {dst_clean} ({} B{})",
+                    bytes_transferred,
+                    if dirty_snapshot { ", dirty" } else { "" }
+                ));
+                proj.last_touched_tick = tick;
+                self.recent_replications.push(WorkspaceReplicationViz {
+                    project_id,
+                    source_worker_id: src_clean,
+                    target_worker_id: dst_clean,
+                    target_path,
+                    branch,
+                    commit_sha,
+                    dirty_snapshot,
+                    bytes_transferred,
+                    sync_generation,
+                    tick,
+                });
+                if self.recent_replications.len() > 24 {
+                    let drop_n = self.recent_replications.len() - 24;
+                    self.recent_replications.drain(0..drop_n);
                 }
             }
         }
@@ -4772,6 +4869,7 @@ impl IsoSceneEngine {
                 staged_worktree_path: None,
                 fs_entries_by_worktree: BTreeMap::new(),
                 desired_worktree_limit: default_desired_worktree_limit(),
+                replicas: Vec::new(),
             });
             let idx = self.projects.len() - 1;
             self.ensure_project_anchor(idx);

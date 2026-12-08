@@ -30,6 +30,12 @@ pub const AGENT_BAY_W: f64 = 10.6;
 pub const AGENT_BAY_GAP: f64 = 3.8;
 /// Total depth (along `+y`) of the Shared Agent Hall (includes front nameplate marquee apron).
 pub const AGENT_FLOOR_D: f64 = 14.8;
+/// Isometric width (along `+x`) of one Cluster Mesh machine bay (`ubuntu-wsl`, `archlinux`, etc.).
+pub const CLUSTER_NODE_BAY_W: f64 = 11.6;
+/// Gap between side-by-side machine bays on the Cluster Mesh floor pad.
+pub const CLUSTER_NODE_BAY_GAP: f64 = 3.0;
+/// Total depth (along `+y`) of the Cluster Mesh floor pad (including north roadside banner + harness apron).
+pub const CLUSTER_MESH_D: f64 = 11.6;
 
 /// Compute the 3D bounding box of a single structural primitive, returning `(node_id, bounds)`.
 /// Cross-node edges (`Connector`, `BeltRun`, `ConveyorParcel`, `FileEditBeam`) and floating HUD
@@ -207,6 +213,8 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "scheduler" => IsoBounds::new(0.0, -0.9, 0.0, 13.0, 11.5, 4.2),
         // Shared Read-Only Agent Hall (minimum 2-bay width; grows dynamically with registered shared agents)
         "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 27.0, AGENT_FLOOR_D, 5.4),
+        // Live Cluster Mesh floor pad (Leader + connected peer machines like archlinux)
+        "cluster_mesh" => IsoBounds::new(0.0, -1.2, 0.0, 28.2, CLUSTER_MESH_D + 1.2, 5.4),
         _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),
     }
 }
@@ -295,6 +303,14 @@ pub fn agent_hall_dimensions(agent_count: usize) -> (f64, f64) {
     }
     let w = 2.0 + (n as f64) * AGENT_BAY_W + ((n.saturating_sub(1)) as f64) * AGENT_BAY_GAP;
     (w, AGENT_FLOOR_D)
+}
+
+/// Single-source-of-truth `(total_w, total_d)` dimensions of the live Cluster Mesh pad (`cluster_mesh`)
+/// holding the local host (Leader/Follower) plus connected cluster peer machines side-by-side.
+pub fn cluster_mesh_dimensions(node_count: usize) -> (f64, f64) {
+    let n = node_count.clamp(1, 6);
+    let w = 2.0 + (n as f64) * CLUSTER_NODE_BAY_W + ((n.saturating_sub(1)) as f64) * CLUSTER_NODE_BAY_GAP;
+    (w, CLUSTER_MESH_D)
 }
 
 /// Local bounds of an FS Island relative to its anchor (`min_x = 0, min_y = 0`).

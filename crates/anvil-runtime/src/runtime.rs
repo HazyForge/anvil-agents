@@ -2697,9 +2697,9 @@ impl AnvilRuntime {
     pub async fn apply_snapshot(&self, snapshot: PeerRuntimeSnapshot) -> Result<()> {
         let local_head = self.head_cursor();
         if snapshot.seq < local_head.seq {
-            // Leader reset its runtime log; clear local stale events/pending replies before re-hydrating.
-            let _ = self.daemon_store.clear_runtime_tables();
-            let _ = self.emit_event(DaemonEvent::RuntimeReset);
+            // Leader reset its runtime log; cleanly reset local messages/projects/KB/runtime tables
+            // before re-hydrating from the leader's fresh snapshot!
+            self.reset_runtime().await?;
         }
 
         for raw_msg in snapshot.messages_json {

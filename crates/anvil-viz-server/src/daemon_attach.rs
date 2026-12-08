@@ -591,6 +591,27 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             is_error: false,
             summary: items.join(" | "),
         }],
+        DaemonEvent::WorkspaceReplicated {
+            project_id,
+            source_worker,
+            target_worker,
+            target_path,
+            branch,
+            head_commit,
+            has_dirty_snapshot,
+            bytes_transferred,
+            ..
+        } => vec![VizEvent::WorkspaceReplicated {
+            project_id: project_id.clone(),
+            source_worker_id: source_worker.to_string(),
+            target_worker_id: target_worker.to_string(),
+            target_path: target_path.clone(),
+            branch: branch.clone(),
+            commit_sha: head_commit.clone(),
+            dirty_snapshot: *has_dirty_snapshot,
+            bytes_transferred: *bytes_transferred as u64,
+            sync_generation: env.cursor.seq,
+        }],
         DaemonEvent::VizTelemetry { kind, payload } => match kind.as_str() {
             "categorizer_event" => serde_json::from_value::<CategorizerEvent>(payload.clone())
                 .ok()
@@ -670,6 +691,9 @@ where
                             DaemonEvent::WorkspaceReplicated { .. } => {
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                     cursor = envelope.cursor;
+                                }
+                                for viz in map_daemon_event_to_viz(&envelope) {
+                                    on_update(DaemonPumpUpdate::Viz(viz)).await;
                                 }
                                 on_update(DaemonPumpUpdate::ClusterChanged).await;
                             }

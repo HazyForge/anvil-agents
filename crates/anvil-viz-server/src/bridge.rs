@@ -930,6 +930,14 @@ impl LiveBridge {
                     .collect()
             })
             .unwrap_or_default();
+        let self_plat = cluster
+            .as_ref()
+            .map(|c| c.self_platform.clone())
+            .unwrap_or_else(|| health.platform.clone());
+        let self_harnesses = cluster
+            .as_ref()
+            .map(|c| c.self_harnesses.clone())
+            .unwrap_or_default();
         Some(anvil_iso::DaemonTopologyViz {
             attached: true,
             role: health.role.as_str().to_string(),
@@ -937,6 +945,10 @@ impl LiveBridge {
             node_id: health.node.node_id.to_string(),
             node_label: health.node.label,
             mesh_provider: health.mesh_provider,
+            self_os: self_plat.os,
+            self_environment: self_plat.environment,
+            self_capabilities: self_plat.capabilities,
+            self_harnesses,
             peers,
         })
     }

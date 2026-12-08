@@ -1259,3 +1259,97 @@ async fn jit_peer_to_peer_project_replication_roundtrips_dirty_edits_and_replica
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn follower_falls_back_to_configured_peer_when_leader_advertise_unresolvable() {
+    let dir_wsl = temp_dir("fallback-wsl");
+    let dir_arch = temp_dir("fallback-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let reachable_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let token = Some("fallback-secret".to_string());
+
+    // Leader advertises a private DNS hostname that does NOT resolve inside WSL,
+    // mirroring `--advertise http://anvil-agents.hazyforge.private:4180`.
+    let mut cfg_wsl = fast_node_config(dir_wsl.clone(), "node-wsl-fb", port_wsl, vec![], token.clone());
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.advertise_addr = Some("http://unresolvable-leader.invalid:4180".into());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-fb",
+        port_arch,
+        vec![reachable_wsl.clone()],
+        token.clone(),
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch follower");
+
+    let mut peered = false;
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        let arch_is_follower = matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        );
+        if arch_is_follower && cluster.peers.iter().any(|p| p.label == "archlinux" && p.online) {
+            peered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(peered, "archlinux must peer cleanly even when leader advertise_addr is unresolvable");
+
+    // Mutation sent to follower must transparently forward via reachable `--peer` fallback!
+    let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let _ = arch_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "dns-fallback-app".into(),
+                name: Some("DNS Fallback App".into()),
+                summary: Some("Forwarded despite unresolvable leader DNS".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("follower forward should fall back to reachable --peer URL");
+
+    let mut replicated = false;
+    for _ in 0..60 {
+        let projs = arch_client.list_projects().await.unwrap_or_default();
+        if projs.iter().any(|p| p.project_id == "dns-fallback-app") {
+            replicated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(replicated, "follower must replicate registered project via reachable fallback URL");
+
+    // ResetRuntime on Leader must propagate cleanly to Follower (fresh start)!
+    let _ = wsl_client
+        .call(ClientRequest::ResetRuntime, None)
+        .await
+        .expect("leader reset_runtime");
+    let mut follower_reset = false;
+    for _ in 0..60 {
+        let projs = arch_client.list_projects().await.unwrap_or_default();
+        if projs.is_empty() {
+            follower_reset = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(follower_reset, "follower must reset to empty fresh slate after leader ResetRuntime");
+
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

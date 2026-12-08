@@ -953,6 +953,10 @@ export interface DaemonTopologyViz {
   node_id: string;
   node_label: string;
   mesh_provider: string;
+  self_os?: string;
+  self_environment?: string;
+  self_capabilities?: string[];
+  self_harnesses?: string[];
   peers: DaemonPeerViz[];
 }
 

@@ -553,12 +553,16 @@ async fn peer_heartbeat(
         .runtime()
         .leadership()
         .handle_heartbeat(req, my_cursor, my_mesh);
+    let effective_leader_addr = state
+        .mesh
+        .resolve_effective_peer_addr(&leader_id, &leader_addr)
+        .await;
     state
         .mesh
         .ensure_remote_peer_workers_registered(
             &leader_id,
             &leader_label,
-            &leader_addr,
+            &effective_leader_addr,
             &leader_harnesses,
             Some(&leader_platform),
         )

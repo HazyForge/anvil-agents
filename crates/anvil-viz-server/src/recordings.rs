@@ -866,6 +866,10 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             node_id: leader_node_id,
             node_label: "ubuntu-wsl".into(),
             mesh_provider: "netbird".into(),
+            self_os: "linux".into(),
+            self_environment: "wsl".into(),
+            self_capabilities: vec!["linux".into(), "wsl".into(), "ubuntu".into()],
+            self_harnesses: vec!["codex".into(), "claude".into(), "pi".into()],
             peers: vec![DaemonPeerViz {
                 node_id: remote_node_id,
                 label: "archlinux-wsl".into(),

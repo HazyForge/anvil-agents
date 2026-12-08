@@ -5,9 +5,10 @@ use anvil_tools::{CapabilityKind, HarnessFactoryId, ProjectManagerTool, ToolGrou
 use crate::belt_router::{BeltRouter, BeltSpec, BeltTerminal, ObstacleRect};
 use crate::events::VizEventKind;
 use crate::floor_layout::{
-    AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, MAX_VISIBLE_WORKTREES, WT_BOARD_GAP,
-    agent_hall_dimensions, fs_island_dimensions, fs_tree_plinth_dimensions,
-    preferred_project_slot, sync_node_group_bounds, worktree_board_dimensions,
+    AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, CLUSTER_NODE_BAY_GAP, CLUSTER_NODE_BAY_W,
+    MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, agent_hall_dimensions, cluster_mesh_dimensions,
+    fs_island_dimensions, fs_tree_plinth_dimensions, preferred_project_slot,
+    sync_node_group_bounds, worktree_board_dimensions,
 };
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
@@ -60,6 +61,42 @@ fn harness_accent_hex(harness: &str) -> &'static str {
         "agy" => "#0891b2",
         "pi" => "#15803d",
         _ => "#0e7490",
+    }
+}
+
+fn cluster_platform_badge(os: &str, environment: &str, capabilities: &[String]) -> String {
+    if capabilities.iter().any(|c| c.eq_ignore_ascii_case("ios")) || os.eq_ignore_ascii_case("macos") {
+        if capabilities.iter().any(|c| c.eq_ignore_ascii_case("ios")) {
+            return "mac · ios".to_string();
+        }
+        return "macos".to_string();
+    }
+    if environment.eq_ignore_ascii_case("archlinux")
+        || capabilities.iter().any(|c| c.eq_ignore_ascii_case("archlinux"))
+    {
+        return "arch · linux".to_string();
+    }
+    if environment.eq_ignore_ascii_case("wsl")
+        || capabilities.iter().any(|c| c.eq_ignore_ascii_case("wsl"))
+    {
+        return "wsl · linux".to_string();
+    }
+    let os_clean = os.trim();
+    if !os_clean.is_empty() {
+        return os_clean.to_ascii_lowercase();
+    }
+    "mesh node".to_string()
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        "0 B".to_string()
+    } else if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -241,6 +278,7 @@ impl IsoSceneEngine {
         let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 23.0, 0.0));
         let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
         let lane_ops_cell = self.anchor("lane_ops", IsoCoord::new(28.0, 24.0, 0.0));
+        let cluster_mesh_cell = self.anchor("cluster_mesh", IsoCoord::new(36.0, -42.0, 0.0));
 
         // Stable sorted bay ordering for the Shared Read-Only Agent Hall (`agent_hall`).
         let mut agent_hall_ids: Vec<String> = self.global_agents.keys().cloned().collect();
@@ -927,17 +965,35 @@ impl IsoSceneEngine {
                 } else {
                     IsoPalette::Blue
                 };
+                let host_suffix = topo
+                    .map(|t| t.node_label.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|lbl| format!(" · {}", lbl.to_ascii_uppercase()))
+                    .unwrap_or_default();
                 let gate_title = if is_follower {
-                    "FOLLOWER GATE"
+                    format!("FOLLOWER GATE{host_suffix}")
                 } else if is_leader {
-                    "LEADER GATE"
+                    format!("LEADER GATE{host_suffix}")
                 } else {
-                    "CLIENT GATE"
+                    "CLIENT GATE".to_string()
                 };
                 let gate_metric = match topo {
                     Some(t) if t.mesh_provider != "static" && !t.mesh_provider.is_empty() => {
-                        format!("t{} · {} · {} ext", t.term, t.mesh_provider, entries.len())
+                        format!(
+                            "t{} · {} · {}p · {} ext",
+                            t.term,
+                            t.mesh_provider,
+                            t.peers.iter().filter(|p| p.online).count(),
+                            entries.len()
+                        )
                     }
+                    Some(t) if !t.peers.is_empty() => format!(
+                        "t{} · {}/{} peers · {} ext",
+                        t.term,
+                        t.peers.iter().filter(|p| p.online).count(),
+                        t.peers.len(),
+                        entries.len()
+                    ),
                     Some(t) => format!("t{} · {} ext", t.term, entries.len()),
                     None => format!("{} ext", entries.len()),
                 };
@@ -1022,7 +1078,7 @@ impl IsoSceneEngine {
                     id: "daemon_leader_port_caption".into(),
                     node_id: "history".into(),
                     at: IsoCoord::new(history_cell.x - 5.4, port_y - 5.6, 0.0),
-                    title: gate_title.into(),
+                    title: gate_title,
                     metric: Some(gate_metric),
                     color: if is_follower {
                         "#b45309".into()
@@ -4992,6 +5048,83 @@ impl IsoSceneEngine {
                 });
             }
 
+            // JIT Multi-Node Replication badge on the Project Builder Station when replicated across peers
+            let latest_proj_rep = self
+                .recent_replications
+                .iter()
+                .rev()
+                .find(|r| r.project_id == proj.id);
+            if proj.replicas.len() > 1 || latest_proj_rep.is_some() {
+                let replica_labels: Vec<String> = proj
+                    .replicas
+                    .iter()
+                    .map(|r| resolve_display_worker_label(r, self.daemon_topology.as_ref()))
+                    .collect();
+                let sync_fresh = latest_proj_rep
+                    .is_some_and(|r| self.event_count.saturating_sub(r.tick) <= 4);
+                let badge_text = if let Some(rep) = latest_proj_rep {
+                    let dst_lbl = resolve_display_worker_label(
+                        &rep.target_worker_id,
+                        self.daemon_topology.as_ref(),
+                    );
+                    if rep.bytes_transferred == 0 {
+                        format!("⇄ SYNCED · {} NODES", proj.replicas.len().max(2))
+                    } else {
+                        format!(
+                            "⚡ JIT → {} ({})",
+                            dst_lbl.to_ascii_uppercase(),
+                            format_compact_bytes(rep.bytes_transferred)
+                        )
+                    }
+                } else {
+                    format!("⇄ {} NODES", proj.replicas.len())
+                };
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("pbuilder_jit_sync_badge_{}", proj.id),
+                    node_id: node_key.clone(),
+                    at: IsoCoord::new(bridge_x + bridge_w - 2.2, pcell.y + 23.5, 2.65),
+                    text: badge_text,
+                    bg: if sync_fresh { "#7c3aed".into() } else { "#0f766e".into() },
+                    fg: "#ffffff".into(),
+                    pulse: sync_fresh,
+                    inspect: Some(InspectInfo {
+                        title: format!("JIT Project Replication — {}", proj.id),
+                        badge: format!("{} REPLICAS", proj.replicas.len().max(1)),
+                        accent: "#0d9488".into(),
+                        subtitle: Some(format!("Nodes: {}", replica_labels.join(" ⇄ "))),
+                        body: Some(
+                            "Direct peer-to-peer git bundle replication with transparent dirty working-tree handoff (zero WIP commits, local build caches preserved).".into(),
+                        ),
+                        fields: latest_proj_rep
+                            .map(|r| {
+                                vec![
+                                    (
+                                        "Last Sync".into(),
+                                        format!(
+                                            "{} → {}",
+                                            resolve_display_worker_label(
+                                                &r.source_worker_id,
+                                                self.daemon_topology.as_ref()
+                                            ),
+                                            resolve_display_worker_label(
+                                                &r.target_worker_id,
+                                                self.daemon_topology.as_ref()
+                                            )
+                                        ),
+                                    ),
+                                    ("Transfer".into(), format_compact_bytes(r.bytes_transferred)),
+                                    (
+                                        "Dirty Tree".into(),
+                                        if r.dirty_snapshot { "synced".into() } else { "clean".into() },
+                                    ),
+                                    ("Generation".into(), format!("g{}", r.sync_generation)),
+                                ]
+                            })
+                            .unwrap_or_default(),
+                    }),
+                });
+            }
+
             // -----------------------------------------------------------------
             // ZONE 4: LIVE ISOMETRIC FILESYSTEM ISLAND (when folder/git bound & app toggle ON)
             // -----------------------------------------------------------------
@@ -5030,6 +5163,23 @@ impl IsoSceneEngine {
                 &mut nodes,
                 &mut primitives,
                 &mut courier_missions,
+            );
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 5D: CLUSTER MESH & PEER MACHINES (`cluster_mesh`)
+        // Always-visible 3D floor pad showing the Leader (`ubuntu-wsl`) and every
+        // connected cluster peer (`archlinux`, `mac-studio`, etc.), their installed
+        // harnesses, live online status, JIT git bundle sync pulses, and remote links.
+        // -------------------------------------------------------------------
+        if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached) {
+            self.emit_cluster_mesh(
+                cluster_mesh_cell,
+                history_cell,
+                lane_ops_cell,
+                topo,
+                &mut nodes,
+                &mut primitives,
             );
         }
 
@@ -7695,6 +7845,645 @@ impl IsoSceneEngine {
             routes,
             active_route_id: self.latest_route_id.clone(),
             courier_missions,
+        }
+    }
+
+    /// Emit the draggable 3D Cluster Mesh pad (`cluster_mesh`) visualizing the Leader host
+    /// (`ubuntu-wsl`) and every peer machine (`archlinux`, `mac-studio`, etc.) side-by-side
+    /// with live online status, platform badges, installed harnesses, JIT git bundle sync
+    /// conduits, and active remote builder links.
+    fn emit_cluster_mesh(
+        &self,
+        mesh_cell: IsoCoord,
+        history_cell: IsoCoord,
+        lane_ops_cell: IsoCoord,
+        topo: &DaemonTopologyViz,
+        nodes: &mut Vec<DraggableNodeInfo>,
+        primitives: &mut Vec<RenderPrimitive>,
+    ) {
+        struct ClusterBayEntry<'a> {
+            node_id: &'a str,
+            label: &'a str,
+            role: &'a str,
+            is_local: bool,
+            is_leader: bool,
+            online: bool,
+            os: &'a str,
+            environment: &'a str,
+            capabilities: &'a [String],
+            harnesses: &'a [String],
+        }
+
+        let mut bays: Vec<ClusterBayEntry<'_>> = Vec::with_capacity(1 + topo.peers.len());
+        let self_label = if topo.node_label.trim().is_empty() {
+            topo.node_id.as_str()
+        } else {
+            topo.node_label.as_str()
+        };
+        bays.push(ClusterBayEntry {
+            node_id: topo.node_id.as_str(),
+            label: self_label,
+            role: topo.role.as_str(),
+            is_local: true,
+            is_leader: topo.role.eq_ignore_ascii_case("leader"),
+            online: true,
+            os: topo.self_os.as_str(),
+            environment: topo.self_environment.as_str(),
+            capabilities: &topo.self_capabilities,
+            harnesses: &topo.self_harnesses,
+        });
+
+        let mut sorted_peers: Vec<&crate::scene::DaemonPeerViz> = topo.peers.iter().collect();
+        sorted_peers.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        });
+        for p in sorted_peers.into_iter().take(5) {
+            let lbl = if p.label.trim().is_empty() {
+                p.node_id.as_str()
+            } else {
+                p.label.as_str()
+            };
+            bays.push(ClusterBayEntry {
+                node_id: p.node_id.as_str(),
+                label: lbl,
+                role: p.role.as_str(),
+                is_local: false,
+                is_leader: p.role.eq_ignore_ascii_case("leader"),
+                online: p.online,
+                os: p.os.as_str(),
+                environment: p.environment.as_str(),
+                capabilities: &p.capabilities,
+                harnesses: &p.harnesses,
+            });
+        }
+
+        let total_nodes = bays.len();
+        let online_nodes = bays.iter().filter(|b| b.online).count();
+        let (mesh_w, mesh_d) = cluster_mesh_dimensions(total_nodes);
+        let leader_display = bays
+            .iter()
+            .find(|b| b.is_leader)
+            .map(|b| b.label)
+            .unwrap_or(self_label);
+
+        let latest_rep = self.recent_replications.last();
+        let rep_fresh = latest_rep.is_some_and(|r| self.event_count.saturating_sub(r.tick) <= 4);
+        let ops_active = self.ops_call.is_calling();
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "cluster_mesh".into(),
+            label: "CLUSTER MESH".into(),
+            anchor: mesh_cell,
+            width: mesh_w,
+            depth: mesh_d,
+            bounds: IsoBounds::from_box(
+                mesh_cell.x,
+                mesh_cell.y - 1.2,
+                mesh_cell.z,
+                mesh_w,
+                mesh_d + 1.2,
+                5.4,
+            ),
+            accent: "#0d9488".into(),
+        });
+
+        let mut mesh_fields = vec![
+            ("Online Nodes".into(), format!("{online_nodes}/{total_nodes}")),
+            ("Leader".into(), format!("{leader_display} (term {})", topo.term)),
+            ("Mesh".into(), topo.mesh_provider.clone()),
+        ];
+        for b in &bays {
+            mesh_fields.push((
+                format!(
+                    "{} ({})",
+                    b.label,
+                    if b.is_leader { "leader" } else { "peer" }
+                ),
+                format!(
+                    "{} · {} · harnesses=[{}]",
+                    if b.online { "online" } else { "offline" },
+                    cluster_platform_badge(b.os, b.environment, b.capabilities),
+                    if b.harnesses.is_empty() {
+                        "none".to_string()
+                    } else {
+                        b.harnesses.join(", ")
+                    }
+                ),
+            ));
+        }
+
+        // Foundation Plinth
+        primitives.push(RenderPrimitive::Box {
+            id: "cluster_mesh_floor".into(),
+            node_id: "cluster_mesh".into(),
+            x: mesh_cell.x,
+            y: mesh_cell.y,
+            z: 0.0,
+            w: mesh_w,
+            d: mesh_d,
+            h: 0.45,
+            palette: IsoPalette::Cyan,
+            opacity: 0.24,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Anvil Cluster Mesh — Live Execution Nodes".into(),
+                badge: format!("{online_nodes}/{total_nodes} ONLINE"),
+                accent: "#0d9488".into(),
+                subtitle: Some(format!(
+                    "Leader: {} (t{}) · drag pad to reposition",
+                    leader_display, topo.term
+                )),
+                body: Some(
+                    "Live cluster topology showing the elected Leader and every attached peer daemon (such as archlinux or macOS nodes), their advertised harnesses, and real-time JIT git bundle replication.".into(),
+                ),
+                fields: mesh_fields,
+            }),
+        });
+
+        // North Roadside Billboard Banner matching Global Context / Global Scheduler
+        let banner_sub = if total_nodes == 1 {
+            format!("1 NODE · {} (SOLO LEADER)", leader_display.to_ascii_uppercase())
+        } else {
+            format!(
+                "{online_nodes}/{total_nodes} ONLINE · LEAD {}",
+                leader_display.to_ascii_uppercase()
+            )
+        };
+        emit_roadside_banner(
+            primitives,
+            RoadsideBannerSpec {
+                id: "cluster_mesh_banner".into(),
+                node_id: "cluster_mesh".into(),
+                origin: IsoCoord::new(mesh_cell.x + 1.0, mesh_cell.y - 1.15, 0.45),
+                w: (mesh_w - 2.0).clamp(11.0, 28.0),
+                d: 0.50,
+                h: 2.0,
+                post_h: 1.5,
+                facing: IsoDir::PosY,
+                headline: "CLUSTER MESH".into(),
+                subtitle: Some(banner_sub.clone()),
+                accent: if rep_fresh { "#7c3aed" } else { "#0d9488" }.into(),
+                palette: if rep_fresh { IsoPalette::Purple } else { IsoPalette::Cyan },
+                lamps: true,
+                anim: if rep_fresh || ops_active {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(InspectInfo {
+                    title: "Cluster Mesh Topology".into(),
+                    badge: format!("{online_nodes}/{total_nodes} ONLINE"),
+                    accent: "#0d9488".into(),
+                    subtitle: Some(banner_sub),
+                    body: Some(
+                        "Shows every node in the Anvil cluster (`ubuntu-wsl`, `archlinux`, etc.) with live heartbeat health, capabilities, harnesses, and JIT project sync links.".into(),
+                    ),
+                    fields: vec![
+                        ("Term".into(), format!("t{}", topo.term)),
+                        ("Mesh Provider".into(), topo.mesh_provider.clone()),
+                    ],
+                }),
+            },
+        );
+
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_cluster_mesh".into(),
+            node_id: "cluster_mesh".into(),
+            at: mesh_cell.add(1.0, mesh_d + 1.15, 0.0),
+            title: "CLUSTER MESH".into(),
+            metric: Some(format!(
+                "{online_nodes}/{total_nodes} online · t{}",
+                topo.term
+            )),
+            color: "#0e7490".into(),
+        });
+
+        let mut bay_centers: Vec<(&str, &str, IsoCoord, bool)> = Vec::with_capacity(bays.len());
+
+        // Emit each Node Bay side-by-side
+        for (idx, bay) in bays.iter().enumerate() {
+            let bx = mesh_cell.x + 1.0 + (idx as f64) * (CLUSTER_NODE_BAY_W + CLUSTER_NODE_BAY_GAP);
+            let by = mesh_cell.y + 1.5;
+            let bay_center = IsoCoord::new(bx + CLUSTER_NODE_BAY_W * 0.5, by + 4.0, 2.3);
+            bay_centers.push((bay.node_id, bay.label, bay_center, bay.online));
+
+            // Determine whether any active project is currently executing or replicated on this node
+            let matches_bay = |wid: &str| -> bool {
+                let w = wid.trim();
+                if w.is_empty() {
+                    return false;
+                }
+                if bay.is_local && w.eq_ignore_ascii_case("local") {
+                    return true;
+                }
+                w.eq_ignore_ascii_case(bay.node_id) || w.eq_ignore_ascii_case(bay.label)
+            };
+            let hosted_projects: Vec<&str> = self
+                .projects
+                .iter()
+                .filter(|p| {
+                    matches_bay(&p.worker_id) || p.replicas.iter().any(|r| matches_bay(r))
+                })
+                .map(|p| p.id.as_str())
+                .collect();
+            let active_builder_here = self.projects.iter().any(|p| {
+                effective_builder_slots(p)
+                    .iter()
+                    .any(|s| s.status == "busy" && matches_bay(&s.worker_id))
+            });
+            let sync_touches_here = rep_fresh
+                && latest_rep.is_some_and(|r| {
+                    matches_bay(&r.source_worker_id) || matches_bay(&r.target_worker_id)
+                });
+
+            let plat_badge = cluster_platform_badge(bay.os, bay.environment, bay.capabilities);
+            let role_tag = if bay.is_leader {
+                "LEADER"
+            } else if bay.online {
+                "PEER"
+            } else {
+                "OFFLINE"
+            };
+            let accent = if !bay.online {
+                "#dc2626"
+            } else if bay.is_leader {
+                "#0891b2"
+            } else if sync_touches_here {
+                "#7c3aed"
+            } else {
+                "#0d9488"
+            };
+            let crown_pal = if !bay.online {
+                IsoPalette::Red
+            } else if bay.is_leader {
+                IsoPalette::Cyan
+            } else if sync_touches_here {
+                IsoPalette::Purple
+            } else {
+                IsoPalette::Green
+            };
+
+            let mut bay_fields = vec![
+                ("Node ID".into(), bay.node_id.to_string()),
+                ("Role".into(), format!("{} ({})", bay.role, if bay.is_local { "local" } else { "remote" })),
+                ("Status".into(), if bay.online { "ONLINE".into() } else { "OFFLINE".into() }),
+                ("Platform".into(), plat_badge.clone()),
+                (
+                    "Capabilities".into(),
+                    if bay.capabilities.is_empty() {
+                        "(none)".into()
+                    } else {
+                        bay.capabilities.join(", ")
+                    },
+                ),
+                (
+                    "Harnesses".into(),
+                    if bay.harnesses.is_empty() {
+                        "(none advertised)".into()
+                    } else {
+                        bay.harnesses.join(", ")
+                    },
+                ),
+            ];
+            if !hosted_projects.is_empty() {
+                bay_fields.push(("Projects / Replicas".into(), hosted_projects.join(", ")));
+            }
+
+            let bay_inspect = InspectInfo {
+                title: format!(
+                    "{} {} ({role_tag})",
+                    if bay.is_leader { "★" } else if bay.online { "●" } else { "○" },
+                    bay.label
+                ),
+                badge: if !bay.online {
+                    "OFFLINE".into()
+                } else if active_builder_here {
+                    "BUILDING…".into()
+                } else if sync_touches_here {
+                    "JIT SYNCING".into()
+                } else if bay.is_leader {
+                    format!("LEADER t{}", topo.term)
+                } else {
+                    "ONLINE PEER".into()
+                },
+                accent: accent.into(),
+                subtitle: Some(format!(
+                    "{plat_badge} · {} harness{}",
+                    bay.harnesses.len(),
+                    if bay.harnesses.len() == 1 { "" } else { "es" }
+                )),
+                body: Some(if bay.is_leader {
+                    "Elected cluster Leader coordinating chat intake, Categorizer, Project Managers, Global Scheduler, and JIT git bundle replication.".into()
+                } else if bay.online {
+                    "Connected remote peer execution daemon participating in heartbeats, control-plane replication, remote coding builds, and JIT git bundle handoffs.".into()
+                } else {
+                    "Peer daemon is currently offline/unreachable. Leader keeps control plane active and resumes remote execution automatically once it reconnects.".into()
+                }),
+                fields: bay_fields,
+            };
+
+            // A. Heavy Machined Chassis Deck
+            primitives.push(RenderPrimitive::Box {
+                id: format!("cluster_node_deck_{idx}"),
+                node_id: "cluster_mesh".into(),
+                x: bx,
+                y: by,
+                z: 0.45,
+                w: CLUSTER_NODE_BAY_W,
+                d: 8.6,
+                h: 0.52,
+                palette: if bay.online { IsoPalette::Dark } else { IsoPalette::Grey },
+                opacity: if bay.online { 0.96 } else { 0.58 },
+                dashed: !bay.online,
+                struck: !bay.online,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(bay_inspect.clone()),
+            });
+
+            // B. Illuminated Role/Status Bezel along front/north rim of deck
+            primitives.push(RenderPrimitive::Box {
+                id: format!("cluster_node_rim_{idx}"),
+                node_id: "cluster_mesh".into(),
+                x: bx + 0.35,
+                y: by + 0.25,
+                z: 0.97,
+                w: CLUSTER_NODE_BAY_W - 0.7,
+                d: 0.65,
+                h: 0.16,
+                palette: crown_pal,
+                opacity: if bay.online { 0.98 } else { 0.65 },
+                dashed: !bay.online,
+                struck: false,
+                face_label: None,
+                anim: if active_builder_here || sync_touches_here {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: None,
+            });
+
+            // C. 3-Tier Host Compute Tower (pedestal + core + status crown)
+            let tx = bx + 3.2;
+            let ty = by + 1.55;
+            primitives.push(RenderPrimitive::Box {
+                id: format!("cluster_node_pedestal_{idx}"),
+                node_id: "cluster_mesh".into(),
+                x: tx,
+                y: ty,
+                z: 0.97,
+                w: 5.2,
+                d: 3.8,
+                h: 0.62,
+                palette: IsoPalette::Grey,
+                opacity: if bay.online { 0.94 } else { 0.55 },
+                dashed: !bay.online,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(bay_inspect.clone()),
+            });
+            primitives.push(RenderPrimitive::Box {
+                id: format!("cluster_node_core_{idx}"),
+                node_id: "cluster_mesh".into(),
+                x: tx + 0.65,
+                y: ty + 0.5,
+                z: 1.59,
+                w: 3.9,
+                d: 2.8,
+                h: 1.25,
+                palette: crown_pal,
+                opacity: if bay.online { 0.96 } else { 0.55 },
+                dashed: !bay.online,
+                struck: !bay.online,
+                face_label: Some(if bay.is_leader {
+                    "LEAD".into()
+                } else if bay.online {
+                    "PEER".into()
+                } else {
+                    "OFF".into()
+                }),
+                anim: if active_builder_here || sync_touches_here || ops_active {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(bay_inspect.clone()),
+            });
+
+            // D. Crisp Floating Node Nameplate (`ModelTag`) above tower
+            let tag_status = if !bay.online {
+                "failed"
+            } else if active_builder_here || sync_touches_here {
+                "calling"
+            } else {
+                "completed"
+            };
+            let tag_detail = if !bay.online {
+                format!("OFFLINE · {plat_badge}")
+            } else if active_builder_here {
+                format!("BUILDING · {plat_badge}")
+            } else if sync_touches_here {
+                format!("JIT SYNC · {plat_badge}")
+            } else if bay.is_leader {
+                format!("LEADER · {plat_badge}")
+            } else {
+                format!("PEER · {plat_badge}")
+            };
+            primitives.push(RenderPrimitive::ModelTag {
+                id: format!("cluster_node_tag_{idx}"),
+                node_id: "cluster_mesh".into(),
+                at: IsoCoord::new(tx + 2.6, ty + 1.9, 3.45),
+                model_label: bay.label.to_string(),
+                status: tag_status.into(),
+                detail: Some(tag_detail),
+                inspect: Some(bay_inspect),
+            });
+
+            // E. Installed Harness Chips mounted along the front apron of the machine deck
+            let shown_harnesses: Vec<&str> = if bay.harnesses.is_empty() {
+                vec![]
+            } else {
+                bay.harnesses.iter().take(4).map(String::as_str).collect()
+            };
+            let chip_count = shown_harnesses.len();
+            if chip_count > 0 {
+                let chip_w = 2.45;
+                let chip_gap = 0.35;
+                let row_w =
+                    (chip_count as f64) * chip_w + ((chip_count - 1) as f64) * chip_gap;
+                let start_x = bx + (CLUSTER_NODE_BAY_W - row_w) * 0.5;
+                for (hidx, hname) in shown_harnesses.iter().enumerate() {
+                    let cx = start_x + (hidx as f64) * (chip_w + chip_gap);
+                    primitives.push(RenderPrimitive::Box {
+                        id: format!("cluster_node_harness_{idx}_{hidx}"),
+                        node_id: "cluster_mesh".into(),
+                        x: cx,
+                        y: by + 6.15,
+                        z: 0.97,
+                        w: chip_w,
+                        d: 1.9,
+                        h: 0.58,
+                        palette: harness_bay_palette(hname),
+                        opacity: if bay.online { 0.94 } else { 0.45 },
+                        dashed: !bay.online,
+                        struck: false,
+                        face_label: Some(hname.to_ascii_lowercase()),
+                        anim: AnimHint::Static,
+                        inspect: Some(InspectInfo {
+                            title: format!("{} Harness on {}", hname.to_ascii_uppercase(), bay.label),
+                            badge: if bay.online { "READY".into() } else { "OFFLINE".into() },
+                            accent: harness_accent_hex(hname).into(),
+                            subtitle: Some(format!("Advertised by `{}` over cluster heartbeats", bay.label)),
+                            body: Some(
+                                "Available coding builder harness executable directly on this node's filesystem.".into(),
+                            ),
+                            fields: vec![
+                                ("Node".into(), bay.label.to_string()),
+                                ("Harness".into(), (*hname).to_string()),
+                            ],
+                        }),
+                    });
+                }
+            }
+        }
+
+        // F. Cluster Mesh Interconnect Bus between Leader bay (idx 0) and every Peer bay (idx 1..N)
+        if let Some((_, _, lead_center, _)) = bay_centers.first().copied() {
+            for (pidx, (_, _, peer_center, peer_online)) in bay_centers.iter().enumerate().skip(1) {
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_cluster_bus_0_{pidx}"),
+                    from: IsoCoord::new(lead_center.x + 2.6, lead_center.y, 1.8),
+                    to: IsoCoord::new(peer_center.x - 2.6, peer_center.y, 1.8),
+                    color: if *peer_online { "#0d9488".into() } else { "#94a3b8".into() },
+                    dashed: !*peer_online,
+                    animated: *peer_online,
+                });
+            }
+        }
+
+        // G. Live JIT Git Bundle Replication Arc + Badge between Source & Target Node Bays!
+        if let Some(rep) = latest_rep {
+            let find_center = |wid: &str| -> Option<IsoCoord> {
+                let w = wid.trim();
+                bay_centers
+                    .iter()
+                    .find(|(nid, lbl, _, _)| {
+                        w.eq_ignore_ascii_case(nid)
+                            || w.eq_ignore_ascii_case(lbl)
+                            || (w.eq_ignore_ascii_case("local") && *nid == topo.node_id)
+                    })
+                    .map(|(_, _, c, _)| *c)
+            };
+            if let (Some(src_c), Some(dst_c)) = (
+                find_center(&rep.source_worker_id),
+                find_center(&rep.target_worker_id),
+            ) {
+                primitives.push(RenderPrimitive::Connector {
+                    id: format!("conn_cluster_jit_sync_{}", rep.sync_generation),
+                    from: IsoCoord::new(src_c.x, src_c.y - 1.2, 2.75),
+                    to: IsoCoord::new(dst_c.x, dst_c.y - 1.2, 2.75),
+                    color: "#7c3aed".into(),
+                    dashed: !rep_fresh,
+                    animated: rep_fresh,
+                });
+                let size_str = format_compact_bytes(rep.bytes_transferred);
+                let dirty_str = if rep.dirty_snapshot { " · dirty" } else { "" };
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("badge_cluster_jit_sync_{}", rep.sync_generation),
+                    node_id: "cluster_mesh".into(),
+                    at: IsoCoord::new(
+                        (src_c.x + dst_c.x) * 0.5,
+                        (src_c.y + dst_c.y) * 0.5 - 1.3,
+                        3.55,
+                    ),
+                    text: format!("⚡ JIT {} · {size_str}{dirty_str}", rep.project_id),
+                    bg: if rep_fresh { "#7c3aed".into() } else { "#0f766e".into() },
+                    fg: "#ffffff".into(),
+                    pulse: rep_fresh,
+                    inspect: Some(InspectInfo {
+                        title: format!("JIT Git Bundle Sync — {}", rep.project_id),
+                        badge: format!("g{} · {size_str}", rep.sync_generation),
+                        accent: "#7c3aed".into(),
+                        subtitle: Some(format!(
+                            "{} → {}",
+                            resolve_display_worker_label(&rep.source_worker_id, Some(topo)),
+                            resolve_display_worker_label(&rep.target_worker_id, Some(topo))
+                        )),
+                        body: Some(format!("Target workspace: {}", rep.target_path)),
+                        fields: vec![
+                            (
+                                "Branch".into(),
+                                rep.branch.clone().unwrap_or_else(|| "(unborn)".into()),
+                            ),
+                            (
+                                "Dirty Working Tree".into(),
+                                if rep.dirty_snapshot { "synced".into() } else { "clean".into() },
+                            ),
+                            ("Payload".into(), size_str),
+                        ],
+                    }),
+                });
+            }
+        }
+
+        // H. Subtle dashed mesh telemetry wire from LEADER GATE (`history`) -> CLUSTER MESH west rim
+        if !bay_centers.is_empty() {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_leader_gate_to_cluster_mesh".into(),
+                from: IsoCoord::new(history_cell.x + 4.2, history_cell.y - 1.05, 0.85),
+                to: IsoCoord::new(mesh_cell.x, mesh_cell.y + 4.5, 0.95),
+                color: "#0891b2".into(),
+                dashed: true,
+                animated: ops_active || rep_fresh,
+            });
+        }
+
+        // I. Live System Ops Gate -> Cluster Mesh inspection wire when System Ops is active
+        if ops_active {
+            primitives.push(RenderPrimitive::Connector {
+                id: "conn_ops_gate_to_cluster_mesh".into(),
+                from: lane_ops_cell.add(8.0, 1.5, 3.6),
+                to: IsoCoord::new(mesh_cell.x + mesh_w * 0.5, mesh_cell.y + mesh_d, 1.6),
+                color: "#0284c7".into(),
+                dashed: true,
+                animated: true,
+            });
+        }
+
+        // J. Live Remote Execution conduits from each Peer Bay on Cluster Mesh -> Remote Builder on Project Cards!
+        for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
+            let slots = effective_builder_slots(proj);
+            let Some(remote_slot) = slots
+                .iter()
+                .find(|s| is_remote_worker_id(&s.worker_id, Some(topo)))
+            else {
+                continue;
+            };
+            let Some((_, _, peer_center, peer_online)) = bay_centers.iter().skip(1).find(
+                |(nid, lbl, _, _)| {
+                    remote_slot.worker_id.eq_ignore_ascii_case(nid)
+                        || remote_slot.worker_id.eq_ignore_ascii_case(lbl)
+                },
+            ) else {
+                continue;
+            };
+            let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
+            let is_busy = remote_slot.status == "busy";
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_cluster_peer_to_proj_{}", proj.id),
+                from: IsoCoord::new(peer_center.x, mesh_cell.y + mesh_d, 1.4),
+                to: pcell.add(8.0, 24.75, 1.0),
+                color: if *peer_online { "#0d9488".into() } else { "#dc2626".into() },
+                dashed: !is_busy,
+                animated: *peer_online && is_busy,
+            });
         }
     }
 

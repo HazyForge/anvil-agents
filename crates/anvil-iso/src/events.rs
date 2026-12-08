@@ -76,6 +76,7 @@ pub enum VizEventKind {
     WorkspaceTreeSnapshot,
     WorkspaceFileEdited,
     WorkspaceWorktreesSnapshot,
+    WorkspaceReplicated,
 }
 
 impl VizEventKind {
@@ -129,6 +130,7 @@ impl VizEventKind {
             Self::WorkspaceTreeSnapshot => "workspace_tree_snapshot",
             Self::WorkspaceFileEdited => "workspace_file_edited",
             Self::WorkspaceWorktreesSnapshot => "workspace_worktrees_snapshot",
+            Self::WorkspaceReplicated => "workspace_replicated",
         }
     }
 }
@@ -857,6 +859,23 @@ pub enum VizEvent {
         #[serde(default = "default_desired_worktree_limit")]
         desired_worktree_limit: u8,
     },
+    /// A project workspace was JIT-replicated across cluster peer nodes via git bundle transport.
+    WorkspaceReplicated {
+        project_id: String,
+        source_worker_id: String,
+        target_worker_id: String,
+        target_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_sha: Option<String>,
+        #[serde(default)]
+        dirty_snapshot: bool,
+        #[serde(default)]
+        bytes_transferred: u64,
+        #[serde(default)]
+        sync_generation: u64,
+    },
 }
 
 impl VizEvent {
@@ -910,6 +929,7 @@ impl VizEvent {
             Self::WorkspaceTreeSnapshot { .. } => VizEventKind::WorkspaceTreeSnapshot,
             Self::WorkspaceFileEdited { .. } => VizEventKind::WorkspaceFileEdited,
             Self::WorkspaceWorktreesSnapshot { .. } => VizEventKind::WorkspaceWorktreesSnapshot,
+            Self::WorkspaceReplicated { .. } => VizEventKind::WorkspaceReplicated,
         }
     }
 }

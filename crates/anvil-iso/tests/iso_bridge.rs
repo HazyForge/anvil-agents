@@ -2520,6 +2520,7 @@ fn multi_builder_concurrent_bays_render_distinct_scoped_leases_and_clean_host_la
         node_label: "ubuntu-wsl".into(),
         mesh_provider: "static".into(),
         peers: Vec::new(),
+        ..Default::default()
     }));
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
@@ -3857,6 +3858,152 @@ fn system_ops_gate_renders_building_eight_tool_board_and_live_tool_pulse_without
             .iter()
             .any(|r| r.flow_kind == "answer" && r.from_node_id == "lane_ops"),
         "expected outgoing answer arc from lane_ops"
+    );
+}
+
+#[test]
+fn cluster_mesh_renders_leader_and_archlinux_peer_with_jit_replication() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 7,
+        node_id: "node-wsl".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "static".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        self_capabilities: vec!["docker".into(), "linux".into(), "wsl".into()],
+        self_harnesses: vec!["agy".into(), "claude".into(), "codex".into(), "pi".into()],
+        peers: vec![anvil_iso::DaemonPeerViz {
+            node_id: "node-arch".into(),
+            label: "archlinux".into(),
+            role: "follower".into(),
+            mesh_provider: "static".into(),
+            online: true,
+            os: "linux".into(),
+            environment: "archlinux".into(),
+            capabilities: vec!["archlinux".into(), "linux".into()],
+            harnesses: vec!["codex".into()],
+        }],
+    }));
+
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "pulse-echo".into(),
+            name: "Pulse Echo".into(),
+            summary: "Cross-node Rust CLI".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        WorkspaceReplicated {
+            project_id: "pulse-echo".into(),
+            source_worker_id: "node-wsl".into(),
+            target_worker_id: "node-arch".into(),
+            target_path: "/var/lib/anvil-agentd/workspaces/pulse-echo".into(),
+            branch: Some("main".into()),
+            commit_sha: Some("abc1234".into()),
+            dirty_snapshot: true,
+            bytes_transferred: 4096,
+            sync_generation: 2,
+        }
+    );
+    iso_emit!(
+        engine,
+        ProjectPropertiesUpdated {
+            project_id: "pulse-echo".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "node-arch".into(),
+            workspace_path: Some("/var/lib/anvil-agentd/workspaces/pulse-echo".into()),
+            verified_git: true,
+            preferred_harness: "codex".into(),
+            preferred_model: "gpt-6.2-sol".into(),
+            builder_paused: false,
+            desired_worktree_limit: 2,
+        }
+    );
+
+    let scene = engine.render_scene();
+    let cluster_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "cluster_mesh")
+        .expect("draggable cluster_mesh station must be rendered when attached");
+
+    // Verify cluster_mesh never overlaps outbound_bus, global, scheduler, or project:0!
+    for other in &scene.nodes {
+        if other.node_id == "cluster_mesh" {
+            continue;
+        }
+        assert!(
+            !cluster_node.bounds.intersects_xy(&other.bounds, 0.5),
+            "cluster_mesh bounds {:?} must not overlap {} bounds {:?}",
+            cluster_node.bounds,
+            other.node_id,
+            other.bounds
+        );
+    }
+
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ModelTag { id, model_label, .. }
+                if id == "cluster_node_tag_0" && model_label == "ubuntu-wsl"
+        )),
+        "expected Leader ModelTag for ubuntu-wsl on cluster_mesh"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ModelTag { id, model_label, status, .. }
+                if id == "cluster_node_tag_1" && model_label == "archlinux" && status != "failed"
+        )),
+        "expected online Peer ModelTag for archlinux on cluster_mesh"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::FloorCaption { id, title, .. }
+                if id == "daemon_leader_port_caption" && title.contains("UBUNTU-WSL")
+        )),
+        "expected LEADER GATE caption to include host label UBUNTU-WSL"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+                if id == "conn_cluster_bus_0_1"
+        )),
+        "expected animated mesh interconnect bus between ubuntu-wsl and archlinux"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+                if id == "conn_cluster_jit_sync_2"
+        )),
+        "expected animated JIT git bundle sync connector for generation 2"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
+                if id == "badge_cluster_jit_sync_2" && text.contains("pulse-echo") && text.contains("dirty")
+        )),
+        "expected JIT sync badge on cluster_mesh"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, .. }
+                if id == "conn_cluster_peer_to_proj_pulse-echo"
+        )),
+        "expected live remote exec link from archlinux cluster bay to pulse-echo project card"
     );
 }
 
