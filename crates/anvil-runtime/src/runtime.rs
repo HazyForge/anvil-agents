@@ -4146,6 +4146,7 @@ impl AnvilRuntime {
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 let mut checkpoint_streak: HashMap<ProjectId, u32> = HashMap::new();
+                let mut builder_error_streak: HashMap<ProjectId, u32> = HashMap::new();
                 while let Some(trigger) = floor_rx.recv().await {
                     if !rt.leadership.is_leader() {
                         continue;
@@ -4171,8 +4172,11 @@ impl AnvilRuntime {
                         ProjectFloorTrigger::OutsideStackChanged { .. }
                         | ProjectFloorTrigger::UserDirective(_) => {
                             checkpoint_streak.remove(&pid);
+                            builder_error_streak.remove(&pid);
                         }
-                        ProjectFloorTrigger::ThreadCheckpoint { reason, .. } => {
+                        ProjectFloorTrigger::ThreadCheckpoint {
+                            reason, delta_text, ..
+                        } => {
                             if let Ok(Some(proj)) = rt.registry().get_project(&pid).await
                                 && proj.properties.builder_paused
                             {
@@ -4182,6 +4186,34 @@ impl AnvilRuntime {
                                 && lease.state.blocks_auto_dispatch()
                             {
                                 continue;
+                            }
+                            if reason.starts_with("agent_settled") {
+                                builder_error_streak.remove(&pid);
+                            }
+                            if reason.starts_with("builder_error:") {
+                                let count = builder_error_streak.entry(pid.clone()).or_insert(0);
+                                *count += 1;
+                                if *count > 3 {
+                                    let _ = rt.registry().set_builder_paused(&pid, true).await;
+                                    let excerpt: String = delta_text.trim().chars().take(280).collect();
+                                    let _ = rt
+                                        .outbound_bus()
+                                        .publish(
+                                            OutboundItem::blocker(
+                                                format!("project:{pid}"),
+                                                format!(
+                                                    "Paused automated recovery on `{pid}` after {count} consecutive builder runtime errors without operator input.\n\nLatest error:\n{excerpt}"
+                                                ),
+                                            )
+                                            .with_lane("project")
+                                            .with_project(pid.to_string())
+                                            .with_requires_reply(true)
+                                            .with_title("Builder Error Loop Guard"),
+                                        )
+                                        .await;
+                                    builder_error_streak.remove(&pid);
+                                    continue;
+                                }
                             }
                             if reason == "agent_settled" {
                                 let count = checkpoint_streak.entry(pid.clone()).or_insert(0);
@@ -4251,11 +4283,12 @@ impl AnvilRuntime {
             }));
         }
 
-        // 3. Builder CanonicalThreadEvent -> TrackedThread + Builder topic events + AgentSettled trigger.
+        // 3. Builder CanonicalThreadEvent -> TrackedThread + Builder topic events + AgentSettled/Error triggers.
         {
             let mut worker_rx = self.workers().subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
+                let mut error_deduper = BuilderErrorDeduper::default();
                 while let Ok(ev) = worker_rx.recv().await {
                     match ev {
                         CanonicalThreadEvent::ThreadStarted {
@@ -4470,16 +4503,102 @@ impl AnvilRuntime {
                             let (wid, harness) = rt
                                 .resolve_thread_worker_and_harness(&project_id, &thread_id)
                                 .await;
+                            let drained_delta = match rt
+                                .workers()
+                                .take_delta_since_last_check(&project_id, &wid, harness)
+                                .await
+                            {
+                                Ok(Some((delta, snap))) => {
+                                    let mut t = TrackedThread::new_managed(
+                                        snap.thread_id,
+                                        project_id.clone(),
+                                        snap.worker_id,
+                                        snap.harness_kind,
+                                        snap.session_ref,
+                                        snap.model,
+                                    );
+                                    t.status = ThreadStatus::Error;
+                                    t.rolling_summary = message.clone();
+                                    let _ = rt.registry().upsert_thread(t).await;
+                                    delta
+                                }
+                                _ => {
+                                    let mut t = rt
+                                        .registry()
+                                        .list_threads(&project_id)
+                                        .await
+                                        .ok()
+                                        .and_then(|threads| {
+                                            threads.into_iter().find(|t| {
+                                                t.thread_id == thread_id
+                                                    || (t.harness_kind == harness
+                                                        && t.worker_id == wid)
+                                            })
+                                        })
+                                        .unwrap_or_else(|| {
+                                            TrackedThread::new_managed(
+                                                thread_id.clone(),
+                                                project_id.clone(),
+                                                wid.clone(),
+                                                harness,
+                                                "",
+                                                String::new(),
+                                            )
+                                        });
+                                    t.status = ThreadStatus::Error;
+                                    t.rolling_summary = message.clone();
+                                    t.updated_at = Utc::now();
+                                    let _ = rt.registry().upsert_thread(t).await;
+                                    String::new()
+                                }
+                            };
+
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
-                                thread_id,
+                                thread_id: thread_id.clone(),
                                 worker_id: wid.to_string(),
                                 harness: harness.to_string(),
                                 model: String::new(),
                                 status: "error".to_string(),
                                 active_tool: None,
-                                rolling_summary: message,
+                                rolling_summary: message.clone(),
                             });
+
+                            if rt.leadership.is_leader()
+                                && error_deduper.should_wake(&project_id, &thread_id, &message)
+                            {
+                                let is_paused = rt
+                                    .registry()
+                                    .get_project(&project_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|p| p.properties.builder_paused);
+                                let blocks_auto = rt
+                                    .registry()
+                                    .get_active_lease_for_harness(&project_id, harness)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|l| l.state.blocks_auto_dispatch());
+                                if !is_paused && !blocks_auto {
+                                    let delta_text = if drained_delta.trim().is_empty() {
+                                        format!(
+                                            "Builder `{harness}` on worker `{wid}` (thread `{thread_id}`) failed with runtime error:\n{message}"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Builder `{harness}` on worker `{wid}` (thread `{thread_id}`) failed with runtime error:\n{message}\n\nRecent thread delta:\n{}",
+                                            drained_delta.trim()
+                                        )
+                                    };
+                                    let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
+                                        project_id: project_id.clone(),
+                                        reason: format!("builder_error:{harness}"),
+                                        delta_text,
+                                    });
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -6302,7 +6421,7 @@ impl RuntimeProjectSystemOpsBridge {
         let target_label = req.target_node.as_deref().unwrap_or("auto");
         let full_directive = format!(
             "[Delegated from Project Manager: `{}` | topic=`{}` | target_node=`{}`]\n{}\n\n\
-             Please inspect/prepare the environment directly using your tools (e.g. `inspect_cluster_nodes` + `run_ops_code`) and return a concise structured report stating clearly whether the node is READY (with exact verified paths/versions) or MANUAL_ACTION_REQUIRED.",
+             Diagnose the exact issue at hand with full context using whichever tools are actually necessary (`inspect_cluster_nodes`, `run_ops_code`, `install_browser_stack`, `run_browser_cua`, `browser_handoff`, etc.). NEVER treat offline-only checks (`codex login status`, `app-server initialize`, or `pi` `get_state`) as proof of live auth — verify live before claiming `READY:`. Return a concise structured report starting with `READY:` (with verified tool paths/versions and live-verified harness) or `MANUAL_BLOCKER:` (with any already-started login flow, exact device code / verification URL, and/or Live Browser Handoff session details).",
             req.project_id, req.topic, target_label, req.directive
         );
 
@@ -6465,5 +6584,94 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
         });
 
         Ok(report)
+    }
+}
+
+/// Deduplicates back-to-back `CanonicalThreadEvent::Error` frames emitted by a single failing
+/// builder turn (for example, Codex emits both an `"error"` notification and a `"turn/completed"`
+/// with `status: "failed"` milliseconds apart) so the Project Manager is woken once per failure.
+#[derive(Default)]
+struct BuilderErrorDeduper {
+    recent: HashMap<(ProjectId, String), (std::time::Instant, String)>,
+}
+
+impl BuilderErrorDeduper {
+    const SAME_MSG_WINDOW: Duration = Duration::from_secs(15);
+    const RAPID_SECONDARY_WINDOW: Duration = Duration::from_secs(3);
+
+    fn should_wake(&mut self, project_id: &ProjectId, thread_id: &str, message: &str) -> bool {
+        self.should_wake_at(project_id, thread_id, message, std::time::Instant::now())
+    }
+
+    fn should_wake_at(
+        &mut self,
+        project_id: &ProjectId,
+        thread_id: &str,
+        message: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        self.recent
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Self::SAME_MSG_WINDOW);
+        let key = (project_id.clone(), thread_id.to_string());
+        let normalized = message.trim().to_string();
+        if let Some((prev_ts, prev_msg)) = self.recent.get(&key) {
+            let elapsed = now.saturating_duration_since(*prev_ts);
+            if *prev_msg == normalized && elapsed < Self::SAME_MSG_WINDOW {
+                return false;
+            }
+            if elapsed < Self::RAPID_SECONDARY_WINDOW {
+                return false;
+            }
+        }
+        self.recent.insert(key, (now, normalized));
+        true
+    }
+}
+
+#[cfg(test)]
+mod builder_error_tests {
+    use super::*;
+
+    #[test]
+    fn builder_error_deduper_suppresses_back_to_back_duplicate_and_allows_new_thread_or_later_retry() {
+        let mut deduper = BuilderErrorDeduper::default();
+        let pid = ProjectId::new("hazy-trade");
+        let t0 = std::time::Instant::now();
+
+        // First Codex error wakes PM.
+        assert!(deduper.should_wake_at(
+            &pid,
+            "codex-thr-1",
+            "Your access token could not be refreshed because your refresh token was already used.",
+            t0,
+        ));
+        // Duplicate turn/completed(failed) 50ms later on same thread is suppressed.
+        assert!(!deduper.should_wake_at(
+            &pid,
+            "codex-thr-1",
+            "Your access token could not be refreshed because your refresh token was already used.",
+            t0 + Duration::from_millis(50),
+        ));
+        // Fallback secondary "codex turn failed" 200ms later on same thread is also suppressed.
+        assert!(!deduper.should_wake_at(
+            &pid,
+            "codex-thr-1",
+            "codex turn failed",
+            t0 + Duration::from_millis(200),
+        ));
+        // A different thread (e.g. after switching harness or restarting) wakes PM immediately.
+        assert!(deduper.should_wake_at(
+            &pid,
+            "codex-thr-2",
+            "Your access token could not be refreshed because your refresh token was already used.",
+            t0 + Duration::from_millis(500),
+        ));
+        // After the 15s dedupe window expires, a fresh error on the same thread wakes PM again.
+        assert!(deduper.should_wake_at(
+            &pid,
+            "codex-thr-1",
+            "Your access token could not be refreshed because your refresh token was already used.",
+            t0 + Duration::from_secs(16),
+        ));
     }
 }

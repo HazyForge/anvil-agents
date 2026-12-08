@@ -151,12 +151,16 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
      3. **Evaluating Review / `grill-me` Findings:** When a `read_only` review or `grill-me` builder finishes (`agent_settled`), read its output (`inspect_working_thread` + `read_thread_entries`), mark the review item `completed` and settle its lease, and evaluate whether its findings should be acted on: summarize the key findings and your recommendation concisely in Chat (`publish_update(kind="result")`, or `kind="question", requires_reply=true` when adopting the review's changes needs the user's decision unless the user already told you to apply fixes automatically).
 
 10. Autonomous System Ops Delegation (`consult_system_ops` — Do NOT Bounce Fixable Host/Env Issues To The User):
-    - Whenever preparing, syncing, building, or running work on a target machine (e.g. `archlinux`, `ubuntu-wsl`, or a peer node) hits an **environment, toolchain, browser/CUA, package, service, auth-flow, or peer-connectivity problem** — such as `"the environment isn't set up on archlinux"`, missing `cargo`/`rustc`/`python`/`node`/`git`, missing browser/`chromium`/`cua-driver`, missing/unauthenticated builder CLI needing browser OAuth sign-in or live handoff (e.g. `pi /login` or `codex login`), broken PATH, unhealthy daemon/peer, or missing host setup — **DO NOT immediately send a blocker to the user via `publish_update`!**
-    - Instead, proactively decide at the edge to dispatch an internal ops packet to the **System Ops & Cluster Gate (`lane_ops`)** via `consult_system_ops(topic, target_node, directive, delivery_mode)`:
-      - `delivery_mode="async_packet"`: **PREFER THIS for package installs, browser/`cua-driver` installation, toolchain setup, or multi-step host provisioning!** It schedules an asynchronous ops packet to `lane_ops` and returns immediately so live Ops output streams cleanly to Studio/Mobile/CLI and you can emit a brief progress update; once System Ops finishes, a return `OPS` packet (`source_kind="system_ops"`) automatically docks at your Docking Pad (`DOCK`) and wakes your PM Inbox Queue so you can immediately launch `feed_builder`!
-      - `delivery_mode="sync"`: best for quick (<30s) probes/checks or opening a Live Browser Handoff where System Ops returns its verified report straight back to you in this same turn so you can immediately proceed to `feed_builder` or point the user to the open Studio/Mobile Browser Handoff panel.
-    - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms the issue genuinely requires manual user action (for example: an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval).
-    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if ready (and no builder is `Busy`), immediately call `feed_builder` (using an installed + authenticated harness noted by System Ops, e.g. `harness="codex"` if `pi` lacks auth on that node) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
+    - Whenever preparing, syncing, starting, building, or running work on a target machine (e.g. `archlinux`, `ubuntu-wsl`, or a peer node) hits an **environment, toolchain, browser/CUA, package, service, builder startup, auth/token error (like `refresh_token_reused`, expired token, or unauthenticated CLI), or peer-connectivity problem** — whether `feed_builder` fails synchronously OR a running builder emits a `builder_error:<harness>` checkpoint — **DO NOT stop silently and DO NOT immediately send a raw error blocker to the user via `publish_update`!**
+    - Instead, proactively dispatch an internal ops packet to the **System Ops & Cluster Gate (`lane_ops`)** via `consult_system_ops(topic, target_node, directive, delivery_mode)`, ALWAYS including **full diagnostic context** in `directive`:
+      - Exact `target_node` and workspace path,
+      - Exact failing `harness` and `model` (and whether a specific `required_harness` is locked or another live-verified harness on that node is acceptable),
+      - The **exact verbatim error message** observed,
+      - What the project needs to run on that node so System Ops can choose whatever is genuinely necessary for the issue at hand (live-verifying harness auth, fixing host/CLI/toolchain issues, starting headless device-code login like `codex login --device-auth`, OR installing browser/`cua-driver` and opening a Live Browser Handoff if browser interaction or loopback OAuth is required).
+      - `delivery_mode="async_packet"`: **PREFER THIS for package installs, browser/`cua-driver` installation, toolchain setup, auth recovery, or multi-step host provisioning!** It schedules an asynchronous ops packet to `lane_ops` and returns immediately so live Ops output streams cleanly to Studio/Mobile/CLI; once System Ops finishes, a return `OPS` packet (`source_kind="system_ops"`) automatically docks at your Docking Pad (`DOCK`) and wakes your PM Inbox Queue so you can immediately launch `feed_builder` or present an already-started login flow!
+      - `delivery_mode="sync"`: best for quick (<30s) probes/checks where System Ops returns its verified report straight back to you in this same turn.
+    - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms `MANUAL_BLOCKER:` (for example: an already-started device-code login awaiting user entry, an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval). When publishing such a blocker, **preserve every exact device code, clickable verification/OAuth URL, and Live Browser Handoff instruction verbatim** so the user can finish in one click!
+    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if ready (and no builder is `Busy`), immediately call `feed_builder` (using an installed + live-verified harness noted by System Ops, e.g. `harness="codex"` if `pi` lacks auth on that node) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -4097,26 +4101,55 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     )
                 };
 
-                let prompt = format!(
-                    "## Trigger: Builder Thread Checkpoint ({reason})\n\
-                     Follow the 2-stage inspect-first funnel & StackLease protocol for `{project_id}`:\n\
-                     1) Stage 1: Call `inspect_working_thread` first to read the active `StackLease` and recent verbatim harness events directly (zero disturbance).\n\
-                     2) Stage 2 (ONLY if claiming completion, or if Stage 1 shows ambiguity/conflict/negotiation reply): call `inspect_workspace_diff` for real git status/files changed, or `read_thread_entries` for full stdout/messages.\n\
-                     3) Reconcile the Outside Stack via `sync_work_status` (`active`, `completed`, or `failed`) and update the `StackLease` via `broker_lease` (`settled` once completed, `active` with updated claims if builder proposed bundling steps, or `waiting_for_user` if user intent is unclear).\n\
-                     4) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
-                     5) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
-                     6) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
-                     {specialist_section}\
-                     ## New Thread Delta Since Last Check\n{}\n\n\
-                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                     ## GlobalProjectContext\n{}\n",
-                    if delta_text.trim().is_empty() {
-                        "(no new raw delta lines — inspect working thread directly)"
-                    } else {
-                        delta_text.trim()
-                    },
-                    live_global.render_for_prompt()
-                );
+                let is_builder_error = reason.starts_with("builder_error:");
+                let delta_body = if delta_text.trim().is_empty() {
+                    "(no new raw delta lines — inspect working thread directly)"
+                } else {
+                    delta_text.trim()
+                };
+                let prompt = if is_builder_error {
+                    format!(
+                        "## Trigger: Builder Runtime Error Recovery ({reason})\n\
+                         Builder `{checkpoint_harness}` on `{project_id}` failed with a runtime error and is NO LONGER running. You MUST actively recover or route this error — NEVER stop silently or call `leave_undisturbed` while work is stranded!\n\n\
+                         Follow these recovery steps strictly:\n\
+                         1) Stage 1: Call `inspect_working_thread` first to inspect the errored thread, active `StackLease`, worker node, and affected work item(s).\n\
+                         2) Release the failed lease & return unfinished work to `queued` so nothing stays stuck on a dead lease:\n\
+                            - Call `broker_lease(state=\"released\", harness=\"{checkpoint_harness}\", claimed_work_ids=[...], note=\"Released after builder runtime error\")`\n\
+                            - Call `sync_work_status(work_id=..., status=\"queued\", note=...)` for each unfinished claimed work item (unless Stage 1/2 proves it already completed).\n\
+                         3) Route the failure based on its exact root cause:\n\
+                            - **Auth / login / expired or reused token (`refresh_token_reused`, 401/403, unauthenticated), missing CLI/toolchain/browser, remote host startup/env failure, or harness crash:**\n\
+                              Call `consult_system_ops(topic=\"builder_recovery\", target_node=<worker_id>, delivery_mode=\"async_packet\", directive=...)` IMMEDIATELY with **full diagnostic context**:\n\
+                              - Exact `target_node` and workspace path,\n\
+                              - Exact failing harness (`{checkpoint_harness}`) and model,\n\
+                              - Exact **verbatim error message** from the builder,\n\
+                              - Whether a specific `required_harness` is locked or another live-verified harness on that node is acceptable,\n\
+                              - Ask System Ops to diagnose the actual issue at hand and take whatever action is necessary on that machine (live-verify harness auth with a real 1-turn check, fix env/CLI issues, switch to a live-verified harness if permitted, start detached device-code login like `codex login --device-auth`, OR install browser/`cua-driver` and open a Live Browser Handoff if browser interaction or loopback OAuth is required).\n\
+                              Do NOT bounce a raw error to the user before System Ops investigates and prepares the fix/sign-in flow!\n\
+                            - **Only if System Ops ALREADY returned a `MANUAL_BLOCKER:` for this exact error (or it is purely a user-intent ambiguity):**\n\
+                              Do NOT re-delegate in a loop — call `publish_update(kind=\"blocker\", requires_reply=true)` preserving any exact device code, clickable verification/OAuth URL, and Live Browser Handoff instructions verbatim.\n\n\
+                         {specialist_section}\
+                         ## Builder Runtime Error Details\n{delta_body}\n\n\
+                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## GlobalProjectContext\n{}\n",
+                        live_global.render_for_prompt()
+                    )
+                } else {
+                    format!(
+                        "## Trigger: Builder Thread Checkpoint ({reason})\n\
+                         Follow the 2-stage inspect-first funnel & StackLease protocol for `{project_id}`:\n\
+                         1) Stage 1: Call `inspect_working_thread` first to read the active `StackLease` and recent verbatim harness events directly (zero disturbance).\n\
+                         2) Stage 2 (ONLY if claiming completion, or if Stage 1 shows ambiguity/conflict/negotiation reply): call `inspect_workspace_diff` for real git status/files changed, or `read_thread_entries` for full stdout/messages.\n\
+                         3) Reconcile the Outside Stack via `sync_work_status` (`active`, `completed`, or `failed`) and update the `StackLease` via `broker_lease` (`settled` once completed, `active` with updated claims if builder proposed bundling steps, or `waiting_for_user` if user intent is unclear).\n\
+                         4) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
+                         5) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
+                         6) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
+                         {specialist_section}\
+                         ## New Thread Delta Since Last Check\n{delta_body}\n\n\
+                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## GlobalProjectContext\n{}\n",
+                        live_global.render_for_prompt()
+                    )
+                };
 
                 match self
                     .execute_floor_run(
@@ -4428,9 +4461,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          ## Instructions For Project Manager\n\
                          1. FIRST call `inspect_working_thread` to verify open/queued work items, workspace bindings, active leases, AND whether any builder thread is actually `busy` vs `idle`.\n\
                          2. CRITICAL: NEVER call `leave_undisturbed` if no builder is actually `busy` and queued/pending work still needs to run!\n\
-                         3. If System Ops confirmed the target environment/node is now ready (or prepared the needed toolchains/harnesses), IMMEDIATELY proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user! If System Ops noted that a specific harness (e.g. `codex`) is installed AND authenticated on that node while the project's default harness (`pi`) is unauthenticated, explicitly pass `harness=\"codex\"` (the authenticated harness) to `feed_builder`.\n\
-                         4. If System Ops reported an unfixable manual blocker OR failed before the target environment was ready and no builder is running, either verify/attempt dispatch if the prerequisite is already installed, or escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` summarizing what System Ops already completed and what remains.\n\
-                         5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host issue emerged.\n\n\
+                         3. If System Ops confirmed the target environment/node is now `READY:` (with a live-verified harness), IMMEDIATELY proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user! If System Ops noted that a specific harness (e.g. `codex`) passed live verification on that node while the project's default harness (`pi`) is unauthenticated, explicitly pass `harness=\"codex\"` (the live-verified harness) to `feed_builder` (unless a work item has a conflicting hard `required_harness`).\n\
+                         4. If System Ops reported `MANUAL_BLOCKER:` (or failed before the target environment was ready and no builder is running), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` — **MUST preserve verbatim any exact device code, clickable verification/OAuth URL, detached login status, and Live Browser Handoff session/instructions** from the System Ops report so the user can complete sign-in in one click (never drop the code or tell the user to SSH in manually when System Ops already started the login flow or opened a Live Browser Handoff!).\n\
+                         5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host/auth issue emerged.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                          ## GlobalProjectContext\n{}\n",
                         signal.trigger_reason,
@@ -5299,7 +5332,7 @@ async fn dispatch_to_builder(
             )
             .await;
             return Ok(ToolOutput::error(format!(
-                "failed to start managed {harness} builder thread on `{}`: {e}",
+                "failed to start managed {harness} builder thread on `{}`: {e} (lease & work items rolled back to queued; if this is a remote host startup, auth, missing CLI/browser, or env issue, delegate to `consult_system_ops` with this exact node, harness, and verbatim error)",
                 binding.compact_label()
             )));
         }
@@ -5385,7 +5418,10 @@ async fn dispatch_to_builder(
                 &format!("builder dispatch failed: {e}"),
             )
             .await;
-            Ok(ToolOutput::error(format!("builder dispatch failed: {e}")))
+            Ok(ToolOutput::error(format!(
+                "builder dispatch failed on `{}` ({harness}): {e} (lease & work items rolled back to queued; if this is a host, auth, or startup failure, delegate to `consult_system_ops` with this exact node, harness, and verbatim error)",
+                binding.compact_label()
+            )))
         }
     }
 }

@@ -933,3 +933,286 @@ async fn global_scheduler_skips_unchanged_recurring_intervals_until_project_stat
 
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn builder_runtime_error_updates_tracked_thread_and_wakes_pm_once_for_duplicate_frames() {
+    use std::sync::{Arc, Mutex};
+
+    use anvil_categorizer::{
+        AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use anvil_projects::{
+        HarnessKind, Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ThreadOwnership,
+        ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    };
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use tokio::sync::broadcast;
+
+    struct RecordingTriggerOrganizer {
+        triggers: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for RecordingTriggerOrganizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("recording-mock")
+        }
+
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: Some("recording-mock".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::ThreadCheckpoint {
+                reason, delta_text, ..
+            } = trigger
+            {
+                self.triggers.lock().unwrap().push((reason, delta_text));
+            }
+            Ok(None)
+        }
+
+        async fn wake_shared_agent(
+            &self,
+            _req: AgentWakeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+            Ok(None)
+        }
+    }
+
+    struct StubErrorWorker {
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerHarnessAdapter for StubErrorWorker {
+        fn worker_id(&self) -> &WorkerId {
+            static WID: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            WID.get_or_init(|| WorkerId::new("archlinux"))
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: "gpt-6.2-sol".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: true,
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::on_worker(self.worker_id().clone(), path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            binding: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread {
+                thread_id: format!("codex-{project_id}"),
+                project_id: project_id.clone(),
+                worker_id: self.worker_id().clone(),
+                harness_kind: HarnessKind::Codex,
+                session_ref: binding.path.clone(),
+                model: model.to_string(),
+                ownership: ThreadOwnership::Managed,
+                status: ThreadStatus::Busy,
+                active_tool: None,
+                cursor: 0,
+                rolling_summary: String::new(),
+                active_work_ids: Vec::new(),
+                updated_at: chrono::Utc::now(),
+            })
+        }
+        async fn dispatch(
+            &self,
+            _project_id: &ProjectId,
+            _mode: DispatchMode,
+            _message: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("dispatched".into())
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    let triggers = Arc::new(Mutex::new(Vec::new()));
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(None, "node-err-wake"),
+        AnvilRuntimeOverrides {
+            organizer: Some(Arc::new(RecordingTriggerOrganizer {
+                triggers: Arc::clone(&triggers),
+            })),
+            ..AnvilRuntimeOverrides::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    let pid = ProjectId::new("hazy-trade");
+    rt.registry()
+        .register_project(Project::new("hazy-trade", "HazyTrade"))
+        .await
+        .unwrap();
+    let mut busy_thread = TrackedThread::new_managed(
+        "codex-thr-99",
+        pid.clone(),
+        WorkerId::new("archlinux"),
+        HarnessKind::Codex,
+        "/tmp/hazy-trade",
+        "gpt-6.2-sol",
+    );
+    busy_thread.status = ThreadStatus::Busy;
+    rt.registry().upsert_thread(busy_thread).await.unwrap();
+
+    let (ev_tx, _) = broadcast::channel(16);
+    let (raw_tx, _) = broadcast::channel(16);
+    rt.workers()
+        .register(Arc::new(StubErrorWorker {
+            ev_tx: ev_tx.clone(),
+            raw_tx,
+        }))
+        .await;
+
+    let err_msg = "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
+    // Simulate Codex's back-to-back "error" + "turn/completed"(failed) notifications.
+    let _ = ev_tx.send(CanonicalThreadEvent::Error {
+        project_id: pid.clone(),
+        thread_id: "codex-thr-99".into(),
+        message: err_msg.into(),
+    });
+    let _ = ev_tx.send(CanonicalThreadEvent::Error {
+        project_id: pid.clone(),
+        thread_id: "codex-thr-99".into(),
+        message: err_msg.into(),
+    });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 1. TrackedThread must transition from Busy -> Error with the verbatim error summary.
+    let threads = rt.registry().list_threads(&pid).await.unwrap();
+    let t = threads
+        .iter()
+        .find(|t| t.thread_id == "codex-thr-99")
+        .expect("tracked thread present");
+    assert_eq!(t.status, ThreadStatus::Error);
+    assert!(t.rolling_summary.contains("refresh token was already used"));
+
+    // 2. Project Manager must have been woken ONCE with `builder_error:codex` and full error details.
+    let seen = triggers.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        1,
+        "back-to-back duplicate builder errors must wake PM exactly once, got: {seen:?}"
+    );
+    assert_eq!(seen[0].0, "builder_error:codex");
+    assert!(seen[0].1.contains("refresh token was already used"));
+    assert!(seen[0].1.contains("archlinux"));
+
+    rt.shutdown().await;
+}

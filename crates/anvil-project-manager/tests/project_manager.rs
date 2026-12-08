@@ -3526,3 +3526,160 @@ async fn failed_builder_start_rolls_back_active_work_item_and_releases_phantom_l
     assert_eq!(recent_leases.len(), 1);
     assert_eq!(recent_leases[0].state, LeaseState::Released);
 }
+
+#[tokio::test]
+async fn builder_error_checkpoint_releases_lease_requeues_work_and_routes_context_to_system_ops() {
+    use anvil_project_manager::{ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest};
+    use std::sync::Mutex;
+
+    struct RecordingOpsPort {
+        requests: Arc<Mutex<Vec<ProjectSystemOpsRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectSystemOpsPort for RecordingOpsPort {
+        async fn consult_system_ops(
+            &self,
+            req: ProjectSystemOpsRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectSystemOpsReport, String> {
+            self.requests.lock().unwrap().push(req);
+            Ok(ProjectSystemOpsReport {
+                packet_id: "ops-pkt-err1".into(),
+                dispatched_async: true,
+                summary: "Scheduled async ops recovery packet.".into(),
+                model: Some("mock-ops".into()),
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("hazy-trade");
+    let mut proj = Project::new("hazy-trade", "HazyTrade");
+    proj.properties.git_repo = anvil_projects::PropertyState::Acquired(
+        WorkspaceBinding::on_worker(
+            WorkerId::new("archlinux"),
+            "/var/lib/anvil-agentd/workspaces/hazy-trade",
+        )
+        .with_git_verified(true),
+    );
+    registry.register_project(proj).await.unwrap();
+    registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Add describe_state_summary", "Implement helper and tests"),
+        )
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(
+            &pid,
+            &WorkItemId::new("wi-1"),
+            WorkItemStatus::Active,
+            Some("dispatched to codex (archlinux)".into()),
+        )
+        .await
+        .unwrap();
+    let active_lease = StackLease::new(
+        "lease-ht-codex-1",
+        pid.clone(),
+        "codex-thr-99",
+        WorkerId::new("archlinux"),
+        HarnessKind::Codex,
+        1,
+        vec![WorkItemId::new("wi-1")],
+    );
+    registry.upsert_lease(active_lease).await.unwrap();
+
+    let ops_requests = Arc::new(Mutex::new(Vec::new()));
+    let ops_port = Arc::new(RecordingOpsPort {
+        requests: Arc::clone(&ops_requests),
+    });
+
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![
+            ToolCall::new(
+                "tc-rel",
+                "broker_lease",
+                json!({
+                    "claimed_work_ids": ["wi-1"],
+                    "state": "released",
+                    "harness": "codex",
+                    "note": "Released after codex refresh_token_reused runtime error"
+                }),
+            ),
+            ToolCall::new(
+                "tc-requeue",
+                "sync_work_status",
+                json!({
+                    "work_id": "wi-1",
+                    "status": "queued",
+                    "note": "Re-queued pending System Ops auth recovery on archlinux"
+                }),
+            ),
+            ToolCall::new(
+                "tc-ops",
+                "consult_system_ops",
+                json!({
+                    "topic": "builder_recovery",
+                    "target_node": "archlinux",
+                    "delivery_mode": "async_packet",
+                    "directive": "Codex on archlinux failed with refresh_token_reused. Verify live auth, start codex login --device-auth detached (or install browser/handoff if needed), and report back."
+                }),
+            ),
+        ],
+    ))
+    .push_response(ModelResponse::text(
+        "Released broken codex lease, re-queued wi-1, and delegated auth recovery to System Ops on archlinux.",
+    ));
+
+    let organizer = HarnessProjectOrganizer::new(mock.clone()).with_system_ops(ops_port);
+    let (ev_tx, _) = broadcast::channel(64);
+    let out = organizer
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "builder_error:codex".into(),
+                delta_text: "Builder `codex` on worker `archlinux` (thread `codex-thr-99`) failed with runtime error:\nYour access token could not be refreshed because your refresh token was already used.".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("builder_error trigger should run cleanly")
+        .expect("builder_error trigger should return output");
+    assert!(out.summary.contains("System Ops"));
+
+    // 1. Verify the PM received our dedicated Builder Runtime Error Recovery prompt with verbatim error.
+    let recorded = mock.recorded_requests();
+    let user_prompt = recorded[0]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == harness::prelude::Role::User)
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    assert!(
+        user_prompt.contains("Builder Runtime Error Recovery (builder_error:codex)"),
+        "expected dedicated builder error recovery prompt, got:\n{user_prompt}"
+    );
+    assert!(user_prompt.contains("refresh token was already used"));
+    assert!(user_prompt.contains("consult_system_ops"));
+
+    // 2. Verify lease was released, wi-1 is back in queued, and System Ops got the full context.
+    assert!(registry.list_active_leases(&pid).await.unwrap().is_empty());
+    let stack = registry.project_stack(&pid).await.unwrap();
+    assert!(stack.queued.iter().any(|w| w.id == WorkItemId::new("wi-1")));
+    let reqs = ops_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].target_node.as_deref(), Some("archlinux"));
+    assert_eq!(reqs[0].delivery_mode, "async_packet");
+    assert!(reqs[0].directive.contains("refresh_token_reused"));
+}
