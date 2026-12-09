@@ -973,36 +973,33 @@ dependencies = [
 [[package]]
 name = "harness"
 version = "0.1.0"
+source = "git+https://github.com/HazyForge/harness.git?branch=master#49bf15e4274757855bf1d05843751ee4ce3262a8"
 dependencies = [
- "harness",
  "harness-core",
  "harness-mcp",
  "harness-openai",
- "rmcp",
- "tokio",
 ]
 
 [[package]]
 name = "harness-core"
 version = "0.1.0"
+source = "git+https://github.com/HazyForge/harness.git?branch=master#49bf15e4274757855bf1d05843751ee4ce3262a8"
 dependencies = [
  "async-trait",
  "futures-core",
- "harness-core",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
 name = "harness-mcp"
 version = "0.1.0"
+source = "git+https://github.com/HazyForge/harness.git?branch=master#49bf15e4274757855bf1d05843751ee4ce3262a8"
 dependencies = [
  "async-trait",
  "harness-core",
- "harness-mcp",
  "rmcp",
  "serde_json",
  "tokio",
@@ -1011,6 +1008,7 @@ dependencies = [
 [[package]]
 name = "harness-openai"
 version = "0.1.0"
+source = "git+https://github.com/HazyForge/harness.git?branch=master#49bf15e4274757855bf1d05843751ee4ce3262a8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1567,12 +1565,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1909,12 +1901,10 @@ dependencies = [
  "indexmap",
  "jiff",
  "libc",
- "pastey",
  "percent-encoding",
  "pin-project-lite",
  "process-wrap",
  "reqwest 0.13.5",
- "schemars",
  "serde",
  "serde_json",
  "sha2",
@@ -1926,7 +1916,6 @@ dependencies = [
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
- "uuid",
 ]
 
 [[package]]
