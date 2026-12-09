@@ -1910,6 +1910,7 @@ impl AnvilRuntime {
             llm_configured: self.llm_status.configured,
             llm_provider: self.llm_status.provider.clone(),
             llm_model: self.llm_status.model.clone(),
+            llm_fallback_tiers: self.llm_status.fallback_tiers.clone(),
             llm_error: self.llm_status.error.clone(),
             mesh_provider: mesh.provider.to_string(),
             mesh_online: mesh.online,
@@ -5888,6 +5889,7 @@ struct ResolvedAiComponents {
     composer: Option<Arc<dyn OutboundComposer>>,
     discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops: Option<Arc<dyn SystemOpsAgent>>,
+    shared_model: Option<harness::prelude::FallbackModel>,
     llm_status: LlmProviderStatus,
 }
 
@@ -5905,10 +5907,13 @@ fn build_pipeline_on_existing_bus(
     let final_system_ops: Option<Arc<dyn SystemOpsAgent>> =
         ai.system_ops.clone().or_else(|| {
             if enable_live_llm {
-                build_live_openai_model().ok().map(|(model, _)| {
-                    Arc::new(HarnessSystemOpsAgent::new(model, runtime.clone()))
-                        as Arc<dyn SystemOpsAgent>
-                })
+                ai.shared_model
+                    .clone()
+                    .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
+                    .map(|model| {
+                        Arc::new(HarnessSystemOpsAgent::new(model, runtime.clone()))
+                            as Arc<dyn SystemOpsAgent>
+                    })
             } else {
                 None
             }
@@ -5921,18 +5926,21 @@ fn build_pipeline_on_existing_bus(
     let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
         ai.organizer.clone().or_else(|| {
             if enable_live_llm {
-                build_live_openai_model().ok().map(|(model, _)| {
-                    let mut org = HarnessProjectOrganizer::new(model)
-                        .with_workers(workers)
-                        .with_history(Arc::clone(&history))
-                        .with_outbound(
-                            Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
-                        );
-                    if let Some(ref bridge) = pm_ops_bridge {
-                        org = org.with_system_ops(Arc::clone(bridge));
-                    }
-                    Arc::new(org) as Arc<dyn ProjectStackOrganizer>
-                })
+                ai.shared_model
+                    .clone()
+                    .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
+                    .map(|model| {
+                        let mut org = HarnessProjectOrganizer::new(model)
+                            .with_workers(workers)
+                            .with_history(Arc::clone(&history))
+                            .with_outbound(
+                                Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
+                            );
+                        if let Some(ref bridge) = pm_ops_bridge {
+                            org = org.with_system_ops(Arc::clone(bridge));
+                        }
+                        Arc::new(org) as Arc<dyn ProjectStackOrganizer>
+                    })
             } else {
                 None
             }
@@ -6032,11 +6040,13 @@ fn resolve_ai_components(
             composer: comp_ov,
             discoverer: disc_ov,
             system_ops: ops_ov,
+            shared_model: None,
             llm_status: LlmProviderStatus {
                 configured: false,
                 provider: "disabled".to_string(),
                 model: "none".to_string(),
                 auth_source: "none".to_string(),
+                fallback_tiers: Vec::new(),
                 error: None,
             },
         };
@@ -6070,6 +6080,7 @@ fn resolve_ai_components(
                 composer: Some(comp),
                 discoverer: disc,
                 system_ops: ops_ov,
+                shared_model: Some(model),
                 llm_status: status,
             }
         }
@@ -6080,11 +6091,13 @@ fn resolve_ai_components(
             composer: comp_ov,
             discoverer: disc_ov,
             system_ops: ops_ov,
+            shared_model: None,
             llm_status: LlmProviderStatus {
                 configured: false,
                 provider: "unconfigured".to_string(),
                 model: "none".to_string(),
                 auth_source: "none".to_string(),
+                fallback_tiers: Vec::new(),
                 error: Some(err.to_string()),
             },
         },

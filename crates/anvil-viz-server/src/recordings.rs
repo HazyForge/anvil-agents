@@ -869,6 +869,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             provider: "codex-oauth-responses".into(),
             model: "gpt-6.2-sol".into(),
             auth_source: "anvil-agentd:node-ubuntu-leader".into(),
+            fallback_tiers: Vec::new(),
             error: None,
         },
         burst_config: BurstConfigDto::default(),

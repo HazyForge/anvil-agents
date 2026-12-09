@@ -1827,6 +1827,7 @@ async fn project_manager_delegates_archlinux_env_blocker_to_system_ops_sync_and_
             .peers
             .iter()
             .any(|p| p.label == "archlinux" && p.online)
+            && daemon_arch.runtime.leadership().leader_addr().is_some()
         {
             ready = true;
             break;
@@ -2097,6 +2098,7 @@ async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_acros
     );
     cfg_arch.node_label = Some("archlinux".into());
     cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.election_timeout = Duration::from_secs(2);
 
     let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
     assert!(daemon_wsl.runtime.leadership().is_leader());
@@ -2105,10 +2107,16 @@ async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_acros
     let mut ready = false;
     for _ in 0..80 {
         let cluster = daemon_wsl.runtime.cluster_status().await;
-        if cluster
-            .peers
-            .iter()
-            .any(|p| p.label == "archlinux" && p.online)
+        let arch_is_follower = matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        );
+        if daemon_wsl.runtime.leadership().is_leader()
+            && arch_is_follower
+            && cluster
+                .peers
+                .iter()
+                .any(|p| p.label == "archlinux" && p.online)
         {
             ready = true;
             break;

@@ -70,6 +70,8 @@ pub struct DaemonHealthDto {
     pub llm_configured: bool,
     pub llm_provider: String,
     pub llm_model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llm_fallback_tiers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_error: Option<String>,
     pub mesh_provider: String,

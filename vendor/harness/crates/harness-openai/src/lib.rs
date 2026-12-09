@@ -28,6 +28,11 @@ use reqwest::{Client, StatusCode, redirect};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+mod chat_completions;
+pub use chat_completions::{
+    DEFAULT_LOCAL_CHAT_COMPLETIONS_URL, OpenAiChatCompletionsBuilder, OpenAiChatCompletionsModel,
+};
+
 /// Default OpenAI developer Responses API endpoint (API key auth).
 pub const DEFAULT_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 
@@ -932,7 +937,7 @@ fn parse_sse_completed_response(bytes: &[u8]) -> Result<Value> {
     ))
 }
 
-fn sanitize_error_snippet(bytes: &[u8]) -> String {
+pub(crate) fn sanitize_error_snippet(bytes: &[u8]) -> String {
     let raw = String::from_utf8_lossy(bytes);
     if let Ok(v) = serde_json::from_str::<Value>(&raw)
         && let Some(msg) = v

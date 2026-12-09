@@ -22,7 +22,8 @@ pub mod adapters {
 
     #[cfg(feature = "openai")]
     pub use harness_openai::{
-        self as openai, JsonSchemaHook, OAuthFileAuth, OpenAiAuth, OpenAiResponsesBuilder,
-        OpenAiResponsesModel,
+        self as openai, DEFAULT_LOCAL_CHAT_COMPLETIONS_URL, JsonSchemaHook, OAuthFileAuth,
+        OpenAiAuth, OpenAiChatCompletionsBuilder, OpenAiChatCompletionsModel,
+        OpenAiResponsesBuilder, OpenAiResponsesModel,
     };
 }

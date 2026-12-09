@@ -112,6 +112,7 @@ Wants=anvil-netbird.service
 Type=simple
 WorkingDirectory=$DATA_DIR
 Environment=PATH=$SERVICE_PATH
+EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
 ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind 0.0.0.0:4180 --advertise http://${LEADER_IP}:4180 --node-label ubuntu-wsl --mesh static --failover availability --auth-mode local --peer http://${LEADER_IP}:4181
 Restart=always
 RestartSec=2
@@ -130,6 +131,7 @@ Wants=anvil-agentd.service
 Type=simple
 WorkingDirectory=$VIZ_DATA_DIR
 Environment=PATH=$SERVICE_PATH
+EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
 Environment=ANVIL_DAEMON_SOCKET=%t/anvil-agentd/daemon.sock
 Environment=ANVIL_VIZ_HOST=0.0.0.0
 Environment=ANVIL_VIZ_PORT=4177

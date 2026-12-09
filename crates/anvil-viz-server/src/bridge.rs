@@ -581,6 +581,7 @@ impl LiveBridge {
                         provider: "unconfigured".to_string(),
                         model: "none".to_string(),
                         auth_source: "none".to_string(),
+                        fallback_tiers: Vec::new(),
                         error: Some(err.to_string()),
                     },
                 ),
@@ -646,6 +647,7 @@ impl LiveBridge {
             provider: health.llm_provider,
             model: health.llm_model,
             auth_source: format!("anvil-agentd:{}", health.node.node_id),
+            fallback_tiers: health.llm_fallback_tiers,
             error: health.llm_error,
         };
 
@@ -683,6 +685,8 @@ impl LiveBridge {
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         let daemon_thread_harnesses: Arc<Mutex<std::collections::HashMap<String, String>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let fs_scan_inflight: Arc<Mutex<std::collections::HashSet<String>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
 
         let inner_bg = Arc::clone(&inner_arc);
         let log_bg = Arc::clone(&event_log);
@@ -691,6 +695,7 @@ impl LiveBridge {
         let fs_fp_bg = Arc::clone(&fs_fingerprints);
         let ws_map_bg = Arc::clone(&daemon_workspaces);
         let th_map_bg = Arc::clone(&daemon_thread_harnesses);
+        let fs_inflight_bg = Arc::clone(&fs_scan_inflight);
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
         let ops_runs_bg = Arc::clone(&ops_runs);
         let browser_handoffs_bg = Arc::clone(&browser_handoffs);
@@ -705,6 +710,7 @@ impl LiveBridge {
             let fs_fp = Arc::clone(&fs_fp_bg);
             let ws_map = Arc::clone(&ws_map_bg);
             let th_map = Arc::clone(&th_map_bg);
+            let fs_inflight = Arc::clone(&fs_inflight_bg);
             let reset_notify = Arc::clone(&reset_notify_bg);
             let ops_runs_live = Arc::clone(&ops_runs_bg);
             let browser_handoffs_live = Arc::clone(&browser_handoffs_bg);
@@ -720,19 +726,25 @@ impl LiveBridge {
                                 workspace_path: Some(ws),
                                 ..
                             } if !ws.trim().is_empty() => {
-                                ws_map
+                                let prev_ws = ws_map
                                     .lock()
                                     .await
                                     .insert(project_id.clone(), ws.clone());
-                                Some((
-                                    project_id.clone(),
-                                    ws.clone(),
-                                    String::new(),
-                                    String::new(),
-                                    String::new(),
-                                    false,
-                                    true,
-                                ))
+                                let already_scanned_same_ws = prev_ws.as_deref() == Some(ws.as_str())
+                                    && fs_fp.lock().await.contains_key(project_id);
+                                if already_scanned_same_ws {
+                                    None
+                                } else {
+                                    Some((
+                                        project_id.clone(),
+                                        ws.clone(),
+                                        String::new(),
+                                        String::new(),
+                                        String::new(),
+                                        false,
+                                        true,
+                                    ))
+                                }
                             }
                             VizEvent::BuilderThreadUpdated {
                                 thread_id,
@@ -829,12 +841,23 @@ impl LiveBridge {
                         )) = fs_scan_request
                         {
                             let ws_bg = PathBuf::from(&ws_path);
-                            if ws_bg.exists() {
-                                let prev_fp = fs_fp.lock().await.get(&pid_str).cloned();
-                                let ws_str_bg = ws_path.clone();
-                                let sum_bg = summary.clone();
-                                if let Ok((delta, worktrees)) =
-                                    tokio::task::spawn_blocking(move || {
+                            // Run workspace tree/diff scans off the daemon event-pump critical path
+                            // (with per-project in-flight deduplication) so large repos NEVER stall
+                            // live Studio event streaming!
+                            if ws_bg.exists()
+                                && fs_inflight.lock().await.insert(pid_str.clone())
+                            {
+                                let fs_fp_task = Arc::clone(&fs_fp);
+                                let fs_inflight_task = Arc::clone(&fs_inflight);
+                                let log_task = Arc::clone(&log);
+                                let tx_task = tx.clone();
+                                let gc_prompt_task = global_context_prompt.clone();
+                                let gc_task = global_context.clone();
+                                tokio::spawn(async move {
+                                    let prev_fp = fs_fp_task.lock().await.get(&pid_str).cloned();
+                                    let ws_str_bg = ws_path.clone();
+                                    let sum_bg = summary.clone();
+                                    let scan_res = tokio::task::spawn_blocking(move || {
                                         let delta = crate::fs_tree::scan_workspace_delta(
                                             &ws_bg,
                                             prev_fp.as_ref(),
@@ -849,60 +872,64 @@ impl LiveBridge {
                                             crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg);
                                         (delta, worktrees)
                                     })
-                                    .await
-                                {
-                                    fs_fp.lock().await.insert(pid_str.clone(), delta.fingerprint);
-                                    if is_initial_bind || !delta.changed_paths.is_empty() {
-                                        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
-                                            project_id: pid_str.clone(),
-                                            workspace_path: ws_path.clone(),
-                                            entries: delta.entries,
-                                        };
-                                        log.write().await.push(snap_viz.clone());
-                                        let _ = tx.send(ServerWireMsg::Event {
-                                            event: snap_viz,
-                                            global_context_prompt: global_context_prompt.clone(),
-                                            global_context: global_context.clone(),
-                                        });
-
-                                        if !is_initial_bind && !delta.changed_paths.is_empty() {
-                                            let edit_viz = VizEvent::WorkspaceFileEdited {
+                                    .await;
+                                    fs_inflight_task.lock().await.remove(&pid_str);
+                                    if let Ok((delta, worktrees)) = scan_res {
+                                        fs_fp_task
+                                            .lock()
+                                            .await
+                                            .insert(pid_str.clone(), delta.fingerprint);
+                                        if is_initial_bind || !delta.changed_paths.is_empty() {
+                                            let snap_viz = VizEvent::WorkspaceTreeSnapshot {
                                                 project_id: pid_str.clone(),
-                                                harness,
-                                                tool_name,
-                                                paths: delta.changed_paths,
-                                                statuses: delta.changed_statuses,
-                                                added_lines: delta.total_added,
-                                                removed_lines: delta.total_removed,
-                                                diff_previews: delta.diff_previews,
+                                                workspace_path: ws_path.clone(),
+                                                entries: delta.entries,
                                             };
-                                            log.write().await.push(edit_viz.clone());
-                                            let _ = tx.send(ServerWireMsg::Event {
-                                                event: edit_viz,
-                                                global_context_prompt: global_context_prompt
-                                                    .clone(),
-                                                global_context: global_context.clone(),
+                                            log_task.write().await.push(snap_viz.clone());
+                                            let _ = tx_task.send(ServerWireMsg::Event {
+                                                event: snap_viz,
+                                                global_context_prompt: gc_prompt_task.clone(),
+                                                global_context: gc_task.clone(),
                                             });
-                                        }
 
-                                        if !worktrees.is_empty() {
-                                            let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
-                                                project_id: pid_str,
-                                                active_workspace_path: ws_path,
-                                                staged_worktree_path: None,
-                                                worktrees,
-                                                desired_worktree_limit:
-                                                    anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
-                                            };
-                                            log.write().await.push(wt_viz.clone());
-                                            let _ = tx.send(ServerWireMsg::Event {
-                                                event: wt_viz,
-                                                global_context_prompt,
-                                                global_context,
-                                            });
+                                            if !is_initial_bind && !delta.changed_paths.is_empty() {
+                                                let edit_viz = VizEvent::WorkspaceFileEdited {
+                                                    project_id: pid_str.clone(),
+                                                    harness,
+                                                    tool_name,
+                                                    paths: delta.changed_paths,
+                                                    statuses: delta.changed_statuses,
+                                                    added_lines: delta.total_added,
+                                                    removed_lines: delta.total_removed,
+                                                    diff_previews: delta.diff_previews,
+                                                };
+                                                log_task.write().await.push(edit_viz.clone());
+                                                let _ = tx_task.send(ServerWireMsg::Event {
+                                                    event: edit_viz,
+                                                    global_context_prompt: gc_prompt_task.clone(),
+                                                    global_context: gc_task.clone(),
+                                                });
+                                            }
+
+                                            if !worktrees.is_empty() {
+                                                let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                                                    project_id: pid_str,
+                                                    active_workspace_path: ws_path,
+                                                    staged_worktree_path: None,
+                                                    worktrees,
+                                                    desired_worktree_limit:
+                                                        anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
+                                                };
+                                                log_task.write().await.push(wt_viz.clone());
+                                                let _ = tx_task.send(ServerWireMsg::Event {
+                                                    event: wt_viz,
+                                                    global_context_prompt: gc_prompt_task,
+                                                    global_context: gc_task,
+                                                });
+                                            }
                                         }
                                     }
-                                }
+                                });
                             }
                         }
                     }

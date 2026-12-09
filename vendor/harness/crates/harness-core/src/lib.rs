@@ -19,6 +19,7 @@ pub mod adapters;
 pub mod config;
 pub mod error;
 pub mod event;
+pub mod fallback;
 pub mod hook;
 pub mod memory;
 pub mod model;
@@ -37,6 +38,11 @@ pub use event::{
     ChannelStream, EventReceiver, EventSender, EventStream, HarnessEvent, ModelStreamEvent,
     event_channel,
 };
+pub use fallback::{
+    DEFAULT_AUTH_COOLDOWN, DEFAULT_RATE_LIMIT_COOLDOWN, DEFAULT_TRANSIENT_COOLDOWN, FailoverKind,
+    FallbackModel, FallbackTier, FallbackTierStatus, META_FALLBACK_PRIMARY_ERROR,
+    META_FALLBACK_TIER, META_FALLBACK_USED, ReloadableModel, classify_failover_error,
+};
 pub use hook::{Hook, HookAction, HookRegistry, ToolHookAction};
 pub use memory::SessionStore;
 pub use model::{
@@ -54,9 +60,10 @@ pub use types::{
 /// Convenient imports for downstream crates extending the harness.
 pub mod prelude {
     pub use crate::{
-        ChannelStream, EventReceiver, EventSender, EventStream, FnTool, Harness, HarnessBuilder,
-        HarnessConfig, HarnessError, HarnessEvent, Hook, HookAction, HookRegistry, Message, Model,
-        ModelRequest, ModelResponse, ModelStream, ModelStreamEvent, Plugin, PluginRegistrar,
+        ChannelStream, EventReceiver, EventSender, EventStream, FailoverKind, FallbackModel,
+        FallbackTier, FallbackTierStatus, FnTool, Harness, HarnessBuilder, HarnessConfig,
+        HarnessError, HarnessEvent, Hook, HookAction, HookRegistry, Message, Model, ModelRequest,
+        ModelResponse, ModelStream, ModelStreamEvent, Plugin, PluginRegistrar, ReloadableModel,
         Result, Role, RunContext, RunOutput, SessionStore, State, StopReason, Tool, ToolCall,
         ToolHookAction, ToolOutput, ToolRegistry, ToolSpec, Usage, Value, async_trait,
         collect_model_stream, event_channel, json, model_stream_from_events,
