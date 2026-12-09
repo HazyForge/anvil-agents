@@ -23,7 +23,9 @@ use crate::workspace::{
     create_local_git_worktree, inspect_local_worktrees, remove_local_git_worktree,
     sanitize_worktree_slug,
 };
-use crate::workspace_sync::{WorkspaceReplicationPort, WorkspaceReplicationReport};
+use crate::workspace_sync::{
+    PathSyncReport, WorkspaceReplicationPort, WorkspaceReplicationReport,
+};
 
 type AdapterKey = (WorkerId, HarnessKind);
 type AdapterMap = HashMap<AdapterKey, Arc<dyn WorkerHarnessAdapter>>;
@@ -356,6 +358,31 @@ impl WorkerRegistry {
             source_path,
             target_worker,
             target_path,
+        )
+        .await
+    }
+
+    /// Copy or sync any path (git repo, non-git directory, or single file) Just-In-Time from
+    /// `source_worker:source_path` to `target_worker:target_path` over Anvil's authenticated mesh.
+    pub async fn sync_path_between_nodes(
+        &self,
+        source_worker: &WorkerId,
+        source_path: &str,
+        target_worker: &WorkerId,
+        target_path: &str,
+        exclude_build_artifacts: bool,
+    ) -> Result<PathSyncReport> {
+        let port = self.replicator.read().await.clone().ok_or_else(|| {
+            WorkerError::Process(
+                "cross-node path sync is unavailable in standalone single-node mode".into(),
+            )
+        })?;
+        port.sync_path_between_nodes(
+            source_worker,
+            source_path,
+            target_worker,
+            target_path,
+            exclude_build_artifacts,
         )
         .await
     }

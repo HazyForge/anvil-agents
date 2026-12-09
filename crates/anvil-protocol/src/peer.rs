@@ -251,6 +251,55 @@ pub struct PeerRepoBundleApplyResponse {
     pub error: Option<String>,
 }
 
+/// Request sent to `POST /v1/peer/fs/export` to package any arbitrary file or directory on a peer
+/// as a gzip-compressed tar archive for Just-In-Time over-the-wire transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsExportRequest {
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub exclude_build_artifacts: bool,
+}
+
+/// Response from `POST /v1/peer/fs/export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsExportResponse {
+    pub ok: bool,
+    pub resolved_path: String,
+    pub entry_kind: String,
+    #[serde(default)]
+    pub files_count: usize,
+    #[serde(default)]
+    pub uncompressed_bytes: u64,
+    #[serde(default)]
+    pub archive_bytes_len: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub archive_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request sent to `POST /v1/peer/fs/apply` to unpack a tar.gz path archive cleanly on a peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsApplyRequest {
+    pub target_path: String,
+    pub entry_kind: String,
+    pub archive_base64: String,
+}
+
+/// Response from `POST /v1/peer/fs/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsApplyResponse {
+    pub ok: bool,
+    pub resolved_path: String,
+    pub entry_kind: String,
+    #[serde(default)]
+    pub files_extracted: usize,
+    #[serde(default)]
+    pub bytes_extracted: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Transparent Follower -> Leader request forwarding envelope so mobile/TUI clients connected
 /// to any peer work seamlessly without knowing which peer currently holds leadership.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

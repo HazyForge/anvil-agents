@@ -15,6 +15,7 @@ use anvil_protocol::{
     ClientRequest, ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodeId,
     NodePlatform, OpsCodeExecRequest, OpsCodeNodeResult, PeerBrowserRpcRequest,
     PeerBrowserRpcResponse, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
+    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsExportRequest, PeerFsExportResponse,
     PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteResponse, WireError,
@@ -24,8 +25,10 @@ use anvil_runtime::{
     AnvilRuntime, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
 };
 use anvil_workers::{
-    WorkerError, WorkspaceReplicationPort, WorkspaceReplicationReport, apply_local_repo_bundle,
-    decode_bundle_base64, export_local_repo_bundle, inspect_local_repo_state,
+    DEFAULT_MAX_PATH_ARCHIVE_BYTES, PathSyncReport, WorkerError, WorkspaceReplicationPort,
+    WorkspaceReplicationReport, apply_local_path_archive, apply_local_repo_bundle,
+    decode_bundle_base64, export_local_path_archive, export_local_repo_bundle,
+    inspect_local_repo_state,
 };
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -1479,6 +1482,70 @@ impl PeerMeshManager {
         }
         Ok(body)
     }
+
+    async fn fetch_remote_fs_export(
+        &self,
+        peer_addr: &str,
+        req: &PeerFsExportRequest,
+    ) -> std::result::Result<PeerFsExportResponse, WorkerError> {
+        let client = self.repo_http_client();
+        let url = format!("{}/v1/peer/fs/export", peer_addr.trim_end_matches('/'));
+        let resp = self
+            .with_cluster_token(client.post(&url).json(req))
+            .send()
+            .await
+            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Process(format!(
+                "POST {url} returned HTTP {status}: {text}"
+            )));
+        }
+        let body = resp
+            .json::<PeerFsExportResponse>()
+            .await
+            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        if !body.ok {
+            return Err(WorkerError::Process(
+                body.error
+                    .unwrap_or_else(|| "remote path archive export failed".into()),
+            ));
+        }
+        Ok(body)
+    }
+
+    async fn post_remote_fs_apply(
+        &self,
+        peer_addr: &str,
+        req: &PeerFsApplyRequest,
+    ) -> std::result::Result<PeerFsApplyResponse, WorkerError> {
+        let client = self.repo_http_client();
+        let url = format!("{}/v1/peer/fs/apply", peer_addr.trim_end_matches('/'));
+        let resp = self
+            .with_cluster_token(client.post(&url).json(req))
+            .send()
+            .await
+            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Process(format!(
+                "POST {url} returned HTTP {status}: {text}"
+            )));
+        }
+        let body = resp
+            .json::<PeerFsApplyResponse>()
+            .await
+            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        if !body.ok {
+            return Err(WorkerError::Process(
+                body.error
+                    .unwrap_or_else(|| "remote path archive apply failed".into()),
+            ));
+        }
+        Ok(body)
+    }
 }
 
 #[async_trait]
@@ -1666,6 +1733,187 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             incremental: exported.incremental,
             skipped_up_to_date: exported.skipped_up_to_date,
             restored_files_count: applied.restored_files_count,
+        })
+    }
+
+    async fn sync_path_between_nodes(
+        &self,
+        source_worker: &WorkerId,
+        source_path: &str,
+        target_worker: &WorkerId,
+        target_path: &str,
+        exclude_build_artifacts: bool,
+    ) -> anvil_workers::Result<PathSyncReport> {
+        let src_trimmed = source_path.trim();
+        let dst_trimmed = target_path.trim();
+        if src_trimmed.is_empty() || dst_trimmed.is_empty() {
+            return Err(WorkerError::InvalidArgument(
+                "both source_path and target_path must be non-empty".into(),
+            ));
+        }
+
+        let workers = self.runtime.workers();
+        let resolved_src = workers.resolve_worker_id(source_worker.as_str()).await;
+        let resolved_dst = workers.resolve_worker_id(target_worker.as_str()).await;
+        let source_is_local = workers.is_local_worker(&resolved_src).await;
+        let target_is_local = workers.is_local_worker(&resolved_dst).await;
+        let self_id = WorkerId::new(self.runtime.identity().node_id.as_str());
+        let self_label = self.runtime.identity().label.clone();
+
+        let (canonical_src, src_label, src_addr_opt) = if source_is_local {
+            (self_id.clone(), self_label.clone(), None)
+        } else {
+            let (wid, label, addr) = self.resolve_peer_for_worker(&resolved_src).await?;
+            (wid, label, Some(addr))
+        };
+        let (canonical_dst, dst_label, dst_addr_opt) = if target_is_local {
+            (self_id.clone(), self_label.clone(), None)
+        } else {
+            let (wid, label, addr) = self.resolve_peer_for_worker(&resolved_dst).await?;
+            (wid, label, Some(addr))
+        };
+
+        // 1. Check whether the source path is a Git repository. If so (and copying across nodes),
+        //    automatically use Anvil's canonical incremental Git bundle + dirty snapshot transfer!
+        let src_git_state = if let Some(ref src_addr) = src_addr_opt {
+            self.fetch_remote_repo_state(
+                src_addr,
+                &PeerRepoStateRequest {
+                    project_id: "path-sync".to_string(),
+                    path: Some(src_trimmed.to_string()),
+                },
+            )
+            .await
+            .ok()
+        } else {
+            inspect_local_repo_state(src_trimmed)
+                .await
+                .ok()
+                .map(|s| PeerRepoStateResponse {
+                    resolved_path: s.resolved_path,
+                    exists: s.exists,
+                    is_git_repo: s.is_git_repo,
+                    branch: s.branch,
+                    head_commit: s.head_commit,
+                    sync_commit: s.sync_commit,
+                    is_dirty: s.is_dirty,
+                    changed_files_count: s.changed_files_count,
+                    known_oids: s.known_oids,
+                })
+        };
+
+        if let Some(ref st) = src_git_state
+            && st.exists
+            && st.is_git_repo
+            && canonical_src != canonical_dst
+        {
+            let synthetic_pid = ProjectId::new(
+                std::path::Path::new(dst_trimmed)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("synced-repo"),
+            );
+            let rep = self
+                .replicate_workspace(
+                    &synthetic_pid,
+                    &canonical_src,
+                    src_trimmed,
+                    &canonical_dst,
+                    Some(dst_trimmed),
+                )
+                .await?;
+            return Ok(PathSyncReport {
+                mode: "git_bundle".to_string(),
+                source_worker: canonical_src,
+                source_label: src_label,
+                source_path: rep.source_path,
+                target_worker: canonical_dst,
+                target_label: rep.target_label,
+                target_path: rep.target_path,
+                entry_kind: "git_repo".to_string(),
+                files_transferred: rep.restored_files_count,
+                bytes_transferred: rep.bytes_transferred,
+                incremental: rep.incremental,
+                skipped_up_to_date: rep.skipped_up_to_date,
+                branch: rep.branch,
+                head_commit: rep.head_commit,
+            });
+        }
+
+        // 2. Otherwise (non-git directory, single file, or same-node copy): transfer via pure-Rust
+        //    gzip-compressed tar archive over Anvil's authenticated mesh (`/v1/peer/fs/{export,apply}`).
+        let exported = if let Some(ref src_addr) = src_addr_opt {
+            self.fetch_remote_fs_export(
+                src_addr,
+                &PeerFsExportRequest {
+                    path: src_trimmed.to_string(),
+                    exclude_build_artifacts,
+                },
+            )
+            .await?
+        } else {
+            let exp = export_local_path_archive(
+                src_trimmed,
+                exclude_build_artifacts,
+                DEFAULT_MAX_PATH_ARCHIVE_BYTES,
+            )
+            .await?;
+            let archive_base64 = exp.archive_base64();
+            let archive_bytes_len = exp.archive_bytes.len();
+            PeerFsExportResponse {
+                ok: true,
+                resolved_path: exp.resolved_path,
+                entry_kind: exp.entry_kind,
+                files_count: exp.files_count,
+                uncompressed_bytes: exp.uncompressed_bytes,
+                archive_bytes_len,
+                archive_base64,
+                error: None,
+            }
+        };
+
+        let applied = if let Some(ref dst_addr) = dst_addr_opt {
+            self.post_remote_fs_apply(
+                dst_addr,
+                &PeerFsApplyRequest {
+                    target_path: dst_trimmed.to_string(),
+                    entry_kind: exported.entry_kind.clone(),
+                    archive_base64: exported.archive_base64.clone(),
+                },
+            )
+            .await?
+        } else {
+            let raw = decode_bundle_base64(&exported.archive_base64)?;
+            let app = apply_local_path_archive(dst_trimmed, &exported.entry_kind, &raw).await?;
+            PeerFsApplyResponse {
+                ok: true,
+                resolved_path: app.resolved_path,
+                entry_kind: app.entry_kind,
+                files_extracted: app.files_extracted,
+                bytes_extracted: app.bytes_extracted,
+                error: None,
+            }
+        };
+
+        Ok(PathSyncReport {
+            mode: if canonical_src == canonical_dst {
+                "local_copy".to_string()
+            } else {
+                "tar_gz".to_string()
+            },
+            source_worker: canonical_src,
+            source_label: src_label,
+            source_path: exported.resolved_path,
+            target_worker: canonical_dst,
+            target_label: dst_label,
+            target_path: applied.resolved_path,
+            entry_kind: applied.entry_kind,
+            files_transferred: applied.files_extracted,
+            bytes_transferred: exported.archive_bytes_len,
+            incremental: false,
+            skipped_up_to_date: false,
+            branch: None,
+            head_commit: None,
         })
     }
 }

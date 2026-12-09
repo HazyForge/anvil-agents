@@ -7,7 +7,8 @@ use std::sync::Arc;
 use anvil_protocol::{
     BrowserHandoffInput, ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface,
     DaemonWireFrame, PeerBrowserRpcRequest, PeerEventsResponse, PeerForwardRequest,
-    PeerForwardResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
+    PeerForwardResponse, PeerFsApplyRequest, PeerFsApplyResponse, PeerFsExportRequest,
+    PeerFsExportResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerVoteRequest, SubscriptionTopic, WireError,
     WireErrorCode,
@@ -132,6 +133,15 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route(
             "/v1/peer/repo/apply",
             post(peer_repo_apply).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        // Peer-to-peer JIT arbitrary file/directory tar.gz copy over the wire
+        .route(
+            "/v1/peer/fs/export",
+            post(peer_fs_export).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/peer/fs/apply",
+            post(peer_fs_apply).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .layer(cors)
         .with_state(Arc::new(state))
@@ -1305,6 +1315,117 @@ async fn peer_repo_apply(
                 sync_commit: None,
                 dirty_restored: false,
                 restored_files_count: 0,
+                error: Some(err.to_string()),
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
+}
+
+async fn peer_fs_export(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerFsExportRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    match anvil_workers::export_local_path_archive(
+        &req.path,
+        req.exclude_build_artifacts,
+        anvil_workers::DEFAULT_MAX_PATH_ARCHIVE_BYTES,
+    )
+    .await
+    {
+        Ok(exp) => {
+            let archive_base64 = exp.archive_base64();
+            let archive_bytes_len = exp.archive_bytes.len();
+            let body = PeerFsExportResponse {
+                ok: true,
+                resolved_path: exp.resolved_path,
+                entry_kind: exp.entry_kind,
+                files_count: exp.files_count,
+                uncompressed_bytes: exp.uncompressed_bytes,
+                archive_bytes_len,
+                archive_base64,
+                error: None,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => {
+            let body = PeerFsExportResponse {
+                ok: false,
+                resolved_path: req.path,
+                entry_kind: "unknown".to_string(),
+                files_count: 0,
+                uncompressed_bytes: 0,
+                archive_bytes_len: 0,
+                archive_base64: String::new(),
+                error: Some(err.to_string()),
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
+}
+
+async fn peer_fs_apply(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerFsApplyRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let archive_bytes = match anvil_workers::decode_bundle_base64(&req.archive_base64) {
+        Ok(b) => b,
+        Err(err) => {
+            let body = PeerFsApplyResponse {
+                ok: false,
+                resolved_path: req.target_path,
+                entry_kind: req.entry_kind,
+                files_extracted: 0,
+                bytes_extracted: 0,
+                error: Some(err.to_string()),
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            );
+        }
+    };
+    match anvil_workers::apply_local_path_archive(&req.target_path, &req.entry_kind, &archive_bytes)
+        .await
+    {
+        Ok(applied) => {
+            let body = PeerFsApplyResponse {
+                ok: true,
+                resolved_path: applied.resolved_path,
+                entry_kind: applied.entry_kind,
+                files_extracted: applied.files_extracted,
+                bytes_extracted: applied.bytes_extracted,
+                error: None,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => {
+            let body = PeerFsApplyResponse {
+                ok: false,
+                resolved_path: req.target_path,
+                entry_kind: req.entry_kind,
+                files_extracted: 0,
+                bytes_extracted: 0,
                 error: Some(err.to_string()),
             };
             (

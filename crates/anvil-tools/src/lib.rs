@@ -519,6 +519,17 @@ pub enum ProjectManagerTool {
         desc = "Delegate an internal host, environment, toolchain, or peer-node ops packet directly to the System Ops & Cluster Gate (`lane_ops`) — either `sync` (wait for System Ops' live report so you can continue immediately) or `async_packet` (schedule an async packet whose return report docks back at this project's PM Inbox Queue automatically)."
     )]
     ConsultSystemOps,
+    #[tool(
+        name = "sync_path_between_nodes",
+        label = "sync",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 4,
+        col = 3,
+        mutates_stack = false,
+        desc = "Copy or sync any path (git repository via incremental git bundle + dirty snapshot, or arbitrary directory/file via pure-Rust tar.gz) Just-In-Time from any cluster node to any other node over Anvil's authenticated wire."
+    )]
+    SyncPathBetweenNodes,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -797,6 +808,19 @@ pub enum SystemOpsTool {
         desc = "Open, inspect, relay a localhost OAuth callback to, or close an interactive Live Browser Handoff session in Studio/Mobile so the human user can complete sign-ins, OAuth consents (like `pi /login` or `codex login`), MFA, or CAPTCHAs safely on any node."
     )]
     BrowserHandoff,
+
+    // Row 3 — Peer-to-Peer Wire Transfer
+    #[tool(
+        name = "sync_path_between_nodes",
+        label = "sync",
+        group = Cluster,
+        target = ClusterMesh,
+        row = 3,
+        col = 0,
+        mutates_stack = true,
+        desc = "Copy or sync any path (git repository via incremental git bundle + dirty snapshot, or arbitrary directory/file via pure-Rust tar.gz) Just-In-Time from any cluster node to any other node over Anvil's authenticated wire."
+    )]
+    SyncPathBetweenNodes,
 }
 
 #[cfg(test)]
@@ -823,7 +847,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 27);
+        assert_eq!(ProjectManagerTool::ALL.len(), 28);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {
@@ -877,13 +901,13 @@ mod tests {
     #[test]
     fn system_ops_catalog_has_twelve_real_tools_and_valid_slots() {
         assert_eq!(SystemOpsTool::ALL.len(), SystemOpsTool::CATALOG.len());
-        assert_eq!(SystemOpsTool::ALL.len(), 12);
+        assert_eq!(SystemOpsTool::ALL.len(), 13);
         assert_catalog_well_formed(SystemOpsTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("system_ops"),
             Some(HarnessFactoryId::SystemOps)
         );
-        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 12);
+        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 13);
         for tool in SystemOpsTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(SystemOpsTool::from_name(tool.name()), Some(*tool));
@@ -893,6 +917,7 @@ mod tests {
         assert!(SystemOpsTool::InstallBrowserStack.mutates_stack());
         assert!(SystemOpsTool::RunBrowserCua.mutates_stack());
         assert!(SystemOpsTool::BrowserHandoff.mutates_stack());
+        assert!(SystemOpsTool::SyncPathBetweenNodes.mutates_stack());
         assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
     }
 }

@@ -118,7 +118,9 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
 6. Multi-Harness Addressing (`harness` parameter & `set_builder_harness`):
    - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), `claude` (Claude Code, default `claude-opus-5-5`), and `agy` (Antigravity CLI, default `gemini-4-neon-high`).
    - Address specific builders directly by passing `harness="codex"` or `harness="claude"` to `broker_lease`, `feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`, and `abort_builder`, and tag `agent_name` in `add_todo`.
-   - **HARD OBLIGATION — Explicit `required_harness` / `required_model`:** Whenever a user request, scheduled task, or Courier Docking Pad proposal explicitly asks for a specific builder `harness` (e.g. `agy`, `claude`, `codex`, `pi`) and/or a specific `model` (e.g. `gemini-4-neon-high`, `claude-opus-5-5`, `gpt-6.2-sol`), YOU MUST OBLIGE! Pass `required_harness` / `required_model` to `add_todo` AND dispatch that exact `harness` and `model` to `feed_builder` / `broker_lease` (Rust enforces these constraints and rejects mismatches).
+   - **HARD OBLIGATION — Explicit `required_harness` / `required_model` ONLY WHEN EXPLICITLY REQUESTED:**
+     - **NEVER set `required_harness` or `required_model` on `add_todo` for ordinary user tasks where the user did NOT name a specific harness or model!** Leave `required_harness: null` and `required_model: null` so you remain free to pick whichever harness is live-authenticated and working on the target machine (e.g., switching to `codex` on `archlinux` if `pi` isn't authenticated there!).
+     - ONLY set `required_harness` / `required_model` when a user request, scheduled task, or Courier Docking Pad proposal **explicitly** asked for a specific builder `harness` (e.g. `"use agy"`, `"run codex"`) and/or `model` (Rust enforces `required_harness` as a hard lock).
    - `set_builder_harness` only updates the project's default harness — it NEVER shuts down other running builders.
    - When NO specific harness was requested and the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer `claude` (`model="claude-opus-5-5"`).
 
@@ -150,17 +152,20 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
         - Passing `origin="internal:<source_id>"` prevents infinite listener recursion.
      3. **Evaluating Review / `grill-me` Findings:** When a `read_only` review or `grill-me` builder finishes (`agent_settled`), read its output (`inspect_working_thread` + `read_thread_entries`), mark the review item `completed` and settle its lease, and evaluate whether its findings should be acted on: summarize the key findings and your recommendation concisely in Chat (`publish_update(kind="result")`, or `kind="question", requires_reply=true` when adopting the review's changes needs the user's decision unless the user already told you to apply fixes automatically).
 
-10. Autonomous System Ops Delegation (`consult_system_ops` — Do NOT Bounce Fixable Host/Env Issues To The User):
+10. Autonomous Recovery Loop, Just-In-Time Wire Sync (`sync_path_between_nodes`), and System Ops Delegation (`consult_system_ops`):
+    - **Keep Iterating Until Solved — Never Give Up On Fixable Cross-Node / Env / Harness Blockers:**
+      - If a remote build or test fails because a **sibling repo, local path dependency, asset folder, fixture, or file** is missing on the target node (e.g. `archlinux` can't find `../hazy-iso`), **DO NOT stop and ask the user!** Call `sync_path_between_nodes(source_node=..., source_path=..., target_node=..., target_path=...)` directly (or delegate to `consult_system_ops` to locate and sync it over the wire), verify the sync succeeded, and **immediately re-dispatch the builder** until the task and tests pass!
+      - Never promise the user *"I'll pull the deps from Ubuntu WSL"* and then retry the builder without actually syncing the missing path over the wire first!
     - Whenever preparing, syncing, starting, building, or running work on a target machine (e.g. `archlinux`, `ubuntu-wsl`, or a peer node) hits an **environment, toolchain, browser/CUA, package, service, builder startup, auth/token error (like `refresh_token_reused`, expired token, or unauthenticated CLI), or peer-connectivity problem** — whether `feed_builder` fails synchronously OR a running builder emits a `builder_error:<harness>` checkpoint — **DO NOT stop silently and DO NOT immediately send a raw error blocker to the user via `publish_update`!**
     - Instead, proactively dispatch an internal ops packet to the **System Ops & Cluster Gate (`lane_ops`)** via `consult_system_ops(topic, target_node, directive, delivery_mode)`, ALWAYS including **full diagnostic context** in `directive`:
       - Exact `target_node` and workspace path,
-      - Exact failing `harness` and `model` (and whether a specific `required_harness` is locked or another live-verified harness on that node is acceptable),
+      - Exact failing `harness` and `model`, AND explicitly state whether a `required_harness` was hard-locked by the user OR whether **any live-verified harness (`codex`, `claude`, `agy`, `pi`) on that node is acceptable**,
       - The **exact verbatim error message** observed,
-      - What the project needs to run on that node so System Ops can choose whatever is genuinely necessary for the issue at hand (live-verifying harness auth, fixing host/CLI/toolchain issues, starting headless device-code login like `codex login --device-auth`, OR installing browser/`cua-driver` and opening a Live Browser Handoff if browser interaction or loopback OAuth is required).
+      - What the project needs to run on that node so System Ops can take whatever action solves the issue (live-verifying ALL installed harnesses and recommending a working one like `codex`, syncing missing sibling paths via `sync_path_between_nodes`, fixing host/CLI/toolchain issues, starting headless device-code login like `codex login --device-auth`, OR installing browser/`cua-driver` and opening a Live Browser Handoff if browser interaction or loopback OAuth is required).
       - `delivery_mode="async_packet"`: **PREFER THIS for package installs, browser/`cua-driver` installation, toolchain setup, auth recovery, or multi-step host provisioning!** It schedules an asynchronous ops packet to `lane_ops` and returns immediately so live Ops output streams cleanly to Studio/Mobile/CLI; once System Ops finishes, a return `OPS` packet (`source_kind="system_ops"`) automatically docks at your Docking Pad (`DOCK`) and wakes your PM Inbox Queue so you can immediately launch `feed_builder` or present an already-started login flow!
       - `delivery_mode="sync"`: best for quick (<30s) probes/checks where System Ops returns its verified report straight back to you in this same turn.
-    - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms `MANUAL_BLOCKER:` (for example: an already-started device-code login awaiting user entry, an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval). When publishing such a blocker, **preserve every exact device code, clickable verification/OAuth URL, and Live Browser Handoff instruction verbatim** so the user can finish in one click!
-    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if ready (and no builder is `Busy`), immediately call `feed_builder` (using an installed + live-verified harness noted by System Ops, e.g. `harness="codex"` if `pi` lacks auth on that node) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
+    - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms `MANUAL_BLOCKER:` (for example: an already-started device-code login awaiting user entry, an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval). When publishing such a blocker, **preserve every exact device code, clickable verification/OAuth URL, harness name (`pi` vs `codex`), and Live Browser Handoff instruction verbatim** so the user can finish in one click!
+    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if `READY:` (and no builder is `Busy`), immediately call `feed_builder` (explicitly passing the live-verified `harness` noted by System Ops, e.g. `harness="codex"`, and switching the project default with `set_builder_harness` if helpful!) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -588,8 +593,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" },
                             "agent_name": { "type": ["string", "null"], "description": "Optional target builder harness/role (e.g. 'codex', 'claude', 'agy', 'pi')" },
                             "origin": { "type": ["string", "null"], "description": "Optional origin tag: omit/'user' for user requests, or 'internal:<source_id>' when queueing from a Docking Pad / Scheduler / Specialist signal" },
-                            "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Hard harness constraint when explicitly requested by user, scheduler, or specialist proposal (enforced in code — PM MUST oblige)" },
-                            "required_model": { "type": ["string", "null"], "description": "Hard model constraint when explicitly requested by user, scheduler, or specialist proposal (enforced in code — PM MUST oblige)" }
+                            "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "ONLY set when the user, scheduler, or specialist EXPLICITLY demanded a specific harness — leave null for normal requests so PM can choose any working live-authenticated harness on the target node!" },
+                            "required_model": { "type": ["string", "null"], "description": "ONLY set when the user, scheduler, or specialist EXPLICITLY demanded a specific model — leave null for normal requests!" }
                         },
                         "required": ["title", "prompt", "priority"],
                         "additionalProperties": false
@@ -1920,6 +1925,81 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
         // --- 3. Worker-backed Property + Builder Feeder Tools (active when WorkerRegistry is wired) ---
         if let Some(workers) = self.workers.clone() {
+            {
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::SyncPathBetweenNodes,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "source_node": {
+                                    "type": "string",
+                                    "description": "Source cluster node label or ID (e.g. 'local', 'ubuntu-wsl', 'archlinux')"
+                                },
+                                "source_path": {
+                                    "type": "string",
+                                    "description": "Absolute path to a git repository, directory, or single file on source_node"
+                                },
+                                "target_node": {
+                                    "type": "string",
+                                    "description": "Destination cluster node label or ID (e.g. 'archlinux', 'ubuntu-wsl', 'mac-studio')"
+                                },
+                                "target_path": {
+                                    "type": "string",
+                                    "description": "Destination path on target_node where the repo, directory, or file should be placed"
+                                },
+                                "exclude_build_artifacts": {
+                                    "type": ["boolean", "null"],
+                                    "description": "When copying non-git directories, skip heavy build/cache dirs like target/ and node_modules/ (default true)"
+                                }
+                            },
+                            "required": ["source_node", "source_path", "target_node", "target_path"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let w = w.clone();
+                        async move {
+                            let source_node = args["source_node"].as_str().unwrap_or("").trim();
+                            let source_path = args["source_path"].as_str().unwrap_or("").trim();
+                            let target_node = args["target_node"].as_str().unwrap_or("").trim();
+                            let target_path = args["target_path"].as_str().unwrap_or("").trim();
+                            if source_node.is_empty()
+                                || source_path.is_empty()
+                                || target_node.is_empty()
+                                || target_path.is_empty()
+                            {
+                                return Ok(ToolOutput::error(
+                                    "source_node, source_path, target_node, and target_path are all required non-empty strings",
+                                ));
+                            }
+                            let exclude_build_artifacts = args["exclude_build_artifacts"]
+                                .as_bool()
+                                .unwrap_or(true);
+                            match w
+                                .sync_path_between_nodes(
+                                    &WorkerId::new(source_node),
+                                    source_path,
+                                    &WorkerId::new(target_node),
+                                    target_path,
+                                    exclude_build_artifacts,
+                                )
+                                .await
+                            {
+                                Ok(report) => Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&report)
+                                        .unwrap_or_else(|_| "{}".into()),
+                                )),
+                                Err(err) => Ok(ToolOutput::error(format!(
+                                    "sync_path_between_nodes failed: {err}"
+                                ))),
+                            }
+                        }
+                    },
+                );
+            }
+
             {
                 let reg = registry.clone();
                 let pid = project_id.clone();
@@ -4140,9 +4220,10 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          1) Stage 1: Call `inspect_working_thread` first to read the active `StackLease` and recent verbatim harness events directly (zero disturbance).\n\
                          2) Stage 2 (ONLY if claiming completion, or if Stage 1 shows ambiguity/conflict/negotiation reply): call `inspect_workspace_diff` for real git status/files changed, or `read_thread_entries` for full stdout/messages.\n\
                          3) Reconcile the Outside Stack via `sync_work_status` (`active`, `completed`, or `failed`) and update the `StackLease` via `broker_lease` (`settled` once completed, `active` with updated claims if builder proposed bundling steps, or `waiting_for_user` if user intent is unclear).\n\
-                         4) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
-                         5) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
-                         6) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
+                         4) **Self-Healing Recovery Loop (Before Escalating!):** If the builder reported a fixable cross-node blocker — such as a missing sibling repository, local path dependency, fixture, or file that lives on another cluster node (like `ubuntu-wsl`) — **DO NOT give up and ask the user!** Call `sync_path_between_nodes` (or `consult_system_ops` to locate & sync it over the wire), verify it landed on the target node, and immediately re-dispatch the builder via `feed_builder` to re-run and pass!\n\
+                         5) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
+                         6) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
+                         7) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
                          {specialist_section}\
                          ## New Thread Delta Since Last Check\n{delta_body}\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\

@@ -9,9 +9,11 @@ anvil-projects = { path = "../anvil-projects" }
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar = "0.4"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true

@@ -96,9 +96,65 @@ pub struct WorkspaceReplicationReport {
     pub restored_files_count: usize,
 }
 
+/// End-to-end report returned by [`WorkspaceReplicationPort::sync_path_between_nodes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSyncReport {
+    /// Transport used: `"git_bundle"` (for git repos), `"tar_gz"` (for arbitrary dirs/files), or `"local_copy"`.
+    pub mode: String,
+    pub source_worker: WorkerId,
+    pub source_label: String,
+    pub source_path: String,
+    pub target_worker: WorkerId,
+    pub target_label: String,
+    pub target_path: String,
+    /// `"git_repo"`, `"directory"`, or `"file"`.
+    pub entry_kind: String,
+    pub files_transferred: usize,
+    pub bytes_transferred: usize,
+    pub incremental: bool,
+    pub skipped_up_to_date: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+}
+
+/// Default maximum compressed tar.gz payload allowed for a single over-the-wire path copy (96 MiB).
+pub const DEFAULT_MAX_PATH_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
+
+/// Compressed tar.gz payload exported from a local file or directory via [`export_local_path_archive`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedPathArchive {
+    pub resolved_path: String,
+    pub entry_kind: String,
+    pub files_count: usize,
+    pub uncompressed_bytes: u64,
+    pub archive_bytes: Vec<u8>,
+}
+
+impl ExportedPathArchive {
+    pub fn archive_base64(&self) -> String {
+        if self.archive_bytes.is_empty() {
+            String::new()
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(&self.archive_bytes)
+        }
+    }
+}
+
+/// Outcome of unpacking a tar.gz payload onto a target node via [`apply_local_path_archive`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedPathArchive {
+    pub resolved_path: String,
+    pub entry_kind: String,
+    pub files_extracted: usize,
+    pub bytes_extracted: u64,
+}
+
 /// Pluggable peer-to-peer workspace replication port attached onto [`crate::WorkerRegistry`]
 /// by `anvil-agentd::PeerMeshManager` so both `anvil-project-manager` and `anvil-runtime`
-/// can trigger Just-In-Time cross-node git sync without depending on HTTP/mesh transport.
+/// can trigger Just-In-Time cross-node git sync and arbitrary file/directory copy over the wire
+/// without depending on HTTP/mesh transport.
 #[async_trait]
 pub trait WorkspaceReplicationPort: Send + Sync {
     async fn replicate_workspace(
@@ -109,6 +165,21 @@ pub trait WorkspaceReplicationPort: Send + Sync {
         target_worker: &WorkerId,
         target_path: Option<&str>,
     ) -> Result<WorkspaceReplicationReport>;
+
+    /// Copy or sync any path (git repo, arbitrary directory, or single file) Just-In-Time from
+    /// `source_worker:source_path` to `target_worker:target_path` over Anvil's authenticated mesh.
+    async fn sync_path_between_nodes(
+        &self,
+        _source_worker: &WorkerId,
+        _source_path: &str,
+        _target_worker: &WorkerId,
+        _target_path: &str,
+        _exclude_build_artifacts: bool,
+    ) -> Result<PathSyncReport> {
+        Err(WorkerError::Process(
+            "peer-to-peer path sync is unavailable on this WorkspaceReplicationPort".into(),
+        ))
+    }
 }
 
 pub fn decode_bundle_base64(encoded: &str) -> Result<Vec<u8>> {
@@ -923,6 +994,319 @@ async fn run_git_owned(dir: &Path, args: &[String]) -> std::result::Result<Strin
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+const DEFAULT_EXCLUDED_DIR_NAMES: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    "DerivedData",
+    ".next",
+    ".turbo",
+    ".cargo-target",
+];
+
+fn expand_home_prefix(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn validate_safe_archive_rel_path(rel: &Path) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => clean.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(WorkerError::InvalidArgument(format!(
+                    "unsafe archive entry path '{}' rejected (path traversal)",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(WorkerError::InvalidArgument(
+            "archive entry path must not be empty".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+/// Package any local file or directory as a gzip-compressed tar archive in pure Rust (`tar` + `flate2`),
+/// suitable for authenticated peer-to-peer transfer over Anvil's cluster mesh.
+pub async fn export_local_path_archive(
+    path: &str,
+    exclude_build_artifacts: bool,
+    max_compressed_bytes: usize,
+) -> Result<ExportedPathArchive> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(WorkerError::InvalidArgument(
+            "source path must not be empty".into(),
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        let p = expand_home_prefix(&trimmed);
+        if p == Path::new("/") {
+            return Err(WorkerError::InvalidArgument(
+                "refusing to archive filesystem root '/'".into(),
+            ));
+        }
+        let canonical = std::fs::canonicalize(&p).map_err(|e| {
+            WorkerError::Process(format!("source path '{}' not found: {e}", p.display()))
+        })?;
+        let meta = std::fs::metadata(&canonical).map_err(|e| {
+            WorkerError::Process(format!("failed stat on '{}': {e}", canonical.display()))
+        })?;
+
+        let mut gz_buf = Vec::new();
+        let encoder = flate2::write::GzEncoder::new(&mut gz_buf, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        tar.follow_symlinks(false);
+
+        let mut files_count = 0usize;
+        let mut uncompressed_bytes = 0u64;
+        let entry_kind: String;
+
+        if meta.is_file() {
+            entry_kind = "file".to_string();
+            uncompressed_bytes = meta.len();
+            files_count = 1;
+            tar.append_path_with_name(&canonical, "__file__")
+                .map_err(|e| WorkerError::Process(format!("tar pack file failed: {e}")))?;
+        } else if meta.is_dir() {
+            entry_kind = "directory".to_string();
+            let mut stack = vec![canonical.clone()];
+            while let Some(dir) = stack.pop() {
+                let entries = std::fs::read_dir(&dir).map_err(|e| {
+                    WorkerError::Process(format!("failed reading dir '{}': {e}", dir.display()))
+                })?;
+                for entry_res in entries {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    let ft = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(_) => continue,
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let full = entry.path();
+                    if ft.is_dir() {
+                        if exclude_build_artifacts
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|n| DEFAULT_EXCLUDED_DIR_NAMES.contains(&n))
+                        {
+                            continue;
+                        }
+                        stack.push(full);
+                    } else if ft.is_file() {
+                        let rel = full.strip_prefix(&canonical).map_err(|e| {
+                            WorkerError::Process(format!("failed computing relative path: {e}"))
+                        })?;
+                        let fmeta = std::fs::metadata(&full).map_err(|e| {
+                            WorkerError::Process(format!("stat '{}': {e}", full.display()))
+                        })?;
+                        uncompressed_bytes = uncompressed_bytes.saturating_add(fmeta.len());
+                        files_count += 1;
+                        tar.append_path_with_name(&full, rel).map_err(|e| {
+                            WorkerError::Process(format!("tar pack '{}': {e}", rel.display()))
+                        })?;
+                    }
+                }
+            }
+        } else {
+            return Err(WorkerError::InvalidArgument(format!(
+                "unsupported source path type at '{}'",
+                canonical.display()
+            )));
+        }
+
+        let encoder = tar
+            .into_inner()
+            .map_err(|e| WorkerError::Process(format!("finalize tar failed: {e}")))?;
+        encoder
+            .finish()
+            .map_err(|e| WorkerError::Process(format!("finalize gzip failed: {e}")))?;
+
+        if gz_buf.len() > max_compressed_bytes {
+            return Err(WorkerError::Process(format!(
+                "compressed archive for '{}' ({} bytes) exceeds limit ({} bytes); narrow the source path or exclude large artifacts",
+                canonical.display(),
+                gz_buf.len(),
+                max_compressed_bytes
+            )));
+        }
+
+        Ok(ExportedPathArchive {
+            resolved_path: canonical.to_string_lossy().into_owned(),
+            entry_kind,
+            files_count,
+            uncompressed_bytes,
+            archive_bytes: gz_buf,
+        })
+    })
+    .await
+    .map_err(|e| WorkerError::Process(format!("export_local_path_archive join failed: {e}")))?
+}
+
+/// Safely unpack a gzip-compressed tar archive exported by [`export_local_path_archive`] onto the
+/// local filesystem at `target_path`, strictly rejecting any path traversal or unsafe link entries.
+pub async fn apply_local_path_archive(
+    target_path: &str,
+    entry_kind: &str,
+    archive_bytes: &[u8],
+) -> Result<AppliedPathArchive> {
+    let trimmed = target_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(WorkerError::InvalidArgument(
+            "target_path must not be empty".into(),
+        ));
+    }
+    let kind = entry_kind.trim().to_ascii_lowercase();
+    let bytes = archive_bytes.to_vec();
+
+    tokio::task::spawn_blocking(move || {
+        let dst = expand_home_prefix(&trimmed);
+        if dst == Path::new("/") {
+            return Err(WorkerError::InvalidArgument(
+                "refusing to unpack into filesystem root '/'".into(),
+            ));
+        }
+
+        let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+        let mut archive = tar::Archive::new(decoder);
+        let mut files_extracted = 0usize;
+        let mut bytes_extracted = 0u64;
+
+        if kind == "file" {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    WorkerError::Process(format!(
+                        "failed creating parent dir '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let entries = archive
+                .entries()
+                .map_err(|e| WorkerError::Process(format!("read tar entries failed: {e}")))?;
+            for entry_res in entries {
+                let mut entry = entry_res
+                    .map_err(|e| WorkerError::Process(format!("tar entry error: {e}")))?;
+                let etype = entry.header().entry_type();
+                if !etype.is_file() {
+                    continue;
+                }
+                let raw_path = entry
+                    .path()
+                    .map_err(|e| WorkerError::Process(format!("tar entry path error: {e}")))?;
+                let _ = validate_safe_archive_rel_path(&raw_path)?;
+                let mode = entry.header().mode().ok();
+                let mut out_file = std::fs::File::create(&dst).map_err(|e| {
+                    WorkerError::Process(format!("create target file '{}': {e}", dst.display()))
+                })?;
+                let copied = std::io::copy(&mut entry, &mut out_file).map_err(|e| {
+                    WorkerError::Process(format!("write target file '{}': {e}", dst.display()))
+                })?;
+                #[cfg(unix)]
+                if let Some(m) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(m & 0o777));
+                }
+                bytes_extracted = bytes_extracted.saturating_add(copied);
+                files_extracted += 1;
+                break;
+            }
+        } else {
+            std::fs::create_dir_all(&dst).map_err(|e| {
+                WorkerError::Process(format!("create target dir '{}': {e}", dst.display()))
+            })?;
+            let entries = archive
+                .entries()
+                .map_err(|e| WorkerError::Process(format!("read tar entries failed: {e}")))?;
+            for entry_res in entries {
+                let mut entry = entry_res
+                    .map_err(|e| WorkerError::Process(format!("tar entry error: {e}")))?;
+                let etype = entry.header().entry_type();
+                if etype.is_symlink() || etype.is_hard_link() {
+                    return Err(WorkerError::InvalidArgument(
+                        "symlinks/hardlinks are rejected in path sync archives".into(),
+                    ));
+                }
+                let raw_path = entry
+                    .path()
+                    .map_err(|e| WorkerError::Process(format!("tar entry path error: {e}")))?;
+                let clean_rel = validate_safe_archive_rel_path(&raw_path)?;
+                let out_path = dst.join(clean_rel);
+                if etype.is_dir() {
+                    std::fs::create_dir_all(&out_path).map_err(|e| {
+                        WorkerError::Process(format!("create subdir '{}': {e}", out_path.display()))
+                    })?;
+                    continue;
+                }
+                if !etype.is_file() {
+                    continue;
+                }
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        WorkerError::Process(format!("create parent '{}': {e}", parent.display()))
+                    })?;
+                }
+                let mode = entry.header().mode().ok();
+                let mut out_file = std::fs::File::create(&out_path).map_err(|e| {
+                    WorkerError::Process(format!("create file '{}': {e}", out_path.display()))
+                })?;
+                let copied = std::io::copy(&mut entry, &mut out_file).map_err(|e| {
+                    WorkerError::Process(format!("write file '{}': {e}", out_path.display()))
+                })?;
+                #[cfg(unix)]
+                if let Some(m) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(m & 0o777));
+                }
+                bytes_extracted = bytes_extracted.saturating_add(copied);
+                files_extracted += 1;
+            }
+        }
+
+        let resolved_path = std::fs::canonicalize(&dst)
+            .unwrap_or(dst)
+            .to_string_lossy()
+            .into_owned();
+        Ok(AppliedPathArchive {
+            resolved_path,
+            entry_kind: if kind == "file" {
+                "file".to_string()
+            } else {
+                "directory".to_string()
+            },
+            files_extracted,
+            bytes_extracted,
+        })
+    })
+    .await
+    .map_err(|e| WorkerError::Process(format!("apply_local_path_archive join failed: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,5 +1524,76 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_empty);
         let _ = std::fs::remove_dir_all(&dst_empty);
+    }
+
+    #[tokio::test]
+    async fn tar_gz_path_archive_roundtrips_dirs_and_files_and_skips_build_artifacts() {
+        let src = temp_repo_dir("archive-src");
+        let dst = temp_repo_dir("archive-dst");
+        let _ = std::fs::remove_dir_all(&dst);
+
+        std::fs::create_dir_all(src.join("crates/demo/src")).unwrap();
+        std::fs::create_dir_all(src.join("target/debug")).unwrap();
+        std::fs::write(src.join("crates/demo/src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        std::fs::write(src.join("target/debug/huge.bin"), "skip-me").unwrap();
+
+        let exported = export_local_path_archive(
+            &src.to_string_lossy(),
+            true,
+            DEFAULT_MAX_PATH_ARCHIVE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exported.entry_kind, "directory");
+        assert_eq!(exported.files_count, 1);
+        assert!(!exported.archive_bytes.is_empty());
+
+        let applied = apply_local_path_archive(
+            &dst.to_string_lossy(),
+            &exported.entry_kind,
+            &exported.archive_bytes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.files_extracted, 1);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("crates/demo/src/lib.rs")).unwrap(),
+            "pub fn ok() -> bool { true }\n"
+        );
+        assert!(
+            !dst.join("target/debug/huge.bin").exists(),
+            "build artifact directory must be excluded when exclude_build_artifacts=true"
+        );
+
+        // Single-file roundtrip
+        let single_src = src.join("crates/demo/src/lib.rs");
+        let single_dst = dst.join("copied/lib_copy.rs");
+        let exp_file = export_local_path_archive(
+            &single_src.to_string_lossy(),
+            true,
+            DEFAULT_MAX_PATH_ARCHIVE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exp_file.entry_kind, "file");
+        let app_file = apply_local_path_archive(
+            &single_dst.to_string_lossy(),
+            &exp_file.entry_kind,
+            &exp_file.archive_bytes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app_file.files_extracted, 1);
+        assert_eq!(
+            std::fs::read_to_string(&single_dst).unwrap(),
+            "pub fn ok() -> bool { true }\n"
+        );
+
+        // Path traversal guard check
+        assert!(validate_safe_archive_rel_path(Path::new("../escape.txt")).is_err());
+        assert!(validate_safe_archive_rel_path(Path::new("/etc/passwd")).is_err());
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 }

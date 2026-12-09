@@ -41,6 +41,7 @@ pub use ops::{
 };
 pub use peer::{
     PeerChatActivity, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
+    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsExportRequest, PeerFsExportResponse,
     PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteRequest,

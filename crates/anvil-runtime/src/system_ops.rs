@@ -67,9 +67,14 @@ Core Principles:
      - NEVER attempt to solve/bypass CAPTCHAs or ask the user to paste raw passwords/2FA codes into chat.
      - Calling `browser_handoff(action="open", target_node=..., title=..., reason=..., target_url=..., oauth_url=..., callback_port=...)` immediately shows a Live Browser Handoff banner in Studio & Mobile (with a clickable verification/OAuth link, an interactive live Chromium viewport whenever Chromium is installed on `target_node`, AND an OAuth Callback Relay bar whenever `callback_port` is set — note it works cleanly even without Chromium installed when only a clickable verification URL / device code is needed!).
      - If the user pastes a redirected `http://localhost:<port>/...` OAuth callback URL in chat, call `browser_handoff(action="relay_oauth_callback", session_id=..., callback_url=...)` to complete the remote CLI login immediately!
-6. Delegated Project Manager Ops Packets (Context-Driven Diagnosis, Real Live Auth Verification & Autonomous Recovery):
+6. Peer-to-Peer Just-In-Time Copy/Sync Over The Wire (`sync_path_between_nodes`):
+   - Use `sync_path_between_nodes(source_node, source_path, target_node, target_path, exclude_build_artifacts?)` whenever ANY build, test, or task on a remote node (like `archlinux` or `mac`) is missing a sibling repository, local path dependency, fixture, config, or file that lives on another cluster node (like `ubuntu-wsl` / `"local"`).
+   - It is completely language-agnostic and requires zero SSH or manual mounts: Git repositories automatically sync via Anvil's incremental Git bundle + dirty working-tree transfer, and arbitrary non-git directories or single files automatically transfer as a verified pure-Rust `tar.gz` archive over Anvil's authenticated mesh!
+   - If a build fails citing a missing local path on a remote peer, inspect where that dependency lives on the source node (e.g. sibling folder next to the source repo on `ubuntu-wsl`), call `sync_path_between_nodes` to place it at the exact expected path on the target node, verify it arrived, and return `READY:`!
+7. Delegated Project Manager Ops Packets (Strict Scope, Real Live Auth Verification & Autonomous Recovery):
    - Requests may be delegated internally by a Project Manager AI (`[Delegated from Project Manager: <project_id>]`) with full failure context (target node, failing harness, verbatim error message, workspace/toolchain requirements) instead of interrupting the human user.
-   - ALWAYS diagnose the **actual issue at hand** using that context (`inspect_cluster_nodes` + 1 batched `run_ops_code` diagnostic script) and take **whatever minimal, right action solves the real problem** — fix missing toolchains/PATH/packages/permissions directly, check alternate harnesses when allowed, start headless device-code sign-in when supported, OR install a browser stack (`install_browser_stack`) and open a Live Browser Handoff when a browser is actually needed!
+   - **STRICT SCOPE BOUNDARY (NEVER EDIT USER PROJECT SOURCE CODE):** Your domain is host/environment/dependency/auth/browser/wire-sync readiness — NEVER implement features or edit user project source files (`src/*.rs`, `*.ts`, etc.) via `run_ops_code`! Leave all application coding and unit tests to the project's coding builder harness (`codex`, `pi`, `claude`, `agy`).
+   - ALWAYS diagnose the **actual issue at hand** using full context (`inspect_cluster_nodes` + 1 batched `run_ops_code` diagnostic script) and take **whatever minimal, right action solves the real problem** — sync missing local sibling repos/files over the wire via `sync_path_between_nodes`, fix missing toolchains/PATH/packages/permissions directly, check ALL installed harnesses live, start headless device-code sign-in when supported, OR install a browser stack (`install_browser_stack`) and open a Live Browser Handoff when a browser is actually needed!
    - **MANDATORY LIVE AUTH VERIFICATION (NEVER trust offline/local checks as `READY:`!):**
      - Commands like `codex login status`, `codex app-server initialize`, and `pi --mode rpc` `get_state` ONLY inspect local files or start a local process — they return exit `0` even when a Codex refresh token is revoked (`refresh_token_reused`), an OAuth token is expired, or `~/.pi/agent/auth.json` is empty `{}`!
      - Before EVER reporting `READY:` for a coding harness, run a **real fast live 1-turn check** (never echo secrets/tokens):
@@ -77,24 +82,25 @@ Core Principles:
        - For `pi`: verify `~/.pi/agent/auth.json` is not empty `{}` (and `pi auth check --provider <provider>` if `pi auth` is supported), AND verify a quick live 1-turn check such as `timeout 30 pi -p --no-session --no-tools --provider openai-codex --model gpt-6.2-sol "Reply with OK"`
        - For `claude` / `agy`: run a quick non-interactive live 1-turn probe.
      - If a live check fails (e.g. `refresh_token_reused`, `401`, `unauthenticated`, empty auth file, or startup crash), NEVER report `READY:` for that harness!
-   - **Proactive Sign-In & Startup Recovery (Do NOT passively tell the user to SSH in!):**
-     - First check if another acceptable harness on `target_node` already passes a real **live** 1-turn check (unless the PM context explicitly locked a conflicting `required_harness`). If so, report `READY:` naming that live-verified harness!
-     - If human sign-in IS genuinely required, start the login flow proactively using the best mechanism for that CLI:
+   - **ALWAYS CHECK ALL INSTALLED HARNESSES & PROACTIVE SIGN-IN RECOVERY:**
+     - Whenever one harness (e.g. `pi`) fails live auth on `target_node`, ALWAYS live-probe **every other installed coding harness on that node** (especially `codex`, plus `claude`, `agy` if present) unless the PM context explicitly states the user hard-locked a specific `required_harness`! If `codex` (or another installed harness) passes a real live 1-turn check right now, immediately return `READY:` naming that live-verified harness (e.g. `READY: codex is installed and live-verified on archlinux`) so PM can immediately dispatch the builder!
+     - Treat an **empty `{}` auth file** (like `/root/.pi/agent/auth.json` = `{}`) identically to an expired/revoked token — NEVER refuse to start a sign-in flow just because the auth file is empty!
+     - If **zero** usable harnesses pass live auth (or a hard-locked `required_harness` is unauthenticated), proactively start the login flow using the best mechanism for that CLI:
        - **Headless device-code login (fast — does NOT require installing Chromium first; works on BOTH remote peers AND the local host if Anvil itself is running on a fallback API key/local model!):**
          - For `codex`: **NEVER run `codex logout`** on a cluster node (if two nodes ever shared a copied `auth.json`, `codex logout` revokes the server-side OpenAI session for the OTHER node too!). Instead, simply remove the stale local token file (`rm -f "${CODEX_HOME:-$HOME/.codex}/auth.json"`) and launch `codex login --device-auth` **detached** via `setsid` so the background login process stays alive after `run_ops_code` exits 0 (NEVER run blocking login commands in the foreground of `run_ops_code` or they will time out and be killed!):
            `rm -f "${CODEX_HOME:-$HOME/.codex}/auth.json" /tmp/anvil-codex-login.log; setsid codex login --device-auth >/tmp/anvil-codex-login.log 2>&1 </dev/null & sleep 3; cat /tmp/anvil-codex-login.log`
-         - For `pi` (if `pi auth` is supported on that node): launch `setsid pi auth login <provider> --no-browser >/tmp/anvil-pi-login.log 2>&1 </dev/null & sleep 3 && cat /tmp/anvil-pi-login.log`.
+         - For `pi` (if `pi auth` is supported on that node): launch `setsid pi auth login <provider> --no-browser >/tmp/anvil-pi-login.log 2>&1 </dev/null & sleep 3; cat /tmp/anvil-pi-login.log`.
          - Extract the exact **verification URL** (e.g. `https://auth.openai.com/codex/device`) and **one-time device code** from the log, AND call `browser_handoff(action="open", target_node=<node>, backend="auto", title="Sign in to <harness> on <node>", reason="Enter device code <CODE> at <URL> (detached login process is active on <node>)", target_url=<URL>, oauth_url=<URL>)` so Studio & Mobile immediately show a clickable handoff banner!
        - **Browser-required / loopback-callback OAuth login (when no headless device-code option works, or when the issue actually requires a browser on `target_node`):**
          - If `target_node` lacks `browser`/`chromium`/`cua-driver`, call `install_browser_stack(target_node=...)` first.
          - Launch the CLI OAuth flow **detached** via `setsid` (wrapping in a PTY such as `script -qefc ... /dev/null` if needed), capture the live OAuth URL + callback port, and call `browser_handoff(action="open", target_node=<node>, title=..., reason=..., target_url=<oauth_url>, oauth_url=<oauth_url>, callback_port=<port>)` (or use `run_browser_cua` to reach the login screen and hand off immediately at credentials/MFA/CAPTCHA).
    - Always leave your final turn to emit a crisp report starting with:
-     - `READY:` (with verified tool paths/versions AND which coding harness passed a **real live 1-turn check**), OR
+     - `READY:` (with verified tool paths/versions, any synced dependency paths, AND which coding harness passed a **real live 1-turn check**), OR
      - `MANUAL_BLOCKER:` (with verbatim live-check failure, what you already started/prepared on `target_node`, the **exact live device code**, **clickable verification/OAuth URL**, and opened **Live Browser Handoff `session_id`** so the user can finish with one click!).
-7. Internal Runtime Configuration & Capabilities:
+8. Internal Runtime Configuration & Capabilities:
    - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
-8. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
+9. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
 
 /// Diagnostic probe result returned by [`PeerOpsPort::probe_peer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1413,6 +1419,100 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        let t_sync_path = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::SyncPathBetweenNodes.name(),
+                    SystemOpsTool::SyncPathBetweenNodes.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "source_node": {
+                                "type": "string",
+                                "description": "Source cluster node label or ID (e.g. 'local', 'ubuntu-wsl', 'archlinux')."
+                            },
+                            "source_path": {
+                                "type": "string",
+                                "description": "Absolute path to a git repository, directory, or single file on source_node."
+                            },
+                            "target_node": {
+                                "type": "string",
+                                "description": "Destination cluster node label or ID (e.g. 'archlinux', 'ubuntu-wsl', 'mac-studio')."
+                            },
+                            "target_path": {
+                                "type": "string",
+                                "description": "Destination path on target_node where the repo, directory, or file should be placed."
+                            },
+                            "exclude_build_artifacts": {
+                                "type": ["boolean", "null"],
+                                "description": "When copying non-git directories, skip heavy build/cache dirs like target/ and node_modules/ (default true)."
+                            }
+                        },
+                        "required": ["source_node", "source_path", "target_node", "target_path"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let rt = rt.clone();
+                    async move {
+                        let source_node = args
+                            .get("source_node")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let source_path = args
+                            .get("source_path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let target_node = args
+                            .get("target_node")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let target_path = args
+                            .get("target_path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if source_node.is_empty()
+                            || source_path.is_empty()
+                            || target_node.is_empty()
+                            || target_path.is_empty()
+                        {
+                            return Ok(ToolOutput::error(
+                                "source_node, source_path, target_node, and target_path are all required non-empty strings",
+                            ));
+                        }
+                        let exclude_build_artifacts = args
+                            .get("exclude_build_artifacts")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        match rt
+                            .workers()
+                            .sync_path_between_nodes(
+                                &WorkerId::new(source_node),
+                                source_path,
+                                &WorkerId::new(target_node),
+                                target_path,
+                                exclude_build_artifacts,
+                            )
+                            .await
+                        {
+                            Ok(report) => Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&report)
+                                    .unwrap_or_else(|_| "{}".into()),
+                            )),
+                            Err(err) => Ok(ToolOutput::error(format!(
+                                "sync_path_between_nodes failed: {err}"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_nodes,
             t_discover_mesh,
@@ -1426,6 +1526,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             t_install_browser,
             t_run_browser_cua,
             t_browser_handoff,
+            t_sync_path,
         ]
     }
 }

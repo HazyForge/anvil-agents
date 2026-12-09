@@ -2224,3 +2224,149 @@ async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_acros
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+
+#[tokio::test]
+async fn sync_path_between_nodes_transfers_git_repo_and_tar_gz_dir_across_cluster() {
+    use anvil_projects::WorkerId;
+    use tokio::process::Command;
+
+    let dir_wsl = temp_dir("path-sync-wsl");
+    let dir_arch = temp_dir("path-sync-arch");
+    let src_git = dir_wsl.join("sibling-repo");
+    let src_plain = dir_wsl.join("plain-assets");
+    let dst_git = dir_arch.join("workspaces/sibling-repo");
+    let dst_plain = dir_arch.join("workspaces/plain-assets");
+
+    // Prepare a real source git repo with a commit + dirty edit on ubuntu-wsl.
+    std::fs::create_dir_all(&src_git).unwrap();
+    let run_git = |args: &[&str]| {
+        let dir = src_git.clone();
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        async move {
+            let st = Command::new("git")
+                .args(&owned)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Anvil Test")
+                .env("GIT_AUTHOR_EMAIL", "test@anvil.local")
+                .env("GIT_COMMITTER_NAME", "Anvil Test")
+                .env("GIT_COMMITTER_EMAIL", "test@anvil.local")
+                .status()
+                .await
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", owned);
+        }
+    };
+    run_git(&["init", "-b", "main"]).await;
+    std::fs::write(src_git.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    run_git(&["add", "."]).await;
+    run_git(&["commit", "-m", "init"]).await;
+    std::fs::write(src_git.join("dirty.txt"), "uncommitted sibling change\n").unwrap();
+
+    // Prepare a non-git directory with a real file + heavy build artifact dir.
+    std::fs::create_dir_all(src_plain.join("fixtures")).unwrap();
+    std::fs::create_dir_all(src_plain.join("target/debug")).unwrap();
+    std::fs::write(src_plain.join("fixtures/sample.json"), r#"{"ok":true}"#).unwrap();
+    std::fs::write(src_plain.join("target/debug/skip.bin"), "heavy-cache").unwrap();
+
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let cluster_token = "wire-sync-secret-42".to_string();
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-wsl-sync",
+        port_wsl,
+        vec![],
+        Some(cluster_token.clone()),
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-sync",
+        port_arch,
+        vec![addr_wsl.clone()],
+        Some(cluster_token.clone()),
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.election_timeout = Duration::from_secs(2);
+
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch peer");
+
+    let mut ready = false;
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        let arch_is_follower = matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        );
+        if daemon_wsl.runtime.leadership().is_leader()
+            && arch_is_follower
+            && cluster
+                .peers
+                .iter()
+                .any(|p| p.label == "archlinux" && p.online)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(ready, "archlinux peer must connect online");
+
+    // 1. Sync git repo over the wire -> auto-selects incremental `git_bundle` mode!
+    let git_rep = daemon_wsl
+        .runtime
+        .workers()
+        .sync_path_between_nodes(
+            &WorkerId::new("ubuntu-wsl"),
+            &src_git.to_string_lossy(),
+            &WorkerId::new("archlinux"),
+            &dst_git.to_string_lossy(),
+            true,
+        )
+        .await
+        .expect("sync git repo across cluster");
+    assert_eq!(git_rep.mode, "git_bundle");
+    assert_eq!(git_rep.entry_kind, "git_repo");
+    assert_eq!(
+        std::fs::read_to_string(dst_git.join("lib.rs")).unwrap(),
+        "pub fn v() -> u32 { 1 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst_git.join("dirty.txt")).unwrap(),
+        "uncommitted sibling change\n"
+    );
+
+    // 2. Sync plain non-git directory over the wire -> auto-selects pure-Rust `tar_gz` mode!
+    let tar_rep = daemon_wsl
+        .runtime
+        .workers()
+        .sync_path_between_nodes(
+            &WorkerId::new("ubuntu-wsl"),
+            &src_plain.to_string_lossy(),
+            &WorkerId::new("archlinux"),
+            &dst_plain.to_string_lossy(),
+            true,
+        )
+        .await
+        .expect("sync non-git directory across cluster");
+    assert_eq!(tar_rep.mode, "tar_gz");
+    assert_eq!(tar_rep.entry_kind, "directory");
+    assert_eq!(tar_rep.files_transferred, 1);
+    assert_eq!(
+        std::fs::read_to_string(dst_plain.join("fixtures/sample.json")).unwrap(),
+        r#"{"ok":true}"#
+    );
+    assert!(!dst_plain.join("target/debug/skip.bin").exists());
+
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}
