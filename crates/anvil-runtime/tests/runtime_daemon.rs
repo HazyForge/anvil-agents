@@ -1334,6 +1334,13 @@ async fn profiles_and_snapshots_roundtrip_isolate_state_without_touching_repos()
         .await;
 
     // 3. Capture immutable snapshot of Main.
+    let main_rev_before = rt
+        .registry()
+        .get_project(&ProjectId::new("main-app"))
+        .await
+        .unwrap()
+        .unwrap()
+        .stack_revision;
     let snap_main = rt
         .capture_snapshot(
             Some("Main Before Debug".into()),
@@ -1504,7 +1511,16 @@ async fn profiles_and_snapshots_roundtrip_isolate_state_without_touching_repos()
         .await
         .expect("switch back to main");
     assert_eq!(cat_main.active_profile_id, DEFAULT_PROFILE_ID);
-    assert!(rt.registry().get_project(&ProjectId::new("main-app")).await.unwrap().is_some());
+    let restored_main_proj = rt
+        .registry()
+        .get_project(&ProjectId::new("main-app"))
+        .await
+        .unwrap()
+        .expect("main-app restored intact");
+    assert_eq!(
+        restored_main_proj.stack_revision, main_rev_before,
+        "switching back to Main must preserve exact stack_revision without drifting"
+    );
     let _ = rt.delete_profile(&fork_prof.id).await.expect("delete inactive fork");
 
     // 9. External repo file must NEVER be touched by any profile switch or snapshot restore!

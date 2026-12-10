@@ -5228,6 +5228,7 @@ impl AnvilRuntime {
                 status,
                 priority,
                 summary,
+                stack_revision,
                 prompt,
                 agent_name,
                 ..
@@ -5289,6 +5290,13 @@ impl AnvilRuntime {
                     }
                     item.updated_at = envelope.timestamp;
                     let _ = self.registry().store().upsert_work_item(&item).await;
+                    if let Ok(Some(mut proj)) = self.registry().store().get_project(&pid).await
+                        && *stack_revision > proj.stack_revision
+                    {
+                        proj.stack_revision = *stack_revision;
+                        proj.updated_at = envelope.timestamp;
+                        let _ = self.registry().store().upsert_project(&proj).await;
+                    }
                 }
             }
             DaemonEvent::WorkspaceReplicated {

@@ -592,10 +592,6 @@ impl ProjectStore for InMemoryProjectStore {
         } else {
             list.push(item.clone());
         }
-        if let Some(proj) = guard.projects.get_mut(&item.project_id) {
-            proj.stack_revision += 1;
-            proj.updated_at = Utc::now();
-        }
         Ok(())
     }
 

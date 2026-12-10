@@ -255,6 +255,7 @@ impl ProjectStore for SqliteProjectStore {
                    summary = excluded.summary,
                    repo_path = excluded.repo_path,
                    properties_json = excluded.properties_json,
+                   stack_revision = MAX(projects.stack_revision, excluded.stack_revision),
                    default_agent = excluded.default_agent,
                    updated_at = excluded.updated_at,
                    last_active_at = excluded.last_active_at",
@@ -1423,10 +1424,6 @@ impl ProjectStore for SqliteProjectStore {
             )
             .map_err(sqlite_err)?;
 
-            let _ = tx.execute(
-                "UPDATE projects SET stack_revision = stack_revision + 1, updated_at = ?2 WHERE id = ?1",
-                params![item.project_id.as_str(), format_ts(&Utc::now())],
-            );
             tx.commit().map_err(sqlite_err)?;
             Ok(())
         })
