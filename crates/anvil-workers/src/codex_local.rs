@@ -21,7 +21,9 @@ use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
-use crate::skills::{BuilderLaunchScope, stage_codex_isolated_home};
+use crate::skills::{
+    BuilderLaunchScope, stage_codex_ephemeral_isolated_home, stage_codex_isolated_home,
+};
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -435,6 +437,9 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Ok(staged_home) = stage_codex_ephemeral_isolated_home(&self.managed_contracts_root) {
+            cmd.env("CODEX_HOME", staged_home);
+        }
 
         let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
             .await

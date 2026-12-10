@@ -253,6 +253,14 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    ComposableContextChanged {
+        context_id: String,
+        name: String,
+        kind: String,
+        scope: String,
+        enabled: bool,
+        action: String,
+    },
     ScheduledTaskChanged {
         task_id: String,
         project_id: String,
@@ -496,6 +504,7 @@ impl DaemonEvent {
             | Self::SpecialistAgentUpdated { .. }
             | Self::ProjectSignalEmitted { .. }
             | Self::AgentProfileChanged { .. }
+            | Self::ComposableContextChanged { .. }
             | Self::ScheduledTaskChanged { .. }
             | Self::SchedulerPingedAgent { .. }
             | Self::PmInboxUpdated { .. }

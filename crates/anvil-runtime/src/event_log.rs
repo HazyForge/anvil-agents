@@ -937,6 +937,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::SpecialistAgentUpdated { .. } => "specialist_agent_updated",
         DaemonEvent::ProjectSignalEmitted { .. } => "project_signal_emitted",
         DaemonEvent::AgentProfileChanged { .. } => "agent_profile_changed",
+        DaemonEvent::ComposableContextChanged { .. } => "composable_context_changed",
         DaemonEvent::ScheduledTaskChanged { .. } => "scheduled_task_changed",
         DaemonEvent::SchedulerPingedAgent { .. } => "scheduler_pinged_agent",
         DaemonEvent::PmInboxUpdated { .. } => "pm_inbox_updated",

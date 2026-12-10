@@ -1,19 +1,21 @@
 //! Curated skill composition and host-pollution isolation for coding builder harnesses
 //! (`claude`, `codex`, `pi`, `agy`) and lightweight `harness-core` specialist agents.
 //!
-//! Instead of letting every builder CLI auto-discover all global `~/.agents/skills/`, global MCP
-//! servers (e.g., unrelated browser/IDE plugins), and ancestor `AGENTS.md`/`CLAUDE.md` files,
-//! Anvil stages only the explicitly composed skills and applies each harness's native isolation
-//! flags according to [`ContextPolicy`] and [`LeaseAccess`].
+//! Instead of letting every builder CLI auto-discover global `~/.agents/skills/`, host
+//! `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.pi/agent/AGENTS.md`, installed plugins/hooks,
+//! global MCP servers, or ancestor `AGENTS.md`/`CLAUDE.md` files behind Anvil's back, Anvil
+//! launches builder harnesses CLEAN by default (`ContextPolicy::Strict`) and injects ONLY Anvil's
+//! composed system prompts (`stack-contract.md`) and explicitly composed skills.
 
 use std::path::{Path, PathBuf};
 
-use anvil_projects::{ContextPolicy, LeaseAccess, ProjectId};
+use anvil_projects::{ContextPolicy, HarnessKind, LeaseAccess, ProjectId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, WorkerError};
 
 const MAX_SKILL_CHARS: usize = 6000;
+const MAX_REPO_DOC_CHARS: usize = 12_000;
 
 /// Per-project/per-harness launch isolation & skill-composition envelope applied when spawning
 /// or reconfiguring a coding builder thread.
@@ -35,7 +37,7 @@ impl Default for BuilderLaunchScope {
     fn default() -> Self {
         Self {
             access: LeaseAccess::ReadWrite,
-            context_policy: ContextPolicy::ProjectOnly,
+            context_policy: ContextPolicy::Strict,
             skills: Vec::new(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
@@ -63,6 +65,19 @@ pub struct ResolvedSkill {
     pub content_md: String,
 }
 
+/// Read-only catalog entry returned by [`discover_available_skills`] for Studio UI / CLI pickers.
+///
+/// Discovering a skill NEVER loads it into any builder harness; skills only enter a harness when
+/// explicitly composed onto a Context, Project, Lease, or Specialist Agent profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableSkillInfo {
+    pub name: String,
+    pub description: String,
+    /// Origin bucket (`"project:.anvil/skills"`, `"project:skills"`, `"anvil"`, `"agents"`, `"claude"`).
+    pub source: String,
+    pub path: String,
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
@@ -73,6 +88,31 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
     let prefix: String = s.chars().take(max_chars).collect();
     format!("{prefix}\n... (truncated to {max_chars} chars)")
+}
+
+fn extract_skill_description(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("---")
+        && let Some(end_idx) = rest.find("\n---")
+    {
+        let fm = &rest[..end_idx];
+        for line in fm.lines() {
+            let l = line.trim();
+            if let Some(val) = l.strip_prefix("description:") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    return truncate_chars(cleaned, 180);
+                }
+            }
+        }
+    }
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if !l.is_empty() && !l.starts_with('#') && l != "---" {
+            return truncate_chars(l, 180);
+        }
+    }
+    String::new()
 }
 
 fn try_load_skill_at(candidate: &Path, fallback_name: &str) -> Option<ResolvedSkill> {
@@ -193,6 +233,138 @@ pub fn resolve_skill_sources(
     resolved
 }
 
+/// Read-only discovery of available skills across Anvil's skill roots (for Studio UI & CLI pickers).
+///
+/// Order matches [`resolve_skill_sources`] precedence; deduplicated by skill name (first wins).
+pub fn discover_available_skills(workspace_root: Option<&Path>) -> Vec<AvailableSkillInfo> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(ws) = workspace_root {
+        roots.push(("project:.anvil/skills".to_string(), ws.join(".anvil/skills")));
+        roots.push(("project:skills".to_string(), ws.join("skills")));
+    }
+    if let Some(home) = home_dir() {
+        roots.push((
+            "anvil".to_string(),
+            home.join(".local/share/anvil-agentd/skills"),
+        ));
+        roots.push(("agents".to_string(), home.join(".agents/skills")));
+        roots.push(("claude".to_string(), home.join(".claude/skills")));
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for (source, dir) in roots {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let fallback = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("skill")
+                .to_string();
+            let Some(resolved) = try_load_skill_at(&path, &fallback) else {
+                continue;
+            };
+            let key = resolved.name.to_ascii_lowercase();
+            if seen.insert(key) {
+                let desc = extract_skill_description(&resolved.content_md);
+                out.push(AvailableSkillInfo {
+                    name: resolved.name,
+                    description: desc,
+                    source: source.clone(),
+                    path: resolved.path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+/// Deterministically read ONLY the bound workspace root's `AGENTS.md` / `CLAUDE.md` files
+/// (never walking ancestor directories!) for `ContextPolicy::ProjectOnly`.
+///
+/// Because every builder CLI starts clean without ambient file discovery, Anvil uses this helper
+/// to inject the repo root instructions inside `stack-contract.md` at controlled precedence.
+pub fn read_project_root_instructions(workspace_root: &Path) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    let mut seen_canonical: Vec<PathBuf> = Vec::new();
+    let mut seen_bodies: Vec<String> = Vec::new();
+
+    for fname in ["AGENTS.md", "CLAUDE.md"] {
+        let candidate = workspace_root.join(fname);
+        if !candidate.is_file() {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if seen_canonical.contains(&canon) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen_bodies.iter().any(|b| b == trimmed) {
+            seen_canonical.push(canon);
+            continue;
+        }
+        seen_canonical.push(canon);
+        seen_bodies.push(trimmed.to_string());
+        sections.push(format!(
+            "### Repo Root `{fname}`\n{}",
+            truncate_chars(trimmed, MAX_REPO_DOC_CHARS)
+        ));
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+/// Human-readable summary of the exact isolation measures Anvil applies for `(harness, policy)`.
+pub fn describe_harness_isolation(harness: HarnessKind, policy: ContextPolicy) -> String {
+    match policy {
+        ContextPolicy::HostDefault => format!(
+            "{}: host_default (inherits local host CLI prompts, skills, plugins, and MCP config unchanged)",
+            harness.as_str()
+        ),
+        ContextPolicy::Strict | ContextPolicy::ProjectOnly => {
+            let repo_note = if policy == ContextPolicy::ProjectOnly {
+                "; Anvil itself injects ONLY the bound repo root AGENTS.md/CLAUDE.md below Guardrails"
+            } else {
+                "; ambient repo & host AGENTS.md/CLAUDE.md suppressed (Anvil contexts + skills only)"
+            };
+            match harness {
+                HarnessKind::Claude => format!(
+                    "claude: --safe-mode --setting-sources \"\" --strict-mcp-config --disable-slash-commands (blocks CLAUDE.md, plugins, hooks, global skills & MCPs; Anvil injects stack-contract.md via --append-system-prompt){repo_note}"
+                ),
+                HarnessKind::Codex => format!(
+                    "codex: isolated CODEX_HOME (project_doc_max_bytes=0, plugins=false, apps=false, skip_host_skill_discovery=true, only Anvil-staged skills; Anvil injects stack-contract.md via developerInstructions){repo_note}"
+                ),
+                HarnessKind::Pi => format!(
+                    "pi: isolated --agent-dir + --no-context-files --no-skills --no-mcp --no-extensions --no-prompt-templates (only explicit Anvil --skill paths; Anvil injects stack-contract.md via before_agent_start){repo_note}"
+                ),
+                HarnessKind::Agy => format!(
+                    "agy: --disable-slash-commands (Anvil injects authoritative stack-contract.md turn prefix & composed skills){repo_note}"
+                ),
+                HarnessKind::OpenCode => format!(
+                    "opencode: Anvil-managed stack-contract.md{repo_note}"
+                ),
+            }
+        }
+    }
+}
+
 /// Render a clean, compact Markdown section containing ONLY the resolved skills composed for
 /// the current lease or specialist agent.
 pub fn render_composed_skills_markdown(skills: &[ResolvedSkill]) -> String {
@@ -200,7 +372,7 @@ pub fn render_composed_skills_markdown(skills: &[ResolvedSkill]) -> String {
         return String::new();
     }
     let mut md = String::new();
-    md.push_str("## COMPOSED SKILLS (Explicitly Granted For This Job)\n");
+    md.push_str("## COMPOSED SKILLS (Explicitly Granted By Anvil For This Job)\n");
     for s in skills {
         md.push_str(&format!("### Skill: `{}`\n", s.name));
         md.push_str(&s.content_md);
@@ -209,10 +381,27 @@ pub fn render_composed_skills_markdown(skills: &[ResolvedSkill]) -> String {
     md
 }
 
+fn symlink_or_copy(src: &Path, dst: &Path) {
+    if !src.exists() {
+        return;
+    }
+    if dst.exists() || dst.symlink_metadata().is_ok() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(src, dst);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::copy(src, dst);
+    }
+}
+
 /// Stage an isolated `CODEX_HOME` directory for one `(project_id, scope)` so Codex inherits ONLY
-/// `~/.codex/auth.json` (OAuth credentials) plus the explicitly composed skills and a minimal
-/// `config.toml` — zero leaking global MCP servers, zero unrelated global skills, and zero
-/// ancestor `AGENTS.md` auto-discovery in `Strict` mode.
+/// `~/.codex/auth.json` (and `version.json`) plus Anvil's explicitly composed skills and a clean
+/// `config.toml` — zero host `~/.codex/AGENTS.md`, zero global MCP servers, zero plugins/apps,
+/// zero host skill auto-discovery, and zero ancestor `AGENTS.md` auto-discovery.
 pub fn stage_codex_isolated_home(
     managed_root: &Path,
     project_id: &ProjectId,
@@ -220,7 +409,28 @@ pub fn stage_codex_isolated_home(
     workspace_root: &Path,
 ) -> Result<PathBuf> {
     let staged = managed_root.join(project_id.as_str()).join("codex-home");
-    std::fs::create_dir_all(&staged)?;
+    stage_codex_isolated_home_at(&staged, scope, Some(workspace_root))
+}
+
+/// Stage a zero-skill, zero-prompt isolated `CODEX_HOME` for ephemeral read-only side consultations.
+pub fn stage_codex_ephemeral_isolated_home(managed_root: &Path) -> Result<PathBuf> {
+    let staged = managed_root.join("_side_consult").join("codex-home");
+    let scope = BuilderLaunchScope {
+        access: LeaseAccess::ReadOnly,
+        context_policy: ContextPolicy::Strict,
+        skills: Vec::new(),
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+    };
+    stage_codex_isolated_home_at(&staged, &scope, None)
+}
+
+fn stage_codex_isolated_home_at(
+    staged: &Path,
+    scope: &BuilderLaunchScope,
+    workspace_root: Option<&Path>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(staged)?;
 
     // Symlink auth.json (and version.json if present) from the user's real CODEX_HOME so login works cleanly.
     let source_codex_home = std::env::var_os("CODEX_HOME")
@@ -230,18 +440,7 @@ pub fn stage_codex_isolated_home(
 
     if let Some(src_home) = source_codex_home {
         for fname in ["auth.json", "version.json"] {
-            let src = src_home.join(fname);
-            let dst = staged.join(fname);
-            if src.exists() && !dst.exists() {
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::symlink(&src, &dst);
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = std::fs::copy(&src, &dst);
-                }
-            }
+            symlink_or_copy(&src_home.join(fname), &staged.join(fname));
         }
     }
 
@@ -251,28 +450,50 @@ pub fn stage_codex_isolated_home(
         let _ = std::fs::remove_dir_all(&skills_dir);
     }
     std::fs::create_dir_all(&skills_dir)?;
-    let resolved = resolve_skill_sources(Some(workspace_root), &scope.skills);
+    let resolved = resolve_skill_sources(workspace_root, &scope.skills);
     for skill in &resolved {
         let target_dir = skills_dir.join(&skill.name);
         std::fs::create_dir_all(&target_dir)?;
         std::fs::write(target_dir.join("SKILL.md"), &skill.content_md)?;
     }
 
-    // Minimal clean config.toml: no inherited global MCP servers, explicit project_doc policy.
+    // Minimal clean config.toml: in both Strict and ProjectOnly, keep Codex CLI 100% clean
+    // (no host AGENTS.md, no repo auto-walk, no plugins/apps, no host skills). In ProjectOnly,
+    // Anvil itself deterministically reads ONLY the bound repo root AGENTS.md/CLAUDE.md into stack-contract.md.
     let mut cfg = String::from("# Generated by Anvil Agents — isolated per-lease CODEX_HOME\n");
-    match scope.context_policy {
-        ContextPolicy::Strict => {
-            cfg.push_str("project_doc_max_bytes = 0\n");
-            cfg.push_str("project_doc_fallback_filenames = []\n");
-        }
-        ContextPolicy::ProjectOnly => {
-            cfg.push_str("project_doc_max_bytes = 16384\n");
-            cfg.push_str("project_doc_fallback_filenames = []\n");
-        }
-        ContextPolicy::HostDefault => {}
+    if scope.context_policy != ContextPolicy::HostDefault {
+        cfg.push_str("project_doc_max_bytes = 0\n");
+        cfg.push_str("project_doc_fallback_filenames = []\n\n");
+        cfg.push_str("[features]\n");
+        cfg.push_str("plugins = false\n");
+        cfg.push_str("apps = false\n");
+        cfg.push_str("skip_host_skill_discovery = true\n");
     }
     std::fs::write(staged.join("config.toml"), cfg).map_err(WorkerError::Io)?;
 
+    Ok(staged.to_path_buf())
+}
+
+/// Stage an isolated `PI_CODING_AGENT_DIR` (`--agent-dir`) so `pi` inherits ONLY auth & model
+/// catalogs from `~/.pi/agent`, with an empty `settings.json` (`{}`) and zero host `AGENTS.md`,
+/// `SYSTEM.md`, global npm packages, global extensions, or global skills.
+pub fn stage_pi_isolated_agent_dir(managed_root: &Path, bucket: &str) -> Result<PathBuf> {
+    let staged = managed_root.join(bucket).join("pi-agent-dir");
+    std::fs::create_dir_all(&staged)?;
+
+    let source_pi_dir = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".pi/agent")));
+
+    if let Some(src_dir) = source_pi_dir {
+        for fname in ["auth.json", "models.json", "models-store.json", "trust.json"] {
+            symlink_or_copy(&src_dir.join(fname), &staged.join(fname));
+        }
+    }
+
+    // Empty settings.json prevents auto-loading user-level pi npm packages/extensions.
+    std::fs::write(staged.join("settings.json"), "{}\n").map_err(WorkerError::Io)?;
     Ok(staged)
 }
 
@@ -281,7 +502,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_only_explicitly_requested_project_skills_and_stages_codex_home() {
+    fn resolves_only_explicitly_requested_project_skills_and_stages_clean_homes() {
         let tmp = std::env::temp_dir().join(format!(
             "anvil-skills-test-{}",
             uuid::Uuid::new_v4().simple()
@@ -292,7 +513,7 @@ mod tests {
         std::fs::create_dir_all(ws.join(".anvil/skills/unrequested-noise")).unwrap();
         std::fs::write(
             ws.join(".anvil/skills/lean4-spec/SKILL.md"),
-            "# Lean 4 Spec\nNever leave `sorry`.",
+            "---\nname: lean4-spec\ndescription: Verify Lean 4 proofs cleanly\n---\n# Lean 4 Spec\nNever leave `sorry`.",
         )
         .unwrap();
         std::fs::write(
@@ -300,25 +521,50 @@ mod tests {
             "# Noise\nShould never be loaded.",
         )
         .unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "# Repo Root Law\nUse cargo test.").unwrap();
 
         let skills = resolve_skill_sources(Some(&ws), &["lean4-spec".into()]);
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "lean4-spec");
         assert!(skills[0].content_md.contains("Never leave `sorry`"));
 
-        let scope = BuilderLaunchScope {
-            access: LeaseAccess::ReadOnly,
-            context_policy: ContextPolicy::Strict,
-            skills: vec!["lean4-spec".into()],
-            allowed_tools: Vec::new(),
-            disallowed_tools: Vec::new(),
-        };
-        let staged =
-            stage_codex_isolated_home(&managed, &ProjectId::new("demo"), &scope, &ws).unwrap();
-        let cfg = std::fs::read_to_string(staged.join("config.toml")).unwrap();
-        assert!(cfg.contains("project_doc_max_bytes = 0"));
-        assert!(staged.join("skills/lean4-spec/SKILL.md").is_file());
-        assert!(!staged.join("skills/unrequested-noise").exists());
+        let discovered = discover_available_skills(Some(&ws));
+        let lean_entry = discovered
+            .iter()
+            .find(|s| s.name == "lean4-spec")
+            .expect("should discover project skill");
+        assert_eq!(lean_entry.source, "project:.anvil/skills");
+        assert!(lean_entry.description.contains("Verify Lean 4 proofs"));
+
+        let root_doc = read_project_root_instructions(&ws).expect("should read root AGENTS.md");
+        assert!(root_doc.contains("Repo Root `AGENTS.md`"));
+        assert!(root_doc.contains("Use cargo test."));
+
+        // Both Strict and ProjectOnly keep Codex CLI 100% isolated (Anvil handles repo docs in ProjectOnly).
+        for policy in [ContextPolicy::Strict, ContextPolicy::ProjectOnly] {
+            let scope = BuilderLaunchScope {
+                access: LeaseAccess::ReadOnly,
+                context_policy: policy,
+                skills: vec!["lean4-spec".into()],
+                allowed_tools: Vec::new(),
+                disallowed_tools: Vec::new(),
+            };
+            let staged =
+                stage_codex_isolated_home(&managed, &ProjectId::new("demo"), &scope, &ws).unwrap();
+            let cfg = std::fs::read_to_string(staged.join("config.toml")).unwrap();
+            assert!(cfg.contains("project_doc_max_bytes = 0"));
+            assert!(cfg.contains("plugins = false"));
+            assert!(cfg.contains("apps = false"));
+            assert!(cfg.contains("skip_host_skill_discovery = true"));
+            assert!(staged.join("skills/lean4-spec/SKILL.md").is_file());
+            assert!(!staged.join("skills/unrequested-noise").exists());
+        }
+
+        let pi_dir = stage_pi_isolated_agent_dir(&managed, "demo").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(pi_dir.join("settings.json")).unwrap(),
+            "{}\n"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

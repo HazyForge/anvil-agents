@@ -1,10 +1,14 @@
 import type {
+  AvailableSkillInfo,
   BrowserHandoffFrameDto,
   BrowserHandoffInput,
   BrowserHandoffSessionDto,
+  BuiltinProcessContextSpec,
   BurstConfigDto,
   ChatArchiveSearchHit,
   ChatStackSummary,
+  ComposableContext,
+  ComposedContextsPreviewResponse,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
   EditorOption,
@@ -15,6 +19,7 @@ import type {
   LocalDirBrowseListing,
   OpenInEditorResult,
   OpsCodeRunDto,
+  ProjectMetaSnapshot,
   ProjectPropertiesSnapshot,
   RecordedSimulation,
   SavedRecordingMeta,
@@ -424,6 +429,42 @@ export const bridgeApi = {
       project_id,
       profile_id,
     }),
+  listProcessContexts: () =>
+    getJson<{
+      ok: boolean;
+      process_contexts: BuiltinProcessContextSpec[];
+      contexts: ComposableContext[];
+      templates: ComposableContext[];
+    }>("/api/process-contexts"),
+  upsertComposableContext: (context: Partial<ComposableContext> & { name: string; directive: string }) =>
+    postJson<{ ok: boolean; context: ComposableContext }>("/api/process-contexts/upsert", context),
+  deleteComposableContext: (context_id: string) =>
+    postJson<{ ok: boolean; deleted: boolean; context_id: string }>("/api/process-contexts/delete", {
+      context_id,
+    }),
+  previewComposedContexts: (params: {
+    project_id?: string | null;
+    target: string;
+    harness?: string | null;
+  }) => {
+    const qs = new URLSearchParams({ target: params.target });
+    if (params.project_id) qs.set("project_id", params.project_id);
+    if (params.harness) qs.set("harness", params.harness);
+    return getJson<ComposedContextsPreviewResponse>(
+      `/api/process-contexts/preview?${qs.toString()}`
+    );
+  },
+  updateProjectContextConfig: (req: {
+    project_id: string;
+    default_context_policy?: string;
+    attached_contexts?: string[];
+    disabled_contexts?: string[];
+    default_skills?: string[];
+  }) => postJson<{ ok: boolean; project: ProjectMetaSnapshot }>("/api/projects/context-config", req),
+  listAvailableSkills: (project_id?: string | null) => {
+    const qs = project_id ? `?project_id=${encodeURIComponent(project_id)}` : "";
+    return getJson<{ ok: boolean; skills: AvailableSkillInfo[] }>(`/api/skills${qs}`);
+  },
   fireProjectSignal: (req: {
     project_id: string;
     source_kind: "listener" | "timer" | "agent";

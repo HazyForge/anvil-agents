@@ -23,7 +23,7 @@ use crate::pi_sessions::{
 };
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
-use crate::skills::{BuilderLaunchScope, resolve_skill_sources};
+use crate::skills::{BuilderLaunchScope, resolve_skill_sources, stage_pi_isolated_agent_dir};
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -299,8 +299,18 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         cmd.arg("--mode")
             .arg("json")
             .arg("--no-session")
+            .arg("--no-context-files")
+            .arg("--no-skills")
+            .arg("--no-mcp")
+            .arg("--no-extensions")
+            .arg("--no-prompt-templates")
             .arg("--tools")
             .arg("read,grep,find,ls");
+        if let Ok(agent_dir) =
+            stage_pi_isolated_agent_dir(&self.managed_sessions_root, "_side_consult")
+        {
+            cmd.arg("--agent-dir").arg(agent_dir);
+        }
         if let Some(provider) = provider_opt {
             cmd.arg("--provider").arg(provider);
         }
@@ -460,16 +470,17 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .arg("--name")
             .arg(format!("anvil-{project_id}"));
         match desired_scope.context_policy {
-            ContextPolicy::Strict => {
+            ContextPolicy::Strict | ContextPolicy::ProjectOnly => {
+                if let Ok(agent_dir) =
+                    stage_pi_isolated_agent_dir(&self.managed_sessions_root, project_id.as_str())
+                {
+                    cmd.arg("--agent-dir").arg(agent_dir);
+                }
                 cmd.arg("--no-context-files")
                     .arg("--no-skills")
                     .arg("--no-mcp")
-                    .arg("--no-extensions");
-            }
-            ContextPolicy::ProjectOnly => {
-                cmd.arg("--no-skills")
-                    .arg("--no-mcp")
-                    .arg("--no-extensions");
+                    .arg("--no-extensions")
+                    .arg("--no-prompt-templates");
             }
             ContextPolicy::HostDefault => {}
         }

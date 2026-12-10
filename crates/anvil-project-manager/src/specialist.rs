@@ -355,10 +355,6 @@ pub async fn run_specialist_agent<M>(
 where
     M: Model + Clone + 'static,
 {
-    let resolved_skills = resolve_skill_sources(workspace_path, &profile.skills);
-    let loaded_skill_names: Vec<String> = resolved_skills.iter().map(|s| s.name.clone()).collect();
-    let skills_md = render_composed_skills_markdown(&resolved_skills);
-
     let calling_schedule = if let Some(ref deps) = runtime_deps
         && let Some(ref sched_id) = deps.calling_schedule_id
     {
@@ -381,6 +377,17 @@ where
             .and_then(|d| d.active_destination.as_deref()),
     )
     .await;
+
+    // Merge profile skills with any skills bundled onto matched Composable Contexts.
+    let mut merged_skills = profile.skills.clone();
+    for sk in rendered_process_contexts.composed_bundle.skill_names() {
+        if !merged_skills.iter().any(|e| e.eq_ignore_ascii_case(&sk)) {
+            merged_skills.push(sk);
+        }
+    }
+    let resolved_skills = resolve_skill_sources(workspace_path, &merged_skills);
+    let loaded_skill_names: Vec<String> = resolved_skills.iter().map(|s| s.name.clone()).collect();
+    let skills_md = render_composed_skills_markdown(&resolved_skills);
 
     // Enforce strict read-only execution for reusable Specialist Agents: they inspect one target
     // project and send a message/proposal back to its Project Manager (never editing code directly).

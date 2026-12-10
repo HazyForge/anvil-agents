@@ -20,16 +20,20 @@ use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
     MessageIngress, Sender, SqliteHistoryStore,
 };
-use anvil_project_manager::HarnessProjectOrganizer;
+use anvil_project_manager::{
+    HarnessProjectOrganizer, compose_project_contexts, sync_all_projects_stack_contracts,
+};
 use anvil_projects::{
-    AgentProfile, GlobalProjectContext, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
-    InMemoryProjectStore, KnowledgeBase, LeaseState, LocalGitLogReader, MarkdownKb,
-    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectProperties,
-    ProjectRegistry, ProjectStore, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
-    WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
+    AgentProfile, ComposableContext, ContextPolicy, GlobalProjectContext, HarnessEventRecord,
+    HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase, LeaseState,
+    LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
+    ProjectProperties, ProjectRegistry, ProjectStore, SqliteProjectStore, StackLease, ThreadStatus,
+    TrackedThread, WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
 };
 use anvil_workers::{
-    CanonicalThreadEvent, HarnessCapabilities, ThreadSnapshot, WorkerRegistry, WorkspaceEvidence,
+    AvailableSkillInfo, CanonicalThreadEvent, HarnessCapabilities, ThreadSnapshot, WorkerRegistry,
+    WorkspaceEvidence, describe_harness_isolation, discover_available_skills,
+    read_project_root_instructions,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
@@ -316,6 +320,7 @@ pub enum ServerWireMsg {
     ClusterUpdated {
         cluster: Option<serde_json::Value>,
     },
+    ContextsUpdated,
     Reset {
         burst_config: BurstConfigDto,
         llm_status: LlmProviderStatus,
@@ -995,6 +1000,9 @@ impl LiveBridge {
                             .ok()
                             .and_then(|c| serde_json::to_value(c).ok());
                         let _ = tx.send(ServerWireMsg::ClusterUpdated { cluster });
+                    }
+                    crate::daemon_attach::DaemonPumpUpdate::ContextsChanged => {
+                        let _ = tx.send(ServerWireMsg::ContextsUpdated);
                     }
                 }
             }
@@ -4923,6 +4931,302 @@ impl LiveBridge {
             .map_err(|e| e.to_string())
     }
 
+    /// List built-in Process Contexts, user-authored application-level Composable Contexts,
+    /// and editable starter templates.
+    pub async fn list_composable_contexts(&self) -> Result<serde_json::Value, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(anvil_protocol::ClientRequest::ListComposableContexts, None)
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                return Ok(val);
+            }
+        }
+        let reg = self.registry().await;
+        let contexts = reg
+            .list_composable_contexts()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "process_contexts": anvil_tools::builtin_process_contexts(),
+            "contexts": contexts,
+            "templates": anvil_tools::starter_context_templates(),
+        }))
+    }
+
+    /// Create or update one application-level [`ComposableContext`].
+    pub async fn upsert_composable_context(
+        &self,
+        context_json: serde_json::Value,
+    ) -> Result<ComposableContext, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::UpsertComposableContext {
+                        context: context_json,
+                    },
+                    None,
+                )
+                .await?;
+            match frame {
+                anvil_protocol::DaemonWireFrame::Response {
+                    payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                    ..
+                } => {
+                    let saved: ComposableContext = serde_json::from_value(val["context"].clone())
+                        .map_err(|e| format!("failed to parse saved composable context: {e}"))?;
+                    let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
+                    return Ok(saved);
+                }
+                anvil_protocol::DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => return Err(err.message),
+                _ => return Err("unexpected response from UpsertComposableContext".into()),
+            }
+        }
+        let parsed: ComposableContext = serde_json::from_value(context_json)
+            .map_err(|e| format!("invalid composable context JSON: {e}"))?;
+        let reg = self.registry().await;
+        let saved = reg
+            .upsert_composable_context(parsed)
+            .await
+            .map_err(|e| e.to_string())?;
+        let workers = self.inner.read().await.workers.clone();
+        sync_all_projects_stack_contracts(&reg, &workers).await;
+        let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
+        Ok(saved)
+    }
+
+    /// Delete one application-level [`ComposableContext`] by ID.
+    pub async fn delete_composable_context(&self, context_id: String) -> Result<bool, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::DeleteComposableContext { context_id },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let deleted = val["deleted"].as_bool().unwrap_or(false);
+                if deleted {
+                    let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
+                }
+                return Ok(deleted);
+            }
+            return Ok(false);
+        }
+        let reg = self.registry().await;
+        let deleted = reg
+            .delete_composable_context(&context_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if deleted {
+            let workers = self.inner.read().await.workers.clone();
+            sync_all_projects_stack_contracts(&reg, &workers).await;
+            let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
+        }
+        Ok(deleted)
+    }
+
+    /// Render the exact effective composed prompt, skill list, and isolation summary for a `(project, target, harness)`.
+    pub async fn preview_composed_contexts(
+        &self,
+        project_id: Option<String>,
+        target: String,
+        harness: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::PreviewComposedContexts {
+                        project_id: project_id.clone(),
+                        target: target.clone(),
+                        harness: harness.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                return Ok(val);
+            }
+        }
+        let reg = self.registry().await;
+        let role = anvil_tools::CompositionRole::parse_loose(&target)
+            .unwrap_or(anvil_tools::CompositionRole::Builder);
+        let pid = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ProjectId::new);
+        let project = match pid.as_ref() {
+            Some(p) => reg.get_project(p).await.ok().flatten(),
+            None => None,
+        };
+        let effective_harness = harness
+            .as_deref()
+            .and_then(HarnessKind::parse_loose)
+            .or_else(|| project.as_ref().map(|p| p.properties.preferred_harness))
+            .unwrap_or(HarnessKind::Codex);
+        let harness_arg = if role == anvil_tools::CompositionRole::Builder {
+            Some(effective_harness.as_str())
+        } else {
+            None
+        };
+        let bundle = compose_project_contexts(
+            &reg,
+            pid.as_ref(),
+            &[],
+            &[],
+            role,
+            harness_arg,
+        )
+        .await;
+        let effective_policy = project
+            .as_ref()
+            .map(|p| p.properties.default_context_policy)
+            .unwrap_or(ContextPolicy::Strict);
+        let isolation_summary = if role == anvil_tools::CompositionRole::Builder {
+            Some(describe_harness_isolation(
+                effective_harness,
+                effective_policy,
+            ))
+        } else {
+            None
+        };
+        let repo_root_instructions = if role == anvil_tools::CompositionRole::Builder
+            && effective_policy == ContextPolicy::ProjectOnly
+        {
+            project
+                .as_ref()
+                .and_then(|p| p.local_repo_path())
+                .and_then(|ws| read_project_root_instructions(&ws))
+        } else {
+            None
+        };
+        Ok(serde_json::json!({
+            "bundle": bundle,
+            "context_policy": effective_policy.as_str(),
+            "isolation_summary": isolation_summary,
+            "repo_root_instructions_present": repo_root_instructions.is_some(),
+            "repo_root_instructions_preview": repo_root_instructions,
+        }))
+    }
+
+    /// Update per-project context isolation policy, attached/disabled contexts, and default skills.
+    pub async fn update_project_context_config(
+        &self,
+        project_id: String,
+        default_context_policy: Option<String>,
+        attached_contexts: Option<Vec<String>>,
+        disabled_contexts: Option<Vec<String>>,
+        default_skills: Option<Vec<String>>,
+    ) -> Result<Project, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::UpdateProjectContextConfig {
+                        project_id,
+                        default_context_policy,
+                        attached_contexts,
+                        disabled_contexts,
+                        default_skills,
+                    },
+                    None,
+                )
+                .await?;
+            match frame {
+                anvil_protocol::DaemonWireFrame::Response {
+                    payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                    ..
+                } => {
+                    let updated: Project = serde_json::from_value(val["project"].clone())
+                        .map_err(|e| format!("failed to parse updated project: {e}"))?;
+                    let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
+                    return Ok(updated);
+                }
+                anvil_protocol::DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => return Err(err.message),
+                _ => return Err("unexpected response from UpdateProjectContextConfig".into()),
+            }
+        }
+        let parsed_policy = match default_context_policy.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                ContextPolicy::parse_loose(raw)
+                    .ok_or_else(|| format!("unsupported context policy '{raw}'"))?,
+            ),
+            _ => None,
+        };
+        let reg = self.registry().await;
+        let updated = reg
+            .update_project_context_config(
+                &ProjectId::new(project_id),
+                parsed_policy,
+                attached_contexts,
+                disabled_contexts,
+                default_skills,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let workers = self.inner.read().await.workers.clone();
+        sync_all_projects_stack_contracts(&reg, &workers).await;
+        let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
+        Ok(updated)
+    }
+
+    /// Discover available local & project skills (read-only catalog for UI pickers; never auto-loaded).
+    pub async fn list_available_skills(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<Vec<AvailableSkillInfo>, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::ListAvailableSkills {
+                        project_id: project_id.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let skills: Vec<AvailableSkillInfo> = serde_json::from_value(val["skills"].clone())
+                    .map_err(|e| format!("failed to parse skills list: {e}"))?;
+                return Ok(skills);
+            }
+        }
+        let reg = self.registry().await;
+        let ws_path = match project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pid) => reg
+                .get_project(&ProjectId::new(pid))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|p| p.local_repo_path()),
+            None => None,
+        };
+        Ok(discover_available_skills(ws_path.as_deref()))
+    }
+
     /// Manually fire a Listener, Timer, or Agent internal signal packet directly into a project's `SIG` port.
     pub async fn fire_project_signal(
         &self,
@@ -6881,7 +7185,10 @@ async fn handle_project_event_viz(
     tx: &broadcast::Sender<ServerWireMsg>,
     aux_tx: &mpsc::UnboundedSender<VizEvent>,
 ) {
-    let viz = map_project_event(ev);
+    let Some(viz) = map_project_event(ev) else {
+        let _ = tx.send(ServerWireMsg::ContextsUpdated);
+        return;
+    };
     let maybe_ws_scan = match &viz {
         VizEvent::ProjectPropertiesUpdated {
             project_id,
@@ -7473,8 +7780,9 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
     }
 }
 
-fn map_project_event(ev: ProjectEvent) -> VizEvent {
-    match ev {
+fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
+    let mapped = match ev {
+        ProjectEvent::ComposableContextChanged { .. } => return None,
         ProjectEvent::ProjectUpserted { project } => VizEvent::ProjectUpserted {
             project_id: project.id.to_string(),
             name: project.name,
@@ -7662,7 +7970,8 @@ fn map_project_event(ev: ProjectEvent) -> VizEvent {
             context_policy: lease.context_policy.as_str().to_string(),
             note: lease.note,
         },
-    }
+    };
+    Some(mapped)
 }
 
 fn map_outbound_item(item: OutboundItem) -> OutboundItemViz {

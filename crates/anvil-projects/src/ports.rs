@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use anvil_tools::ComposableContext;
 use async_trait::async_trait;
 
 use crate::error::Result;
@@ -90,6 +91,18 @@ pub trait ProjectStore: Send + Sync {
 
     /// Delete a [`ScheduledTask`] by ID (returns `true` if one existed).
     async fn delete_scheduled_task(&self, task_id: &str) -> Result<bool>;
+
+    /// Insert or update an application-level named [`ComposableContext`].
+    async fn upsert_composable_context(&self, context: &ComposableContext) -> Result<()>;
+
+    /// Fetch one [`ComposableContext`] by ID.
+    async fn get_composable_context(&self, context_id: &str) -> Result<Option<ComposableContext>>;
+
+    /// List all application-level [`ComposableContext`]s ordered by priority/id.
+    async fn list_composable_contexts(&self) -> Result<Vec<ComposableContext>>;
+
+    /// Delete a [`ComposableContext`] by ID (returns `true` if one existed).
+    async fn delete_composable_context(&self, context_id: &str) -> Result<bool>;
 
     /// Durable stack-drain watermark (`last_drained_work_id`) per project so daemon restarts never re-fire old batches.
     async fn get_stack_drain_watermark(&self, project_id: &ProjectId) -> Result<Option<String>>;

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anvil_tools::ComposableContext;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -127,6 +128,12 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
     task_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS composable_contexts (
+    id TEXT PRIMARY KEY,
+    context_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
@@ -799,6 +806,86 @@ impl ProjectStore for SqliteProjectStore {
         self.with_conn(move |conn| {
             let changed = conn
                 .execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![&tid])
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn upsert_composable_context(&self, context: &ComposableContext) -> Result<()> {
+        let ctx = context.clone();
+        self.with_conn(move |conn| {
+            let context_json = serde_json::to_string(&ctx)?;
+            let updated_at = if ctx.updated_at.trim().is_empty() {
+                format_ts(&Utc::now())
+            } else {
+                ctx.updated_at.clone()
+            };
+            conn.execute(
+                "INSERT INTO composable_contexts (id, context_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                   context_json = excluded.context_json,
+                   updated_at = excluded.updated_at",
+                params![&ctx.id, context_json, updated_at],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_composable_context(&self, context_id: &str) -> Result<Option<ComposableContext>> {
+        let cid = context_id.to_string();
+        self.with_conn(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT context_json FROM composable_contexts WHERE id = ?1",
+                    params![&cid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match raw {
+                Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn list_composable_contexts(&self) -> Result<Vec<ComposableContext>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT context_json FROM composable_contexts")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                out.push(serde_json::from_str::<ComposableContext>(&raw)?);
+            }
+            out.sort_by(|a, b| {
+                a.kind
+                    .cmp(&b.kind)
+                    .then_with(|| b.priority.cmp(&a.priority))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn delete_composable_context(&self, context_id: &str) -> Result<bool> {
+        let cid = context_id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM composable_contexts WHERE id = ?1",
+                    params![&cid],
+                )
                 .map_err(sqlite_err)?;
             Ok(changed > 0)
         })

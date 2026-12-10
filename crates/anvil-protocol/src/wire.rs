@@ -404,6 +404,35 @@ pub enum ClientRequest {
     FireScheduledTask {
         task_id: String,
     },
+    ListComposableContexts,
+    UpsertComposableContext {
+        context: Value,
+    },
+    DeleteComposableContext {
+        context_id: String,
+    },
+    PreviewComposedContexts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+    },
+    UpdateProjectContextConfig {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_context_policy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attached_contexts: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled_contexts: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_skills: Option<Vec<String>>,
+    },
+    ListAvailableSkills {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
 
     // --- Device Pairing & Notification Hooks ---
     CreatePairingCode {

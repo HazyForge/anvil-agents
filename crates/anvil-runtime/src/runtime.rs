@@ -29,15 +29,16 @@ use anvil_messages::{
 };
 use anvil_project_manager::{
     HarnessProjectOrganizer, ProjectSystemOpsPort, ProjectSystemOpsReport,
-    ProjectSystemOpsRequest,
+    ProjectSystemOpsRequest, compose_project_contexts, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
-    AgentProfile, AgentTrigger, ClusterNodeSummary, GLOBAL_AGENT_SCOPE, HarnessKind,
-    InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase, LeaseAccess, LocalGitLogReader,
-    MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
-    ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ScheduleKind, ScheduleTarget,
-    ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
-    WorkItemId, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
+    AgentProfile, AgentTrigger, ClusterNodeSummary, ComposableContext, ContextPolicy,
+    GLOBAL_AGENT_SCOPE, HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase,
+    LeaseAccess, LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project,
+    ProjectEvent, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
+    ProjectStore, ScheduleKind, ScheduleTarget, ScheduledTask, SqliteProjectStore, StackLease,
+    ThreadStatus, TrackedThread, WorkItem, WorkItemId, WorkerId, WorkspaceBinding,
+    WorkspaceReplica, sanitize_profile_id,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
@@ -55,6 +56,7 @@ use anvil_protocol::{
 };
 use anvil_workers::{
     CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
+    describe_harness_isolation, discover_available_skills, read_project_root_instructions,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -3447,6 +3449,208 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::ListComposableContexts => {
+                match self.registry().list_composable_contexts().await {
+                    Ok(contexts) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "process_contexts": anvil_tools::builtin_process_contexts(),
+                            "contexts": contexts,
+                            "templates": anvil_tools::starter_context_templates(),
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::UpsertComposableContext { context } => {
+                let parsed: ComposableContext = match serde_json::from_value(context) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!("invalid composable context payload: {err}"),
+                            ),
+                        );
+                    }
+                };
+                match self.registry().upsert_composable_context(parsed).await {
+                    Ok(saved) => {
+                        sync_all_projects_stack_contracts(&self.registry(), &self.workers()).await;
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({ "context": saved })),
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::DeleteComposableContext { context_id } => {
+                match self.registry().delete_composable_context(&context_id).await {
+                    Ok(deleted) => {
+                        if deleted {
+                            sync_all_projects_stack_contracts(&self.registry(), &self.workers())
+                                .await;
+                        }
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "deleted": deleted,
+                                "context_id": context_id,
+                            })),
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::PreviewComposedContexts {
+                project_id,
+                target,
+                harness,
+            } => {
+                let role = anvil_tools::CompositionRole::parse_loose(&target)
+                    .unwrap_or(anvil_tools::CompositionRole::Builder);
+                let pid = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ProjectId::new);
+                let project = match pid.as_ref() {
+                    Some(p) => self.registry().get_project(p).await.ok().flatten(),
+                    None => None,
+                };
+                let effective_harness = harness
+                    .as_deref()
+                    .and_then(HarnessKind::parse_loose)
+                    .or_else(|| project.as_ref().map(|p| p.properties.preferred_harness))
+                    .unwrap_or(HarnessKind::Codex);
+                let harness_arg = if role == anvil_tools::CompositionRole::Builder {
+                    Some(effective_harness.as_str())
+                } else {
+                    None
+                };
+                let bundle = compose_project_contexts(
+                    &self.registry(),
+                    pid.as_ref(),
+                    &[],
+                    &[],
+                    role,
+                    harness_arg,
+                )
+                .await;
+                let effective_policy = project
+                    .as_ref()
+                    .map(|p| p.properties.default_context_policy)
+                    .unwrap_or(ContextPolicy::Strict);
+                let isolation_summary = if role == anvil_tools::CompositionRole::Builder {
+                    Some(describe_harness_isolation(
+                        effective_harness,
+                        effective_policy,
+                    ))
+                } else {
+                    None
+                };
+                let repo_root_instructions = if role == anvil_tools::CompositionRole::Builder
+                    && effective_policy == ContextPolicy::ProjectOnly
+                {
+                    project
+                        .as_ref()
+                        .and_then(|p| p.local_repo_path())
+                        .and_then(|ws| read_project_root_instructions(&ws))
+                } else {
+                    None
+                };
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({
+                        "bundle": bundle,
+                        "context_policy": effective_policy.as_str(),
+                        "isolation_summary": isolation_summary,
+                        "repo_root_instructions_present": repo_root_instructions.is_some(),
+                        "repo_root_instructions_preview": repo_root_instructions,
+                    })),
+                )
+            }
+            ClientRequest::UpdateProjectContextConfig {
+                project_id,
+                default_context_policy,
+                attached_contexts,
+                disabled_contexts,
+                default_skills,
+            } => {
+                let pid = ProjectId::new(project_id);
+                let parsed_policy = match default_context_policy.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => match ContextPolicy::parse_loose(raw) {
+                        Some(p) => Some(p),
+                        None => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(
+                                    WireErrorCode::InvalidRequest,
+                                    format!(
+                                        "unsupported default_context_policy '{raw}' (expected strict|project_only|host_default)"
+                                    ),
+                                ),
+                            );
+                        }
+                    },
+                    _ => None,
+                };
+                match self
+                    .registry()
+                    .update_project_context_config(
+                        &pid,
+                        parsed_policy,
+                        attached_contexts,
+                        disabled_contexts,
+                        default_skills,
+                    )
+                    .await
+                {
+                    Ok(updated) => {
+                        sync_all_projects_stack_contracts(&self.registry(), &self.workers()).await;
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({ "project": updated })),
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ListAvailableSkills { project_id } => {
+                let ws_path = if let Some(raw_pid) = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.registry()
+                        .get_project(&ProjectId::new(raw_pid))
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|p| p.local_repo_path())
+                } else {
+                    None
+                };
+                let skills = discover_available_skills(ws_path.as_deref());
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({ "skills": skills })),
+                )
+            }
             ClientRequest::CreatePairingCode {
                 label,
                 surface,
@@ -3763,6 +3967,15 @@ impl AnvilRuntime {
             .filter_map(|t| serde_json::to_value(t).ok())
             .collect();
 
+        let composable_contexts_json = self
+            .registry()
+            .list_composable_contexts()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| serde_json::to_value(c).ok())
+            .collect();
+
         let events = self.daemon_store.all_events_after(0, 2000)?;
         let pending_replies = self.daemon_store.list_pending_replies(None)?;
 
@@ -3783,6 +3996,7 @@ impl AnvilRuntime {
             pending_replies,
             schedules_json,
             agent_profiles_json,
+            composable_contexts_json,
         })
     }
 
@@ -3835,6 +4049,12 @@ impl AnvilRuntime {
         for raw_task in snapshot.schedules_json {
             if let Ok(task) = serde_json::from_value::<ScheduledTask>(raw_task) {
                 let _ = self.registry().store().upsert_scheduled_task(&task).await;
+            }
+        }
+
+        for raw_ctx in snapshot.composable_contexts_json {
+            if let Ok(ctx) = serde_json::from_value::<ComposableContext>(raw_ctx) {
+                let _ = self.registry().store().upsert_composable_context(&ctx).await;
             }
         }
 
@@ -5516,6 +5736,16 @@ impl AnvilRuntime {
                     action,
                 });
             }
+            ProjectEvent::ComposableContextChanged { context, action } => {
+                let _ = self.emit_event(DaemonEvent::ComposableContextChanged {
+                    context_id: context.id,
+                    name: context.name,
+                    kind: context.kind.as_str().to_string(),
+                    scope: context.scope.as_str().to_string(),
+                    enabled: context.enabled,
+                    action,
+                });
+            }
         }
     }
 
@@ -6211,6 +6441,9 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::UpsertScheduledTask { .. }
             | ClientRequest::DeleteScheduledTask { .. }
             | ClientRequest::FireScheduledTask { .. }
+            | ClientRequest::UpsertComposableContext { .. }
+            | ClientRequest::DeleteComposableContext { .. }
+            | ClientRequest::UpdateProjectContextConfig { .. }
     )
 }
 

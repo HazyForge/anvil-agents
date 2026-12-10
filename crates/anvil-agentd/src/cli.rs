@@ -40,6 +40,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "chat" => cmd_chat(rest).await,
         "watch" => cmd_watch(rest).await,
         "projects" => cmd_projects(rest).await,
+        "contexts" => cmd_contexts(rest).await,
         "sync" => cmd_sync(rest).await,
         "ops" => cmd_ops(rest).await,
         "cluster" => cmd_cluster(rest).await,
@@ -72,6 +73,8 @@ MESSAGE & CLIENT COMMANDS:
   chat [conn-opts]          Interactive terminal chat attached to the `chat` topic stream
   watch [--topics LIST]     Stream live events with optional `--since-seq N` cursor replay
   projects [conn-opts]      List tracked projects, stack counts, and workspace host/replica status
+  contexts <list|templates|add|delete|preview|skills> [options]
+                            Manage application-level Composable Contexts (laws, guardrails, skills)
   sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
   ops <run|watch|cancel|policy> [options]
                             Run & stream scripts across local/peer/all cluster nodes from one location
@@ -1365,6 +1368,324 @@ async fn cmd_devices(args: Vec<String>) -> Result<(), String> {
                     d.device_id, d.label, d.surface, state, d.created_at
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" | "ls" => {
+            let frame = client
+                .call(anvil_protocol::ClientRequest::ListComposableContexts, None)
+                .await?;
+            let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            else {
+                return Err("unexpected daemon response for ListComposableContexts".into());
+            };
+            let contexts = val["contexts"].as_array().cloned().unwrap_or_default();
+            if contexts.is_empty() {
+                println!("No custom composable contexts defined yet.");
+                println!("Run `anvil-agentd contexts templates` to see starter templates or open Studio -> Contexts.");
+            } else {
+                for c in &contexts {
+                    let enabled = if c["enabled"].as_bool().unwrap_or(true) {
+                        "ON "
+                    } else {
+                        "OFF"
+                    };
+                    let skills = c["skills"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    let skill_part = if skills.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  skills=[{skills}]")
+                    };
+                    println!(
+                        "[{enabled}] {:<24} {:<10} p={:<3} scope={:<13} {}{skill_part}",
+                        c["id"].as_str().unwrap_or(""),
+                        c["kind"].as_str().unwrap_or("law"),
+                        c["priority"].as_i64().unwrap_or(60),
+                        c["scope"].as_str().unwrap_or("global"),
+                        c["name"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        "templates" => {
+            let frame = client
+                .call(anvil_protocol::ClientRequest::ListComposableContexts, None)
+                .await?;
+            let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            else {
+                return Err("unexpected daemon response for ListComposableContexts".into());
+            };
+            for t in val["templates"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<24} [{:<9} p={:<3}] {} — {}",
+                    t["id"].as_str().unwrap_or(""),
+                    t["kind"].as_str().unwrap_or("law"),
+                    t["priority"].as_i64().unwrap_or(60),
+                    t["name"].as_str().unwrap_or(""),
+                    t["description"].as_str().unwrap_or(""),
+                );
+            }
+        }
+        "add" | "upsert" => {
+            let mut id = String::new();
+            let mut name = String::new();
+            let mut description = String::new();
+            let mut kind = "law".to_string();
+            let mut responsibility = "general".to_string();
+            let mut scope = "global".to_string();
+            let mut targets: Vec<String> = vec!["auto".to_string()];
+            let mut priority: Option<i64> = None;
+            let mut directive = String::new();
+            let mut skills: Vec<String> = Vec::new();
+            let mut enabled = true;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--id" => {
+                        i += 1;
+                        id = rest.get(i).ok_or("--id requires a value")?.clone();
+                    }
+                    "--name" => {
+                        i += 1;
+                        name = rest.get(i).ok_or("--name requires a value")?.clone();
+                    }
+                    "--desc" | "--description" => {
+                        i += 1;
+                        description = rest.get(i).ok_or("--description requires a value")?.clone();
+                    }
+                    "--kind" => {
+                        i += 1;
+                        kind = rest.get(i).ok_or("--kind requires a value")?.clone();
+                    }
+                    "--responsibility" => {
+                        i += 1;
+                        responsibility = rest
+                            .get(i)
+                            .ok_or("--responsibility requires a value")?
+                            .clone();
+                    }
+                    "--scope" => {
+                        i += 1;
+                        scope = rest.get(i).ok_or("--scope requires a value")?.clone();
+                    }
+                    "--targets" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--targets requires a value")?;
+                        targets = raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "--priority" => {
+                        i += 1;
+                        priority = Some(
+                            rest.get(i)
+                                .ok_or("--priority requires a value")?
+                                .parse::<i64>()
+                                .map_err(|e| format!("invalid --priority: {e}"))?,
+                        );
+                    }
+                    "--directive" => {
+                        i += 1;
+                        directive = rest.get(i).ok_or("--directive requires a value")?.clone();
+                    }
+                    "--directive-file" => {
+                        i += 1;
+                        let path = rest
+                            .get(i)
+                            .ok_or("--directive-file requires a path")?;
+                        directive = std::fs::read_to_string(path)
+                            .map_err(|e| format!("failed to read '{path}': {e}"))?;
+                    }
+                    "--skill" => {
+                        i += 1;
+                        skills.push(rest.get(i).ok_or("--skill requires a value")?.clone());
+                    }
+                    "--disabled" => {
+                        enabled = false;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if name.trim().is_empty() || directive.trim().is_empty() {
+                return Err(
+                    "usage: anvil-agentd contexts add --name \"Name\" --directive \"Prompt text\" [--id slug] [--kind law|guardrail|guidance] [--scope global|projects|attached_only] [--targets auto,project_manager,builders] [--priority 70] [--skill slug]"
+                        .into(),
+                );
+            }
+            let prio = priority.unwrap_or(match kind.as_str() {
+                "guardrail" => 90,
+                "guidance" => 30,
+                _ => 60,
+            });
+            let ctx_val = serde_json::json!({
+                "id": id,
+                "name": name,
+                "description": description,
+                "kind": kind,
+                "responsibility": responsibility,
+                "scope": scope,
+                "targets": targets,
+                "priority": prio,
+                "directive": directive,
+                "skills": skills,
+                "enabled": enabled,
+            });
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::UpsertComposableContext { context: ctx_val },
+                    None,
+                )
+                .await?;
+            match frame {
+                DaemonWireFrame::Response {
+                    payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                    ..
+                } => {
+                    println!(
+                        "Saved composable context `{}` ({})",
+                        val["context"]["id"].as_str().unwrap_or(""),
+                        val["context"]["name"].as_str().unwrap_or(""),
+                    );
+                }
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => return Err(err.message),
+                _ => return Err("unexpected daemon response for UpsertComposableContext".into()),
+            }
+        }
+        "delete" | "rm" => {
+            let id = rest
+                .get(1)
+                .ok_or("usage: anvil-agentd contexts delete <context-id>")?;
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::DeleteComposableContext {
+                        context_id: id.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            if let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                if val["deleted"].as_bool().unwrap_or(false) {
+                    println!("Deleted composable context `{id}`.");
+                } else {
+                    println!("Composable context `{id}` not found.");
+                }
+            }
+        }
+        "preview" => {
+            let mut project_id: Option<String> = None;
+            let mut target = "builders".to_string();
+            let mut harness: Option<String> = None;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--project" => {
+                        i += 1;
+                        project_id = Some(rest.get(i).ok_or("--project requires a value")?.clone());
+                    }
+                    "--target" => {
+                        i += 1;
+                        target = rest.get(i).ok_or("--target requires a value")?.clone();
+                    }
+                    "--harness" => {
+                        i += 1;
+                        harness = Some(rest.get(i).ok_or("--harness requires a value")?.clone());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::PreviewComposedContexts {
+                        project_id,
+                        target,
+                        harness,
+                    },
+                    None,
+                )
+                .await?;
+            let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            else {
+                return Err("unexpected daemon response for PreviewComposedContexts".into());
+            };
+            if let Some(iso) = val["isolation_summary"].as_str() {
+                println!("Isolation: {iso}");
+            }
+            let md = val["bundle"]["prompt_markdown"].as_str().unwrap_or("");
+            if md.is_empty() {
+                println!("(no active composed contexts for this target)");
+            } else {
+                println!("\n{md}");
+            }
+        }
+        "skills" => {
+            let mut project_id: Option<String> = None;
+            let mut i = 1;
+            while i < rest.len() {
+                if rest[i] == "--project" {
+                    i += 1;
+                    project_id = Some(rest.get(i).ok_or("--project requires a value")?.clone());
+                }
+                i += 1;
+            }
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::ListAvailableSkills { project_id },
+                    None,
+                )
+                .await?;
+            let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            else {
+                return Err("unexpected daemon response for ListAvailableSkills".into());
+            };
+            for sk in val["skills"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<28} [{:<20}] {}",
+                    sk["name"].as_str().unwrap_or(""),
+                    sk["source"].as_str().unwrap_or(""),
+                    sk["description"].as_str().unwrap_or(""),
+                );
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown contexts subcommand '{other}' (expected list|templates|add|delete|preview|skills)"
+            ));
         }
     }
     Ok(())

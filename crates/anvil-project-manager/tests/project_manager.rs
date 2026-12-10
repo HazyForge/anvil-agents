@@ -3683,3 +3683,125 @@ async fn builder_error_checkpoint_releases_lease_requeues_work_and_routes_contex
     assert_eq!(reqs[0].delivery_mode, "async_packet");
     assert!(reqs[0].directive.contains("refresh_token_reused"));
 }
+
+#[tokio::test]
+async fn composable_contexts_balance_laws_guardrails_skills_and_isolation_across_harnesses() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-pm-composable-ctx-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("repo");
+    std::fs::create_dir_all(ws.join(".anvil/skills/linear-git-check")).unwrap();
+    std::fs::write(
+        ws.join(".anvil/skills/linear-git-check/SKILL.md"),
+        "# Linear Git Check\nAlways verify git status before pushing.",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("AGENTS.md"),
+        "# Local Repo Instructions\nRepo-specific verify script: ./scripts/check.sh",
+    )
+    .unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("hazy-trade");
+    let proj = Project::new(pid.clone(), "Hazy Trade").with_repo_path(&ws);
+    registry.register_project(proj).await.unwrap();
+
+    // Persist two complementary app-level contexts: a Law (with bundled skill) + a Guardrail.
+    let law = anvil_tools::ComposableContext::new(
+        "direct-to-master",
+        "Direct-to-Master Delivery",
+        anvil_tools::ContextKind::Law,
+        "Operate directly on master; passing tests = integration approval; leave no stale worktrees.",
+    )
+    .with_responsibility(anvil_tools::ContextResponsibility::DeliveryAndGit)
+    .with_skills(["linear-git-check"])
+    .with_priority(70);
+    let guardrail = anvil_tools::ComposableContext::new(
+        "pause-when-unsure",
+        "Pause & Ask When Unsure",
+        anvil_tools::ContextKind::Guardrail,
+        "Do NOT commit or push if genuinely unsure about user intent or dirty edits.",
+    )
+    .with_responsibility(anvil_tools::ContextResponsibility::SafetyAndUncertainty)
+    .with_priority(95);
+    registry.upsert_composable_context(law).await.unwrap();
+    registry.upsert_composable_context(guardrail).await.unwrap();
+
+    // 1. Default Strict mode: builder stack-contract.md includes isolation manifest, balanced
+    //    Guardrail + Law, bundled skill, and does NOT inject repo AGENTS.md.
+    let strict_md =
+        build_stack_contract_markdown_for_harness(&registry, &pid, HarnessKind::Codex).await;
+    assert!(strict_md.contains("## ANVIL HARNESS ISOLATION & PROMPT MANIFEST"));
+    assert!(strict_md.contains("context_policy: `strict`"));
+    assert!(strict_md.contains("skip_host_skill_discovery=true"));
+    assert!(strict_md.contains("Balancing `GUARDRAIL` vs `LAW / PROCESS`"));
+    assert!(strict_md.contains("Pause & Ask When Unsure"));
+    assert!(strict_md.contains("Direct-to-Master Delivery"));
+    assert!(strict_md.contains("### Skill: `linear-git-check`"));
+    assert!(!strict_md.contains("PROJECT REPOSITORY INSTRUCTIONS"));
+
+    // 2. Per-project override: opt this project out of `direct-to-master`, switch to `project_only`
+    //    so Anvil itself injects repo root AGENTS.md below Guardrails!
+    registry
+        .update_project_context_config(
+            &pid,
+            Some(anvil_projects::ContextPolicy::ProjectOnly),
+            None,
+            Some(vec!["direct-to-master".into()]),
+            None,
+        )
+        .await
+        .unwrap();
+    let proj_only_md =
+        build_stack_contract_markdown_for_harness(&registry, &pid, HarnessKind::Claude).await;
+    assert!(proj_only_md.contains("context_policy: `project_only`"));
+    assert!(proj_only_md.contains("--safe-mode"));
+    assert!(proj_only_md.contains("Pause & Ask When Unsure"));
+    assert!(!proj_only_md.contains("Direct-to-Master Delivery"));
+    assert!(proj_only_md.contains("## PROJECT REPOSITORY INSTRUCTIONS (Anvil-Controlled Root Read)"));
+    assert!(proj_only_md.contains("./scripts/check.sh"));
+
+    // 3. Re-enable `direct-to-master` and verify Project Manager's own system prompt receives
+    //    the balanced Guardrail + Law block!
+    registry
+        .update_project_context_config(&pid, Some(anvil_projects::ContextPolicy::Strict), None, Some(vec![]), None)
+        .await
+        .unwrap();
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc_ctx_1",
+            "keep_stack_unchanged",
+            json!({ "reason": "verified contexts" }),
+        )
+        .with_text("Stack verified with composed laws.");
+    let organizer = HarnessProjectOrganizer::new(mock.clone());
+    let (ev_tx, _) = broadcast::channel(32);
+    let _ = organizer
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "manual_check".into(),
+                delta_text: "check".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    let pm_sys = mock.recorded_requests()[0]
+        .system_prompt
+        .clone()
+        .unwrap_or_default();
+    assert!(pm_sys.contains("## COMPOSED ANVIL CONTEXTS & OPERATING LAWS"));
+    assert!(pm_sys.contains("Role mandate (`project_manager`)"));
+    assert!(pm_sys.contains("Pause & Ask When Unsure"));
+    assert!(pm_sys.contains("Direct-to-Master Delivery"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

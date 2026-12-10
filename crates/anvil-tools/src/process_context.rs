@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 /// Canonical identifier for a built-in reusable Process Context that can be attached
@@ -68,7 +70,7 @@ impl ProcessContextId {
     }
 }
 
-/// Static canonical specification of one reusable Process Context.
+/// Static canonical specification of one built-in reusable Process Context capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ProcessContextSpec {
     pub id: &'static str,
@@ -166,6 +168,1061 @@ pub fn auto_tools_for_process_contexts(ids: &[String]) -> Vec<&'static str> {
     tools
 }
 
+// ===========================================================================
+// Unified User-Composable Contexts, Laws, Guardrails & Balancing Engine
+// ===========================================================================
+
+/// Semantic role of a named composable Context piece.
+///
+/// The kind governs how multiple composed pieces balance one another at runtime:
+/// - `Guardrail` qualifies `Law` (safety/uncertainty stops never cancel routine execution,
+///   but always win when genuine uncertainty or risk triggers them).
+/// - `Law` defines standing application-level process/delivery/engineering rules and refines
+///   or overrides conflicting built-in Anvil defaults.
+/// - `Guidance` supplies conventions, domain context, or style preferences.
+/// - `Capability` marks built-in live/tool-providing Process Contexts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKind {
+    Guardrail,
+    #[default]
+    Law,
+    Guidance,
+    Capability,
+}
+
+impl ContextKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Guardrail => "guardrail",
+            Self::Law => "law",
+            Self::Guidance => "guidance",
+            Self::Capability => "capability",
+        }
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Guardrail => "GUARDRAIL",
+            Self::Law => "LAW / PROCESS",
+            Self::Guidance => "GUIDANCE",
+            Self::Capability => "CAPABILITY",
+        }
+    }
+
+    pub const fn default_priority(self) -> i32 {
+        match self {
+            Self::Guardrail => 90,
+            Self::Law => 60,
+            Self::Guidance => 30,
+            Self::Capability => 50,
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "guardrail" | "caution" | "safety" | "balance" => Some(Self::Guardrail),
+            "law" | "process" | "rule" | "policy" => Some(Self::Law),
+            "guidance" | "guide" | "style" | "persona" | "context" => Some(Self::Guidance),
+            "capability" | "builtin" => Some(Self::Capability),
+            _ => None,
+        }
+    }
+}
+
+/// Functional responsibility domain used by `ContextTarget::Auto` to route a named Context
+/// piece to whichever harness(es) are actually in charge of that domain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextResponsibility {
+    #[default]
+    General,
+    /// Git branch/master workflow, commits, pushes, PR policy, worktree hygiene -> PM + Builders.
+    DeliveryAndGit,
+    /// Uncertainty stops, escalation triggers, destructive action guards -> PM + Builders + Specialists.
+    SafetyAndUncertainty,
+    /// Architecture, single canonical abstraction, no legacy shims, code quality -> Builders + Specialists.
+    ArchitectureAndCode,
+    /// Tests, scenarios, proof verification, review contracts -> PM + Builders + Specialists.
+    VerificationAndReview,
+    /// Daemon, cluster nodes, host ops, toolchains -> System Ops + PM.
+    OpsAndCluster,
+}
+
+impl ContextResponsibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::DeliveryAndGit => "delivery_and_git",
+            Self::SafetyAndUncertainty => "safety_and_uncertainty",
+            Self::ArchitectureAndCode => "architecture_and_code",
+            Self::VerificationAndReview => "verification_and_review",
+            Self::OpsAndCluster => "ops_and_cluster",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "general" | "auto" | "" => Some(Self::General),
+            "delivery_and_git" | "delivery" | "git" | "worktrees" | "workflow" => {
+                Some(Self::DeliveryAndGit)
+            }
+            "safety_and_uncertainty" | "safety" | "uncertainty" | "caution" | "guardrail" => {
+                Some(Self::SafetyAndUncertainty)
+            }
+            "architecture_and_code" | "architecture" | "code" | "style" => {
+                Some(Self::ArchitectureAndCode)
+            }
+            "verification_and_review" | "verification" | "review" | "testing" | "qa" => {
+                Some(Self::VerificationAndReview)
+            }
+            "ops_and_cluster" | "ops" | "cluster" | "infra" | "host" => Some(Self::OpsAndCluster),
+            _ => None,
+        }
+    }
+}
+
+/// Application-level attachment scope of a composable Context piece.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextScope {
+    /// Applies automatically across ALL tracked projects (unless excluded on a project).
+    #[default]
+    Global,
+    /// Applies only to projects listed in `bound_projects` (or explicitly attached by a project).
+    Projects,
+    /// Reusable library piece; active only when explicitly attached to a project, lease, or specialist.
+    AttachedOnly,
+}
+
+impl ContextScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Projects => "projects",
+            Self::AttachedOnly => "attached_only",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" | "app" | "all" => Some(Self::Global),
+            "projects" | "project" | "bound" => Some(Self::Projects),
+            "attached_only" | "attached" | "opt_in" | "manual" => Some(Self::AttachedOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Target harness role or specific coding builder harness that receives a composable Context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTarget {
+    /// Route automatically to the harness(es) in charge of `responsibility` / `kind`.
+    #[default]
+    Auto,
+    /// Project Floor Manager AI (plus Read-Only PM side-threads).
+    ProjectManager,
+    /// All coding builder harnesses (`codex`, `claude`, `pi`, `agy`) via `stack-contract.md`.
+    Builders,
+    Codex,
+    Claude,
+    Pi,
+    Agy,
+    /// Read-only Specialist Floor Agents (`harness-core`).
+    Specialists,
+    /// System Ops & Cluster Agent (`lane_ops`).
+    SystemOps,
+}
+
+impl ContextTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ProjectManager => "project_manager",
+            Self::Builders => "builders",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Pi => "pi",
+            Self::Agy => "agy",
+            Self::Specialists => "specialists",
+            Self::SystemOps => "system_ops",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "responsible" => Some(Self::Auto),
+            "project_manager" | "project-manager" | "pm" | "manager" => Some(Self::ProjectManager),
+            "builders" | "builder" | "coding" => Some(Self::Builders),
+            "codex" => Some(Self::Codex),
+            "claude" | "claude-code" => Some(Self::Claude),
+            "pi" | "pi-dev" => Some(Self::Pi),
+            "agy" | "antigravity" => Some(Self::Agy),
+            "specialists" | "specialist" | "agents" => Some(Self::Specialists),
+            "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
+            _ => None,
+        }
+    }
+}
+
+/// Caller harness identity when resolving and rendering composed contexts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompositionRole {
+    ProjectManager,
+    ReadOnlyPm,
+    Builder,
+    Specialist,
+    SystemOps,
+}
+
+impl CompositionRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectManager => "project_manager",
+            Self::ReadOnlyPm => "readonly_pm",
+            Self::Builder => "builders",
+            Self::Specialist => "specialists",
+            Self::SystemOps => "system_ops",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "project_manager" | "project-manager" | "pm" | "manager" => Some(Self::ProjectManager),
+            "readonly_pm" | "readonly-pm" | "ro_pm" | "ro-pm" => Some(Self::ReadOnlyPm),
+            "builder" | "builders" | "coding" | "codex" | "claude" | "pi" | "agy" => {
+                Some(Self::Builder)
+            }
+            "specialist" | "specialists" | "agent" => Some(Self::Specialist),
+            "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
+            _ => None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_targets() -> Vec<ContextTarget> {
+    vec![ContextTarget::Auto]
+}
+
+fn default_priority() -> i32 {
+    ContextKind::Law.default_priority()
+}
+
+/// Sanitize a named context identifier into a clean lowercase slug (`a-z0-9-_`).
+pub fn sanitize_context_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "context".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn derive_short_label(id: &str, name: &str) -> String {
+    let source = if !id.trim().is_empty() { id } else { name };
+    let parts: Vec<String> = source
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .take(2)
+        .map(|p| p.chars().take(6).collect::<String>().to_ascii_uppercase())
+        .collect();
+    if parts.is_empty() {
+        "CTX".to_string()
+    } else {
+        parts.join("·")
+    }
+}
+
+/// Canonical application-level named composable Context piece.
+///
+/// Unifies built-in runtime Process Contexts (`Capability`) and user-authored standing
+/// prompt pieces (`Law`, `Guardrail`, `Guidance`) + Anvil-controlled `skills` into one
+/// clean abstraction shared across daemon storage, Project Manager, Coding Builders,
+/// Specialist Agents, System Ops, and Studio UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposableContext {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub short_label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub kind: ContextKind,
+    #[serde(default)]
+    pub responsibility: ContextResponsibility,
+    #[serde(default)]
+    pub scope: ContextScope,
+    #[serde(default = "default_targets")]
+    pub targets: Vec<ContextTarget>,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    pub directive: String,
+    /// Explicitly composed skills bundled with this Context (Anvil stages ONLY composed skills).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Project IDs when `scope == ContextScope::Projects`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_projects: Vec<String>,
+    /// Project IDs excluded when `scope == ContextScope::Global`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_projects: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_tools: Vec<String>,
+    #[serde(default)]
+    pub injects_live_context: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
+}
+
+impl ComposableContext {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        kind: ContextKind,
+        directive: impl Into<String>,
+    ) -> Self {
+        let raw_id = id.into();
+        let raw_name = name.into();
+        let clean_id = sanitize_context_id(if raw_id.trim().is_empty() {
+            &raw_name
+        } else {
+            &raw_id
+        });
+        let clean_name = raw_name.trim().to_string();
+        let short_label = derive_short_label(&clean_id, &clean_name);
+        Self {
+            id: clean_id,
+            name: clean_name,
+            short_label,
+            description: String::new(),
+            kind,
+            responsibility: match kind {
+                ContextKind::Guardrail => ContextResponsibility::SafetyAndUncertainty,
+                _ => ContextResponsibility::General,
+            },
+            scope: ContextScope::Global,
+            targets: vec![ContextTarget::Auto],
+            priority: kind.default_priority(),
+            directive: directive.into().trim().to_string(),
+            skills: Vec::new(),
+            bound_projects: Vec::new(),
+            excluded_projects: Vec::new(),
+            enabled: true,
+            builtin: false,
+            auto_tools: Vec::new(),
+            injects_live_context: false,
+            updated_at: String::new(),
+        }
+    }
+
+    pub fn from_builtin_spec(spec: &ProcessContextSpec) -> Self {
+        Self {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            short_label: spec.short_label.to_string(),
+            description: spec.description.to_string(),
+            kind: ContextKind::Capability,
+            responsibility: ContextResponsibility::General,
+            scope: ContextScope::AttachedOnly,
+            targets: vec![ContextTarget::Specialists],
+            priority: ContextKind::Capability.default_priority(),
+            directive: spec.directive.to_string(),
+            skills: Vec::new(),
+            bound_projects: Vec::new(),
+            excluded_projects: Vec::new(),
+            enabled: true,
+            builtin: true,
+            auto_tools: spec.auto_tools.iter().map(|t| (*t).to_string()).collect(),
+            injects_live_context: spec.injects_live_context,
+            updated_at: String::new(),
+        }
+    }
+
+    pub fn with_short_label(mut self, label: impl Into<String>) -> Self {
+        let trimmed = label.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.short_label = trimmed;
+        }
+        self
+    }
+
+    pub fn with_description(mut self, desc: impl Into<String>) -> Self {
+        self.description = desc.into().trim().to_string();
+        self
+    }
+
+    pub fn with_responsibility(mut self, resp: ContextResponsibility) -> Self {
+        self.responsibility = resp;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: ContextScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn with_targets<I>(mut self, targets: I) -> Self
+    where
+        I: IntoIterator<Item = ContextTarget>,
+    {
+        self.targets = targets.into_iter().collect();
+        self
+    }
+
+    pub fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = priority.clamp(0, 100);
+        self
+    }
+
+    pub fn with_skills<I, S>(mut self, skills: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.skills = skills
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_bound_projects<I, S>(mut self, projects: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.bound_projects = projects
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_excluded_projects<I, S>(mut self, projects: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.excluded_projects = projects
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    /// Normalize fields in place before persisting.
+    pub fn normalize(&mut self) {
+        self.name = self.name.trim().to_string();
+        let id_src = if self.id.trim().is_empty() {
+            self.name.clone()
+        } else {
+            self.id.clone()
+        };
+        self.id = sanitize_context_id(&id_src);
+        if self.short_label.trim().is_empty() {
+            self.short_label = derive_short_label(&self.id, &self.name);
+        } else {
+            self.short_label = self.short_label.trim().to_string();
+        }
+        self.description = self.description.trim().to_string();
+        self.directive = self.directive.trim().to_string();
+        self.priority = self.priority.clamp(0, 100);
+        if self.targets.is_empty() {
+            self.targets.push(ContextTarget::Auto);
+        } else {
+            let mut deduped = Vec::new();
+            for t in &self.targets {
+                if !deduped.contains(t) {
+                    deduped.push(*t);
+                }
+            }
+            self.targets = deduped;
+        }
+        self.skills = dedupe_strings(&self.skills);
+        self.bound_projects = dedupe_strings(&self.bound_projects);
+        self.excluded_projects = dedupe_strings(&self.excluded_projects);
+    }
+
+    /// Expand `ContextTarget::Auto` into the concrete harness roles responsible for this context.
+    pub fn resolved_targets(&self) -> Vec<ContextTarget> {
+        let mut out: Vec<ContextTarget> = Vec::new();
+        let has_auto = self.targets.is_empty() || self.targets.contains(&ContextTarget::Auto);
+        if has_auto {
+            for t in infer_responsible_targets(self) {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+        }
+        for &t in &self.targets {
+            if t != ContextTarget::Auto && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// True if this context applies to `role` (and optional specific builder `harness` such as `"codex"`).
+    pub fn matches_role(&self, role: CompositionRole, harness: Option<&str>) -> bool {
+        let resolved = self.resolved_targets();
+        match role {
+            CompositionRole::ProjectManager | CompositionRole::ReadOnlyPm => {
+                resolved.contains(&ContextTarget::ProjectManager)
+            }
+            CompositionRole::Builder => {
+                if resolved.contains(&ContextTarget::Builders) {
+                    return true;
+                }
+                match harness.map(|h| h.trim().to_ascii_lowercase()).as_deref() {
+                    Some("codex") => resolved.contains(&ContextTarget::Codex),
+                    Some("claude") => resolved.contains(&ContextTarget::Claude),
+                    Some("pi") => resolved.contains(&ContextTarget::Pi),
+                    Some("agy") => resolved.contains(&ContextTarget::Agy),
+                    // When previewing generic "builders" without a single harness pinned,
+                    // match any specific builder target too so users can inspect it.
+                    None | Some("") => {
+                        resolved.contains(&ContextTarget::Codex)
+                            || resolved.contains(&ContextTarget::Claude)
+                            || resolved.contains(&ContextTarget::Pi)
+                            || resolved.contains(&ContextTarget::Agy)
+                    }
+                    _ => false,
+                }
+            }
+            CompositionRole::Specialist => resolved.contains(&ContextTarget::Specialists),
+            CompositionRole::SystemOps => resolved.contains(&ContextTarget::SystemOps),
+        }
+    }
+}
+
+fn dedupe_strings(items: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn contains_any_keyword(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
+    if ctx.kind == ContextKind::Capability {
+        return vec![ContextTarget::Specialists];
+    }
+    match ctx.responsibility {
+        ContextResponsibility::DeliveryAndGit => {
+            vec![ContextTarget::ProjectManager, ContextTarget::Builders]
+        }
+        ContextResponsibility::SafetyAndUncertainty => vec![
+            ContextTarget::ProjectManager,
+            ContextTarget::Builders,
+            ContextTarget::Specialists,
+        ],
+        ContextResponsibility::ArchitectureAndCode => {
+            vec![ContextTarget::Builders, ContextTarget::Specialists]
+        }
+        ContextResponsibility::VerificationAndReview => vec![
+            ContextTarget::ProjectManager,
+            ContextTarget::Builders,
+            ContextTarget::Specialists,
+        ],
+        ContextResponsibility::OpsAndCluster => {
+            vec![ContextTarget::SystemOps, ContextTarget::ProjectManager]
+        }
+        ContextResponsibility::General => {
+            let text = format!(
+                "{} {} {}",
+                ctx.name, ctx.description, ctx.directive
+            )
+            .to_ascii_lowercase();
+            if contains_any_keyword(
+                &text,
+                &[
+                    "systemd",
+                    "daemon",
+                    "peer node",
+                    "cluster",
+                    "archlinux",
+                    "mesh",
+                    "browser handoff",
+                ],
+            ) {
+                vec![ContextTarget::SystemOps, ContextTarget::ProjectManager]
+            } else if ctx.kind == ContextKind::Guardrail
+                || contains_any_keyword(
+                    &text,
+                    &[
+                        "unsure",
+                        "uncertain",
+                        "escalat",
+                        "review",
+                        "audit",
+                        "verif",
+                        "spec",
+                        "scenario",
+                    ],
+                )
+            {
+                vec![
+                    ContextTarget::ProjectManager,
+                    ContextTarget::Builders,
+                    ContextTarget::Specialists,
+                ]
+            } else {
+                vec![ContextTarget::ProjectManager, ContextTarget::Builders]
+            }
+        }
+    }
+}
+
+/// One-click editable starter templates shown in Studio UI & CLI (never silently enabled on a clean install).
+pub fn starter_context_templates() -> Vec<ComposableContext> {
+    vec![
+        ComposableContext::new(
+            "direct-to-master",
+            "Direct-to-Master Delivery",
+            ContextKind::Law,
+            "Operate directly on `master` (or the repository's primary branch) by default unless the operator explicitly asks for isolated side work. Passing verification is integration approval: commit and push linearly to `master` without opening unsolicited pull requests or creating tickets. Never force-push or weaken branch protections, always preserve unrelated work, and never leave stale linked worktrees or stray temporary branches behind after changes integrate.",
+        )
+        .with_short_label("MASTER·LAW")
+        .with_description(
+            "Work linearly on master, treat passing verification as integration approval, and never leave stale worktrees behind.",
+        )
+        .with_responsibility(ContextResponsibility::DeliveryAndGit)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::Auto])
+        .with_priority(70),
+        ComposableContext::new(
+            "pause-when-unsure",
+            "Pause & Ask When Unsure",
+            ContextKind::Guardrail,
+            "Do NOT commit, push, merge, delete branches/worktrees, or perform destructive actions when you are genuinely unsure about operator intent, architectural trade-offs, unexpected dirty/unrelated edits, or failing/unverified checks. Pause cleanly, leave workspace changes intact, state the exact uncertainty and concrete options concisely, and wait for operator confirmation. Proceed decisively without asking on routine, unambiguous, verified work.",
+        )
+        .with_short_label("CAUTION")
+        .with_description(
+            "Counterweight guardrail: never commit, push, or delete when genuinely unsure — pause cleanly and ask the operator first.",
+        )
+        .with_responsibility(ContextResponsibility::SafetyAndUncertainty)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::Auto])
+        .with_priority(95),
+        ComposableContext::new(
+            "single-canonical-code",
+            "Single Canonical Abstraction",
+            ContextKind::Law,
+            "Maintain one canonical implementation per abstraction in its owning crate or module. Do not introduce legacy connectors, compatibility shims, or fallback bridges unless the operator explicitly requests backwards compatibility; update interfaces cleanly to current best practices.",
+        )
+        .with_short_label("CANONICAL")
+        .with_description(
+            "One canonical implementation per abstraction; no unsolicited legacy shims or compatibility bridges.",
+        )
+        .with_responsibility(ContextResponsibility::ArchitectureAndCode)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::Auto])
+        .with_priority(60),
+        ComposableContext::new(
+            "verify-before-done",
+            "Verify Before Claiming Done",
+            ContextKind::Law,
+            "Verify affected builds, tests, and observable boundaries against the final assembled code before committing or reporting completion. Report exact commands, observed PASS/FAIL outcomes, and any unexecuted boundaries honestly; never substitute canned success or claim verification from unrun checks.",
+        )
+        .with_short_label("VERIFY")
+        .with_description(
+            "Require real build/test verification against assembled code and honest PASS/FAIL reporting before completion.",
+        )
+        .with_responsibility(ContextResponsibility::VerificationAndReview)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::Auto])
+        .with_priority(65),
+    ]
+}
+
+/// One resolved active piece inside a [`ComposedContextBundle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedComposedContext {
+    pub id: String,
+    pub name: String,
+    pub short_label: String,
+    pub kind: ContextKind,
+    pub responsibility: ContextResponsibility,
+    pub scope: ContextScope,
+    pub priority: i32,
+    /// Why this context was activated (`"global"`, `"project_bound"`, `"project_attached"`, `"explicit_attached"`).
+    pub activation_source: String,
+    pub resolved_targets: Vec<ContextTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    pub directive: String,
+}
+
+/// One non-active piece recorded for operator transparency in Effective Prompt Previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedComposedContext {
+    pub id: String,
+    pub name: String,
+    pub kind: ContextKind,
+    pub reason: String,
+}
+
+/// One composed skill and the exact layer(s) that requested it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposedSkillRef {
+    pub skill: String,
+    pub sources: Vec<String>,
+}
+
+/// Deterministic, KV-cache-friendly result of composing all applicable named contexts and
+/// skills for a specific harness role and project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposedContextBundle {
+    pub target_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub active: Vec<ResolvedComposedContext>,
+    pub skipped: Vec<SkippedComposedContext>,
+    pub composed_skills: Vec<ComposedSkillRef>,
+    pub has_guardrails: bool,
+    pub has_laws: bool,
+    pub prompt_markdown: String,
+}
+
+impl ComposedContextBundle {
+    pub fn skill_names(&self) -> Vec<String> {
+        self.composed_skills
+            .iter()
+            .map(|s| s.skill.clone())
+            .collect()
+    }
+}
+
+/// Deterministically resolve, order, balance, and render all applicable [`ComposableContext`]s
+/// and Anvil-controlled skills for one `(role, harness, project_id)` invocation.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_contexts_for_target(
+    all_contexts: &[ComposableContext],
+    project_id: Option<&str>,
+    project_attached: &[String],
+    project_disabled: &[String],
+    extra_attached: &[String],
+    project_default_skills: &[String],
+    extra_skills: &[String],
+    role: CompositionRole,
+    harness: Option<&str>,
+) -> ComposedContextBundle {
+    let norm_pid = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut active: Vec<ResolvedComposedContext> = Vec::new();
+    let mut skipped: Vec<SkippedComposedContext> = Vec::new();
+
+    for ctx in all_contexts {
+        if ctx.kind == ContextKind::Capability {
+            continue;
+        }
+        if !ctx.enabled {
+            skipped.push(SkippedComposedContext {
+                id: ctx.id.clone(),
+                name: ctx.name.clone(),
+                kind: ctx.kind,
+                reason: "disabled_globally".to_string(),
+            });
+            continue;
+        }
+
+        let is_disabled_on_project = project_disabled
+            .iter()
+            .any(|d| d.trim().eq_ignore_ascii_case(&ctx.id));
+        if is_disabled_on_project {
+            skipped.push(SkippedComposedContext {
+                id: ctx.id.clone(),
+                name: ctx.name.clone(),
+                kind: ctx.kind,
+                reason: "disabled_by_project".to_string(),
+            });
+            continue;
+        }
+
+        let is_extra_attached = extra_attached
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(&ctx.id));
+        let is_project_attached = project_attached
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(&ctx.id));
+
+        let activation_source = if is_extra_attached {
+            Some("explicit_attached")
+        } else if is_project_attached {
+            Some("project_attached")
+        } else {
+            match ctx.scope {
+                ContextScope::Global => {
+                    let excluded = norm_pid.is_some_and(|pid| {
+                        ctx.excluded_projects
+                            .iter()
+                            .any(|e| e.trim().eq_ignore_ascii_case(pid))
+                    });
+                    if excluded {
+                        skipped.push(SkippedComposedContext {
+                            id: ctx.id.clone(),
+                            name: ctx.name.clone(),
+                            kind: ctx.kind,
+                            reason: "excluded_project".to_string(),
+                        });
+                        continue;
+                    }
+                    Some("global")
+                }
+                ContextScope::Projects => {
+                    let matched = norm_pid.is_some_and(|pid| {
+                        ctx.bound_projects
+                            .iter()
+                            .any(|b| b.trim().eq_ignore_ascii_case(pid))
+                    });
+                    if matched {
+                        Some("project_bound")
+                    } else {
+                        skipped.push(SkippedComposedContext {
+                            id: ctx.id.clone(),
+                            name: ctx.name.clone(),
+                            kind: ctx.kind,
+                            reason: "not_bound_to_project".to_string(),
+                        });
+                        continue;
+                    }
+                }
+                ContextScope::AttachedOnly => {
+                    skipped.push(SkippedComposedContext {
+                        id: ctx.id.clone(),
+                        name: ctx.name.clone(),
+                        kind: ctx.kind,
+                        reason: "attached_only".to_string(),
+                    });
+                    continue;
+                }
+            }
+        };
+
+        // Explicitly attached contexts on a Specialist Profile or Lease apply even if `targets` didn't list that role.
+        let target_matches = is_extra_attached || ctx.matches_role(role, harness);
+        if !target_matches {
+            skipped.push(SkippedComposedContext {
+                id: ctx.id.clone(),
+                name: ctx.name.clone(),
+                kind: ctx.kind,
+                reason: format!("target_mismatch ({})", role.as_str()),
+            });
+            continue;
+        }
+
+        active.push(ResolvedComposedContext {
+            id: ctx.id.clone(),
+            name: ctx.name.clone(),
+            short_label: ctx.short_label.clone(),
+            kind: ctx.kind,
+            responsibility: ctx.responsibility,
+            scope: ctx.scope,
+            priority: ctx.priority,
+            activation_source: activation_source.unwrap_or("global").to_string(),
+            resolved_targets: ctx.resolved_targets(),
+            skills: ctx.skills.clone(),
+            directive: ctx.directive.clone(),
+        });
+    }
+
+    // Deterministic ordering: Guardrails first, then Laws, then Guidance; within each kind:
+    // higher priority first, project/explicit overrides before global, then ID ascending.
+    active.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| {
+                let a_spec = a.activation_source != "global";
+                let b_spec = b.activation_source != "global";
+                b_spec.cmp(&a_spec)
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Collect deduplicated Anvil-controlled skills with provenance.
+    let mut composed_skills: Vec<ComposedSkillRef> = Vec::new();
+    let mut add_skill = |raw_skill: &str, source: String| {
+        let trimmed = raw_skill.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(existing) = composed_skills
+            .iter_mut()
+            .find(|s| s.skill.eq_ignore_ascii_case(trimmed))
+        {
+            if !existing.sources.contains(&source) {
+                existing.sources.push(source);
+            }
+        } else {
+            composed_skills.push(ComposedSkillRef {
+                skill: trimmed.to_string(),
+                sources: vec![source],
+            });
+        }
+    };
+
+    for ctx in &active {
+        for sk in &ctx.skills {
+            add_skill(sk, format!("context:{}", ctx.id));
+        }
+    }
+    for sk in project_default_skills {
+        add_skill(sk, "project_default".to_string());
+    }
+    for sk in extra_skills {
+        add_skill(sk, "lease_or_profile".to_string());
+    }
+
+    let has_guardrails = active.iter().any(|c| c.kind == ContextKind::Guardrail);
+    let has_laws = active.iter().any(|c| c.kind == ContextKind::Law);
+
+    let prompt_markdown = if active.is_empty() {
+        String::new()
+    } else {
+        render_composed_prompt_markdown(&active, role, harness, has_guardrails, has_laws)
+    };
+
+    ComposedContextBundle {
+        target_role: role.as_str().to_string(),
+        target_harness: harness
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        project_id: norm_pid.map(str::to_string),
+        active,
+        skipped,
+        composed_skills,
+        has_guardrails,
+        has_laws,
+        prompt_markdown,
+    }
+}
+
+fn render_composed_prompt_markdown(
+    active: &[ResolvedComposedContext],
+    role: CompositionRole,
+    harness: Option<&str>,
+    has_guardrails: bool,
+    has_laws: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str("## COMPOSED ANVIL CONTEXTS & OPERATING LAWS\n");
+
+    let role_mandate = match role {
+        CompositionRole::ProjectManager => {
+            "Role mandate (`project_manager`): You govern work orchestration, worktree lifecycle, lease brokering, builder dispatches, and escalation decisions. Uphold these operator-composed contexts in your own actions AND carry them faithfully when coordinating worktrees, evaluating settled builders, and deciding whether to ship or ask the operator."
+        }
+        CompositionRole::ReadOnlyPm => {
+            "Role mandate (`readonly_pm`): Ground your read-only consultation answers in these active operator-composed contexts for this project."
+        }
+        CompositionRole::Builder => match harness.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => {
+                // Keep static wording clean; append harness label right below.
+                let _ = h;
+                "Role mandate (`builder`): You are the executing coding harness in this workspace. Anvil started this harness in isolated mode so Anvil controls your active system rules and composed skills. Follow these operator-composed contexts alongside your active brokered lease."
+            }
+            None => {
+                "Role mandate (`builder`): You are the executing coding harness in this workspace. Anvil started this harness in isolated mode so Anvil controls your active system rules and composed skills. Follow these operator-composed contexts alongside your active brokered lease."
+            }
+        },
+        CompositionRole::Specialist => {
+            "Role mandate (`specialist`): Evaluate code, diffs, and work proposals strictly against these operator-composed contexts when reporting findings back to the Project Manager."
+        }
+        CompositionRole::SystemOps => {
+            "Role mandate (`system_ops`): Apply these operator-composed operational contexts when diagnosing or updating cluster nodes and daemon settings."
+        }
+    };
+    out.push_str("- ");
+    out.push_str(role_mandate);
+    if role == CompositionRole::Builder
+        && let Some(h) = harness.map(str::trim).filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(" (active harness=`{h}`)."));
+    }
+    out.push('\n');
+
+    out.push_str(
+        "- Precedence (highest → lowest): (1) Explicit current-turn operator instruction/steering, (2) Active `GUARDRAIL` contexts, (3) Project-scoped `LAW / PROCESS` contexts (plus Anvil-injected repo root instructions when `context_policy=project_only`), (4) Global app-level `LAW / PROCESS` contexts (ordered by priority), (5) `GUIDANCE` contexts, (6) Built-in Anvil default workflow habits.\n",
+    );
+    if has_guardrails && has_laws {
+        out.push_str(
+            "- Balancing `GUARDRAIL` vs `LAW / PROCESS`: Guardrails **qualify** Laws rather than canceling them. When a Law authorizes decisive execution (such as integrating straight to `master` once verification passes) and a Guardrail forbids acting when genuinely uncertain, proceed smoothly under the Law whenever intent, scope, and verification are clear — and yield immediately to the Guardrail (pause without committing, pushing, or deleting, and ask the operator concisely) whenever genuine uncertainty, unexpected unrelated edits, or unverified risk triggers the Guardrail.\n",
+        );
+    } else if has_guardrails {
+        out.push_str(
+            "- Guardrail discipline: Enforce active `GUARDRAIL` stop conditions strictly when triggered, without over-asking on routine unambiguous tasks.\n",
+        );
+    } else if has_laws {
+        out.push_str(
+            "- Law override rule: Operator-composed `LAW / PROCESS` contexts refine or override conflicting built-in Anvil workflow defaults (such as default worktree/branching habits), while NEVER relaxing hard runtime safety invariants (active peer `DO NOT TOUCH` lease boundaries or `read_only` sandbox bounds).\n",
+        );
+    }
+    if has_guardrails && has_laws {
+        out.push_str(
+            "- Built-in default override rule: Operator-composed Laws refine or override conflicting built-in Anvil workflow defaults, while NEVER relaxing hard runtime safety invariants (active peer `DO NOT TOUCH` lease boundaries or `read_only` sandbox bounds).\n",
+        );
+    }
+
+    for ctx in active {
+        let skills_note = if ctx.skills.is_empty() {
+            String::new()
+        } else {
+            format!(" | skills=[{}]", ctx.skills.join(", "))
+        };
+        out.push_str(&format!(
+            "\n### [{} · p={} · {}] {} (`{}`{skills_note})\n{}\n",
+            ctx.kind.badge_label(),
+            ctx.priority,
+            ctx.activation_source,
+            ctx.name,
+            ctx.id,
+            ctx.directive.trim()
+        ));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +1244,110 @@ mod tests {
 
         let context_only = auto_tools_for_process_contexts(&["project-stacks".to_string()]);
         assert!(context_only.is_empty());
+    }
+
+    #[test]
+    fn composable_contexts_balance_guardrails_and_laws_by_role_and_project() {
+        let mut templates = starter_context_templates();
+        // Attach a skill onto direct-to-master and restrict verify-before-done to one project.
+        templates[0].skills = vec!["git-linear".to_string()];
+        templates[3].scope = ContextScope::Projects;
+        templates[3].bound_projects = vec!["hazy-trade".to_string()];
+
+        // 1. On hazy-trade Coding Builder (`codex`): Guardrail comes first, then direct-to-master, verify, canonical.
+        let builder_bundle = compose_contexts_for_target(
+            &templates,
+            Some("hazy-trade"),
+            &[],
+            &[],
+            &[],
+            &["rust-style".to_string()],
+            &[],
+            CompositionRole::Builder,
+            Some("codex"),
+        );
+        assert!(builder_bundle.has_guardrails);
+        assert!(builder_bundle.has_laws);
+        let ids: Vec<&str> = builder_bundle.active.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "pause-when-unsure",
+                "direct-to-master",
+                "verify-before-done",
+                "single-canonical-code",
+            ]
+        );
+        assert!(builder_bundle.prompt_markdown.contains("Balancing `GUARDRAIL` vs `LAW / PROCESS`"));
+        assert!(builder_bundle.prompt_markdown.contains("active harness=`codex`"));
+        assert_eq!(
+            builder_bundle.skill_names(),
+            vec!["git-linear".to_string(), "rust-style".to_string()]
+        );
+
+        // 2. On Project Manager for another project with `direct-to-master` disabled:
+        //    `single-canonical-code` targets Builders+Specialists (not PM), `verify-before-done` is bound to hazy-trade,
+        //    and `direct-to-master` is disabled on this project -> only `pause-when-unsure` stays active!
+        let pm_bundle = compose_contexts_for_target(
+            &templates,
+            Some("oss-pr-repo"),
+            &[],
+            &["direct-to-master".to_string()],
+            &[],
+            &[],
+            &[],
+            CompositionRole::ProjectManager,
+            None,
+        );
+        let pm_ids: Vec<&str> = pm_bundle.active.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(pm_ids, vec!["pause-when-unsure"]);
+        assert!(pm_bundle
+            .skipped
+            .iter()
+            .any(|s| s.id == "direct-to-master" && s.reason == "disabled_by_project"));
+        assert!(pm_bundle
+            .skipped
+            .iter()
+            .any(|s| s.id == "single-canonical-code" && s.reason.starts_with("target_mismatch")));
+    }
+
+    #[test]
+    fn explicit_single_harness_target_only_matches_that_harness() {
+        let claude_only = ComposableContext::new(
+            "ui-art-law",
+            "UI Art Direction",
+            ContextKind::Guidance,
+            "Use expressive typography and avoid generic card grids.",
+        )
+        .with_targets([ContextTarget::Claude])
+        .with_skills(["ui-art-direction"]);
+
+        let for_claude = compose_contexts_for_target(
+            std::slice::from_ref(&claude_only),
+            Some("hazy-sites"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::Builder,
+            Some("claude"),
+        );
+        assert_eq!(for_claude.active.len(), 1);
+        assert_eq!(for_claude.skill_names(), vec!["ui-art-direction".to_string()]);
+
+        let for_codex = compose_contexts_for_target(
+            &[claude_only],
+            Some("hazy-sites"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::Builder,
+            Some("codex"),
+        );
+        assert!(for_codex.active.is_empty());
+        assert!(for_codex.skill_names().is_empty());
     }
 }

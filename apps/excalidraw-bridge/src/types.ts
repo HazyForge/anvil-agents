@@ -638,6 +638,116 @@ export interface WorkspaceReplicaSnapshot {
   last_synced_at?: string;
 }
 
+export type ContextPolicy = "strict" | "project_only" | "host_default";
+
+export type ContextKind = "guardrail" | "law" | "guidance" | "capability";
+
+export type ContextResponsibility =
+  | "general"
+  | "delivery_and_git"
+  | "safety_and_uncertainty"
+  | "architecture_and_code"
+  | "verification_and_review"
+  | "ops_and_cluster";
+
+export type ContextScope = "global" | "projects" | "attached_only";
+
+export type ContextTarget =
+  | "auto"
+  | "project_manager"
+  | "builders"
+  | "codex"
+  | "claude"
+  | "pi"
+  | "agy"
+  | "specialists"
+  | "system_ops";
+
+export interface BuiltinProcessContextSpec {
+  id: string;
+  name: string;
+  short_label: string;
+  description: string;
+  directive: string;
+  auto_tools: string[];
+  injects_live_context: boolean;
+}
+
+export interface ComposableContext {
+  id: string;
+  name: string;
+  short_label?: string;
+  description: string;
+  kind: ContextKind;
+  responsibility: ContextResponsibility;
+  scope: ContextScope;
+  targets: ContextTarget[];
+  priority: number;
+  directive: string;
+  skills: string[];
+  bound_projects: string[];
+  excluded_projects: string[];
+  enabled: boolean;
+  builtin?: boolean;
+  auto_tools?: string[];
+  injects_live_context?: boolean;
+  updated_at?: string;
+}
+
+export interface ResolvedComposedContext {
+  id: string;
+  name: string;
+  short_label: string;
+  kind: ContextKind;
+  responsibility: ContextResponsibility;
+  scope: ContextScope;
+  priority: number;
+  activation_source: string;
+  resolved_targets: ContextTarget[];
+  skills?: string[];
+  directive: string;
+}
+
+export interface SkippedComposedContext {
+  id: string;
+  name: string;
+  kind: ContextKind;
+  reason: string;
+}
+
+export interface ComposedSkillRef {
+  skill: string;
+  sources: string[];
+}
+
+export interface ComposedContextBundle {
+  target_role: string;
+  target_harness?: string | null;
+  project_id?: string | null;
+  active: ResolvedComposedContext[];
+  skipped: SkippedComposedContext[];
+  composed_skills: ComposedSkillRef[];
+  has_guardrails: boolean;
+  has_laws: boolean;
+  prompt_markdown: string;
+}
+
+export interface ComposedContextsPreviewResponse {
+  ok?: boolean;
+  bundle: ComposedContextBundle;
+  context_policy: ContextPolicy | string;
+  isolation_summary?: string | null;
+  repo_root_instructions_present?: boolean;
+  repo_root_instructions_preview?: string | null;
+}
+
+export interface AvailableSkillInfo {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+}
+
 export interface ProjectPropertiesSnapshot {
   git_repo: PropertyStateSnapshot<WorkspaceBindingSnapshot>;
   preferred_harness: string;
@@ -647,6 +757,10 @@ export interface ProjectPropertiesSnapshot {
   consecutive_worktree_overrides?: number;
   last_worktree_override_reason?: string | null;
   workspace_replicas?: WorkspaceReplicaSnapshot[];
+  default_context_policy?: ContextPolicy | string;
+  attached_contexts?: string[];
+  disabled_contexts?: string[];
+  default_skills?: string[];
 }
 
 export interface TrackedThreadSnapshot {
@@ -1092,6 +1206,9 @@ export type ServerWireMsg =
   | {
       kind: "cluster_updated";
       cluster?: DaemonClusterSnapshot | null;
+    }
+  | {
+      kind: "contexts_updated";
     }
   | {
       kind: "reset";

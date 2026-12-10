@@ -124,6 +124,8 @@ pub struct PeerRuntimeSnapshot {
     pub schedules_json: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_profiles_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composable_contexts_json: Vec<Value>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and

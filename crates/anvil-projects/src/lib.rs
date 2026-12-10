@@ -13,6 +13,7 @@ pub mod registry;
 pub mod store;
 pub mod types;
 
+pub use anvil_tools::ComposableContext;
 pub use error::{ProjectError, Result};
 pub use git::{LocalGitLogReader, NoopGitLogReader};
 pub use kb::{InMemoryKnowledgeBase, MarkdownKb};

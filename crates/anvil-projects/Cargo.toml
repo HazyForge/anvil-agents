@@ -10,6 +10,7 @@ default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 
 [dependencies]
+anvil-tools = { path = "../anvil-tools" }
 async-trait.workspace = true
 chrono.workspace = true
 rusqlite = { workspace = true, optional = true }

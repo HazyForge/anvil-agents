@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anvil_tools::ComposableContext;
 use async_trait::async_trait;
 use chrono::Utc;
 use tokio::sync::RwLock;
@@ -25,6 +26,7 @@ struct Inner {
     leases: HashMap<ProjectId, Vec<StackLease>>,
     agent_profiles: HashMap<ProjectId, Vec<AgentProfile>>,
     scheduled_tasks: HashMap<String, ScheduledTask>,
+    composable_contexts: HashMap<String, ComposableContext>,
     stack_drain_watermarks: HashMap<ProjectId, String>,
     harness_events: HashMap<ProjectId, Vec<HarnessEventRecord>>,
     harness_event_seq: HashMap<ProjectId, u64>,
@@ -296,6 +298,36 @@ impl ProjectStore for InMemoryProjectStore {
     async fn delete_scheduled_task(&self, task_id: &str) -> Result<bool> {
         let mut guard = self.inner.write().await;
         Ok(guard.scheduled_tasks.remove(task_id).is_some())
+    }
+
+    async fn upsert_composable_context(&self, context: &ComposableContext) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        guard
+            .composable_contexts
+            .insert(context.id.clone(), context.clone());
+        Ok(())
+    }
+
+    async fn get_composable_context(&self, context_id: &str) -> Result<Option<ComposableContext>> {
+        let guard = self.inner.read().await;
+        Ok(guard.composable_contexts.get(context_id).cloned())
+    }
+
+    async fn list_composable_contexts(&self) -> Result<Vec<ComposableContext>> {
+        let guard = self.inner.read().await;
+        let mut list: Vec<ComposableContext> = guard.composable_contexts.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(list)
+    }
+
+    async fn delete_composable_context(&self, context_id: &str) -> Result<bool> {
+        let mut guard = self.inner.write().await;
+        Ok(guard.composable_contexts.remove(context_id).is_some())
     }
 
     async fn get_stack_drain_watermark(&self, project_id: &ProjectId) -> Result<Option<String>> {

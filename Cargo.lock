@@ -133,6 +133,7 @@ dependencies = [
 name = "anvil-projects"
 version = "0.1.0"
 dependencies = [
+ "anvil-tools",
  "async-trait",
  "chrono",
  "rusqlite",

@@ -728,6 +728,7 @@ pub enum DaemonPumpUpdate {
     BrowserHandoff(BrowserHandoffSessionDto),
     RuntimeReset,
     ClusterChanged,
+    ContextsChanged,
     BurstConfigUpdated {
         quiet_window_ms: u64,
         max_window_ms: u64,
@@ -782,6 +783,12 @@ where
                             DaemonEvent::PeerStatusChanged { .. }
                             | DaemonEvent::LeadershipChanged { .. } => {
                                 on_update(DaemonPumpUpdate::ClusterChanged).await;
+                            }
+                            DaemonEvent::ComposableContextChanged { .. } => {
+                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                    cursor = envelope.cursor;
+                                }
+                                on_update(DaemonPumpUpdate::ContextsChanged).await;
                             }
                             DaemonEvent::OpsCodeStarted {
                                 exec_id,

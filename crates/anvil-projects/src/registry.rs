@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use chrono::Utc;
+use anvil_tools::ComposableContext;
+use chrono::{SecondsFormat, Utc};
 use tokio::sync::broadcast;
 
 use crate::error::{ProjectError, Result};
@@ -331,6 +332,48 @@ impl ProjectRegistry {
         self.update_properties(project_id, props).await
     }
 
+    /// Update per-project composable context overrides, isolation policy, and default skills.
+    pub async fn update_project_context_config(
+        &self,
+        project_id: &ProjectId,
+        default_context_policy: Option<crate::types::ContextPolicy>,
+        attached_contexts: Option<Vec<String>>,
+        disabled_contexts: Option<Vec<String>>,
+        default_skills: Option<Vec<String>>,
+    ) -> Result<Project> {
+        let proj = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = proj.properties;
+        if let Some(policy) = default_context_policy {
+            props.default_context_policy = policy;
+        }
+        if let Some(attached) = attached_contexts {
+            props.attached_contexts = attached
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(disabled) = disabled_contexts {
+            props.disabled_contexts = disabled
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(skills) = default_skills {
+            props.default_skills = skills
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        self.update_properties(project_id, props).await
+    }
+
     /// Persist updated project properties and emit [`ProjectEvent::ProjectPropertiesUpdated`].
     pub async fn update_properties(
         &self,
@@ -514,6 +557,60 @@ impl ProjectRegistry {
             task.enabled = false;
             let _ = self.events.send(ProjectEvent::ScheduledTaskChanged {
                 task,
+                action: "deleted".to_string(),
+            });
+        }
+        Ok(deleted)
+    }
+
+    /// Insert or update an application-level named [`ComposableContext`] and emit [`ProjectEvent::ComposableContextChanged`].
+    pub async fn upsert_composable_context(
+        &self,
+        mut context: ComposableContext,
+    ) -> Result<ComposableContext> {
+        context.normalize();
+        if context.name.is_empty() || context.directive.is_empty() {
+            return Err(ProjectError::InvalidInput(
+                "composable context requires non-empty `name` and `directive`".to_string(),
+            ));
+        }
+        if anvil_tools::find_process_context(&context.id).is_some() {
+            return Err(ProjectError::InvalidInput(format!(
+                "context id `{}` is reserved for a built-in runtime Process Context",
+                context.id
+            )));
+        }
+        context.builtin = false;
+        context.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        self.store.upsert_composable_context(&context).await?;
+        let _ = self.events.send(ProjectEvent::ComposableContextChanged {
+            context: context.clone(),
+            action: "upserted".to_string(),
+        });
+        Ok(context)
+    }
+
+    /// Fetch one application-level [`ComposableContext`] by ID.
+    pub async fn get_composable_context(
+        &self,
+        context_id: &str,
+    ) -> Result<Option<ComposableContext>> {
+        self.store.get_composable_context(context_id).await
+    }
+
+    /// List all application-level [`ComposableContext`]s.
+    pub async fn list_composable_contexts(&self) -> Result<Vec<ComposableContext>> {
+        self.store.list_composable_contexts().await
+    }
+
+    /// Delete one application-level [`ComposableContext`] by ID and emit [`ProjectEvent::ComposableContextChanged`].
+    pub async fn delete_composable_context(&self, context_id: &str) -> Result<bool> {
+        let existing = self.store.get_composable_context(context_id).await?;
+        let deleted = self.store.delete_composable_context(context_id).await?;
+        if deleted && let Some(mut ctx) = existing {
+            ctx.enabled = false;
+            let _ = self.events.send(ProjectEvent::ComposableContextChanged {
+                context: ctx,
                 action: "deleted".to_string(),
             });
         }

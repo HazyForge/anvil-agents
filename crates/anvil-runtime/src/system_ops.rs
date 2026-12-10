@@ -13,8 +13,10 @@ use anvil_categorizer::{
     SystemOpsAgent, SystemOpsOutput, SystemOpsRequest,
 };
 use anvil_messages::BurstConfig;
+use anvil_project_manager::{compose_project_contexts, sync_all_projects_stack_contracts};
 use anvil_projects::{
-    ClusterNodeSummary, HarnessKind, NodePlacementDecision, WorkerId, resolve_node_placement,
+    ClusterNodeSummary, ComposableContext, ContextPolicy, HarnessKind, NodePlacementDecision,
+    ProjectId, WorkerId, resolve_node_placement,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, BrowserHandoffSessionDto,
@@ -22,7 +24,12 @@ use anvil_protocol::{
     OpsCodeLanguage, OpsCodeNodeResult, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
     PeerOpsWsServerFrame, RemoteMcpToolSpec,
 };
-use anvil_tools::{CapabilityKind, HarnessFactoryId, SystemOpsTool};
+use anvil_tools::{
+    CapabilityKind, CompositionRole, ContextKind, ContextResponsibility, ContextScope,
+    ContextTarget, HarnessFactoryId, SystemOpsTool, builtin_process_contexts,
+    starter_context_templates,
+};
+use anvil_workers::{describe_harness_isolation, discover_available_skills};
 use async_trait::async_trait;
 use harness::openai::{META_IMAGE_DATA_URL, response_model};
 use harness::prelude::*;
@@ -97,8 +104,9 @@ Core Principles:
    - Always leave your final turn to emit a crisp report starting with:
      - `READY:` (with verified tool paths/versions, any synced dependency paths, AND which coding harness passed a **real live 1-turn check**), OR
      - `MANUAL_BLOCKER:` (with verbatim live-check failure, what you already started/prepared on `target_node`, the **exact live device code**, **clickable verification/OAuth URL**, and opened **Live Browser Handoff `session_id`** so the user can finish with one click!).
-8. Internal Runtime Configuration & Capabilities:
+8. Internal Runtime Configuration, Application-Level Composable Contexts & Capabilities:
    - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
+   - Use `manage_composable_contexts` whenever the user asks to list, create, update, enable/disable, delete, preview, or apply application-level Composable Contexts (Laws/Processes like `direct-to-master`, Guardrails/Cautions like `pause-when-unsure`, Guidance, bundled Skills) or per-project context/isolation policies (`strict` clean default, `project_only` Anvil-controlled root `AGENTS.md`, `host_default`).
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
 9. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
 
@@ -1513,6 +1521,372 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        let t_manage_contexts = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::ManageComposableContexts.name(),
+                    SystemOpsTool::ManageComposableContexts.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "upsert", "toggle", "delete", "preview", "configure_project", "list_skills"],
+                                "description": "Operation to perform on application-level Composable Contexts or per-project context/skill config."
+                            },
+                            "id": { "type": ["string", "null"], "description": "Context slug ID (e.g. 'direct-to-master', 'pause-when-unsure')" },
+                            "name": { "type": ["string", "null"], "description": "Human display name (for upsert)" },
+                            "description": { "type": ["string", "null"], "description": "Short 1-2 line summary (for upsert)" },
+                            "kind": { "type": ["string", "null"], "enum": ["law", "guardrail", "guidance", null], "description": "Semantic balancing role ('guardrail' qualifies 'law'; 'law' refines built-in defaults)" },
+                            "responsibility": { "type": ["string", "null"], "enum": ["general", "delivery_and_git", "safety_and_uncertainty", "architecture_and_code", "verification_and_review", "ops_and_cluster", null], "description": "Domain responsibility used by targets=['auto'] to route to the harness in charge" },
+                            "scope": { "type": ["string", "null"], "enum": ["global", "projects", "attached_only", null], "description": "Attachment scope (default 'global')" },
+                            "targets": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Target harness roles ('auto', 'project_manager', 'builders', 'codex', 'claude', 'pi', 'agy', 'specialists', 'system_ops')" },
+                            "priority": { "type": ["integer", "null"], "description": "Precedence integer 0..100 (higher renders earlier and wins tie-breaks)" },
+                            "directive": { "type": ["string", "null"], "description": "Composable system prompt markdown body (for upsert)" },
+                            "skills": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Explicit Anvil-controlled skills bundled with this context (or project default_skills in configure_project)" },
+                            "bound_projects": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Project IDs when scope='projects'" },
+                            "excluded_projects": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Project IDs excluded when scope='global'" },
+                            "enabled": { "type": ["boolean", "null"], "description": "Enable/disable flag (for upsert or toggle)" },
+                            "project_id": { "type": ["string", "null"], "description": "Project ID (for preview, configure_project, or list_skills)" },
+                            "target_role": { "type": ["string", "null"], "description": "Target role for preview ('project_manager', 'builders', 'specialists', 'system_ops')" },
+                            "harness": { "type": ["string", "null"], "description": "Optional specific builder harness for preview ('codex', 'claude', 'pi', 'agy')" },
+                            "default_context_policy": { "type": ["string", "null"], "enum": ["strict", "project_only", "host_default", null], "description": "Per-project builder isolation policy (for configure_project)" },
+                            "attached_contexts": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Per-project attached context IDs (for configure_project)" },
+                            "disabled_contexts": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Per-project disabled global context IDs (for configure_project)" }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let rt = rt.clone();
+                    async move {
+                        let action = args
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("list")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let read_str_list = |key: &str| -> Option<Vec<String>> {
+                            args.get(key).and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                        };
+                        match action.as_str() {
+                            "list" => {
+                                let contexts = rt
+                                    .registry()
+                                    .list_composable_contexts()
+                                    .await
+                                    .unwrap_or_default();
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&json!({
+                                        "contexts": contexts,
+                                        "builtin_process_contexts": builtin_process_contexts(),
+                                        "starter_templates": starter_context_templates(),
+                                    }))
+                                    .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            "upsert" => {
+                                let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                                let existing = if !id.is_empty() {
+                                    rt.registry()
+                                        .get_composable_context(id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    None
+                                };
+                                let kind = args
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .and_then(ContextKind::parse_loose)
+                                    .or_else(|| existing.as_ref().map(|c| c.kind))
+                                    .unwrap_or(ContextKind::Law);
+                                let name = args
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| existing.as_ref().map(|c| c.name.clone()))
+                                    .unwrap_or_default();
+                                let directive = args
+                                    .get("directive")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| existing.as_ref().map(|c| c.directive.clone()))
+                                    .unwrap_or_default();
+                                let mut ctx = existing.unwrap_or_else(|| {
+                                    ComposableContext::new(id, &name, kind, &directive)
+                                });
+                                if !id.is_empty() {
+                                    ctx.id = id.to_string();
+                                }
+                                if !name.is_empty() {
+                                    ctx.name = name;
+                                }
+                                if !directive.is_empty() {
+                                    ctx.directive = directive;
+                                }
+                                ctx.kind = kind;
+                                if let Some(desc) = args.get("description").and_then(Value::as_str) {
+                                    ctx.description = desc.trim().to_string();
+                                }
+                                if let Some(resp) = args
+                                    .get("responsibility")
+                                    .and_then(Value::as_str)
+                                    .and_then(ContextResponsibility::parse_loose)
+                                {
+                                    ctx.responsibility = resp;
+                                }
+                                if let Some(sc) = args
+                                    .get("scope")
+                                    .and_then(Value::as_str)
+                                    .and_then(ContextScope::parse_loose)
+                                {
+                                    ctx.scope = sc;
+                                }
+                                if let Some(t_list) = read_str_list("targets") {
+                                    let parsed_t: Vec<ContextTarget> = t_list
+                                        .iter()
+                                        .filter_map(|s| ContextTarget::parse_loose(s))
+                                        .collect();
+                                    if !parsed_t.is_empty() {
+                                        ctx.targets = parsed_t;
+                                    }
+                                }
+                                if let Some(p) = args.get("priority").and_then(Value::as_i64) {
+                                    ctx.priority = (p as i32).clamp(0, 100);
+                                }
+                                if let Some(sk) = read_str_list("skills") {
+                                    ctx.skills = sk;
+                                }
+                                if let Some(bp) = read_str_list("bound_projects") {
+                                    ctx.bound_projects = bp;
+                                }
+                                if let Some(ep) = read_str_list("excluded_projects") {
+                                    ctx.excluded_projects = ep;
+                                }
+                                if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
+                                    ctx.enabled = en;
+                                }
+                                match rt.registry().upsert_composable_context(ctx).await {
+                                    Ok(saved) => {
+                                        sync_all_projects_stack_contracts(
+                                            &rt.registry(),
+                                            &rt.workers(),
+                                        )
+                                        .await;
+                                        Ok(ToolOutput::text(
+                                            serde_json::to_string_pretty(&saved)
+                                                .unwrap_or_else(|_| "{}".into()),
+                                        ))
+                                    }
+                                    Err(err) => Ok(ToolOutput::error(format!(
+                                        "upsert_composable_context failed: {err}"
+                                    ))),
+                                }
+                            }
+                            "toggle" => {
+                                let id = args
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                let Some(mut ctx) = rt
+                                    .registry()
+                                    .get_composable_context(id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                else {
+                                    return Ok(ToolOutput::error(format!(
+                                        "composable context `{id}` not found"
+                                    )));
+                                };
+                                ctx.enabled = args
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(!ctx.enabled);
+                                match rt.registry().upsert_composable_context(ctx).await {
+                                    Ok(saved) => {
+                                        sync_all_projects_stack_contracts(
+                                            &rt.registry(),
+                                            &rt.workers(),
+                                        )
+                                        .await;
+                                        Ok(ToolOutput::text(
+                                            serde_json::to_string_pretty(&saved)
+                                                .unwrap_or_else(|_| "{}".into()),
+                                        ))
+                                    }
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
+                                }
+                            }
+                            "delete" => {
+                                let id = args
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                match rt.registry().delete_composable_context(id).await {
+                                    Ok(deleted) => {
+                                        if deleted {
+                                            sync_all_projects_stack_contracts(
+                                                &rt.registry(),
+                                                &rt.workers(),
+                                            )
+                                            .await;
+                                        }
+                                        Ok(ToolOutput::text(
+                                            json!({ "deleted": deleted, "id": id }).to_string(),
+                                        ))
+                                    }
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
+                                }
+                            }
+                            "preview" => {
+                                let pid = args
+                                    .get("project_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ProjectId::new);
+                                let role = args
+                                    .get("target_role")
+                                    .and_then(Value::as_str)
+                                    .and_then(CompositionRole::parse_loose)
+                                    .unwrap_or(CompositionRole::Builder);
+                                let harness = args
+                                    .get("harness")
+                                    .and_then(Value::as_str)
+                                    .and_then(HarnessKind::parse_loose)
+                                    .unwrap_or(HarnessKind::Codex);
+                                let harness_opt = if role == CompositionRole::Builder {
+                                    Some(harness.as_str())
+                                } else {
+                                    None
+                                };
+                                let bundle = compose_project_contexts(
+                                    &rt.registry(),
+                                    pid.as_ref(),
+                                    &[],
+                                    &[],
+                                    role,
+                                    harness_opt,
+                                )
+                                .await;
+                                let policy = match pid.as_ref() {
+                                    Some(p) => rt
+                                        .registry()
+                                        .get_project(p)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|proj| proj.properties.default_context_policy)
+                                        .unwrap_or(ContextPolicy::Strict),
+                                    None => ContextPolicy::Strict,
+                                };
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&json!({
+                                        "bundle": bundle,
+                                        "context_policy": policy.as_str(),
+                                        "isolation": describe_harness_isolation(harness, policy),
+                                    }))
+                                    .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            "configure_project" => {
+                                let raw_pid = args
+                                    .get("project_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if raw_pid.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "configure_project requires `project_id`",
+                                    ));
+                                }
+                                let policy = args
+                                    .get("default_context_policy")
+                                    .and_then(Value::as_str)
+                                    .and_then(ContextPolicy::parse_loose);
+                                let attached = read_str_list("attached_contexts");
+                                let disabled = read_str_list("disabled_contexts");
+                                let skills = read_str_list("skills");
+                                match rt
+                                    .registry()
+                                    .update_project_context_config(
+                                        &ProjectId::new(raw_pid),
+                                        policy,
+                                        attached,
+                                        disabled,
+                                        skills,
+                                    )
+                                    .await
+                                {
+                                    Ok(proj) => {
+                                        sync_all_projects_stack_contracts(
+                                            &rt.registry(),
+                                            &rt.workers(),
+                                        )
+                                        .await;
+                                        Ok(ToolOutput::text(
+                                            serde_json::to_string_pretty(&json!({
+                                                "project_id": proj.id.as_str(),
+                                                "default_context_policy": proj.properties.default_context_policy.as_str(),
+                                                "attached_contexts": proj.properties.attached_contexts,
+                                                "disabled_contexts": proj.properties.disabled_contexts,
+                                                "default_skills": proj.properties.default_skills,
+                                            }))
+                                            .unwrap_or_else(|_| "{}".into()),
+                                        ))
+                                    }
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
+                                }
+                            }
+                            "list_skills" => {
+                                let ws = args
+                                    .get("project_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ProjectId::new);
+                                let ws_path = match ws {
+                                    Some(pid) => rt
+                                        .registry()
+                                        .get_project(&pid)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|p| p.local_repo_path()),
+                                    None => None,
+                                };
+                                let skills = discover_available_skills(ws_path.as_deref());
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&json!({ "skills": skills }))
+                                        .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            other => Ok(ToolOutput::error(format!(
+                                "unsupported manage_composable_contexts action `{other}`"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_nodes,
             t_discover_mesh,
@@ -1527,6 +1901,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             t_run_browser_cua,
             t_browser_handoff,
             t_sync_path,
+            t_manage_contexts,
         ]
     }
 }
@@ -2154,8 +2529,26 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
             tool_calls_executed: Arc::clone(&tool_calls_executed),
         };
 
+        let ops_composed = compose_project_contexts(
+            &self.runtime.registry(),
+            None,
+            &[],
+            &[],
+            CompositionRole::SystemOps,
+            None,
+        )
+        .await;
+        let ops_system_prompt = if ops_composed.prompt_markdown.is_empty() {
+            SYSTEM_OPS_SYSTEM_PROMPT.to_string()
+        } else {
+            format!(
+                "{SYSTEM_OPS_SYSTEM_PROMPT}\n\n{}",
+                ops_composed.prompt_markdown
+            )
+        };
+
         let mut builder = Harness::builder(self.model.clone())
-            .system_prompt(SYSTEM_OPS_SYSTEM_PROMPT)
+            .system_prompt(ops_system_prompt)
             .hook(hook)
             .max_turns(SYSTEM_OPS_MAX_TURNS)
             .tool_timeout(Some(Duration::from_secs(300)));

@@ -16,10 +16,11 @@ use anvil_projects::{
     ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
     WorkspaceBinding, WorkspaceReplica, resolve_node_placement,
 };
-use anvil_tools::ProjectManagerTool;
+use anvil_tools::{CompositionRole, ProjectManagerTool};
 use anvil_workers::{
     BuilderLaunchScope, DispatchMode, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorktreeInfo,
-    inspect_local_worktrees, render_composed_skills_markdown, resolve_skill_sources,
+    describe_harness_isolation, inspect_local_worktrees, read_project_root_instructions,
+    render_composed_skills_markdown, resolve_skill_sources,
 };
 use async_trait::async_trait;
 use harness::openai::response_model;
@@ -27,6 +28,7 @@ use harness::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+use crate::process_context::compose_project_contexts;
 use crate::specialist::{SpecialistRuntimeDeps, run_specialist_agent};
 
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
@@ -86,7 +88,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
      (b) On the same worktree, concurrent `read_write` leases MUST declare disjoint `owned_paths` (e.g. `codex` with `role="backend"`, `owned_paths=["backend/**", "docs/API_CONTRACT.md"]` and `claude` with `role="ui"`, `owned_paths=["frontend/**"]`). An empty `owned_paths` on a `read_write` lease acquires an exclusive whole-workspace lock on that worktree.
      (c) `access="read_only"` leases NEVER conflict with concurrent `read_write` or `read_only` leases on the same worktree/work items and automatically restrict the builder harness to native read-only inspection tools (`claude --tools Read,Grep,Glob`, `codex sandbox="read-only"`, `pi --tools read,grep,find`).
      (d) If two `read_write` harnesses need to touch overlapping files simultaneously, create a separate linked worktree via `coordinate_worktrees(action="create")` and pass its `worktree_path` to `broker_lease` / `feed_builder`.
-   - **Skill Composition & Low-Pollution Host Isolation (`skills` + `context_policy`):** Coding builders stay lean by default (`context_policy="project_only"` — suppressing noisy user-home global skills and unrelated MCPs unless explicitly composed; `"strict"` suppresses even repo `AGENTS.md`/`CLAUDE.md`; `"host_default"` restores host settings). Compose ONLY task-relevant skills onto a builder lease via `skills=["..."]` in `broker_lease` / `feed_builder`.
+   - **Anvil-Controlled Prompt & Skill Composition (`skills` + `context_policy` + Composed Contexts):** Every coding builder starts CLEAN by default (`context_policy="strict"` — blocking host `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.pi/agent/AGENTS.md`, installed plugins/hooks, global MCPs, and unrequested global skills so Anvil stays 100% on top of system prompts and skills; `"project_only"` still starts the CLI clean while Anvil itself injects ONLY the bound repo root `AGENTS.md`/`CLAUDE.md` at controlled precedence; `"host_default"` restores raw host CLI defaults). Operator-composed Application-Level Contexts (`GUARDRAIL`, `LAW / PROCESS`, `GUIDANCE` + bundled `skills`) appear at the bottom of your system prompt and inside every builder's `stack-contract.md`: `GUARDRAIL` contexts qualify `LAW` contexts, and operator-composed `LAW`s refine or override conflicting built-in Anvil workflow defaults (such as default worktree/branching habits). Compose any additional task-specific skills via `skills=["..."]` in `broker_lease` / `feed_builder`.
    - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update leases (`broker_lease`), Anvil automatically syncs EACH builder's tailored `stack-contract.md` showing `YOUR ACTIVE BROKERED LEASE`, `YOUR OWNED PATHS`, `DO NOT TOUCH (Peer-Owned Paths)`, `PEER ACTIVE BUILDERS`, any composed `skills`, and the complete Outside Stack (zero extra builder tools, KV-cache preserved).
    - When new non-conflicting work arrives for a DIFFERENT harness with disjoint `owned_paths` (or `access="read_only"`, or a separate worktree), you CAN broker a second lease and dispatch that second builder in parallel while leaving the first builder undisturbed! When new work conflicts or belongs to the already-busy harness, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
 
@@ -563,8 +565,26 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             accumulated_output_tokens: Arc::clone(&accumulated_output_tokens),
         };
 
+        let pm_composed = compose_project_contexts(
+            registry,
+            Some(&project_id),
+            &[],
+            &[],
+            CompositionRole::ProjectManager,
+            None,
+        )
+        .await;
+        let pm_system_prompt = if pm_composed.prompt_markdown.is_empty() {
+            PROJECT_FLOOR_SYSTEM_PROMPT.to_string()
+        } else {
+            format!(
+                "{PROJECT_FLOOR_SYSTEM_PROMPT}\n\n{}",
+                pm_composed.prompt_markdown
+            )
+        };
+
         let mut builder = Harness::builder(self.model.clone())
-            .system_prompt(PROJECT_FLOOR_SYSTEM_PROMPT)
+            .system_prompt(pm_system_prompt)
             .max_turns(PROJECT_FLOOR_MAX_TURNS)
             .tool_timeout(Some(std::time::Duration::from_secs(240)))
             .tool_error_as_result(true)
@@ -1203,8 +1223,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "context_policy": {
                                 "type": ["string", "null"],
-                                "enum": ["project_only", "strict", "host_default", null],
-                                "description": "Host isolation policy for this builder ('project_only' default, 'strict' ignores repo AGENTS.md/CLAUDE.md too, 'host_default' loads host config)"
+                                "enum": ["strict", "project_only", "host_default", null],
+                                "description": "Host isolation policy for this builder (defaults to project setting / 'strict' clean Anvil-managed mode; 'project_only' also lets Anvil inject the repo root AGENTS.md/CLAUDE.md; 'host_default' loads raw host config)"
                             },
                             "model": {
                                 "type": ["string", "null"],
@@ -1370,20 +1390,24 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .flatten()
                         {
                             Some(existing) => existing,
-                            None => StackLease::new(
-                                format!(
-                                    "lease-{}-{}-{}",
-                                    pid,
+                            None => {
+                                let mut created = StackLease::new(
+                                    format!(
+                                        "lease-{}-{}-{}",
+                                        pid,
+                                        harness,
+                                        &uuid::Uuid::new_v4().simple().to_string()[..6]
+                                    ),
+                                    pid.clone(),
+                                    format!("{harness}-{pid}"),
+                                    worker_id,
                                     harness,
-                                    &uuid::Uuid::new_v4().simple().to_string()[..6]
-                                ),
-                                pid.clone(),
-                                format!("{harness}-{pid}"),
-                                worker_id,
-                                harness,
-                                proj.stack_revision,
-                                claimed.clone(),
-                            ),
+                                    proj.stack_revision,
+                                    claimed.clone(),
+                                );
+                                created.context_policy = proj.properties.default_context_policy;
+                                created
+                            }
                         };
                         lease.claimed_work_ids = claimed;
                         lease.state = state;
@@ -1426,6 +1450,15 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 if let Some(w) = &w_opt
                                     && let Some(binding) = proj.properties.git_repo.as_acquired()
                                 {
+                                    let composed = compose_project_contexts(
+                                        &reg,
+                                        Some(&pid),
+                                        &[],
+                                        &lease.skills,
+                                        CompositionRole::Builder,
+                                        Some(harness.as_str()),
+                                    )
+                                    .await;
                                     let _ = w
                                         .configure_launch_scope(
                                             &pid,
@@ -1434,7 +1467,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             BuilderLaunchScope {
                                                 access: lease.access,
                                                 context_policy: lease.context_policy,
-                                                skills: lease.skills.clone(),
+                                                skills: composed.skill_names(),
                                                 allowed_tools: Vec::new(),
                                                 disallowed_tools: Vec::new(),
                                             },
@@ -2274,8 +2307,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 },
                                 "context_policy": {
                                     "type": ["string", "null"],
-                                    "enum": ["project_only", "strict", "host_default", null],
-                                    "description": "Host isolation policy ('project_only' default, 'strict', or 'host_default')"
+                                    "enum": ["strict", "project_only", "host_default", null],
+                                    "description": "Host isolation policy (defaults to project setting / 'strict' clean Anvil-managed mode; 'project_only' adds Anvil-controlled repo root docs; 'host_default' loads host config)"
                                 }
                             },
                             "required": ["work_ids", "prompt"],
@@ -4568,7 +4601,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          2. Exercise situational judgment: if this is an impatient/early recurring check asking whether to start a post-work review (e.g. `grill-me`) while a builder is STILL actively implementing prerequisite work, hold off cleanly (`leave_undisturbed` or `keep_stack_unchanged` — do NOT start the review early and do NOT spam Chat). Once the prerequisite work is completed and settled, accept the envelope!\n\
                          3. If accepting/enqueuing work (and remember: if a specific `harness` or `model` was requested, you MUST oblige — pass `required_harness` / `required_model` to `add_todo` and exact `harness` / `model` to `feed_builder`!):\n\
                             - `add_todo(title=..., prompt=..., priority=..., agent_name=<harness>, required_harness=<if specified>, required_model=<if specified>, origin=\"{internal_origin}\")`\n\
-                            - `feed_builder(work_ids=[<new wi-N>], harness=<harness>, model=<if specified>, access=<access>, role=<role>, skills=<skills>, context_policy=\"project_only\", prompt=...)`\n\
+                            - `feed_builder(work_ids=[<new wi-N>], harness=<harness>, model=<if specified>, access=<access>, role=<role>, skills=<skills>, prompt=...)`\n\
                             - If this fulfilled a one-purpose recurring interval listed under `Active Global Scheduler Tasks`, call `schedule_task(action=\"cancel\", task_id=<sched-...>)` so it stops firing once fulfilled.\n\
                          4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
@@ -5317,9 +5350,9 @@ async fn dispatch_to_builder(
             if let Some(skills) = target.skills.clone() {
                 lease.skills = skills;
             }
-            if let Some(cp) = target.context_policy {
-                lease.context_policy = cp;
-            }
+            lease.context_policy = target
+                .context_policy
+                .unwrap_or(proj.properties.default_context_policy);
             Some(lease)
         }
         None => None,
@@ -5372,20 +5405,36 @@ async fn dispatch_to_builder(
     sync_all_active_stack_contracts(reg, workers, pid, &base_binding, Some(harness)).await;
 
     // Configure builder launch isolation (`context_policy`), access (`read_only` vs `read_write`),
-    // and explicitly composed skills BEFORE starting or reusing the managed builder thread!
+    // and ALL Anvil-composed skills (contexts + project defaults + lease skills) BEFORE spawning!
+    let extra_lease_skills: Vec<String> = active_lease
+        .as_ref()
+        .map(|l| l.skills.clone())
+        .or_else(|| target.skills.clone())
+        .unwrap_or_default();
+    let composed_for_builder = compose_project_contexts(
+        reg,
+        Some(pid),
+        &[],
+        &extra_lease_skills,
+        CompositionRole::Builder,
+        Some(harness.as_str()),
+    )
+    .await;
     let launch_scope = if let Some(ref lease) = active_lease {
         BuilderLaunchScope {
             access: lease.access,
             context_policy: lease.context_policy,
-            skills: lease.skills.clone(),
+            skills: composed_for_builder.skill_names(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
         }
     } else {
         BuilderLaunchScope {
             access: target.access.unwrap_or_default(),
-            context_policy: target.context_policy.unwrap_or_default(),
-            skills: target.skills.clone().unwrap_or_default(),
+            context_policy: target
+                .context_policy
+                .unwrap_or(proj.properties.default_context_policy),
+            skills: composed_for_builder.skill_names(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
         }
@@ -5648,6 +5697,25 @@ pub async fn build_stack_contract_markdown_for_harness(
         .flat_map(|l| l.claimed_work_ids.iter().map(|w| w.to_string()))
         .collect();
 
+    let effective_policy = my_lease
+        .as_ref()
+        .map(|l| l.context_policy)
+        .unwrap_or(snap.project.properties.default_context_policy);
+    let lease_skills: Vec<String> = my_lease
+        .as_ref()
+        .map(|l| l.skills.clone())
+        .unwrap_or_default();
+    let composed_bundle = compose_project_contexts(
+        registry,
+        Some(project_id),
+        &[],
+        &lease_skills,
+        CompositionRole::Builder,
+        Some(target_harness.as_str()),
+    )
+    .await;
+    let effective_skills = composed_bundle.skill_names();
+
     let mut md = String::new();
     md.push_str(&format!(
         "# Anvil Project Stack Contract: {} (`{}` | harness=`{target_harness}` | stack_rev=r{})\n",
@@ -5657,6 +5725,39 @@ pub async fn build_stack_contract_markdown_for_harness(
         md.push_str(&format!("Project Summary: {}\n", snap.project.summary.trim()));
     }
     md.push('\n');
+
+    md.push_str("## ANVIL HARNESS ISOLATION & PROMPT MANIFEST\n");
+    md.push_str(&format!(
+        "- context_policy: `{}` ({})\n",
+        effective_policy.as_str(),
+        describe_harness_isolation(target_harness, effective_policy)
+    ));
+    let active_ctx_ids: Vec<&str> = composed_bundle
+        .active
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    md.push_str(&format!(
+        "- active_composed_contexts: [{}]\n",
+        if active_ctx_ids.is_empty() {
+            "(none)".to_string()
+        } else {
+            active_ctx_ids.join(", ")
+        }
+    ));
+    md.push_str(&format!(
+        "- anvil_composed_skills: [{}]\n\n",
+        if effective_skills.is_empty() {
+            "(none)".to_string()
+        } else {
+            effective_skills.join(", ")
+        }
+    ));
+
+    if !composed_bundle.prompt_markdown.is_empty() {
+        md.push_str(&composed_bundle.prompt_markdown);
+        md.push('\n');
+    }
 
     md.push_str("## Active Brokered Lease\n");
     if let Some(l) = &my_lease {
@@ -5906,17 +6007,29 @@ pub async fn build_stack_contract_markdown_for_harness(
     ));
     md.push_str("  3. Report the verified merge commit so the linked worktree & branch can be cleanly removed (or remove them directly when authorized). Escalate ONLY on genuine semantic conflicts or unresolvable test failures.\n\n");
 
-    if let Some(l) = &my_lease
-        && !l.skills.is_empty()
-    {
-        let ws_path = l.worktree_path.as_deref().or_else(|| {
+    let ws_path_for_docs = my_lease
+        .as_ref()
+        .and_then(|l| l.worktree_path.as_deref())
+        .or_else(|| {
             snap.project
                 .properties
                 .git_repo
                 .as_acquired()
                 .map(|b| b.path.as_str())
         });
-        let resolved = resolve_skill_sources(ws_path.map(Path::new), &l.skills);
+
+    if effective_policy == ContextPolicy::ProjectOnly
+        && let Some(ws_path) = ws_path_for_docs
+        && let Some(repo_docs) = read_project_root_instructions(Path::new(ws_path))
+    {
+        md.push_str("## PROJECT REPOSITORY INSTRUCTIONS (Anvil-Controlled Root Read)\n");
+        md.push_str("- Read strictly from the bound repository root (no ancestor walking). Operator `GUARDRAIL` contexts and explicit current-turn instructions still take precedence over conflicting repo workflow lines.\n\n");
+        md.push_str(&repo_docs);
+        md.push_str("\n\n");
+    }
+
+    if !effective_skills.is_empty() {
+        let resolved = resolve_skill_sources(ws_path_for_docs.map(Path::new), &effective_skills);
         let skills_md = render_composed_skills_markdown(&resolved);
         if !skills_md.is_empty() {
             md.push_str(&skills_md);
@@ -5946,7 +6059,7 @@ async fn sync_project_stack_contract(
 
 /// Sync each open builder's tailored `stack-contract.md` so peer builders stay mutually aware
 /// of active leases, disjoint `owned_paths`, and `DO NOT TOUCH` boundaries.
-async fn sync_all_active_stack_contracts(
+pub async fn sync_all_active_stack_contracts(
     registry: &ProjectRegistry,
     workers: &WorkerRegistry,
     project_id: &ProjectId,
@@ -5972,6 +6085,23 @@ async fn sync_all_active_stack_contracts(
     }
     for h in targets {
         let _ = sync_project_stack_contract(registry, workers, project_id, binding, h).await;
+    }
+}
+
+/// Re-sync `stack-contract.md` across all tracked projects that currently have an acquired
+/// workspace binding (called when application-level Composable Contexts or project context
+/// configs change so live builders pick up updated prompts/skills immediately).
+pub async fn sync_all_projects_stack_contracts(
+    registry: &ProjectRegistry,
+    workers: &WorkerRegistry,
+) {
+    let Ok(projects) = registry.list_projects().await else {
+        return;
+    };
+    for proj in projects {
+        if let Some(binding) = proj.properties.git_repo.as_acquired() {
+            sync_all_active_stack_contracts(registry, workers, &proj.id, binding, None).await;
+        }
     }
 }
 

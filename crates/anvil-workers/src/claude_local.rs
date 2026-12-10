@@ -271,9 +271,13 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .arg("plan")
             .arg("--tools")
             .arg("Read,Grep,Glob")
+            .arg("--safe-mode")
+            .arg("--setting-sources")
+            .arg("")
             .arg("--strict-mcp-config")
             .arg("--mcp-config")
             .arg(r#"{"mcpServers":{}}"#)
+            .arg("--disable-slash-commands")
             .arg("--no-session-persistence")
             .arg(question)
             .current_dir(&ws_path)
@@ -397,20 +401,15 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         if self.permission_mode == "bypassPermissions" {
             cmd.arg("--allow-dangerously-skip-permissions");
         }
-        // Apply low-pollution ContextPolicy: block global user skills, global MCP servers (e.g. BrowserOS),
-        // and user/ancestor CLAUDE.md leakage unless explicitly set to HostDefault.
+        // Apply clean Anvil-managed isolation (`Strict` and `ProjectOnly`): block CLAUDE.md
+        // auto-discovery, installed plugins, hooks, global skills, custom commands, and MCP servers
+        // while keeping OAuth auth + built-in tools working normally. Anvil injects composed contexts,
+        // skills, and (in `ProjectOnly`) repo root docs via `--append-system-prompt`.
         match desired_scope.context_policy {
-            ContextPolicy::Strict => {
-                cmd.arg("--setting-sources")
+            ContextPolicy::Strict | ContextPolicy::ProjectOnly => {
+                cmd.arg("--safe-mode")
+                    .arg("--setting-sources")
                     .arg("")
-                    .arg("--strict-mcp-config")
-                    .arg("--mcp-config")
-                    .arg(r#"{"mcpServers":{}}"#)
-                    .arg("--disable-slash-commands");
-            }
-            ContextPolicy::ProjectOnly => {
-                cmd.arg("--setting-sources")
-                    .arg("project,local")
                     .arg("--strict-mcp-config")
                     .arg("--mcp-config")
                     .arg(r#"{"mcpServers":{}}"#)

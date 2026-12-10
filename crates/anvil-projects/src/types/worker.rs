@@ -331,6 +331,19 @@ pub struct ProjectProperties {
     /// Per-node workspace replicas created via Just-In-Time peer-to-peer git bundle sync.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_replicas: Vec<WorkspaceReplica>,
+    /// Default ambient prompt/skill isolation policy for builder harnesses on this project.
+    /// Defaults to `Strict` (clean harness start; Anvil controls all system prompts & skills).
+    #[serde(default)]
+    pub default_context_policy: ContextPolicy,
+    /// Additional `AttachedOnly` / `Projects` Composable Context IDs explicitly attached to this project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_contexts: Vec<String>,
+    /// Global Composable Context IDs explicitly disabled on this project (e.g. opting a PR-based repo out of `direct-to-master`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_contexts: Vec<String>,
+    /// Application-controlled skills always composed onto this project's builders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_skills: Vec<String>,
 }
 
 impl ProjectProperties {
@@ -402,6 +415,10 @@ impl Default for ProjectProperties {
             consecutive_worktree_overrides: 0,
             last_worktree_override_reason: None,
             workspace_replicas: Vec::new(),
+            default_context_policy: ContextPolicy::Strict,
+            attached_contexts: Vec::new(),
+            disabled_contexts: Vec::new(),
+            default_skills: Vec::new(),
         }
     }
 }
@@ -612,18 +629,20 @@ impl LeaseAccess {
 }
 
 /// Controls how much host/repo ambient context (`AGENTS.md`, `CLAUDE.md`, global skills, global MCPs)
-/// a spawned builder harness or specialist agent is allowed to auto-discover.
+/// a spawned builder harness or specialist agent is allowed to load.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextPolicy {
-    /// Block global user skills/MCPs/dotfiles and ancestor `AGENTS.md` above the repo,
-    /// allowing only the bound project's own root docs plus explicitly composed Anvil skills.
+    /// Clean Anvil-managed isolation (default): starts every builder CLI without ambient user/ancestor/repo
+    /// `AGENTS.md`/`CLAUDE.md`, global skills, plugins, hooks, or MCP servers; injects ONLY Anvil's
+    /// `stack-contract.md` (with balanced Composed Contexts) + Anvil-composed skills.
     #[default]
-    ProjectOnly,
-    /// Maximum isolation: suppress ALL auto-discovered `AGENTS.md`/`CLAUDE.md`, global skills,
-    /// and global MCP servers; inject ONLY Anvil's `stack-contract.md` + explicitly composed skills.
     Strict,
-    /// Inherit the machine's default global skills, MCPs, and agent files unchanged.
+    /// Starts every builder CLI completely clean (zero host/ancestor prompt or global skill leakage),
+    /// while Anvil itself deterministically reads ONLY the bound project root's `AGENTS.md`/`CLAUDE.md`
+    /// and injects it inside `stack-contract.md` at controlled precedence below Anvil Guardrails.
+    ProjectOnly,
+    /// Escape hatch: inherit the machine's default global skills, MCPs, and agent files unchanged.
     HostDefault,
 }
 
@@ -774,7 +793,7 @@ impl StackLease {
             worktree_path: None,
             access: LeaseAccess::ReadWrite,
             skills: Vec::new(),
-            context_policy: ContextPolicy::ProjectOnly,
+            context_policy: ContextPolicy::Strict,
             created_at: now,
             updated_at: now,
         }

@@ -106,6 +106,11 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/projects/agents/upsert", post(upsert_project_agent))
         .route("/api/projects/agents/delete", post(delete_project_agent))
         .route("/api/process-contexts", get(list_process_contexts))
+        .route("/api/process-contexts/upsert", post(upsert_composable_context))
+        .route("/api/process-contexts/delete", post(delete_composable_context))
+        .route("/api/process-contexts/preview", get(preview_composed_contexts))
+        .route("/api/projects/context-config", post(update_project_context_config))
+        .route("/api/skills", get(list_available_skills))
         .route("/api/projects/signals/fire", post(fire_project_signal))
         .route("/api/schedules", get(list_schedules))
         .route("/api/schedules/upsert", post(upsert_schedule))
@@ -1186,14 +1191,142 @@ struct ProjectAgentsQuery {
     project_id: String,
 }
 
-async fn list_process_contexts() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "process_contexts": anvil_tools::builtin_process_contexts(),
-        })),
-    )
+async fn list_process_contexts(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.list_composable_contexts().await {
+        Ok(mut payload) => {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+            }
+            (StatusCode::OK, Json(payload))
+        }
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "process_contexts": anvil_tools::builtin_process_contexts(),
+                "contexts": [],
+                "templates": anvil_tools::starter_context_templates(),
+                "warning": err,
+            })),
+        ),
+    }
+}
+
+async fn upsert_composable_context(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    match bridge.upsert_composable_context(body).await {
+        Ok(context) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "context": context })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteComposableContextReq {
+    context_id: String,
+}
+
+async fn delete_composable_context(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<DeleteComposableContextReq>,
+) -> impl IntoResponse {
+    match bridge.delete_composable_context(body.context_id.clone()).await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": deleted, "context_id": body.context_id })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PreviewContextsQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default = "default_preview_target")]
+    target: String,
+    #[serde(default)]
+    harness: Option<String>,
+}
+
+fn default_preview_target() -> String {
+    "builders".to_string()
+}
+
+async fn preview_composed_contexts(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<PreviewContextsQuery>,
+) -> impl IntoResponse {
+    match bridge
+        .preview_composed_contexts(q.project_id, q.target, q.harness)
+        .await
+    {
+        Ok(mut payload) => {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+            }
+            (StatusCode::OK, Json(payload))
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectContextConfigReq {
+    project_id: String,
+    #[serde(default)]
+    default_context_policy: Option<String>,
+    #[serde(default)]
+    attached_contexts: Option<Vec<String>>,
+    #[serde(default)]
+    disabled_contexts: Option<Vec<String>>,
+    #[serde(default)]
+    default_skills: Option<Vec<String>>,
+}
+
+async fn update_project_context_config(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<UpdateProjectContextConfigReq>,
+) -> impl IntoResponse {
+    match bridge
+        .update_project_context_config(
+            body.project_id,
+            body.default_context_policy,
+            body.attached_contexts,
+            body.disabled_contexts,
+            body.default_skills,
+        )
+        .await
+    {
+        Ok(project) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "project": project })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListSkillsQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn list_available_skills(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ListSkillsQuery>,
+) -> impl IntoResponse {
+    match bridge.list_available_skills(q.project_id).await {
+        Ok(skills) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "skills": skills })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
 }
 
 async fn list_project_agents(

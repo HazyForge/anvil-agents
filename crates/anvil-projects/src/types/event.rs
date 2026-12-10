@@ -1,3 +1,4 @@
+use anvil_tools::ComposableContext;
 use serde::{Deserialize, Serialize};
 
 use super::agent_profile::ScheduledTask;
@@ -69,6 +70,10 @@ pub enum ProjectEvent {
     },
     ScheduledTaskChanged {
         task: ScheduledTask,
+        action: String,
+    },
+    ComposableContextChanged {
+        context: ComposableContext,
         action: String,
     },
 }

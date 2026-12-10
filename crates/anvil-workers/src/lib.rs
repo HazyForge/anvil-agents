@@ -60,8 +60,10 @@ pub use ports::WorkerHarnessAdapter;
 pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerHostEntry, WorkerRegistry};
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState};
 pub use skills::{
-    BuilderLaunchScope, ResolvedSkill, render_composed_skills_markdown, resolve_skill_sources,
-    stage_codex_isolated_home,
+    AvailableSkillInfo, BuilderLaunchScope, ResolvedSkill, describe_harness_isolation,
+    discover_available_skills, read_project_root_instructions, render_composed_skills_markdown,
+    resolve_skill_sources, stage_codex_ephemeral_isolated_home, stage_codex_isolated_home,
+    stage_pi_isolated_agent_dir,
 };
 pub use types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,

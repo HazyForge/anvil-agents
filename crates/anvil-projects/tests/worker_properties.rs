@@ -469,3 +469,90 @@ async fn readonly_leases_coexist_with_readwrite_and_agent_profiles_persist() {
         assert_eq!(all_global[0].id, "drift-watch");
     }
 }
+
+#[tokio::test]
+async fn composable_contexts_and_project_context_overrides_persist_in_memory_and_sqlite() {
+    let mem: Arc<dyn anvil_projects::ProjectStore> = Arc::new(InMemoryProjectStore::new());
+    let sql: Arc<dyn anvil_projects::ProjectStore> =
+        Arc::new(SqliteProjectStore::in_memory().unwrap());
+
+    for store in [mem, sql] {
+        let reg = ProjectRegistry::new(
+            store,
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let pid = ProjectId::new("hazy-trade");
+        reg.register_project(Project::new(pid.clone(), "Hazy Trade"))
+            .await
+            .unwrap();
+
+        // Clean default: zero custom contexts persisted and Strict isolation policy by default.
+        assert!(reg.list_composable_contexts().await.unwrap().is_empty());
+        let proj = reg.get_project(&pid).await.unwrap().unwrap();
+        assert_eq!(
+            proj.properties.default_context_policy,
+            anvil_projects::ContextPolicy::Strict
+        );
+
+        let law = anvil_projects::ComposableContext::new(
+            "direct-to-master",
+            "Direct-to-Master Delivery",
+            anvil_tools::ContextKind::Law,
+            "Work directly on master and clean up temporary worktrees.",
+        )
+        .with_skills(["git-linear"])
+        .with_priority(70);
+        let saved_law = reg.upsert_composable_context(law).await.unwrap();
+        assert_eq!(saved_law.id, "direct-to-master");
+        assert!(!saved_law.updated_at.is_empty());
+
+        let guard = anvil_projects::ComposableContext::new(
+            "pause-when-unsure",
+            "Pause When Unsure",
+            anvil_tools::ContextKind::Guardrail,
+            "Do not commit or push when genuinely unsure.",
+        )
+        .with_priority(95);
+        reg.upsert_composable_context(guard).await.unwrap();
+
+        // Reserved built-in runtime context IDs cannot be overwritten.
+        let bad = anvil_projects::ComposableContext::new(
+            "project-stacks",
+            "Conflict",
+            anvil_tools::ContextKind::Law,
+            "Should fail",
+        );
+        assert!(reg.upsert_composable_context(bad).await.is_err());
+
+        let listed = reg.list_composable_contexts().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        // Guardrail sorts ahead of Law cleanly.
+        assert_eq!(listed[0].id, "pause-when-unsure");
+        assert_eq!(listed[1].id, "direct-to-master");
+
+        let updated_proj = reg
+            .update_project_context_config(
+                &pid,
+                Some(anvil_projects::ContextPolicy::ProjectOnly),
+                Some(vec!["custom-extra".into()]),
+                Some(vec!["direct-to-master".into()]),
+                Some(vec!["rust-style".into()]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated_proj.properties.default_context_policy,
+            anvil_projects::ContextPolicy::ProjectOnly
+        );
+        assert_eq!(updated_proj.properties.attached_contexts, vec!["custom-extra"]);
+        assert_eq!(
+            updated_proj.properties.disabled_contexts,
+            vec!["direct-to-master"]
+        );
+        assert_eq!(updated_proj.properties.default_skills, vec!["rust-style"]);
+
+        assert!(reg.delete_composable_context("direct-to-master").await.unwrap());
+        assert_eq!(reg.list_composable_contexts().await.unwrap().len(), 1);
+    }
+}

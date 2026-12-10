@@ -294,3 +294,156 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-ctx-e2e-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sock = dir.join("daemon.sock");
+
+    let cfg = DaemonConfig {
+        data_dir: Some(dir.clone()),
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        advertise_addr: None,
+        node_id: Some("viz-ctx-node".to_string()),
+        node_label: Some("studio-ctx".to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: Vec::new(),
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+
+    let daemon = DaemonServer::start(cfg).await.expect("start anvil-agentd");
+    let client = DaemonClient::unix(&sock);
+    let bridge = LiveBridge::start_attached(client.clone(), BurstConfigDto::default())
+        .await
+        .expect("attach LiveBridge to daemon");
+
+    // 1. Clean by default: zero custom contexts, 4 editable starter templates, 4 built-in capabilities.
+    let initial = bridge.list_composable_contexts().await.unwrap();
+    assert_eq!(initial["contexts"].as_array().unwrap().len(), 0);
+    assert_eq!(initial["templates"].as_array().unwrap().len(), 4);
+    assert_eq!(initial["process_contexts"].as_array().unwrap().len(), 4);
+
+    // 2. Register a project + upsert a Law and a Guardrail over LiveBridge -> UDS -> anvil-agentd.
+    bridge
+        .register_project(
+            "hazy-trade".into(),
+            "Hazy Trade".into(),
+            "Trading runtime".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let saved_law = bridge
+        .upsert_composable_context(serde_json::json!({
+            "id": "direct-to-master",
+            "name": "Direct-to-Master Delivery",
+            "kind": "law",
+            "responsibility": "delivery_and_git",
+            "scope": "global",
+            "targets": ["auto"],
+            "priority": 70,
+            "directive": "Operate directly on master; leave no stale worktrees.",
+            "skills": ["linear-git"],
+            "enabled": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(saved_law.id, "direct-to-master");
+
+    let saved_guard = bridge
+        .upsert_composable_context(serde_json::json!({
+            "id": "pause-when-unsure",
+            "name": "Pause When Unsure",
+            "kind": "guardrail",
+            "responsibility": "safety_and_uncertainty",
+            "scope": "global",
+            "targets": ["auto"],
+            "priority": 95,
+            "directive": "Do NOT commit or push when genuinely unsure.",
+            "enabled": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(saved_guard.id, "pause-when-unsure");
+
+    // 3. Preview effective builder prompt -> Strict isolation + Guardrail ahead of Law + bundled skill!
+    let preview = bridge
+        .preview_composed_contexts(
+            Some("hazy-trade".into()),
+            "builders".into(),
+            Some("codex".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["context_policy"], "strict");
+    assert!(
+        preview["isolation_summary"]
+            .as_str()
+            .unwrap()
+            .contains("skip_host_skill_discovery=true")
+    );
+    let md = preview["bundle"]["prompt_markdown"].as_str().unwrap();
+    assert!(md.contains("Balancing `GUARDRAIL` vs `LAW / PROCESS`"));
+    assert!(md.find("Pause When Unsure").unwrap() < md.find("Direct-to-Master Delivery").unwrap());
+    assert_eq!(preview["bundle"]["composed_skills"][0]["skill"], "linear-git");
+
+    // 4. Mute `direct-to-master` on `hazy-trade` and attach a project default skill.
+    let updated_proj = bridge
+        .update_project_context_config(
+            "hazy-trade".into(),
+            Some("project_only".into()),
+            None,
+            Some(vec!["direct-to-master".into()]),
+            Some(vec!["rust-canonical".into()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated_proj.properties.disabled_contexts,
+        vec!["direct-to-master"]
+    );
+    let preview_after = bridge
+        .preview_composed_contexts(
+            Some("hazy-trade".into()),
+            "builders".into(),
+            Some("claude".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview_after["context_policy"], "project_only");
+    assert!(
+        preview_after["isolation_summary"]
+            .as_str()
+            .unwrap()
+            .contains("--safe-mode")
+    );
+    let md_after = preview_after["bundle"]["prompt_markdown"].as_str().unwrap();
+    assert!(md_after.contains("Pause When Unsure"));
+    assert!(!md_after.contains("Direct-to-Master Delivery"));
+    assert_eq!(
+        preview_after["bundle"]["composed_skills"][0]["skill"],
+        "rust-canonical"
+    );
+
+    // 5. Delete context cleanly.
+    assert!(
+        bridge
+            .delete_composable_context("direct-to-master".into())
+            .await
+            .unwrap()
+    );
+    let final_list = bridge.list_composable_contexts().await.unwrap();
+    assert_eq!(final_list["contexts"].as_array().unwrap().len(), 1);
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

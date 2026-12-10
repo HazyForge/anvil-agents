@@ -14,10 +14,13 @@ pub mod process_context;
 
 pub use anvil_tool_macros::AnvilToolCatalog;
 pub use process_context::{
-    BUILTIN_PROCESS_CONTEXTS, CHAT_ARCHIVE_SPEC, PM_CONFER_SPEC, PROJECT_STACKS_SPEC,
-    ProcessContextId, ProcessContextSpec, SCHEDULE_SELF_TUNE_SPEC,
-    auto_tools_for_process_contexts, builtin_process_contexts, find_process_context,
-    resolve_process_contexts,
+    BUILTIN_PROCESS_CONTEXTS, CHAT_ARCHIVE_SPEC, ComposableContext, ComposedContextBundle,
+    ComposedSkillRef, CompositionRole, ContextKind, ContextResponsibility, ContextScope,
+    ContextTarget, PM_CONFER_SPEC, PROJECT_STACKS_SPEC, ProcessContextId, ProcessContextSpec,
+    ResolvedComposedContext, SCHEDULE_SELF_TUNE_SPEC, SkippedComposedContext,
+    auto_tools_for_process_contexts, builtin_process_contexts, compose_contexts_for_target,
+    find_process_context, resolve_process_contexts, sanitize_context_id,
+    starter_context_templates,
 };
 use serde::{Deserialize, Serialize};
 
@@ -809,7 +812,7 @@ pub enum SystemOpsTool {
     )]
     BrowserHandoff,
 
-    // Row 3 — Peer-to-Peer Wire Transfer
+    // Row 3 — Peer-to-Peer Wire Transfer & Application-Level Contexts
     #[tool(
         name = "sync_path_between_nodes",
         label = "sync",
@@ -821,6 +824,17 @@ pub enum SystemOpsTool {
         desc = "Copy or sync any path (git repository via incremental git bundle + dirty snapshot, or arbitrary directory/file via pure-Rust tar.gz) Just-In-Time from any cluster node to any other node over Anvil's authenticated wire."
     )]
     SyncPathBetweenNodes,
+    #[tool(
+        name = "manage_composable_contexts",
+        label = "ctx",
+        group = Config,
+        target = RuntimeConfig,
+        row = 3,
+        col = 1,
+        mutates_stack = true,
+        desc = "List, create/update, toggle, delete, or preview application-level Composable Contexts (Laws/Processes, Guardrails/Cautions, Guidance + bundled Skills) and per-project context/isolation policies."
+    )]
+    ManageComposableContexts,
 }
 
 #[cfg(test)]
@@ -899,15 +913,15 @@ mod tests {
     }
 
     #[test]
-    fn system_ops_catalog_has_twelve_real_tools_and_valid_slots() {
+    fn system_ops_catalog_has_fourteen_real_tools_and_valid_slots() {
         assert_eq!(SystemOpsTool::ALL.len(), SystemOpsTool::CATALOG.len());
-        assert_eq!(SystemOpsTool::ALL.len(), 13);
+        assert_eq!(SystemOpsTool::ALL.len(), 14);
         assert_catalog_well_formed(SystemOpsTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("system_ops"),
             Some(HarnessFactoryId::SystemOps)
         );
-        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 13);
+        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 14);
         for tool in SystemOpsTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(SystemOpsTool::from_name(tool.name()), Some(*tool));
@@ -918,6 +932,7 @@ mod tests {
         assert!(SystemOpsTool::RunBrowserCua.mutates_stack());
         assert!(SystemOpsTool::BrowserHandoff.mutates_stack());
         assert!(SystemOpsTool::SyncPathBetweenNodes.mutates_stack());
+        assert!(SystemOpsTool::ManageComposableContexts.mutates_stack());
         assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
     }
 }

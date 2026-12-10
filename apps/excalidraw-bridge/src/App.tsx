@@ -14,6 +14,7 @@ import {
   upsertBrowserHandoff,
 } from "./BrowserHandoffPanel";
 import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
+import { ContextsPanel } from "./ContextsPanel";
 import {
   OpsCodeInlineChatStream,
   OpsCodeTabView,
@@ -56,7 +57,15 @@ import type {
   WorktreeHoverMeta,
 } from "./types";
 
-type StudioTab = "chat" | "ops" | "stacks" | "builder" | "behaviors" | "events" | "recordings";
+type StudioTab =
+  | "chat"
+  | "ops"
+  | "stacks"
+  | "builder"
+  | "contexts"
+  | "behaviors"
+  | "events"
+  | "recordings";
 
 function formatRecordingAge(unixMs: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - unixMs) / 1000));
@@ -1492,6 +1501,8 @@ export default function App() {
   const [showParallelTracks, setShowParallelTracks] = useState<boolean>(true);
   const [eventProjectFilter, setEventProjectFilter] = useState<string>("all");
   const [builderRefreshNonce, setBuilderRefreshNonce] = useState<number>(0);
+  const [contextsRefreshNonce, setContextsRefreshNonce] = useState<number>(0);
+  const [composableContextsCount, setComposableContextsCount] = useState<number>(0);
 
   const timelineRef = useRef<VizEvent[]>([]);
   const cursorRef = useRef<number>(0);
@@ -1718,6 +1729,12 @@ export default function App() {
       .getHarnesses()
       .then((res) => {
         if (Array.isArray(res?.harnesses)) setRegisteredHarnesses(res.harnesses);
+      })
+      .catch(() => {});
+    bridgeApi
+      .listProcessContexts()
+      .then((res) => {
+        if (Array.isArray(res?.contexts)) setComposableContextsCount(res.contexts.length);
       })
       .catch(() => {});
     bridgeApi
@@ -2365,6 +2382,12 @@ export default function App() {
             setBurstConfig(msg.burst_config);
           } else if (msg.kind === "cluster_updated") {
             setDaemonCluster(msg.cluster ?? null);
+          } else if (msg.kind === "contexts_updated") {
+            setContextsRefreshNonce((n) => n + 1);
+            void bridgeApi
+              .listProcessContexts()
+              .then((res) => setComposableContextsCount(res.contexts?.length ?? 0))
+              .catch(() => {});
           } else if (msg.kind === "reset") {
             timelineRef.current = [];
             cursorRef.current = 0;
@@ -4453,6 +4476,15 @@ export default function App() {
                 Builders ({builderEventCountAtCursor})
               </button>
               <button
+                className={tab === "contexts" ? "active" : ""}
+                onClick={() => {
+                  setTab("contexts");
+                  setContextsRefreshNonce((n) => n + 1);
+                }}
+              >
+                Contexts{composableContextsCount > 0 ? ` (${composableContextsCount})` : ""}
+              </button>
+              <button
                 className={tab === "behaviors" ? "active" : ""}
                 onClick={() => setTab("behaviors")}
               >
@@ -5965,6 +5997,28 @@ export default function App() {
                       </div>
                     </details>
                   </>
+                )}
+
+                {tab === "contexts" && (
+                  <ContextsPanel
+                    connected={connectedToRustServer}
+                    projects={globalContext.projects}
+                    refreshVersion={contextsRefreshNonce}
+                    onToast={showToast}
+                    onProjectsUpdated={() => {
+                      void bridgeApi
+                        .getStateSnapshot()
+                        .then((snap) => {
+                          setGlobalContext(snap.global_context ?? { projects: [] });
+                          setGlobalPrompt(snap.global_context_prompt);
+                        })
+                        .catch(() => {});
+                      void bridgeApi
+                        .listProcessContexts()
+                        .then((res) => setComposableContextsCount(res.contexts?.length ?? 0))
+                        .catch(() => {});
+                    }}
+                  />
                 )}
 
                 {tab === "behaviors" && (

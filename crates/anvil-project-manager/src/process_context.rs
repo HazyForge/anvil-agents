@@ -9,7 +9,10 @@ use std::sync::Arc;
 use anvil_categorizer::{CategorizerEvent, render_archived_chats_index};
 use anvil_messages::HistoryStore;
 use anvil_projects::{HarnessKind, ProjectId, ProjectRegistry, ScheduleKind, ScheduledTask};
-use anvil_tools::{ProcessContextId, ProcessContextSpec, resolve_process_contexts};
+use anvil_tools::{
+    ComposedContextBundle, CompositionRole, ProcessContextId, ProcessContextSpec,
+    compose_contexts_for_target, resolve_process_contexts,
+};
 use anvil_workers::WorkerRegistry;
 use harness::openai::response_model;
 use harness::prelude::*;
@@ -42,9 +45,49 @@ pub struct RenderedProcessContexts {
     pub auto_tools: Vec<&'static str>,
     pub directives_markdown: String,
     pub live_context_markdown: String,
+    pub composed_bundle: ComposedContextBundle,
     pub includes_full_stacks: bool,
     pub includes_schedule_self_tune: bool,
     pub includes_chat_archive: bool,
+}
+
+/// Resolve and render all applicable application-level [`anvil_tools::ComposableContext`]s
+/// and Anvil-controlled skills for `(project_id, role, harness)`.
+pub async fn compose_project_contexts(
+    registry: &ProjectRegistry,
+    project_id: Option<&ProjectId>,
+    extra_attached: &[String],
+    extra_skills: &[String],
+    role: CompositionRole,
+    harness: Option<&str>,
+) -> ComposedContextBundle {
+    let all_contexts = registry
+        .list_composable_contexts()
+        .await
+        .unwrap_or_default();
+    let project = match project_id {
+        Some(pid) => registry.get_project(pid).await.ok().flatten(),
+        None => None,
+    };
+    let (proj_attached, proj_disabled, proj_skills) = match project.as_ref() {
+        Some(p) => (
+            p.properties.attached_contexts.as_slice(),
+            p.properties.disabled_contexts.as_slice(),
+            p.properties.default_skills.as_slice(),
+        ),
+        None => (&[][..], &[][..], &[][..]),
+    };
+    compose_contexts_for_target(
+        &all_contexts,
+        project_id.map(ProjectId::as_str),
+        proj_attached,
+        proj_disabled,
+        extra_attached,
+        proj_skills,
+        extra_skills,
+        role,
+        harness,
+    )
 }
 
 impl RenderedProcessContexts {
@@ -353,11 +396,30 @@ pub async fn resolve_and_render_process_contexts_with_history(
         }
     }
 
+    let composed_bundle = if let Some(reg) = registry {
+        compose_project_contexts(
+            reg,
+            Some(project_id),
+            attached_ids,
+            &[],
+            CompositionRole::Specialist,
+            None,
+        )
+        .await
+    } else {
+        ComposedContextBundle::default()
+    };
+    if !composed_bundle.prompt_markdown.is_empty() {
+        directives_md.push('\n');
+        directives_md.push_str(&composed_bundle.prompt_markdown);
+    }
+
     RenderedProcessContexts {
         attached_specs: specs,
         auto_tools,
         directives_markdown: directives_md,
         live_context_markdown: live_md,
+        composed_bundle,
         includes_full_stacks,
         includes_schedule_self_tune,
         includes_chat_archive,
@@ -414,8 +476,26 @@ where
         .map(|g| g.render_for_prompt())
         .unwrap_or_default();
 
+    let ro_pm_contexts = compose_project_contexts(
+        registry,
+        Some(project_id),
+        &[],
+        &[],
+        CompositionRole::ReadOnlyPm,
+        None,
+    )
+    .await;
+    let ro_system_prompt = if ro_pm_contexts.prompt_markdown.is_empty() {
+        READONLY_PM_SYSTEM_PROMPT.to_string()
+    } else {
+        format!(
+            "{READONLY_PM_SYSTEM_PROMPT}\n\n{}",
+            ro_pm_contexts.prompt_markdown
+        )
+    };
+
     let mut builder = Harness::builder(model)
-        .system_prompt(READONLY_PM_SYSTEM_PROMPT)
+        .system_prompt(ro_system_prompt)
         .max_turns(READONLY_PM_MAX_TURNS);
 
     // 1. Strictly read-only KB reader (`read_kb`)
