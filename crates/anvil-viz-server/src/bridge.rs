@@ -302,6 +302,8 @@ pub enum ServerWireMsg {
         ops_runs: Vec<OpsCodeRunDto>,
         #[serde(default)]
         browser_handoffs: Vec<anvil_protocol::BrowserHandoffSessionDto>,
+        #[serde(default)]
+        composable_contexts: Vec<ComposableContext>,
     },
     Event {
         event: VizEvent,
@@ -1222,6 +1224,12 @@ impl LiveBridge {
         };
         let ops_runs = self.ops_runs.read().await.clone();
         let browser_handoffs = self.browser_handoffs.read().await.clone();
+        let composable_contexts = self
+            .list_composable_contexts()
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value::<Vec<ComposableContext>>(v["contexts"].clone()).ok())
+            .unwrap_or_default();
         ServerWireMsg::Snapshot {
             events,
             burst_config,
@@ -1230,6 +1238,7 @@ impl LiveBridge {
             llm_status: self.llm_status.clone(),
             ops_runs,
             browser_handoffs,
+            composable_contexts,
         }
     }
 
@@ -3774,7 +3783,7 @@ impl LiveBridge {
                         anvil_protocol::ClientRequest::SetBuilderHarness {
                             project_id: id.to_string(),
                             harness: "pi".to_string(),
-                            model: Some("openai-codex/gpt-6.2-sol".to_string()),
+                            model: Some(anvil_projects::DEFAULT_BUILDER_MODEL.to_string()),
                         },
                         None,
                     )
@@ -3787,15 +3796,15 @@ impl LiveBridge {
             Project::new("hazy-trade", "Hazy Trade")
                 .with_aliases(["hazy trade", "hazy-trade-next"])
                 .with_summary("Rust trading engine, price markers, and charting UI")
-                .with_preferred_harness(HarnessKind::Pi, "openai-codex/gpt-6.2-sol"),
+                .with_preferred_harness(HarnessKind::Pi, anvil_projects::DEFAULT_BUILDER_MODEL),
             Project::new("hazy-chat", "Hazy Chat")
                 .with_aliases(["hazy chat"])
                 .with_summary("Local-first encrypted chat app with distinct icon & brand style")
-                .with_preferred_harness(HarnessKind::Pi, "openai-codex/gpt-6.2-sol"),
+                .with_preferred_harness(HarnessKind::Pi, anvil_projects::DEFAULT_BUILDER_MODEL),
             Project::new("scout", "HazyForge Scout")
                 .with_aliases(["hazyforge scout"])
                 .with_summary("Lead discovery scraper, lead marking UI, and Facebook comment runner")
-                .with_preferred_harness(HarnessKind::Pi, "openai-codex/gpt-6.2-sol"),
+                .with_preferred_harness(HarnessKind::Pi, anvil_projects::DEFAULT_BUILDER_MODEL),
         ];
         for p in projects {
             reg.register_project(p).await.map_err(|e| e.to_string())?;

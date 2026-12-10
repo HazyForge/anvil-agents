@@ -17,6 +17,8 @@ interface ContextsPanelProps {
   connected: boolean;
   projects: ProjectSnapshot[];
   refreshVersion: number;
+  highlightedContextId?: string | null;
+  onFocusContextOnMap?: (contextId: string) => void;
   onToast: (message: string) => void;
   onProjectsUpdated?: () => void;
 }
@@ -77,6 +79,8 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   connected,
   projects,
   refreshVersion,
+  highlightedContextId = null,
+  onFocusContextOnMap,
   onToast,
   onProjectsUpdated,
 }) => {
@@ -229,6 +233,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       onToast(`Added context "${tpl.name}"`);
       await loadAll();
       await loadPreview();
+      onProjectsUpdated?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -258,6 +263,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       setEditingExistingId(null);
       await loadAll();
       await loadPreview();
+      onProjectsUpdated?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -277,6 +283,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       onToast(`${ctx.name}: ${!ctx.enabled ? "enabled" : "paused"}`);
       await loadAll();
       await loadPreview();
+      onProjectsUpdated?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -297,6 +304,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       }
       await loadAll();
       await loadPreview();
+      onProjectsUpdated?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -509,6 +517,16 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
                   >
                     {ctx.enabled ? "ON" : "OFF"}
                   </button>
+                  {onFocusContextOnMap && (
+                    <button
+                      type="button"
+                      className={`mini-btn ${highlightedContextId === ctx.id ? "active" : ""}`}
+                      onClick={() => onFocusContextOnMap(ctx.id)}
+                      title="Focus the Laws & Contexts Deck and spotlight every harness line for this context"
+                    >
+                      {highlightedContextId === ctx.id ? "Lines Highlighted" : "Show Lines"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="mini-btn"

@@ -1068,6 +1068,12 @@ label.field-label {
   background: #fef2f2;
 }
 
+.mini-btn.active {
+  border-color: #4f46e5;
+  color: #ffffff;
+  background: #4f46e5;
+}
+
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;

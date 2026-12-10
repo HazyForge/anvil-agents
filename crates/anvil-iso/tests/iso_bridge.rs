@@ -4445,6 +4445,284 @@ fn run_token_tracker_aggregates_and_deduplicates_control_plane_and_builders() {
     assert_eq!(engine.telemetry().run_tokens.total.total_tokens, 0);
 }
 
+#[test]
+fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overlap() {
+    use std::collections::BTreeMap;
+
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+
+    // Attach cluster mesh + register hazy-trade (pi builder) + one shared specialist agent.
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 1,
+        node_id: "node-ubuntu".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "netbird".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        self_capabilities: vec!["rust".into()],
+        self_harnesses: vec!["pi".into(), "codex".into(), "claude".into()],
+        peers: vec![anvil_iso::DaemonPeerViz {
+            node_id: "node-arch".into(),
+            label: "archlinux".into(),
+            role: "follower".into(),
+            mesh_provider: "netbird".into(),
+            online: true,
+            os: "linux".into(),
+            environment: "wsl".into(),
+            capabilities: vec!["rust".into()],
+            harnesses: vec!["pi".into(), "codex".into(), "claude".into()],
+        }],
+    }));
+
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "hazy-trade".into(),
+        name: "HazyTrade".into(),
+        summary: "Trading repo".into(),
+        default_agent: "pi".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
+        project_id: "hazy-trade".into(),
+        git_repo_state: "acquired".into(),
+        worker_id: "node-arch".into(),
+        workspace_path: Some("/var/lib/anvil-agentd/workspaces/hazy-trade".into()),
+        verified_git: true,
+        preferred_harness: "pi".into(),
+        preferred_model: "openai-codex/gpt-6.2-sol".into(),
+        builder_paused: false,
+        desired_worktree_limit: 3,
+    });
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "post-batch-griller".into(),
+        profile_name: "Post-Batch Griller".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: true,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Audits finished batches".into(),
+        access: "read_only".into(),
+        skills: vec![],
+        process_contexts: vec![],
+        allowed_tools: vec![],
+        model: None,
+    });
+
+    // 1. With no composable contexts configured, contexts_hub stays absent (clean floor).
+    let empty_scene = engine.render_scene();
+    assert!(
+        !empty_scene.nodes.iter().any(|n| n.node_id == "contexts_hub"),
+        "contexts_hub must not render when no composable contexts are defined"
+    );
+
+    // 2. Add the starter `direct-to-master` Law!
+    let templates = anvil_tools::starter_context_templates();
+    let dtm = templates
+        .iter()
+        .find(|c| c.id == "direct-to-master")
+        .cloned()
+        .expect("direct-to-master starter template");
+    let pause = templates
+        .iter()
+        .find(|c| c.id == "pause-when-unsure")
+        .cloned()
+        .expect("pause-when-unsure starter template");
+
+    engine.set_composable_contexts(vec![dtm.clone()]);
+    let scene_dtm = engine.render_scene();
+
+    let hub_node = scene_dtm
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "contexts_hub")
+        .expect("contexts_hub node must render once direct-to-master is added");
+
+    // Zero pairwise floor overlap between contexts_hub and every other station!
+    for other in &scene_dtm.nodes {
+        if other.node_id == "contexts_hub" {
+            continue;
+        }
+        assert!(
+            !hub_node.bounds.intersects_xy(&other.bounds, 0.5),
+            "contexts_hub ({:?}) must not overlap {} ({:?})",
+            hub_node.bounds,
+            other.node_id,
+            other.bounds
+        );
+    }
+
+    assert!(
+        scene_dtm.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+                if id == "ctx_slab_direct-to-master" && lbl == "MASTER·LAW"
+        )),
+        "expected ctx_slab_direct-to-master slab labeled MASTER·LAW"
+    );
+
+    let dtm_wires: Vec<String> = scene_dtm
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            anvil_iso::RenderPrimitive::ContextWire {
+                id,
+                context_id,
+                from_node_id,
+                ..
+            } if context_id == "direct-to-master" => {
+                assert_eq!(from_node_id, "contexts_hub");
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dtm_wires,
+        vec![
+            "ctx_wire_direct-to-master_pm_hazy-trade".to_string(),
+            "ctx_wire_direct-to-master_builder_hazy-trade_pi".to_string(),
+        ],
+        "direct-to-master (delivery_and_git) must wire strictly to hazy-trade PM and pi builder"
+    );
+
+    // 3. Add a 2nd project (`anvil-agents`) with concurrent codex + claude bays, plus
+    //    `pause-when-unsure` (Guardrail), a `claude`-only Law, and a `system_ops` Law,
+    //    while muting `direct-to-master` on `hazy-trade`!
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "anvil-agents".into(),
+        name: "Anvil Agents".into(),
+        summary: "Harness repo".into(),
+        default_agent: "codex".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::BuilderThreadUpdated {
+        project_id: "anvil-agents".into(),
+        thread_id: "th-codex".into(),
+        worker_id: "node-ubuntu".into(),
+        harness: "codex".into(),
+        model: "gpt-5.4".into(),
+        ownership: "managed".into(),
+        status: "idle".into(),
+        active_tool: None,
+        rolling_summary: String::new(),
+    });
+    engine.apply(anvil_iso::VizEvent::BuilderThreadUpdated {
+        project_id: "anvil-agents".into(),
+        thread_id: "th-claude".into(),
+        worker_id: "node-ubuntu".into(),
+        harness: "claude".into(),
+        model: "claude-opus-4-6".into(),
+        ownership: "managed".into(),
+        status: "idle".into(),
+        active_tool: None,
+        rolling_summary: String::new(),
+    });
+
+    let claude_only = anvil_tools::ComposableContext::new(
+        "claude-ui-polish",
+        "Claude UI Polish",
+        anvil_tools::ContextKind::Law,
+        "Run visual checks on UI edits.",
+    )
+    .with_targets([anvil_tools::ContextTarget::Claude])
+    .with_priority(65);
+    let ops_only = anvil_tools::ComposableContext::new(
+        "ops-zero-wipe",
+        "Never Wipe Prod Storage",
+        anvil_tools::ContextKind::Guardrail,
+        "Never run --fresh-start on prod.",
+    )
+    .with_targets([anvil_tools::ContextTarget::SystemOps])
+    .with_priority(98);
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "hazy-trade".to_string(),
+        anvil_iso::ProjectContextOverrideViz {
+            default_context_policy: "strict".into(),
+            attached_contexts: vec![],
+            disabled_contexts: vec!["direct-to-master".into()],
+            default_skills: vec![],
+        },
+    );
+    engine.set_composable_contexts_state(anvil_iso::ComposableContextsStateViz {
+        contexts: vec![dtm, pause, claude_only, ops_only],
+        project_overrides: overrides,
+    });
+
+    let scene_multi = engine.render_scene();
+    let wire_ids_for = |ctx_id: &str| -> Vec<String> {
+        scene_multi
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                anvil_iso::RenderPrimitive::ContextWire { id, context_id, .. }
+                    if context_id == ctx_id =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // direct-to-master is muted on hazy-trade, so it wires ONLY to anvil-agents PM + codex + claude!
+    let dtm_multi = wire_ids_for("direct-to-master");
+    assert!(
+        !dtm_multi.iter().any(|id| id.contains("hazy-trade")),
+        "muted project hazy-trade must not receive direct-to-master wires: {dtm_multi:?}"
+    );
+    assert!(dtm_multi.contains(&"ctx_wire_direct-to-master_pm_anvil-agents".to_string()));
+    assert!(dtm_multi.contains(&"ctx_wire_direct-to-master_builder_anvil-agents_codex".to_string()));
+    assert!(dtm_multi.contains(&"ctx_wire_direct-to-master_builder_anvil-agents_claude".to_string()));
+
+    // pause-when-unsure (Guardrail, elevated=true) wires to both projects' PM/Builders + specialist agent!
+    let pause_wires = wire_ids_for("pause-when-unsure");
+    assert!(pause_wires.contains(&"ctx_wire_pause-when-unsure_pm_hazy-trade".to_string()));
+    assert!(pause_wires.contains(&"ctx_wire_pause-when-unsure_builder_hazy-trade_pi".to_string()));
+    assert!(pause_wires.contains(&"ctx_wire_pause-when-unsure_agent_post-batch-griller".to_string()));
+    assert!(
+        scene_multi.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ContextWire { context_id, elevated: true, .. }
+                if context_id == "pause-when-unsure"
+        )),
+        "Guardrail context wires must be marked elevated=true"
+    );
+
+    // claude-only Law wires strictly to anvil-agents' claude builder bay!
+    assert_eq!(
+        wire_ids_for("claude-ui-polish"),
+        vec!["ctx_wire_claude-ui-polish_builder_anvil-agents_claude".to_string()]
+    );
+
+    // system_ops Guardrail wires strictly to lane_ops!
+    assert_eq!(
+        wire_ids_for("ops-zero-wipe"),
+        vec!["ctx_wire_ops-zero-wipe_ops".to_string()]
+    );
+
+    // Still zero floor overlap with 4 contexts + cluster_mesh + global + scheduler + agent_hall + 2 projects!
+    let hub_multi = scene_multi
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "contexts_hub")
+        .unwrap();
+    for other in &scene_multi.nodes {
+        if other.node_id == "contexts_hub" {
+            continue;
+        }
+        assert!(
+            !hub_multi.bounds.intersects_xy(&other.bounds, 0.5),
+            "expanded contexts_hub ({:?}) must not overlap {} ({:?})",
+            hub_multi.bounds,
+            other.node_id,
+            other.bounds
+        );
+    }
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

@@ -102,6 +102,23 @@ export type RenderPrimitive =
       animated: boolean;
     }
   | {
+      kind: "context_wire";
+      id: string;
+      context_id: string;
+      context_label: string;
+      context_kind: string;
+      from_node_id: string;
+      to_node_id: string;
+      target_role: string;
+      target_label: string;
+      from: IsoCoord;
+      to: IsoCoord;
+      color: string;
+      elevated: boolean;
+      dashed: boolean;
+      inspect?: InspectInfo;
+    }
+  | {
       kind: "external_cable";
       id: string;
       node_id: string;
@@ -1184,6 +1201,7 @@ export type ServerWireMsg =
       llm_status: LlmProviderStatus;
       ops_runs?: OpsCodeRunDto[];
       browser_handoffs?: BrowserHandoffSessionDto[];
+      composable_contexts?: ComposableContext[];
     }
   | {
       kind: "event";

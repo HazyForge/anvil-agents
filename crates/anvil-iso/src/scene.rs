@@ -453,7 +453,7 @@ fn default_pi_harness() -> String {
     "pi".to_string()
 }
 fn default_pi_model() -> String {
-    "openai-codex/gpt-6.2-sol".to_string()
+    "google-ai-ultra/gemini-4-neon".to_string()
 }
 fn default_unbound_status() -> String {
     "unbound".to_string()
@@ -948,7 +948,33 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "lane_unsure"     @ ( -6,  33, 0),
         node "lane_ops"        @ ( 28,  24, 0),
         node "cluster_mesh"    @ ( 36, -42, 0),
+        node "contexts_hub"    @ ( 48, -28, 0),
     }
+}
+
+/// Per-project Context policy & override snapshot synced into [`IsoSceneEngine`] so visual
+/// Context Wires reflect live per-project attaches, mutes, and default skills with zero drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectContextOverrideViz {
+    #[serde(default)]
+    pub default_context_policy: String,
+    #[serde(default)]
+    pub attached_contexts: Vec<String>,
+    #[serde(default)]
+    pub disabled_contexts: Vec<String>,
+    #[serde(default)]
+    pub default_skills: Vec<String>,
+}
+
+/// Live application-level Composable Contexts + per-project override state synced from Studio /
+/// daemon into [`IsoSceneEngine`]. Persists across timeline rewinds (`reset_state`) just like
+/// [`DaemonTopologyViz`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposableContextsStateViz {
+    #[serde(default)]
+    pub contexts: Vec<anvil_tools::ComposableContext>,
+    #[serde(default)]
+    pub project_overrides: BTreeMap<String, ProjectContextOverrideViz>,
 }
 
 /// Peer node snapshot rendered as an external mesh conduit when attached to a live `anvil-agentd`.
@@ -1051,6 +1077,8 @@ pub struct IsoSceneEngine {
     pub(crate) bin_entries: Vec<BinEntryViz>,
     pub(crate) last_event_kind: Option<VizEventKind>,
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
+    pub(crate) composable_contexts: Vec<anvil_tools::ComposableContext>,
+    pub(crate) project_context_overrides: BTreeMap<String, ProjectContextOverrideViz>,
     pub(crate) recent_replications: Vec<WorkspaceReplicationViz>,
     pub(crate) run_tokens: RunTokenTracker,
 }
@@ -1111,6 +1139,8 @@ impl IsoSceneEngine {
             bin_entries: Vec::new(),
             last_event_kind: None,
             daemon_topology: None,
+            composable_contexts: Vec::new(),
+            project_context_overrides: BTreeMap::new(),
             recent_replications: Vec::new(),
             run_tokens: RunTokenTracker::default(),
         })
@@ -1118,6 +1148,33 @@ impl IsoSceneEngine {
 
     pub fn set_daemon_topology(&mut self, topology: Option<DaemonTopologyViz>) {
         self.daemon_topology = topology.filter(|t| t.attached);
+    }
+
+    /// Replace the live application-level Composable Contexts and per-project overrides rendered
+    /// on the 3D Laws & Contexts Deck (`contexts_hub`) and its overhead target wires.
+    pub fn set_composable_contexts_state(&mut self, state: ComposableContextsStateViz) {
+        self.composable_contexts = state.contexts;
+        self.project_context_overrides = state.project_overrides;
+    }
+
+    /// Convenience helper for setting application-level Composable Contexts with no project overrides.
+    pub fn set_composable_contexts(&mut self, contexts: Vec<anvil_tools::ComposableContext>) {
+        self.composable_contexts = contexts;
+    }
+
+    /// Read the active Composable Contexts currently synced into this scene engine.
+    pub fn composable_contexts(&self) -> &[anvil_tools::ComposableContext] {
+        &self.composable_contexts
+    }
+
+    /// Read the effective per-project context override for `project_id` (if configured).
+    pub(crate) fn project_context_override(&self, project_id: &str) -> Option<&ProjectContextOverrideViz> {
+        self.project_context_overrides.get(project_id).or_else(|| {
+            self.project_context_overrides
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(project_id))
+                .map(|(_, v)| v)
+        })
     }
 
     pub fn library(&self) -> &IsoLibrary {
@@ -1326,6 +1383,18 @@ impl IsoSceneEngine {
             let bounds =
                 crate::render_ir::IsoBounds::new(0.0, -1.2, 0.0, w, d + 1.2, 5.4).at_anchor(anchor);
             placer.add_occupied("cluster_mesh", bounds);
+        }
+        if !self.composable_contexts.is_empty() && exclude_node_id != Some("contexts_hub") {
+            let anchor = self
+                .node_anchors
+                .get("contexts_hub")
+                .copied()
+                .or_else(|| defaults.get("contexts_hub").copied())
+                .unwrap_or_else(|| IsoCoord::new(48.0, -28.0, 0.0));
+            let (w, d) = crate::floor_layout::contexts_hub_dimensions(self.composable_contexts.len());
+            let bounds =
+                crate::render_ir::IsoBounds::new(0.0, -0.9, 0.0, w, d + 0.9, 4.4).at_anchor(anchor);
+            placer.add_occupied("contexts_hub", bounds);
         }
 
         // 2. Active registered projects + pending reserved slots

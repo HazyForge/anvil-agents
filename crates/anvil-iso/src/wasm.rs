@@ -6,7 +6,7 @@ use crate::parts::IsoPart;
 use crate::render_ir::RenderScene;
 use crate::rules::BehaviorRule;
 use crate::scene::{
-    DaemonTopologyViz, IsoSceneEngine, SceneMode, SceneTelemetry,
+    ComposableContextsStateViz, DaemonTopologyViz, IsoSceneEngine, SceneMode, SceneTelemetry,
 };
 use crate::{DEFAULT_LIBRARY_JSON, DEFAULT_REDRAW_JSON};
 
@@ -110,6 +110,18 @@ impl WasmIsoBridge {
         let topology: Option<DaemonTopologyViz> =
             serde_json::from_str(topology_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.engine.set_daemon_topology(topology);
+        self.render_bundle_json()
+    }
+
+    /// Update the live application-level Composable Contexts (Laws, Guardrails, Guidance) and
+    /// per-project override state rendered on `contexts_hub` with overhead target wires.
+    pub fn set_composable_contexts_bundle_json(
+        &mut self,
+        state_json: &str,
+    ) -> Result<String, JsValue> {
+        let state: ComposableContextsStateViz =
+            serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.engine.set_composable_contexts_state(state);
         self.render_bundle_json()
     }
 

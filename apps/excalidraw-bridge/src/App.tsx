@@ -30,6 +30,7 @@ import type {
   ChatArchiveSearchHit,
   ChatMessageItem,
   ChatStackSummary,
+  ComposableContext,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
   DaemonTopologyViz,
@@ -1502,7 +1503,9 @@ export default function App() {
   const [eventProjectFilter, setEventProjectFilter] = useState<string>("all");
   const [builderRefreshNonce, setBuilderRefreshNonce] = useState<number>(0);
   const [contextsRefreshNonce, setContextsRefreshNonce] = useState<number>(0);
-  const [composableContextsCount, setComposableContextsCount] = useState<number>(0);
+  const [composableContexts, setComposableContexts] = useState<ComposableContext[]>([]);
+  const [highlightedContextId, setHighlightedContextId] = useState<string | null>(null);
+  const composableContextsCount = composableContexts.length;
 
   const timelineRef = useRef<VizEvent[]>([]);
   const cursorRef = useRef<number>(0);
@@ -1734,7 +1737,7 @@ export default function App() {
     bridgeApi
       .listProcessContexts()
       .then((res) => {
-        if (Array.isArray(res?.contexts)) setComposableContextsCount(res.contexts.length);
+        if (Array.isArray(res?.contexts)) setComposableContexts(res.contexts);
       })
       .catch(() => {});
     bridgeApi
@@ -1898,6 +1901,47 @@ export default function App() {
       // Ignore transient bridge init timing
     }
   }, [wasmReady, activeRecording, daemonAttached, daemonHealth, daemonCluster, applyBundleJson]);
+
+  // Sync live application-level Composable Contexts + per-project overrides into the Rust WASM
+  // engine so the 3D Laws & Contexts Deck (`contexts_hub`) and its overhead target wires reflect
+  // every active Law/Guardrail and project override in real time.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (
+      !wasmReady ||
+      !bridge ||
+      typeof bridge.set_composable_contexts_bundle_json !== "function"
+    ) {
+      return;
+    }
+    const project_overrides: Record<
+      string,
+      {
+        default_context_policy: string;
+        attached_contexts: string[];
+        disabled_contexts: string[];
+        default_skills: string[];
+      }
+    > = {};
+    for (const entry of globalContext.projects ?? []) {
+      const p = entry.project;
+      if (!p?.id) continue;
+      project_overrides[p.id] = {
+        default_context_policy: p.properties?.default_context_policy ?? "strict",
+        attached_contexts: p.properties?.attached_contexts ?? [],
+        disabled_contexts: p.properties?.disabled_contexts ?? [],
+        default_skills: p.properties?.default_skills ?? [],
+      };
+    }
+    const payload = activeRecording
+      ? { contexts: [], project_overrides: {} }
+      : { contexts: composableContexts, project_overrides };
+    try {
+      applyBundleJson(bridge.set_composable_contexts_bundle_json(JSON.stringify(payload)));
+    } catch {
+      // Ignore transient bridge init timing
+    }
+  }, [wasmReady, activeRecording, composableContexts, globalContext.projects, applyBundleJson]);
 
   // Hot-path WASM sync: seeks native Rust engine to `cursorRef` & parses `{ scene, telemetry }` ONCE!
   const syncSceneFromWasm = useCallback(() => {
@@ -2366,6 +2410,9 @@ export default function App() {
             if (Array.isArray(msg.browser_handoffs)) {
               setBrowserHandoffs(msg.browser_handoffs);
             }
+            if (Array.isArray(msg.composable_contexts)) {
+              setComposableContexts(msg.composable_contexts);
+            }
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
             renderAtCursor(filtered, filtered.length, true);
@@ -2386,7 +2433,16 @@ export default function App() {
             setContextsRefreshNonce((n) => n + 1);
             void bridgeApi
               .listProcessContexts()
-              .then((res) => setComposableContextsCount(res.contexts?.length ?? 0))
+              .then((res) => {
+                if (Array.isArray(res?.contexts)) setComposableContexts(res.contexts);
+              })
+              .catch(() => {});
+            void bridgeApi
+              .getStateSnapshot()
+              .then((snap) => {
+                setGlobalContext(snap.global_context ?? { projects: [] });
+                setGlobalPrompt(snap.global_context_prompt);
+              })
               .catch(() => {});
           } else if (msg.kind === "reset") {
             timelineRef.current = [];
@@ -2449,6 +2505,9 @@ export default function App() {
             setLlmStatus(snap.llm_status);
             if (Array.isArray(snap.ops_runs)) {
               setOpsRuns(snap.ops_runs);
+            }
+            if (Array.isArray(snap.composable_contexts)) {
+              setComposableContexts(snap.composable_contexts);
             }
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
@@ -3847,9 +3906,11 @@ export default function App() {
               onSnapNode={handleSnapNode}
               selectedRouteId={routeDockOpen && !showcaseMode ? selectedRoute?.id ?? null : null}
               previewRouteId={previewRouteId}
+              highlightedContextId={highlightedContextId}
               replayNonce={replayNonce}
               conveyorMotion={conveyorMotion}
               onSelectRoute={handleSelectRoute}
+              onSelectContext={setHighlightedContextId}
               onIsoAction={handleIsoAction}
               editors={availableEditors}
               preferredEditor={preferredEditor}
@@ -5329,7 +5390,7 @@ export default function App() {
                                 <div className="stack-project-summary">{project.summary}</div>
                               )}
 
-                              {/* Property Steward + Worker-Addressed Builder Station (`pi` · `gpt-6.2-sol`) Controls */}
+                              {/* Property Steward + Worker-Addressed Builder Station (`pi` · `gemini-4-neon`) Controls */}
                               {(() => {
                                 const props = project.properties;
                                 const gitState = props?.git_repo?.state ?? "missing";
@@ -5337,7 +5398,7 @@ export default function App() {
                                   props?.git_repo?.state === "acquired" ? props.git_repo.value : null;
                                 const paused = Boolean(props?.builder_paused);
                                 const harness = props?.preferred_harness ?? "pi";
-                                const shortModel = (props?.preferred_model ?? "openai-codex/gpt-6.2-sol")
+                                const shortModel = (props?.preferred_model ?? "google-ai-ultra/gemini-4-neon")
                                   .split("/")
                                   .pop();
                                 const projThreads = threadsByProject[project.id] ?? [];
@@ -6004,6 +6065,11 @@ export default function App() {
                     connected={connectedToRustServer}
                     projects={globalContext.projects}
                     refreshVersion={contextsRefreshNonce}
+                    highlightedContextId={highlightedContextId}
+                    onFocusContextOnMap={(contextId) => {
+                      setHighlightedContextId((prev) => (prev === contextId ? null : contextId));
+                      viewportRef.current?.focusNode("contexts_hub");
+                    }}
                     onToast={showToast}
                     onProjectsUpdated={() => {
                       void bridgeApi
@@ -6011,11 +6077,16 @@ export default function App() {
                         .then((snap) => {
                           setGlobalContext(snap.global_context ?? { projects: [] });
                           setGlobalPrompt(snap.global_context_prompt);
+                          if (Array.isArray(snap.composable_contexts)) {
+                            setComposableContexts(snap.composable_contexts);
+                          }
                         })
                         .catch(() => {});
                       void bridgeApi
                         .listProcessContexts()
-                        .then((res) => setComposableContextsCount(res.contexts?.length ?? 0))
+                        .then((res) => {
+                          if (Array.isArray(res?.contexts)) setComposableContexts(res.contexts);
+                        })
                         .catch(() => {});
                     }}
                   />
@@ -6190,7 +6261,7 @@ export default function App() {
                       gitState: "missing",
                       workerId: "local",
                       harness: "pi",
-                      model: "gpt-6.2-sol",
+                      model: "gemini-4-neon",
                       status: "unbound",
                       paused: false,
                       bays: {},
@@ -6436,7 +6507,7 @@ export default function App() {
                                   <div className="stack-project-title">
                                     <strong>{project.name}</strong>
                                     <span className="stack-project-id">
-                                      {shownHarness} · {ts?.model ?? (liveProps?.preferred_model?.split("/").pop() || "gpt-6.2-sol")} @{" "}
+                                      {shownHarness} · {ts?.model ?? (liveProps?.preferred_model?.split("/").pop() || "gemini-4-neon")} @{" "}
                                       {ts?.workerId ?? "local"}
                                       {typeof leaseRev === "number" ? ` · r${leaseRev}` : ""}
                                     </span>

@@ -159,6 +159,31 @@ pub enum RenderPrimitive {
         dashed: bool,
         animated: bool,
     },
+    /// Elevated architectural conduit wire showing where an application-level Composable Context
+    /// (`Law`, `Guardrail`, `Guidance`, `Capability`) on `contexts_hub` is actively applied.
+    ContextWire {
+        id: String,
+        context_id: String,
+        context_label: String,
+        /// `"guardrail"`, `"law"`, `"guidance"`, or `"capability"`.
+        context_kind: String,
+        /// Source draggable node (`"contexts_hub"`) so dragging either end updates the wire live.
+        from_node_id: String,
+        /// Destination draggable node (`"project:0"`, `"agent_hall"`, `"lane_ops"`).
+        to_node_id: String,
+        /// `"project_manager"`, `"builder"`, `"specialist"`, or `"system_ops"`.
+        target_role: String,
+        /// Short readable target chip (e.g. `"PM · hazy-trade"`, `"PI · hazy-trade"`, `"SYSTEM OPS"`).
+        target_label: String,
+        from: IsoCoord,
+        to: IsoCoord,
+        color: String,
+        /// Higher arch & luminous accent for high-priority Guardrails or explicitly highlighted wires.
+        elevated: bool,
+        dashed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspect: Option<InspectInfo>,
+    },
     /// Off-grid external cable emerging from beyond the factory horizon and plugging into the
     /// Leader Intake Port (clients like STUDIO/CLI/MOBILE/TUI and remote NetBird/Tailscale peers).
     ExternalCable {

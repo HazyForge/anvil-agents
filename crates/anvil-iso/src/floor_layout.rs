@@ -36,6 +36,12 @@ pub const CLUSTER_NODE_BAY_W: f64 = 11.6;
 pub const CLUSTER_NODE_BAY_GAP: f64 = 3.0;
 /// Total depth (along `+y`) of the Cluster Mesh floor pad (including north roadside banner + harness apron).
 pub const CLUSTER_MESH_D: f64 = 11.6;
+/// Isometric width (along `+x`) of one Composable Context slab on `contexts_hub`.
+pub const CONTEXT_SLAB_W: f64 = 4.6;
+/// Gap between side-by-side Composable Context slabs on `contexts_hub`.
+pub const CONTEXT_SLAB_GAP: f64 = 1.2;
+/// Total depth (along `+y`) of the Composable Contexts Deck (`contexts_hub`).
+pub const CONTEXTS_HUB_D: f64 = 6.4;
 
 /// Compute the 3D bounding box of a single structural primitive, returning `(node_id, bounds)`.
 /// Cross-node edges (`Connector`, `BeltRun`, `ConveyorParcel`, `FileEditBeam`) and floating HUD
@@ -153,6 +159,7 @@ pub fn structural_primitive_bounds(prim: &RenderPrimitive) -> Option<(&str, IsoB
             ))
         }
         RenderPrimitive::Connector { .. }
+        | RenderPrimitive::ContextWire { .. }
         | RenderPrimitive::ExternalCable { .. }
         | RenderPrimitive::BeltRun { .. }
         | RenderPrimitive::ConveyorParcel { .. }
@@ -215,6 +222,8 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 27.0, AGENT_FLOOR_D, 5.4),
         // Live Cluster Mesh floor pad (Leader + connected peer machines like archlinux)
         "cluster_mesh" => IsoBounds::new(0.0, -1.2, 0.0, 28.2, CLUSTER_MESH_D + 1.2, 5.4),
+        // Composable Contexts & Standing Laws Deck (connects via overhead ContextWires to harnesses)
+        "contexts_hub" => IsoBounds::new(0.0, -0.9, 0.0, 15.0, CONTEXTS_HUB_D + 0.9, 4.4),
         _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),
     }
 }
@@ -311,6 +320,18 @@ pub fn cluster_mesh_dimensions(node_count: usize) -> (f64, f64) {
     let n = node_count.clamp(1, 6);
     let w = 2.0 + (n as f64) * CLUSTER_NODE_BAY_W + ((n.saturating_sub(1)) as f64) * CLUSTER_NODE_BAY_GAP;
     (w, CLUSTER_MESH_D)
+}
+
+/// Single-source-of-truth `(total_w, total_d)` dimensions of the Composable Contexts & Laws Deck
+/// (`contexts_hub`) holding application-level Guardrails, Laws, and Guidance slabs side-by-side.
+pub fn contexts_hub_dimensions(context_count: usize) -> (f64, f64) {
+    let n = context_count.min(8);
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let w = (2.0 + (n as f64) * CONTEXT_SLAB_W + ((n.saturating_sub(1)) as f64) * CONTEXT_SLAB_GAP)
+        .max(15.0);
+    (w, CONTEXTS_HUB_D)
 }
 
 /// Local bounds of an FS Island relative to its anchor (`min_x = 0, min_y = 0`).

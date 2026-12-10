@@ -153,6 +153,7 @@ interface HitRegion {
   inspect?: InspectInfo;
   accent: string;
   routeId?: string;
+  contextId?: string;
   isoAction?: {
     action: string;
     projectId: string;
@@ -224,9 +225,11 @@ interface IsoViewportProps {
   onSnapNode: (nodeId: string, worldDx: number, worldDy: number) => void;
   selectedRouteId?: string | null;
   previewRouteId?: string | null;
+  highlightedContextId?: string | null;
   replayNonce?: number;
   conveyorMotion?: ConveyorMotionMode;
   onSelectRoute?: (routeId: string | null) => void;
+  onSelectContext?: (contextId: string | null) => void;
   onIsoAction?: (action: {
     action: string;
     projectId: string;
@@ -284,9 +287,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onSnapNode,
       selectedRouteId = null,
       previewRouteId = null,
+      highlightedContextId = null,
       replayNonce = 0,
       conveyorMotion = "on",
       onSelectRoute,
+      onSelectContext,
       onIsoAction,
       editors = [],
       preferredEditor = "auto",
@@ -312,6 +317,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     type SceneRenderCache = {
       scene: RenderScene;
       connectors: Extract<RenderPrimitive, { kind: "connector" }>[];
+      contextWires: Extract<RenderPrimitive, { kind: "context_wire" }>[];
       externalCables: Extract<RenderPrimitive, { kind: "external_cable" }>[];
       beltRuns: Extract<RenderPrimitive, { kind: "belt_run" }>[];
       conveyorParcels: Extract<RenderPrimitive, { kind: "conveyor_parcel" }>[];
@@ -359,7 +365,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     const previewRouteIdRef = useRef<string | null>(previewRouteId);
     previewRouteIdRef.current = previewRouteId;
 
+    const highlightedContextIdRef = useRef<string | null>(highlightedContextId);
+    highlightedContextIdRef.current = highlightedContextId;
+
     const hoveredRouteIdRef = useRef<string | null>(null);
+    const hoveredContextIdRef = useRef<string | null>(null);
     const routeLaunchAtRef = useRef<Map<string, number>>(new Map());
     const lastReplayRef = useRef<number>(replayNonce);
 
@@ -380,7 +390,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
       }
       requestRenderRef.current();
-    }, [replayNonce, selectedRouteId, previewRouteId, scene, conveyorMotion]);
+    }, [replayNonce, selectedRouteId, previewRouteId, highlightedContextId, scene, conveyorMotion]);
 
     useEffect(() => {
       if (selectedRouteId) {
@@ -777,6 +787,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         let cache = sceneCacheRef.current;
         if (!cache || cache.scene !== sc) {
           const connectors: Extract<RenderPrimitive, { kind: "connector" }>[] = [];
+          const contextWires: Extract<RenderPrimitive, { kind: "context_wire" }>[] = [];
           const externalCables: Extract<RenderPrimitive, { kind: "external_cable" }>[] = [];
           const beltRuns: Extract<RenderPrimitive, { kind: "belt_run" }>[] = [];
           const conveyorParcels: Extract<RenderPrimitive, { kind: "conveyor_parcel" }>[] = [];
@@ -792,6 +803,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             if (prim.kind === "connector") {
               if (prim.animated) hasAnimatedPrimitives = true;
               connectors.push(prim);
+            } else if (prim.kind === "context_wire") {
+              hasAnimatedPrimitives = true;
+              contextWires.push(prim);
             } else if (prim.kind === "external_cable") {
               if (prim.flow !== "idle") hasAnimatedPrimitives = true;
               externalCables.push(prim);
@@ -836,6 +850,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           cache = {
             scene: sc,
             connectors,
+            contextWires,
             externalCables,
             beltRuns,
             conveyorParcels,
@@ -877,6 +892,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
         const {
           connectors,
+          contextWires,
           externalCables,
           beltRuns,
           conveyorParcels,
@@ -1184,6 +1200,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               pctx.stroke();
               pctx.restore();
             }
+            const slabCtxId =
+              prim.node_id === "contexts_hub"
+                ? prim.id.startsWith("ctx_slab_")
+                  ? prim.id.slice("ctx_slab_".length)
+                  : prim.id.startsWith("ctx_pedestal_")
+                    ? prim.id.slice("ctx_pedestal_".length)
+                    : prim.id.startsWith("ctx_crown_")
+                      ? prim.id.slice("ctx_crown_".length)
+                      : prim.id.startsWith("ctx_port_")
+                        ? prim.id.slice("ctx_port_".length)
+                        : undefined
+                : undefined;
             outHits.push({
               id: prim.id,
               nodeId: prim.node_id,
@@ -1191,6 +1219,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               inspect: prim.inspect,
               accent: PALETTES[prim.palette].stroke,
               routeId: linkedRoute,
+              contextId: slabCtxId,
             });
           } else if (prim.kind === "roadside_banner") {
             const animZ =
@@ -2131,6 +2160,89 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           renderActionChips(ctx, hitRegions);
         }
 
+        // Overhead Composable Context Wires (`contexts_hub` -> Project Managers, Builder Bays,
+        // Specialist Agents, and System Ops). Drawn above nodes so every live line is unmistakable
+        // and stretches cleanly when either endpoint building is dragged.
+        if (contextWires.length > 0) {
+          const activeContextId = hoveredContextIdRef.current ?? highlightedContextIdRef.current;
+          // Draw non-highlighted wires first so spotlighted/hovered wires always render crispest on top.
+          const orderedWires = activeContextId
+            ? [
+                ...contextWires.filter((w) => w.context_id !== activeContextId),
+                ...contextWires.filter((w) => w.context_id === activeContextId),
+              ]
+            : contextWires;
+
+          for (const wire of orderedWires) {
+            const fromDx = activeDrag?.nodeId === wire.from_node_id ? dragIsoDelta.x : 0;
+            const fromDy = activeDrag?.nodeId === wire.from_node_id ? dragIsoDelta.y : 0;
+            const toDx = activeDrag?.nodeId === wire.to_node_id ? dragIsoDelta.x : 0;
+            const toDy = activeDrag?.nodeId === wire.to_node_id ? dragIsoDelta.y : 0;
+            const fromZLift = activeDrag?.nodeId === wire.from_node_id ? 0.5 : 0;
+            const toZLift = activeDrag?.nodeId === wire.to_node_id ? 0.5 : 0;
+
+            const fx = wire.from.x + fromDx;
+            const fy = wire.from.y + fromDy;
+            const fz = wire.from.z + fromZLift;
+            const tx = wire.to.x + toDx;
+            const ty = wire.to.y + toDy;
+            const tz = wire.to.z + toZLift;
+
+            // Role-aware 3D arch separation so parallel wires to the same project (PM vs Builder)
+            // fan into two distinct ribbons instead of stacking on top of each other.
+            const roleLift =
+              wire.target_role === "builder"
+                ? 8.8
+                : wire.target_role === "system_ops"
+                  ? 7.2
+                  : wire.target_role === "specialist"
+                    ? 6.2
+                    : 4.8;
+            const roleLateralX =
+              wire.target_role === "builder"
+                ? 3.2
+                : wire.target_role === "project_manager"
+                  ? -1.6
+                  : 0;
+            const archLift = roleLift + (wire.elevated ? 1.8 : 0);
+
+            const p0 = toScreen(fx, fy, fz);
+            const p2 = toScreen(tx, ty, tz);
+            const p1 = toScreen(
+              (fx + tx) * 0.5 + roleLateralX,
+              (fy + ty) * 0.5,
+              Math.max(fz, tz) + archLift
+            );
+
+            const isWireHovered = hoveredIdRef.current === wire.id;
+            const isSpotlighted = activeContextId !== null && wire.context_id === activeContextId;
+            const isDimmed = activeContextId !== null && wire.context_id !== activeContextId;
+
+            const wireHits = drawContextWire(
+              ctx,
+              p0,
+              p1,
+              p2,
+              wire,
+              now,
+              cam.zoom,
+              isWireHovered,
+              isSpotlighted,
+              isDimmed
+            );
+            for (const poly of wireHits) {
+              hitRegions.push({
+                id: wire.id,
+                nodeId: "",
+                polygon: poly,
+                inspect: wire.inspect,
+                accent: wire.color,
+                contextId: wire.context_id,
+              });
+            }
+          }
+        }
+
         // Animated 3D File Edit Beams from Builder Cube -> modified File slab (or folded ancestor folder!)
         let anyBeamAnimating = false;
         const activeBeamIds = new Set<string>();
@@ -2364,9 +2476,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const hit = hitTest(e.clientX, e.clientY);
       const prevHoverId = hoveredIdRef.current;
       const prevRouteId = hoveredRouteIdRef.current;
+      const prevContextId = hoveredContextIdRef.current;
       hoveredIdRef.current = hit?.id ?? null;
       hoveredRouteIdRef.current = hit?.routeId ?? null;
-      if (hoveredIdRef.current !== prevHoverId || hoveredRouteIdRef.current !== prevRouteId) {
+      hoveredContextIdRef.current = hit?.contextId ?? null;
+      if (
+        hoveredIdRef.current !== prevHoverId ||
+        hoveredRouteIdRef.current !== prevRouteId ||
+        hoveredContextIdRef.current !== prevContextId
+      ) {
         requestRenderRef.current();
       }
       if ((hit?.fsMeta || hit?.wtMeta) && hit.inspect) {
@@ -2483,6 +2601,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           } else if (hit?.routeId && onSelectRoute) {
             onSelectRoute(hit.routeId);
             setPinned(null);
+          } else if (hit?.contextId) {
+            if (onSelectContext) {
+              onSelectContext(
+                highlightedContextIdRef.current === hit.contextId ? null : hit.contextId
+              );
+            }
+            if (hit.inspect) {
+              setPinned(hit.inspect);
+            }
           } else if (hit?.inspect) {
             setPinned(hit.inspect);
           }
@@ -2501,9 +2628,21 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         } else if (hit?.routeId && onSelectRoute) {
           onSelectRoute(hit.routeId);
           setPinned(null);
+        } else if (hit?.contextId) {
+          if (onSelectContext) {
+            onSelectContext(
+              highlightedContextIdRef.current === hit.contextId ? null : hit.contextId
+            );
+          }
+          if (hit.inspect) {
+            setPinned(hit.inspect);
+          }
         } else if (panOnly && hit?.inspect) {
           setPinned(hit.inspect);
         } else {
+          if (onSelectContext && highlightedContextIdRef.current) {
+            onSelectContext(null);
+          }
           setPinned(null);
         }
       }
@@ -3115,6 +3254,186 @@ function drawConnectorArrow(
   ctx.closePath();
   ctx.fill();
   ctx.restore();
+}
+
+function drawContextWire(
+  ctx: CanvasRenderingContext2D,
+  p0: Pt,
+  p1: Pt,
+  p2: Pt,
+  wire: Extract<RenderPrimitive, { kind: "context_wire" }>,
+  now: number,
+  zoom: number,
+  isHovered: boolean,
+  isSpotlighted: boolean,
+  isDimmed: boolean
+): Pt[][] {
+  const emphasized = isHovered || isSpotlighted;
+  const alpha = isDimmed ? 0.18 : emphasized ? 1.0 : 0.9;
+  const baseWidth = Math.max(1.8, (emphasized ? 3.1 : 2.3) * Math.min(1.25, Math.max(0.82, zoom)));
+
+  ctx.save();
+
+  // 1. Soft halo underneath so the overhead conduit always reads crisply over buildings & grids
+  ctx.beginPath();
+  ctx.moveTo(p0.x, p0.y);
+  ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+  ctx.strokeStyle = emphasized ? "rgba(255, 255, 255, 0.96)" : "rgba(255, 255, 255, 0.84)";
+  ctx.globalAlpha = isDimmed ? 0.12 : 0.92;
+  ctx.lineWidth = baseWidth + (emphasized ? 4.4 : 3.2);
+  ctx.lineCap = "round";
+  ctx.stroke();
+
+  if (emphasized) {
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+    ctx.strokeStyle = wire.color;
+    ctx.globalAlpha = 0.24;
+    ctx.lineWidth = baseWidth + 7.5;
+    ctx.stroke();
+  }
+
+  // 2. Primary colored conduit wire
+  ctx.beginPath();
+  ctx.moveTo(p0.x, p0.y);
+  ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+  ctx.strokeStyle = wire.color;
+  ctx.globalAlpha = alpha;
+  ctx.lineWidth = baseWidth;
+  ctx.lineCap = "round";
+  if (wire.dashed) {
+    ctx.setLineDash([7, 5]);
+    ctx.lineDashOffset = -(now * 0.018);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 3. Subtle traveling energy bead showing direction (Context Deck -> Target Harness)
+  if (!isDimmed) {
+    const phase = ((now * 0.00038) + (wire.target_role === "builder" ? 0.35 : 0.0)) % 1;
+    const bead = evalQuadBezier(p0, p1, p2, phase);
+    ctx.beginPath();
+    ctx.arc(bead.x, bead.y, emphasized ? 4.4 : 3.3, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.globalAlpha = 0.95;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(bead.x, bead.y, emphasized ? 2.8 : 2.1, 0, Math.PI * 2);
+    ctx.fillStyle = wire.color;
+    ctx.globalAlpha = 1;
+    ctx.fill();
+  }
+
+  // 4. Source pin dot on the Context slab socket
+  ctx.beginPath();
+  ctx.arc(p0.x, p0.y, emphasized ? 4.4 : 3.4, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffffff";
+  ctx.globalAlpha = alpha;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(p0.x, p0.y, emphasized ? 2.8 : 2.2, 0, Math.PI * 2);
+  ctx.fillStyle = wire.color;
+  ctx.fill();
+
+  // 5. Destination target ring + crisp tangent-aligned arrowhead
+  const tangX = p2.x - p1.x;
+  const tangY = p2.y - p1.y;
+  const ang = Math.atan2(tangY, tangX);
+  const head = emphasized ? 9.5 : 8.0;
+
+  ctx.beginPath();
+  ctx.arc(p2.x, p2.y, emphasized ? 6.8 : 4.8, 0, Math.PI * 2);
+  ctx.strokeStyle = wire.color;
+  ctx.globalAlpha = isDimmed ? 0.14 : emphasized ? 0.72 : 0.42;
+  ctx.lineWidth = emphasized ? 2.2 : 1.5;
+  ctx.stroke();
+
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = wire.color;
+  ctx.beginPath();
+  ctx.moveTo(p2.x, p2.y);
+  ctx.lineTo(p2.x - head * Math.cos(ang - 0.42), p2.y - head * Math.sin(ang - 0.42));
+  ctx.lineTo(p2.x - head * Math.cos(ang + 0.42), p2.y - head * Math.sin(ang + 0.42));
+  ctx.closePath();
+  ctx.fill();
+
+  // 6. Compact midpoint pill badge (`MASTER·LAW → PM` / `MASTER·LAW → PI`)
+  const hitPolys: Pt[][] = [];
+  const labelT =
+    wire.target_role === "project_manager"
+      ? 0.44
+      : wire.target_role === "builder"
+        ? 0.62
+        : 0.5;
+  const mid = evalQuadBezier(p0, p1, p2, labelT);
+  const showPill = !isDimmed && (emphasized || zoom >= 0.55);
+  if (showPill) {
+    const shortTarget =
+      wire.target_role === "project_manager"
+        ? "PM"
+        : wire.target_role === "system_ops"
+          ? "OPS"
+          : wire.target_label.split("·")[0]?.trim() || wire.target_label;
+    const pillText = `${wire.context_label} → ${shortTarget}`;
+    const fontSize = Math.round(Math.max(9.5, Math.min(11.5, 10.5 * Math.sqrt(Math.max(0.7, zoom)))));
+    const font = `700 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const tw = measureTextCached(ctx, font, pillText);
+    const padX = 7;
+    const pw = tw + padX * 2 + 7;
+    const ph = fontSize + 7;
+    const rx = mid.x - pw * 0.5;
+    const ry = mid.y - ph * 0.5;
+
+    ctx.globalAlpha = emphasized ? 0.99 : 0.93;
+    ctx.fillStyle = emphasized ? wire.color : "#ffffff";
+    roundRect(ctx, rx, ry, pw, ph, ph * 0.5);
+    ctx.fill();
+    ctx.strokeStyle = wire.color;
+    ctx.lineWidth = emphasized ? 1.9 : 1.35;
+    ctx.stroke();
+
+    // Small status dot on left of pill
+    ctx.beginPath();
+    ctx.arc(rx + 6.5, ry + ph * 0.5, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = emphasized ? "#ffffff" : wire.color;
+    ctx.fill();
+
+    ctx.font = font;
+    ctx.fillStyle = emphasized ? "#ffffff" : "#0f172a";
+    ctx.textBaseline = "middle";
+    ctx.fillText(pillText, rx + 12, ry + ph * 0.5 + 0.5);
+
+    hitPolys.push([
+      { x: rx - 2, y: ry - 2 },
+      { x: rx + pw + 2, y: ry - 2 },
+      { x: rx + pw + 2, y: ry + ph + 2 },
+      { x: rx - 2, y: ry + ph + 2 },
+    ]);
+  }
+
+  // 7. Sampled corridor hit ribbon along the Bézier curve so hovering anywhere on the line works
+  const steps = 8;
+  const halfW = 8;
+  const upper: Pt[] = [];
+  const lower: Pt[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = 0.06 + (0.88 * i) / steps;
+    const pt = evalQuadBezier(p0, p1, p2, t);
+    const dt = 0.01;
+    const nxt = evalQuadBezier(p0, p1, p2, Math.min(1, t + dt));
+    const dx = nxt.x - pt.x;
+    const dy = nxt.y - pt.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = (-dy / len) * halfW;
+    const ny = (dx / len) * halfW;
+    upper.push({ x: pt.x + nx, y: pt.y + ny });
+    lower.push({ x: pt.x - nx, y: pt.y - ny });
+  }
+  hitPolys.push([...upper, ...lower.reverse()]);
+
+  ctx.restore();
+  return hitPolys;
 }
 
 function drawTimerDial(

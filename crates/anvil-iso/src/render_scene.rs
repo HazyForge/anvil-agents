@@ -1,14 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anvil_tools::{CapabilityKind, HarnessFactoryId, ProjectManagerTool, ToolGroup, ToolTarget};
+use anvil_tools::{
+    CapabilityKind, ComposableContext, CompositionRole, ContextKind, HarnessFactoryId,
+    ProjectManagerTool, ToolGroup, ToolTarget, compose_contexts_for_target,
+};
 
 use crate::belt_router::{BeltRouter, BeltSpec, BeltTerminal, ObstacleRect};
 use crate::events::VizEventKind;
 use crate::floor_layout::{
     AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, CLUSTER_NODE_BAY_GAP, CLUSTER_NODE_BAY_W,
-    MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, agent_hall_dimensions, cluster_mesh_dimensions,
-    fs_island_dimensions, fs_tree_plinth_dimensions, preferred_project_slot,
-    sync_node_group_bounds, worktree_board_dimensions,
+    CONTEXT_SLAB_GAP, CONTEXT_SLAB_W, MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, agent_hall_dimensions,
+    cluster_mesh_dimensions, contexts_hub_dimensions, fs_island_dimensions,
+    fs_tree_plinth_dimensions, preferred_project_slot, sync_node_group_bounds,
+    worktree_board_dimensions,
 };
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
@@ -280,6 +284,7 @@ impl IsoSceneEngine {
         let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
         let lane_ops_cell = self.anchor("lane_ops", IsoCoord::new(28.0, 24.0, 0.0));
         let cluster_mesh_cell = self.anchor("cluster_mesh", IsoCoord::new(36.0, -42.0, 0.0));
+        let contexts_hub_cell = self.anchor("contexts_hub", IsoCoord::new(48.0, -28.0, 0.0));
 
         // Stable sorted bay ordering for the Shared Read-Only Agent Hall (`agent_hall`).
         let mut agent_hall_ids: Vec<String> = self.global_agents.keys().cloned().collect();
@@ -3257,6 +3262,15 @@ impl IsoSceneEngine {
                     fields: vec![
                         ("Model".into(), proj_call.model_label().to_string()),
                         ("Call State".into(), proj_call.status.clone()),
+                        (
+                            "Applied Contexts".into(),
+                            self.format_applied_contexts_field(
+                                Some(&proj.id),
+                                &[],
+                                CompositionRole::ProjectManager,
+                                None,
+                            ),
+                        ),
                     ],
                 }),
             });
@@ -4346,6 +4360,15 @@ impl IsoSceneEngine {
                             ("Access".into(), slot.access.clone()),
                             ("Context Policy".into(), slot.context_policy.clone()),
                             (
+                                "Applied Contexts".into(),
+                                self.format_applied_contexts_field(
+                                    Some(&proj.id),
+                                    &[],
+                                    CompositionRole::Builder,
+                                    Some(&slot.harness),
+                                ),
+                            ),
+                            (
                                 "Composed Skills".into(),
                                 if slot.skills.is_empty() {
                                     "(none)".into()
@@ -4750,6 +4773,15 @@ impl IsoSceneEngine {
                             ("Model".into(), slot.model.clone()),
                             ("Access".into(), slot.access.clone()),
                             ("Context Policy".into(), slot.context_policy.clone()),
+                            (
+                                "Applied Contexts".into(),
+                                self.format_applied_contexts_field(
+                                    Some(&proj.id),
+                                    &[],
+                                    CompositionRole::Builder,
+                                    Some(&slot.harness),
+                                ),
+                            ),
                             (
                                 "Composed Skills".into(),
                                 if slot.skills.is_empty() {
@@ -5343,6 +5375,24 @@ impl IsoSceneEngine {
                 history_cell,
                 lane_ops_cell,
                 topo,
+                &mut nodes,
+                &mut primitives,
+            );
+        }
+
+        // -------------------------------------------------------------------
+        // NODE 5E: COMPOSABLE CONTEXTS & STANDING LAWS DECK (`contexts_hub`)
+        // Draggable global plinth displaying application-level Guardrails, Laws,
+        // and Guidance with overhead visual ContextWires pointing directly to every
+        // Project Manager, Builder Bay, Specialist Agent, and System Ops harness
+        // where each context is actively composed.
+        // -------------------------------------------------------------------
+        if !self.composable_contexts.is_empty() {
+            self.emit_contexts_hub(
+                contexts_hub_cell,
+                &agent_hall_ids,
+                agent_hall_cell,
+                lane_ops_cell,
                 &mut nodes,
                 &mut primitives,
             );
@@ -6125,6 +6175,15 @@ impl IsoSceneEngine {
                     (
                         "Node Cell".into(),
                         format!("({:.0}, {:.0})", lane_ops_cell.x, lane_ops_cell.y),
+                    ),
+                    (
+                        "Applied Contexts".into(),
+                        self.format_applied_contexts_field(
+                            None,
+                            &[],
+                            CompositionRole::SystemOps,
+                            None,
+                        ),
                     ),
                 ],
             }),
@@ -8022,6 +8081,661 @@ impl IsoSceneEngine {
         }
     }
 
+    /// Summarize the active composed contexts currently applied to a target harness for `InspectInfo`.
+    fn format_applied_contexts_field(
+        &self,
+        project_id: Option<&str>,
+        extra_attached: &[String],
+        role: CompositionRole,
+        harness: Option<&str>,
+    ) -> String {
+        if self.composable_contexts.is_empty() {
+            return "(none configured)".to_string();
+        }
+        let empty: &[String] = &[];
+        let (attached, disabled, default_skills) = project_id
+            .and_then(|pid| self.project_context_override(pid))
+            .map(|ov| {
+                (
+                    ov.attached_contexts.as_slice(),
+                    ov.disabled_contexts.as_slice(),
+                    ov.default_skills.as_slice(),
+                )
+            })
+            .unwrap_or((empty, empty, empty));
+        let bundle = compose_contexts_for_target(
+            &self.composable_contexts,
+            project_id,
+            attached,
+            disabled,
+            extra_attached,
+            default_skills,
+            empty,
+            role,
+            harness,
+        );
+        if bundle.active.is_empty() {
+            "(none active for this harness)".to_string()
+        } else {
+            bundle
+                .active
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} [{} p={}]",
+                        c.short_label,
+                        c.kind.as_str().to_ascii_uppercase(),
+                        c.priority
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
+    /// Emit the draggable 3D Composable Contexts & Standing Laws Deck (`contexts_hub`)
+    /// plus truthful overhead [`RenderPrimitive::ContextWire`] lines pointing from each
+    /// Context slab directly to every Project Manager, Builder Bay, Specialist Agent, and
+    /// System Ops building where [`compose_contexts_for_target`] actively injects it.
+    fn emit_contexts_hub(
+        &self,
+        hub_cell: IsoCoord,
+        agent_hall_ids: &[String],
+        agent_hall_cell: IsoCoord,
+        lane_ops_cell: IsoCoord,
+        nodes: &mut Vec<DraggableNodeInfo>,
+        primitives: &mut Vec<RenderPrimitive>,
+    ) {
+        let mut visible: Vec<&ComposableContext> = self
+            .composable_contexts
+            .iter()
+            .filter(|c| c.kind != ContextKind::Capability)
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        visible.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        visible.truncate(8);
+
+        let (hub_w, hub_d) = contexts_hub_dimensions(visible.len());
+        if hub_w <= 0.0 {
+            return;
+        }
+
+        let ctx_style = |kind: ContextKind, enabled: bool| -> (IsoPalette, &'static str, f64) {
+            if !enabled {
+                return (IsoPalette::Grey, "#64748b", 0.95);
+            }
+            match kind {
+                ContextKind::Guardrail => (IsoPalette::Orange, "#d97706", 1.65),
+                ContextKind::Law => (IsoPalette::Blue, "#4f46e5", 1.45),
+                ContextKind::Guidance => (IsoPalette::Cyan, "#0d9488", 1.22),
+                ContextKind::Capability => (IsoPalette::Purple, "#7c3aed", 1.12),
+            }
+        };
+
+        let n = visible.len();
+        let row_w = (n as f64) * CONTEXT_SLAB_W + ((n.saturating_sub(1)) as f64) * CONTEXT_SLAB_GAP;
+        let start_x = hub_cell.x + ((hub_w - row_w) * 0.5).max(1.0);
+
+        let mut socket_by_id: HashMap<String, IsoCoord> = HashMap::with_capacity(n);
+        let mut ctx_by_id: HashMap<String, &ComposableContext> = HashMap::with_capacity(n);
+        for (idx, ctx) in visible.iter().enumerate() {
+            let sx = start_x + (idx as f64) * (CONTEXT_SLAB_W + CONTEXT_SLAB_GAP);
+            let sock = IsoCoord::new(sx + CONTEXT_SLAB_W * 0.5, hub_cell.y + 5.65, 1.05);
+            socket_by_id.insert(ctx.id.clone(), sock);
+            ctx_by_id.insert(ctx.id.clone(), *ctx);
+        }
+
+        // Resolve all truthful ContextWires via `anvil_tools::compose_contexts_for_target`
+        // BEFORE building slabs so every slab & banner reflects exact live wire counts.
+        let mut wires: Vec<RenderPrimitive> = Vec::new();
+        let mut wired_targets_by_ctx: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let empty_slice: &[String] = &[];
+
+        let mut push_bundle_wires = |bundle: anvil_tools::ComposedContextBundle,
+                                     wire_suffix: &str,
+                                     to_node_id: &str,
+                                     target_role: &str,
+                                     target_label: String,
+                                     delivery_channel: String,
+                                     base_to: IsoCoord| {
+            let active_count = bundle.active.len();
+            for (ridx, resolved) in bundle.active.into_iter().enumerate() {
+                let Some(&from) = socket_by_id.get(&resolved.id) else {
+                    continue;
+                };
+                let Some(src_ctx) = ctx_by_id.get(&resolved.id) else {
+                    continue;
+                };
+                let (_, wire_color, _) = ctx_style(resolved.kind, src_ctx.enabled);
+                let fan_x = if active_count > 1 {
+                    ((ridx as f64) - ((active_count - 1) as f64) * 0.5) * 0.55
+                } else {
+                    0.0
+                };
+                let to = IsoCoord::new(base_to.x + fan_x, base_to.y, base_to.z);
+                wired_targets_by_ctx
+                    .entry(resolved.id.clone())
+                    .or_default()
+                    .push(target_label.clone());
+
+                let kind_upper = resolved.kind.as_str().to_ascii_uppercase();
+                wires.push(RenderPrimitive::ContextWire {
+                    id: format!("ctx_wire_{}_{}", resolved.id, wire_suffix),
+                    context_id: resolved.id.clone(),
+                    context_label: resolved.short_label.clone(),
+                    context_kind: resolved.kind.as_str().to_string(),
+                    from_node_id: "contexts_hub".into(),
+                    to_node_id: to_node_id.to_string(),
+                    target_role: target_role.to_string(),
+                    target_label: target_label.clone(),
+                    from,
+                    to,
+                    color: wire_color.to_string(),
+                    elevated: resolved.kind == ContextKind::Guardrail,
+                    dashed: resolved.kind == ContextKind::Guidance,
+                    inspect: Some(InspectInfo {
+                        title: format!("{} → {}", resolved.name, target_label),
+                        badge: format!("{kind_upper} · p{}", resolved.priority),
+                        accent: wire_color.to_string(),
+                        subtitle: Some(format!(
+                            "Applied via {} · {}",
+                            resolved.activation_source, delivery_channel
+                        )),
+                        body: Some(resolved.directive.clone()),
+                        fields: vec![
+                            ("Context ID".into(), resolved.id.clone()),
+                            (
+                                "Kind & Priority".into(),
+                                format!("{kind_upper} (priority {})", resolved.priority),
+                            ),
+                            ("Target Harness".into(), target_label.clone()),
+                            ("Delivery Channel".into(), delivery_channel.clone()),
+                            (
+                                "Scope / Source".into(),
+                                format!(
+                                    "{} ({})",
+                                    resolved.scope.as_str(),
+                                    resolved.activation_source
+                                ),
+                            ),
+                            (
+                                "Responsibility".into(),
+                                resolved.responsibility.as_str().to_string(),
+                            ),
+                            (
+                                "Bundled Skills".into(),
+                                if resolved.skills.is_empty() {
+                                    "(none)".into()
+                                } else {
+                                    resolved.skills.join(", ")
+                                },
+                            ),
+                        ],
+                    }),
+                });
+            }
+        };
+
+        // Pass A: Every rendered project's Project Manager LLM + each Coding Builder Bay
+        for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
+            let node_key = format!("project:{pidx}");
+            let pcell = self.anchor(&node_key, project_fallback(pidx));
+            let (attached, disabled, default_skills) = self
+                .project_context_override(&proj.id)
+                .map(|ov| {
+                    (
+                        ov.attached_contexts.as_slice(),
+                        ov.disabled_contexts.as_slice(),
+                        ov.default_skills.as_slice(),
+                    )
+                })
+                .unwrap_or((empty_slice, empty_slice, empty_slice));
+
+            let pm_bundle = compose_contexts_for_target(
+                &self.composable_contexts,
+                Some(&proj.id),
+                attached,
+                disabled,
+                empty_slice,
+                default_skills,
+                empty_slice,
+                CompositionRole::ProjectManager,
+                None,
+            );
+            push_bundle_wires(
+                pm_bundle,
+                &format!("pm_{}", proj.id),
+                &node_key,
+                "project_manager",
+                format!("PM · {}", proj.id),
+                "Project Manager system prompt".into(),
+                pcell.add(2.95, 5.1, 3.85),
+            );
+
+            let builder_slots = effective_builder_slots(proj);
+            let slot_count = builder_slots.len().max(1);
+            for (sidx, slot) in builder_slots.iter().enumerate() {
+                let (bay_x, bay_w) = builder_bay_layout(pcell, slot_count, sidx);
+                let builder_bundle = compose_contexts_for_target(
+                    &self.composable_contexts,
+                    Some(&proj.id),
+                    attached,
+                    disabled,
+                    empty_slice,
+                    default_skills,
+                    &slot.skills,
+                    CompositionRole::Builder,
+                    Some(&slot.harness),
+                );
+                push_bundle_wires(
+                    builder_bundle,
+                    &format!("builder_{}_{}", proj.id, slot.harness),
+                    &node_key,
+                    "builder",
+                    format!("{} · {}", slot.harness.to_ascii_uppercase(), proj.id),
+                    format!(
+                        "stack-contract.md via {} (clean isolated launch)",
+                        contract_channel_label(&slot.harness)
+                    ),
+                    IsoCoord::new(bay_x + bay_w * 0.5, pcell.y + 26.8, 2.35),
+                );
+            }
+        }
+
+        // Pass B: Shared Read-Only Specialist Agent Hall bays
+        for (bidx, profile_id) in agent_hall_ids.iter().enumerate() {
+            let Some(agent) = self.global_agents.get(profile_id) else {
+                continue;
+            };
+            let bx = agent_hall_cell.x + 1.0 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
+            let by = agent_hall_cell.y + 2.15;
+            let spec_bundle = compose_contexts_for_target(
+                &self.composable_contexts,
+                agent.active_project_id.as_deref(),
+                empty_slice,
+                empty_slice,
+                &agent.process_contexts,
+                empty_slice,
+                &agent.skills,
+                CompositionRole::Specialist,
+                None,
+            );
+            push_bundle_wires(
+                spec_bundle,
+                &format!("agent_{profile_id}"),
+                "agent_hall",
+                "specialist",
+                format!("AGENT · {profile_id}"),
+                "Specialist harness-core system prompt".into(),
+                IsoCoord::new(bx + AGENT_BAY_W * 0.5, by + 3.8, 3.35),
+            );
+        }
+
+        // Pass C: System Ops & Cluster Gate (`lane_ops`)
+        let ops_bundle = compose_contexts_for_target(
+            &self.composable_contexts,
+            None,
+            empty_slice,
+            empty_slice,
+            empty_slice,
+            empty_slice,
+            empty_slice,
+            CompositionRole::SystemOps,
+            None,
+        );
+        push_bundle_wires(
+            ops_bundle,
+            "ops",
+            "lane_ops",
+            "system_ops",
+            "SYSTEM OPS".into(),
+            "System Ops agent system prompt".into(),
+            lane_ops_cell.add(8.0, 3.9, 3.65),
+        );
+
+        let total_wires = wires.len();
+        let enabled_count = visible.iter().filter(|c| c.enabled).count();
+        let guardrail_count = visible
+            .iter()
+            .filter(|c| c.enabled && c.kind == ContextKind::Guardrail)
+            .count();
+        let law_count = visible
+            .iter()
+            .filter(|c| c.enabled && c.kind == ContextKind::Law)
+            .count();
+        let hub_accent = if guardrail_count > 0 && law_count > 0 {
+            "#4f46e5"
+        } else if guardrail_count > 0 {
+            "#d97706"
+        } else if enabled_count > 0 {
+            "#4f46e5"
+        } else {
+            "#64748b"
+        };
+
+        nodes.push(DraggableNodeInfo {
+            node_id: "contexts_hub".into(),
+            label: "LAWS & CONTEXTS".into(),
+            anchor: hub_cell,
+            width: hub_w,
+            depth: hub_d,
+            bounds: IsoBounds::from_box(
+                hub_cell.x,
+                hub_cell.y - 0.9,
+                hub_cell.z,
+                hub_w,
+                hub_d + 0.9,
+                4.4,
+            ),
+            accent: hub_accent.into(),
+        });
+
+        let mut hub_fields = vec![
+            (
+                "Active Contexts".into(),
+                format!("{enabled_count}/{}", visible.len()),
+            ),
+            ("Live Target Wires".into(), total_wires.to_string()),
+        ];
+        for ctx in &visible {
+            let targets_desc = wired_targets_by_ctx
+                .get(&ctx.id)
+                .map(|t| t.join(", "))
+                .unwrap_or_else(|| {
+                    if ctx.enabled {
+                        "(no matching floor targets)".into()
+                    } else {
+                        "(disabled)".into()
+                    }
+                });
+            hub_fields.push((
+                format!(
+                    "{} [{} p={}]",
+                    ctx.short_label,
+                    ctx.kind.as_str().to_ascii_uppercase(),
+                    ctx.priority
+                ),
+                targets_desc,
+            ));
+        }
+
+        primitives.push(RenderPrimitive::Box {
+            id: "contexts_hub_floor".into(),
+            node_id: "contexts_hub".into(),
+            x: hub_cell.x,
+            y: hub_cell.y,
+            z: 0.0,
+            w: hub_w,
+            d: hub_d,
+            h: 0.52,
+            palette: IsoPalette::Dark,
+            opacity: 0.94,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Composable Contexts & Standing Laws Deck".into(),
+                badge: format!("{enabled_count} ACTIVE · {total_wires} WIRES"),
+                accent: hub_accent.into(),
+                subtitle: Some(
+                    "Application-level Laws, Guardrails & Guidance wired directly into responsible harnesses".into(),
+                ),
+                body: Some(
+                    "Each slab represents one named composable prompt piece. Overhead wires trace live to every Project Manager, Coding Builder Bay, Specialist Agent, and System Ops station where Anvil injects it.".into(),
+                ),
+                fields: hub_fields,
+            }),
+        });
+
+        let banner_w = (hub_w - 2.4).clamp(11.0, 16.0);
+        let banner_x = (hub_w - banner_w) * 0.5;
+        let banner_sub = if total_wires > 0 {
+            format!(
+                "{enabled_count} ACTIVE · {total_wires} {}",
+                if total_wires == 1 { "WIRE" } else { "WIRES" }
+            )
+        } else {
+            format!("{enabled_count} CONFIGURED · NO TARGETS")
+        };
+        emit_roadside_banner(
+            primitives,
+            RoadsideBannerSpec {
+                id: "banner_contexts_hub".into(),
+                node_id: "contexts_hub".into(),
+                origin: hub_cell.add(banner_x, -0.78, 0.0),
+                w: banner_w,
+                d: 0.46,
+                h: 1.82,
+                post_h: 1.12,
+                facing: IsoDir::PosY,
+                headline: "LAWS & CONTEXTS".into(),
+                subtitle: Some(banner_sub),
+                accent: hub_accent.into(),
+                palette: if guardrail_count > 0 && law_count == 0 {
+                    IsoPalette::Orange
+                } else {
+                    IsoPalette::Blue
+                },
+                lamps: true,
+                anim: AnimHint::Static,
+                inspect: Some(InspectInfo {
+                    title: "Composable Contexts & Standing Laws Deck".into(),
+                    badge: format!("{total_wires} WIRES"),
+                    accent: hub_accent.into(),
+                    subtitle: Some(
+                        "Click any slab or wire to inspect & spotlight where that rule applies".into(),
+                    ),
+                    body: None,
+                    fields: vec![],
+                }),
+            },
+        );
+
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_contexts_hub".into(),
+            node_id: "contexts_hub".into(),
+            at: hub_cell.add(0.4, hub_d + 0.65, 0.0),
+            title: "LAWS & CONTEXTS".into(),
+            metric: Some(format!(
+                "{enabled_count} active · {total_wires} {}",
+                if total_wires == 1 { "wire" } else { "wires" }
+            )),
+            color: hub_accent.into(),
+        });
+
+        // Render each individual Context slab + pedestal + priority crown + wire socket jack
+        for (idx, ctx) in visible.iter().enumerate() {
+            let sx = start_x + (idx as f64) * (CONTEXT_SLAB_W + CONTEXT_SLAB_GAP);
+            let (pal, accent, slab_h) = ctx_style(ctx.kind, ctx.enabled);
+            let target_list = wired_targets_by_ctx
+                .get(&ctx.id)
+                .cloned()
+                .unwrap_or_default();
+            let wire_count = target_list.len();
+            let resolved_targets: Vec<String> = ctx
+                .resolved_targets()
+                .into_iter()
+                .map(|t| t.as_str().to_string())
+                .collect();
+            let kind_upper = ctx.kind.as_str().to_ascii_uppercase();
+
+            let slab_inspect = InspectInfo {
+                title: format!("{} ({})", ctx.name, ctx.id),
+                badge: if !ctx.enabled {
+                    "DISABLED".into()
+                } else {
+                    format!(
+                        "{kind_upper} · p{} · {} {}",
+                        ctx.priority,
+                        wire_count,
+                        if wire_count == 1 { "WIRE" } else { "WIRES" }
+                    )
+                },
+                accent: accent.into(),
+                subtitle: Some(if ctx.description.trim().is_empty() {
+                    format!(
+                        "scope={} · responsibility={}",
+                        ctx.scope.as_str(),
+                        ctx.responsibility.as_str()
+                    )
+                } else {
+                    ctx.description.clone()
+                }),
+                body: Some(ctx.directive.clone()),
+                fields: vec![
+                    (
+                        "Wired Into".into(),
+                        if target_list.is_empty() {
+                            if ctx.enabled {
+                                "(no matching harnesses on floor yet)".into()
+                            } else {
+                                "(disabled globally)".into()
+                            }
+                        } else {
+                            target_list.join(", ")
+                        },
+                    ),
+                    (
+                        "Resolved Targets".into(),
+                        resolved_targets.join(", "),
+                    ),
+                    ("Scope".into(), ctx.scope.as_str().to_string()),
+                    (
+                        "Responsibility".into(),
+                        ctx.responsibility.as_str().to_string(),
+                    ),
+                    (
+                        "Bundled Skills".into(),
+                        if ctx.skills.is_empty() {
+                            "(none)".into()
+                        } else {
+                            ctx.skills.join(", ")
+                        },
+                    ),
+                    (
+                        "Bound Projects".into(),
+                        if ctx.bound_projects.is_empty() {
+                            "(all non-excluded)".into()
+                        } else {
+                            ctx.bound_projects.join(", ")
+                        },
+                    ),
+                    (
+                        "Excluded Projects".into(),
+                        if ctx.excluded_projects.is_empty() {
+                            "(none)".into()
+                        } else {
+                            ctx.excluded_projects.join(", ")
+                        },
+                    ),
+                ],
+            };
+
+            // Riser pedestal
+            primitives.push(RenderPrimitive::Box {
+                id: format!("ctx_pedestal_{}", ctx.id),
+                node_id: "contexts_hub".into(),
+                x: sx,
+                y: hub_cell.y + 1.15,
+                z: 0.52,
+                w: CONTEXT_SLAB_W,
+                d: 4.05,
+                h: 0.36,
+                palette: IsoPalette::Grey,
+                opacity: if ctx.enabled { 0.94 } else { 0.58 },
+                dashed: !ctx.enabled,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(slab_inspect.clone()),
+            });
+
+            // Main sculpted Context Slab (ID prefix `ctx_slab_` lets IsoViewport spotlight its wires on hover/click!)
+            primitives.push(RenderPrimitive::Box {
+                id: format!("ctx_slab_{}", ctx.id),
+                node_id: "contexts_hub".into(),
+                x: sx + 0.2,
+                y: hub_cell.y + 1.4,
+                z: 0.88,
+                w: CONTEXT_SLAB_W - 0.4,
+                d: 3.45,
+                h: slab_h,
+                palette: pal,
+                opacity: if ctx.enabled { 0.98 } else { 0.62 },
+                dashed: !ctx.enabled,
+                struck: !ctx.enabled,
+                face_label: Some(ctx.short_label.clone()),
+                anim: AnimHint::Static,
+                inspect: Some(slab_inspect.clone()),
+            });
+
+            // Priority crown cap on top of slab
+            primitives.push(RenderPrimitive::Box {
+                id: format!("ctx_crown_{}", ctx.id),
+                node_id: "contexts_hub".into(),
+                x: sx + 1.25,
+                y: hub_cell.y + 1.75,
+                z: 0.88 + slab_h,
+                w: 2.1,
+                d: 1.05,
+                h: 0.42,
+                palette: if !ctx.enabled {
+                    IsoPalette::Grey
+                } else if ctx.kind == ContextKind::Guardrail {
+                    IsoPalette::Yellow
+                } else {
+                    IsoPalette::Dark
+                },
+                opacity: if ctx.enabled { 0.98 } else { 0.65 },
+                dashed: !ctx.enabled,
+                struck: false,
+                face_label: Some(if !ctx.enabled {
+                    "OFF".into()
+                } else if ctx.kind == ContextKind::Guardrail {
+                    format!("G·p{}", ctx.priority)
+                } else {
+                    format!("p{}", ctx.priority)
+                }),
+                anim: AnimHint::Static,
+                inspect: Some(slab_inspect.clone()),
+            });
+
+            // South conduit output jack socket where outgoing ContextWires leave
+            primitives.push(RenderPrimitive::Box {
+                id: format!("ctx_port_{}", ctx.id),
+                node_id: "contexts_hub".into(),
+                x: sx + (CONTEXT_SLAB_W - 1.3) * 0.5,
+                y: hub_cell.y + 5.2,
+                z: 0.52,
+                w: 1.3,
+                d: 0.85,
+                h: 0.54,
+                palette: if ctx.enabled && wire_count > 0 {
+                    pal
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: if ctx.enabled && wire_count > 0 { 1.0 } else { 0.65 },
+                dashed: !ctx.enabled || wire_count == 0,
+                struck: false,
+                face_label: Some(format!("{wire_count}")),
+                anim: AnimHint::Static,
+                inspect: Some(slab_inspect),
+            });
+        }
+
+        primitives.extend(wires);
+    }
+
     /// Emit the draggable 3D Cluster Mesh pad (`cluster_mesh`) visualizing the Leader host
     /// (`ubuntu-wsl`) and every peer machine (`archlinux`, `mac-studio`, etc.) side-by-side
     /// with live online status, platform badges, installed harnesses, JIT git bundle sync
@@ -9546,6 +10260,15 @@ impl IsoSceneEngine {
                     } else {
                         pc_auto_tools.join(", ")
                     },
+                ),
+                (
+                    "Applied Laws & Guardrails".into(),
+                    self.format_applied_contexts_field(
+                        agent.active_project_id.as_deref(),
+                        &agent.process_contexts,
+                        CompositionRole::Specialist,
+                        None,
+                    ),
                 ),
                 ("Runs".into(), agent.run_count.to_string()),
             ];

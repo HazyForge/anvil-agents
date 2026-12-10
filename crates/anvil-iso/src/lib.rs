@@ -40,11 +40,11 @@ pub use events::{
     QueueReceiptItemViz, VizEvent, VizEventKind, WorktreeViz,
 };
 pub use floor_layout::{
-    AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, FloorPlacer, OccupiedGroup, PlacementBias,
-    WT_BOARD_GAP, WT_BOARD_W, agent_hall_dimensions, core_group_local_bounds, fs_island_dimensions,
-    fs_island_local_bounds, fs_tree_plinth_dimensions, preferred_project_slot,
-    project_group_local_bounds, structural_primitive_bounds, sync_node_group_bounds,
-    worktree_board_dimensions,
+    AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, CONTEXT_SLAB_GAP, CONTEXT_SLAB_W, CONTEXTS_HUB_D,
+    FloorPlacer, OccupiedGroup, PlacementBias, WT_BOARD_GAP, WT_BOARD_W, agent_hall_dimensions,
+    contexts_hub_dimensions, core_group_local_bounds, fs_island_dimensions, fs_island_local_bounds,
+    fs_tree_plinth_dimensions, preferred_project_slot, project_group_local_bounds,
+    structural_primitive_bounds, sync_node_group_bounds, worktree_board_dimensions,
 };
 pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};
@@ -56,9 +56,10 @@ pub use render_ir::{
 };
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};
 pub use scene::{
-    BuilderSlotViz, ConfiguredTriggerViz, DaemonPeerViz, DaemonTopologyViz, GlobalAgentViz,
-    IsoSceneEngine, ProjectSignalViz, ReadOnlyPmConsultViz, RunTokenBreakdown, SceneMode,
-    SceneTelemetry, ScheduledTaskViz, SpecialistAgentViz, TokenUsageTotals, WORLD_ORIGIN,
+    BuilderSlotViz, ComposableContextsStateViz, ConfiguredTriggerViz, DaemonPeerViz,
+    DaemonTopologyViz, GlobalAgentViz, IsoSceneEngine, ProjectContextOverrideViz,
+    ProjectSignalViz, ReadOnlyPmConsultViz, RunTokenBreakdown, SceneMode, SceneTelemetry,
+    ScheduledTaskViz, SpecialistAgentViz, TokenUsageTotals, WORLD_ORIGIN,
     compute_run_tokens_from_events, default_node_anchors,
 };
 pub use sop::{IsoPalette, IsoSopBuilder, NodeTag};
