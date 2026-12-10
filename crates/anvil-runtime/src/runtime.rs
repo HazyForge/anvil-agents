@@ -965,11 +965,12 @@ impl AnvilRuntime {
                 let _ = registry.store().upsert_thread(&thread).await;
             }
         }
-        for raw_he in snapshot.harness_events_json {
-            if let Ok(he) = serde_json::from_value::<HarnessEventRecord>(raw_he) {
-                let _ = registry.store().upsert_harness_event(&he).await;
-            }
-        }
+        let harness_events: Vec<HarnessEventRecord> = snapshot
+            .harness_events_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<HarnessEventRecord>(v).ok())
+            .collect();
+        let _ = registry.store().upsert_harness_events_batch(&harness_events).await;
         for raw_profile in snapshot.agent_profiles_json {
             if let Ok(profile) = serde_json::from_value::<AgentProfile>(raw_profile) {
                 let _ = registry.store().upsert_agent_profile(&profile).await;
@@ -999,10 +1000,8 @@ impl AnvilRuntime {
                 .await;
         }
 
-        // 5. Hydrate daemon event log & pending replies.
-        for env in snapshot.events {
-            let _ = self.daemon_store.insert_replicated_event(&env)?;
-        }
+        // 5. Hydrate daemon event log (in one atomic SQLite transaction) & pending replies.
+        let _ = self.daemon_store.insert_replicated_events_batch(&snapshot.events)?;
         for pending in snapshot.pending_replies {
             let _ = self.daemon_store.upsert_pending_reply(&pending);
         }
@@ -5080,11 +5079,16 @@ impl AnvilRuntime {
                 let _ = self.registry().store().upsert_thread(&thread).await;
             }
         }
-        for raw_he in snapshot.harness_events_json {
-            if let Ok(he) = serde_json::from_value::<HarnessEventRecord>(raw_he) {
-                let _ = self.registry().store().upsert_harness_event(&he).await;
-            }
-        }
+        let harness_events: Vec<HarnessEventRecord> = snapshot
+            .harness_events_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<HarnessEventRecord>(v).ok())
+            .collect();
+        let _ = self
+            .registry()
+            .store()
+            .upsert_harness_events_batch(&harness_events)
+            .await;
         for raw_profile in snapshot.agent_profiles_json {
             if let Ok(profile) = serde_json::from_value::<AgentProfile>(raw_profile) {
                 let _ = self.registry().store().upsert_agent_profile(&profile).await;
@@ -5115,11 +5119,8 @@ impl AnvilRuntime {
                 .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
                 .await;
         }
-        for env in snapshot.events {
-            let inserted = self.daemon_store.insert_replicated_event(&env)?;
-            if inserted {
-                let _ = self.events_tx.send(env);
-            }
+        for env in self.daemon_store.insert_replicated_events_batch(&snapshot.events)? {
+            let _ = self.events_tx.send(env);
         }
         for pending in snapshot.pending_replies {
             let _ = self.daemon_store.upsert_pending_reply(&pending);

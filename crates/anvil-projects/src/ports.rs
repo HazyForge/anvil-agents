@@ -121,6 +121,14 @@ pub trait ProjectStore: Send + Sync {
     /// (used for profile switching and snapshot restore).
     async fn upsert_harness_event(&self, record: &HarnessEventRecord) -> Result<()>;
 
+    /// Batch-insert or replace harness event records in one transaction (used during snapshot restore).
+    async fn upsert_harness_events_batch(&self, records: &[HarnessEventRecord]) -> Result<()> {
+        for rec in records {
+            self.upsert_harness_event(rec).await?;
+        }
+        Ok(())
+    }
+
     /// Query stored verbatim harness events for a project (`seq > after_seq`, ascending, capped at `limit`).
     async fn list_harness_events(
         &self,

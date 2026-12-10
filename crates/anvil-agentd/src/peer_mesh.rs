@@ -744,7 +744,7 @@ impl PeerMeshManager {
         if !self.snapshot_synced.load(Ordering::SeqCst) || head.seq == 0 {
             let fetch_snap = |target_base: &str| {
                 let snap_url = format!("{target_base}/v1/peer/snapshot");
-                let mut req = self.http.get(&snap_url).timeout(Duration::from_secs(5));
+                let mut req = self.http.get(&snap_url).timeout(Duration::from_secs(30));
                 if let Some(tok) = &self.cluster_token {
                     req = req.header(CLUSTER_TOKEN_HEADER, tok);
                 }

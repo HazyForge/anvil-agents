@@ -1028,6 +1028,55 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    async fn upsert_harness_events_batch(&self, records: &[HarnessEventRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let records = records.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO harness_events (
+                            project_id, seq, thread_id, worker_id, harness_kind, lease_id,
+                            stack_revision, event_type, summary, raw_json, timestamp
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                         ON CONFLICT(project_id, seq) DO UPDATE SET
+                            thread_id = excluded.thread_id,
+                            worker_id = excluded.worker_id,
+                            harness_kind = excluded.harness_kind,
+                            lease_id = excluded.lease_id,
+                            stack_revision = excluded.stack_revision,
+                            event_type = excluded.event_type,
+                            summary = excluded.summary,
+                            raw_json = excluded.raw_json,
+                            timestamp = excluded.timestamp",
+                    )
+                    .map_err(sqlite_err)?;
+                for record in &records {
+                    stmt.execute(params![
+                        record.project_id.as_str(),
+                        record.seq as i64,
+                        &record.thread_id,
+                        record.worker_id.as_str(),
+                        record.harness_kind.as_str(),
+                        &record.lease_id,
+                        record.stack_revision as i64,
+                        &record.event_type,
+                        &record.summary,
+                        &record.raw_json,
+                        format_ts(&record.timestamp),
+                    ])
+                    .map_err(sqlite_err)?;
+                }
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn list_harness_events(
         &self,
         project_id: &ProjectId,
