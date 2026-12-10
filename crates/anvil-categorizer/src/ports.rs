@@ -30,6 +30,11 @@ pub trait BurstCategorizer: Send + Sync {
         None
     }
 
+    /// Live dynamic model identifier for this categorizer (honors per-building runtime overrides).
+    fn resolved_model_name(&self) -> Option<String> {
+        self.model_name().map(str::to_string)
+    }
+
     async fn categorize(
         &self,
         burst: &MessageBurst,
@@ -56,6 +61,11 @@ pub trait ResponseSpeaker: Send + Sync {
     /// Configured model identifier for this responder, if known (`None` renders explicitly as `unknown`).
     fn model_name(&self) -> Option<&str> {
         None
+    }
+
+    /// Live dynamic model identifier for a responder lane (`"lane_q"`, `"lane_unsure"`, or `"project_manager:<id>"`).
+    fn resolved_model_name(&self, _slot: &str) -> Option<String> {
+        self.model_name().map(str::to_string)
     }
 
     async fn answer_general(

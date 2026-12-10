@@ -300,6 +300,18 @@ export const bridgeApi = {
       harness,
       persist,
     }),
+  getBuildingModels: () =>
+    getJson<{ ok: boolean; models: Record<string, string>; default_model: string }>(
+      "/api/models/buildings"
+    ),
+  setBuildingModel: (slot: string, model: string | null) =>
+    postJson<{ ok: boolean; models: Record<string, string>; default_model: string }>(
+      "/api/models/building",
+      {
+        slot,
+        model: model && model.trim() ? model.trim() : null,
+      }
+    ),
   getDaemonStatus: () =>
     getJson<{ attached: boolean; daemon: DaemonHealthSnapshot | null }>("/api/daemon/status"),
   getDaemonCluster: () =>

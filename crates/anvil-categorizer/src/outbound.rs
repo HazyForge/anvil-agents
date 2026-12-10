@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
 use crate::error::{CategorizerError, Result};
+use crate::model_factory::{BuildingModelRegistry, DynamicModel, SLOT_OUTBOUND_COMPOSER};
 use crate::ports::SpeakerOutput;
 use crate::types::strict_openai_schema;
 
@@ -1013,6 +1014,11 @@ pub trait OutboundComposer: Send + Sync {
         None
     }
 
+    /// Live dynamic model identifier (honors per-building runtime overrides).
+    fn resolved_model_name(&self) -> Option<String> {
+        self.model_name().map(str::to_string)
+    }
+
     async fn compose(
         &self,
         items: &[OutboundItem],
@@ -1051,6 +1057,7 @@ pub trait OutboundComposer: Send + Sync {
 /// Real LLM-backed [`OutboundComposer`] built on bare [`harness::Harness`] + [`JsonSchemaHook`].
 pub struct HarnessOutboundComposer<M: Model + Clone + 'static> {
     model: M,
+    building_models: Option<BuildingModelRegistry>,
     schema: serde_json::Value,
 }
 
@@ -1058,7 +1065,26 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
     pub fn new(model: M) -> Self {
         Self {
             model,
+            building_models: None,
             schema: strict_openai_schema::<StrictOutboundCompose>(),
+        }
+    }
+
+    pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
+        self.building_models = Some(registry);
+        self
+    }
+
+    fn active_model(&self) -> DynamicModel {
+        match &self.building_models {
+            Some(reg) => {
+                if reg.override_for_slot(SLOT_OUTBOUND_COMPOSER).is_some() {
+                    DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_OUTBOUND_COMPOSER))
+                } else {
+                    DynamicModel::from_model(self.model.clone())
+                }
+            }
+            None => DynamicModel::from_model(self.model.clone()),
         }
     }
 
@@ -1086,7 +1112,9 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
             format!("scoped prompt built ({} chars)", prompt.len()),
         );
 
-        let mut builder = Harness::builder(self.model.clone())
+        let active_model = self.active_model();
+        let fallback_name = active_model.name().trim().to_string();
+        let mut builder = Harness::builder(active_model)
             .system_prompt(OUTBOUND_COMPOSER_PROMPT)
             .hook(JsonSchemaHook::new(
                 "anvil_outbound_compose",
@@ -1106,15 +1134,8 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
         let model = response_model(&out.final_message)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let configured = self.model.name().trim();
-                if configured.is_empty() {
-                    None
-                } else {
-                    Some(configured)
-                }
-            })
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
 
         let raw = out.final_message.content.trim();
         let json_str = strip_markdown_json_fence(raw);
@@ -1140,6 +1161,15 @@ impl<M: Model + Clone + 'static> OutboundComposer for HarnessOutboundComposer<M>
     fn model_name(&self) -> Option<&str> {
         let name = self.model.name().trim();
         if name.is_empty() { None } else { Some(name) }
+    }
+
+    fn resolved_model_name(&self) -> Option<String> {
+        if let Some(ref reg) = self.building_models
+            && let Some(ov) = reg.override_for_slot(SLOT_OUTBOUND_COMPOSER)
+        {
+            return Some(ov);
+        }
+        self.model_name().map(str::to_string)
     }
 
     async fn compose(
@@ -1729,7 +1759,7 @@ async fn run_composer_and_deliver(
     flush_started: Instant,
 ) -> Option<OutboundDelivery> {
     let call_id = format!("compose-{batch_id}");
-    let configured_model = composer.and_then(|c| c.model_name()).map(str::to_string);
+    let configured_model = composer.and_then(|c| c.resolved_model_name());
     let anchors_offered = verified_anchors.len();
 
     let _ = events.send(OutboundBusEvent::ComposeStarted {

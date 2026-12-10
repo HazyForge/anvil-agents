@@ -149,6 +149,11 @@ pub trait ProjectStackOrganizer: Send + Sync {
         None
     }
 
+    /// Live dynamic model identifier for one project's Project AI Building.
+    fn resolved_model_name(&self, _project_id: &ProjectId) -> Option<String> {
+        self.model_name().map(str::to_string)
+    }
+
     async fn organize(
         &self,
         req: ProjectOrganizeRequest,

@@ -56,6 +56,8 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         )
         .route("/api/harnesses", get(list_harnesses))
         .route("/api/harnesses/persist-sessions", post(set_harness_persist_sessions))
+        .route("/api/models/buildings", get(get_building_models))
+        .route("/api/models/building", post(set_building_model))
         .route("/api/editors", get(list_editors))
         .route("/api/fs/browse", get(browse_local_fs))
         .route("/api/state", get(state_snapshot))
@@ -1182,6 +1184,44 @@ async fn project_lease(
                 })),
             )
         }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetBuildingModelReq {
+    slot: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn get_building_models(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.get_building_models().await {
+        Ok((models, default_model)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "models": models,
+                "default_model": default_model,
+            })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn set_building_model(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SetBuildingModelReq>,
+) -> impl IntoResponse {
+    match bridge.set_building_model(req.slot, req.model).await {
+        Ok((models, default_model)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "models": models,
+                "default_model": default_model,
+            })),
+        ),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

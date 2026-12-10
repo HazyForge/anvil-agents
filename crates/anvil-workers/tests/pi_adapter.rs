@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use anvil_projects::{HarnessKind, ProjectId, WorkerId, WorkspaceBinding};
 use anvil_workers::{
-    CanonicalThreadEvent, PiLocalAdapter, WorkerHarnessAdapter, WorkerRegistry,
-    discover_pi_external_sessions, encode_pi_session_dir_name, parse_git_status_changed_files,
-    parse_pi_rpc_event, split_provider_model, summarize_pi_raw_event,
+    CanonicalThreadEvent, DEFAULT_PI_MODEL, PiLocalAdapter, WorkerHarnessAdapter, WorkerRegistry,
+    discover_pi_external_sessions, encode_pi_session_dir_name, normalize_pi_model,
+    parse_git_status_changed_files, parse_pi_rpc_event, split_provider_model,
+    summarize_pi_raw_event,
 };
 use serde_json::json;
 
@@ -15,10 +16,35 @@ fn pi_session_dir_encoding_and_model_splitting_match_pi_spec() {
         "--home-palehazy-CodingFiles-HAZYFORGE-hazy-trade--"
     );
     assert_eq!(
+        split_provider_model("google-ai-ultra/gemini-4-neon"),
+        (Some("google-ai-ultra"), "gemini-4-neon")
+    );
+    assert_eq!(
         split_provider_model("openai-codex/gpt-6.2-sol"),
         (Some("openai-codex"), "gpt-6.2-sol")
     );
     assert_eq!(split_provider_model("gpt-6.2-sol"), (None, "gpt-6.2-sol"));
+    assert_eq!(DEFAULT_PI_MODEL, "google-ai-ultra/gemini-4-neon");
+    assert_eq!(HarnessKind::Pi.default_model(), "google-ai-ultra/gemini-4-neon");
+    assert_eq!(normalize_pi_model(""), "google-ai-ultra/gemini-4-neon");
+    assert_eq!(normalize_pi_model("gemini-4-neon"), "google-ai-ultra/gemini-4-neon");
+    assert_eq!(
+        normalize_pi_model("gemini-4-hydrogen:high"),
+        "google-ai-ultra/gemini-4-hydrogen:high"
+    );
+    assert_eq!(normalize_pi_model("carbon"), "google-ai-ultra/gemini-4-carbon");
+    assert_eq!(
+        normalize_pi_model("gemini-3.5-flash-lite"),
+        "google-ai-ultra/gemini-3.5-flash-lite"
+    );
+    assert_eq!(
+        normalize_pi_model("google/gemini-4-neon"),
+        "google/gemini-4-neon"
+    );
+    assert_eq!(
+        normalize_pi_model("openai-codex/gpt-6.2-sol"),
+        "openai-codex/gpt-6.2-sol"
+    );
 }
 
 #[test]

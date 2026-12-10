@@ -17,15 +17,16 @@ use crate::floor_layout::{
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
 use crate::render_ir::{
-    AnimHint, BeltChevronStyle, BeltRailStyle, CourierMissionViz, DraggableNodeInfo, InspectInfo,
-    IsoBounds, IsoDir, ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
+    AnimHint, BeltChevronStyle, BeltRailStyle, BuildingModelTarget, CourierMissionViz,
+    DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir, ParcelShape, RenderPrimitive, RenderScene,
+    RouteDecisionViz, SplitterExit,
 };
 use crate::rules::BehaviorOp;
 use crate::scene::{
     BuilderSlotViz, BurstBeltStatus, DaemonTopologyViz, FactoryCapabilityCallViz, IsoSceneEngine,
-    LlmCallSiteState, ProjectVizState, ancestor_dirs, effective_builder_slots,
-    effective_staged_worktree_index, effective_worktrees, keep_worktree_in_view, palette_for_part,
-    project_palette, render_template,
+    LlmCallSiteState, ProjectVizState, ancestor_dirs, default_model_for_harness,
+    effective_builder_slots, effective_staged_worktree_index, effective_worktrees,
+    keep_worktree_in_view, palette_for_part, project_palette, render_template,
 };
 use crate::sop::IsoPalette;
 
@@ -271,6 +272,7 @@ impl IsoSceneEngine {
         let mut nodes: Vec<DraggableNodeInfo> = Vec::new();
         let mut primitives: Vec<RenderPrimitive> = Vec::new();
         let mut courier_missions: Vec<CourierMissionViz> = Vec::new();
+        let mut building_models: Vec<BuildingModelTarget> = Vec::new();
 
         let history_cell = self.anchor("history", IsoCoord::new(-13.0, 0.0, 0.0));
         let belt_cell = self.anchor("belt", IsoCoord::new(19.0, 0.0, 0.0));
@@ -1419,6 +1421,8 @@ impl IsoSceneEngine {
                 .map(|c| format!("{}c · {} out", c.clause_count, c.output_tokens)),
             _ => Some("idle".to_string()),
         };
+        let (cat_call_eff, cat_is_override) =
+            self.effective_llm_call_state("categorizer", &self.categorizer_call);
         emit_llm_building(
             &mut primitives,
             LlmBuildingSpec {
@@ -1431,11 +1435,22 @@ impl IsoSceneEngine {
                 building_title: "Categorizer AI Building (Cutter & Router)",
                 building_subtitle: "Reads GlobalProjectContext + History tail -> strict JSON clauses",
                 accent: "#15803d",
-                state: &self.categorizer_call,
+                state: &cat_call_eff,
                 detail_override: cat_detail,
                 context_fallback: "Reads GlobalProjectContext + recent History Stack",
             },
         );
+        building_models.push(BuildingModelTarget {
+            id: "categorizer".into(),
+            kind: "llm_building".into(),
+            label: "Categorizer AI Building".into(),
+            target_id: "categorizer".into(),
+            harness: None,
+            current_model: cat_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: cat_is_override,
+            linked_prim_ids: llm_building_prim_ids("machine_categorizer"),
+        });
         emit_mini_factory_tool_board(
             &mut primitives,
             MiniFactoryToolBoardSpec {
@@ -1725,6 +1740,8 @@ impl IsoSceneEngine {
             )),
             _ => Some("idle (2+ only)".to_string()),
         };
+        let (comp_call_eff, comp_is_override) =
+            self.effective_llm_call_state("outbound_composer", &self.outbound_composer_call);
         emit_llm_building(
             &mut primitives,
             LlmBuildingSpec {
@@ -1737,11 +1754,22 @@ impl IsoSceneEngine {
                 building_title: "Outbound Bus Composer AI Building",
                 building_subtitle: "Single LLM call ONLY when 2+ compatible outbound items arrive together",
                 accent: "#15803d",
-                state: &self.outbound_composer_call,
+                state: &comp_call_eff,
                 detail_override: composer_detail,
                 context_fallback: "Idle for single-item passthrough (zero extra LLM calls). Activates on 2+ compatible items and falls back to originals on failure.",
             },
         );
+        building_models.push(BuildingModelTarget {
+            id: "outbound_composer".into(),
+            kind: "llm_building".into(),
+            label: "Outbound Bus Composer AI".into(),
+            target_id: "outbound_composer".into(),
+            harness: None,
+            current_model: comp_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: comp_is_override,
+            linked_prim_ids: llm_building_prim_ids("outbound_composer"),
+        });
         emit_mini_factory_tool_board(
             &mut primitives,
             MiniFactoryToolBoardSpec {
@@ -3223,9 +3251,15 @@ impl IsoSceneEngine {
             });
 
             // Dedicated Project Agent / Q&A AI Building (reuses distinct green Model Box + ModelTag when answering!)
-            let proj_call = self.project_calls.get(&proj.id).cloned().unwrap_or_default();
+            let pm_slot = format!("project_manager:{}", proj.id);
+            let raw_proj_call = self.project_calls.get(&proj.id).cloned().unwrap_or_default();
+            let (proj_call, proj_is_override) =
+                self.effective_llm_call_state(&pm_slot, &raw_proj_call);
             let proj_call_active = proj_call.is_calling();
-            let proj_has_call = proj_call.total_calls > 0 || proj_call_active || proj_call.status == "failed";
+            let proj_has_call = proj_call.total_calls > 0
+                || proj_call_active
+                || proj_call.status == "failed"
+                || proj_call.model.is_some();
 
             // Architectural housing + dark compute pedestal + distinct green Model Box
             primitives.push(RenderPrimitive::Box {
@@ -3352,6 +3386,22 @@ impl IsoSceneEngine {
                     inspect: Some(proj_model_inspect),
                 });
             }
+            building_models.push(BuildingModelTarget {
+                id: pm_slot.clone(),
+                kind: "llm_building".into(),
+                label: format!("Project AI Building — {}", proj.name),
+                target_id: pm_slot,
+                harness: None,
+                current_model: proj_call.model_label().to_string(),
+                default_model: self.default_llm_model.clone(),
+                is_override: proj_is_override,
+                linked_prim_ids: vec![
+                    format!("pagent_housing_{}", proj.id),
+                    format!("pagent_base_{}", proj.id),
+                    format!("pagent_cube_{}", proj.id),
+                    format!("pagent_model_tag_{}", proj.id),
+                ],
+            });
             // Active LLM -> Tool Deck conduit (illuminates bright orange when the LLM chooses a tool!)
             primitives.push(RenderPrimitive::Connector {
                 id: format!("conn_proj_tooldeck_{}", proj.id),
@@ -4719,12 +4769,94 @@ impl IsoSceneEngine {
                     slot.owned_paths.join(", ")
                 };
 
-                primitives.push(RenderPrimitive::Box {
-                    id: if idx == 0 {
-                        format!("pbuilder_pad_{}", proj.id)
+                let bay_pad_id = if idx == 0 {
+                    format!("pbuilder_pad_{}", proj.id)
+                } else {
+                    format!("pbuilder_bay_{}_{}_pad", proj.id, slot.harness)
+                };
+                let bay_inspect = InspectInfo {
+                    title: format!(
+                        "Builder Bay · {}{}{} — {}",
+                        slot.harness.to_ascii_uppercase(),
+                        if slot_is_ro { " [RO]" } else { "" },
+                        role_label
+                            .as_deref()
+                            .map(|r| format!(" [{r}]"))
+                            .unwrap_or_default(),
+                        proj.id
+                    ),
+                    badge: bay_badge,
+                    accent: if slot_err || slot_offline {
+                        "#dc2626".into()
+                    } else if slot_busy {
+                        "#ea580c".into()
                     } else {
-                        format!("pbuilder_bay_{}_{}_pad", proj.id, slot.harness)
+                        sig_accent.into()
                     },
+                    subtitle: Some(format!(
+                        "{} · {} @ {}",
+                        slot.harness, slot.model, slot_worker_display
+                    )),
+                    body: Some(if !slot.rolling_summary.trim().is_empty() {
+                        slot.rolling_summary.clone()
+                    } else if builder_bound {
+                        "Isolated managed coding harness bay; every emitted JSONL record is captured verbatim.".into()
+                    } else {
+                        "Waiting for git_repo property to be bound before launching coding builder.".into()
+                    }),
+                    fields: vec![
+                        ("Harness".into(), slot.harness.clone()),
+                        ("Model".into(), slot.model.clone()),
+                        ("Access".into(), slot.access.clone()),
+                        ("Context Policy".into(), slot.context_policy.clone()),
+                        (
+                            "Applied Contexts".into(),
+                            self.format_applied_contexts_field(
+                                Some(&proj.id),
+                                &[],
+                                CompositionRole::Builder,
+                                Some(&slot.harness),
+                            ),
+                        ),
+                        (
+                            "Composed Skills".into(),
+                            if slot.skills.is_empty() {
+                                "(none)".into()
+                            } else {
+                                slot.skills.join(", ")
+                            },
+                        ),
+                        (
+                            "Role".into(),
+                            role_label.clone().unwrap_or_else(|| "(general)".into()),
+                        ),
+                        ("Owned Paths".into(), owned_summary.clone()),
+                        ("Host".into(), slot_worker_display.clone()),
+                        (
+                            "Workspace".into(),
+                            slot.worktree_path
+                                .clone()
+                                .or_else(|| proj.workspace_path.clone())
+                                .unwrap_or_else(|| "(unbound)".into()),
+                        ),
+                        (
+                            "Active Tool".into(),
+                            slot.active_tool
+                                .clone()
+                                .unwrap_or_else(|| "none".into()),
+                        ),
+                        (
+                            "Claimed Items".into(),
+                            if slot.claimed_work_ids.is_empty() {
+                                "(none)".into()
+                            } else {
+                                slot.claimed_work_ids.join(", ")
+                            },
+                        ),
+                    ],
+                };
+                primitives.push(RenderPrimitive::Box {
+                    id: bay_pad_id.clone(),
                     node_id: node_key.clone(),
                     x: bay_x,
                     y: pcell.y + 25.6,
@@ -4738,87 +4870,7 @@ impl IsoSceneEngine {
                     struck: false,
                     face_label: None,
                     anim: AnimHint::Static,
-                    inspect: Some(InspectInfo {
-                        title: format!(
-                            "Builder Bay · {}{}{} — {}",
-                            slot.harness.to_ascii_uppercase(),
-                            if slot_is_ro { " [RO]" } else { "" },
-                            role_label
-                                .as_deref()
-                                .map(|r| format!(" [{r}]"))
-                                .unwrap_or_default(),
-                            proj.id
-                        ),
-                        badge: bay_badge,
-                        accent: if slot_err || slot_offline {
-                            "#dc2626".into()
-                        } else if slot_busy {
-                            "#ea580c".into()
-                        } else {
-                            sig_accent.into()
-                        },
-                        subtitle: Some(format!(
-                            "{} · {} @ {}",
-                            slot.harness, slot.model, slot_worker_display
-                        )),
-                        body: Some(if !slot.rolling_summary.trim().is_empty() {
-                            slot.rolling_summary.clone()
-                        } else if builder_bound {
-                            "Isolated managed coding harness bay; every emitted JSONL record is captured verbatim.".into()
-                        } else {
-                            "Waiting for git_repo property to be bound before launching coding builder.".into()
-                        }),
-                        fields: vec![
-                            ("Harness".into(), slot.harness.clone()),
-                            ("Model".into(), slot.model.clone()),
-                            ("Access".into(), slot.access.clone()),
-                            ("Context Policy".into(), slot.context_policy.clone()),
-                            (
-                                "Applied Contexts".into(),
-                                self.format_applied_contexts_field(
-                                    Some(&proj.id),
-                                    &[],
-                                    CompositionRole::Builder,
-                                    Some(&slot.harness),
-                                ),
-                            ),
-                            (
-                                "Composed Skills".into(),
-                                if slot.skills.is_empty() {
-                                    "(none)".into()
-                                } else {
-                                    slot.skills.join(", ")
-                                },
-                            ),
-                            (
-                                "Role".into(),
-                                role_label.clone().unwrap_or_else(|| "(general)".into()),
-                            ),
-                            ("Owned Paths".into(), owned_summary.clone()),
-                            ("Host".into(), slot_worker_display.clone()),
-                            (
-                                "Workspace".into(),
-                                slot.worktree_path
-                                    .clone()
-                                    .or_else(|| proj.workspace_path.clone())
-                                    .unwrap_or_else(|| "(unbound)".into()),
-                            ),
-                            (
-                                "Active Tool".into(),
-                                slot.active_tool
-                                    .clone()
-                                    .unwrap_or_else(|| "none".into()),
-                            ),
-                            (
-                                "Claimed Items".into(),
-                                if slot.claimed_work_ids.is_empty() {
-                                    "(none)".into()
-                                } else {
-                                    slot.claimed_work_ids.join(", ")
-                                },
-                            ),
-                        ],
-                    }),
+                    inspect: Some(bay_inspect.clone()),
                 });
 
                 // B. Front Illuminated Status Bezel Strip along south lip
@@ -5202,18 +5254,39 @@ impl IsoSceneEngine {
                 } else {
                     pcell.add(10.8, 27.6, 2.85)
                 };
+                let builder_tag_id = if idx == 0 {
+                    format!("pbuilder_model_tag_{}", proj.id)
+                } else {
+                    format!("pbuilder_model_tag_{}_{}", proj.id, slot.harness)
+                };
                 primitives.push(RenderPrimitive::ModelTag {
-                    id: if idx == 0 {
-                        format!("pbuilder_model_tag_{}", proj.id)
-                    } else {
-                        format!("pbuilder_model_tag_{}_{}", proj.id, slot.harness)
-                    },
+                    id: builder_tag_id.clone(),
                     node_id: node_key.clone(),
                     at: tag_anchor,
                     model_label: format!("{} · {}", slot.harness, short_model),
                     status: builder_tag_status.to_string(),
                     detail: builder_tag_detail,
-                    inspect: None,
+                    inspect: Some(bay_inspect),
+                });
+                let default_h_model = default_model_for_harness(&slot.harness);
+                building_models.push(BuildingModelTarget {
+                    id: if idx == 0 {
+                        format!("builder:{}", proj.id)
+                    } else {
+                        format!("builder:{}:{}", proj.id, slot.harness)
+                    },
+                    kind: "builder".into(),
+                    label: format!(
+                        "Builder Bay · {} — {}",
+                        slot.harness.to_ascii_uppercase(),
+                        proj.name
+                    ),
+                    target_id: proj.id.clone(),
+                    harness: Some(slot.harness.clone()),
+                    current_model: slot.model.clone(),
+                    default_model: Some(default_h_model.clone()),
+                    is_override: slot.model != default_h_model,
+                    linked_prim_ids: vec![bay_pad_id, builder_tag_id],
                 });
             }
 
@@ -5360,6 +5433,7 @@ impl IsoSceneEngine {
                 &mut nodes,
                 &mut primitives,
                 &mut courier_missions,
+                &mut building_models,
             );
         }
 
@@ -5704,6 +5778,7 @@ impl IsoSceneEngine {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let (q_call_eff, q_is_override) = self.effective_llm_call_state("lane_q", &self.q_call);
         emit_llm_building(
             &mut primitives,
             LlmBuildingSpec {
@@ -5716,11 +5791,22 @@ impl IsoSceneEngine {
                 building_title: "General Q AI Building",
                 building_subtitle: "Answers general & cross-project questions using live GlobalProjectContext",
                 accent: "#0e7490",
-                state: &self.q_call,
+                state: &q_call_eff,
                 detail_override: None,
                 context_fallback: &q_context_fallback,
             },
         );
+        building_models.push(BuildingModelTarget {
+            id: "lane_q".into(),
+            kind: "llm_building".into(),
+            label: "General Q AI Building".into(),
+            target_id: "lane_q".into(),
+            harness: None,
+            current_model: q_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: q_is_override,
+            linked_prim_ids: llm_building_prim_ids("lane_q_ai"),
+        });
         emit_mini_factory_tool_board(
             &mut primitives,
             MiniFactoryToolBoardSpec {
@@ -5967,6 +6053,8 @@ impl IsoSceneEngine {
                 animated: true,
             });
         }
+        let (unsure_call_eff, unsure_is_override) =
+            self.effective_llm_call_state("lane_unsure", &self.unsure_call);
         emit_llm_building(
             &mut primitives,
             LlmBuildingSpec {
@@ -5979,11 +6067,22 @@ impl IsoSceneEngine {
                 building_title: "? Lookback Clarifier AI Building",
                 building_subtitle: "Drafts clarifying questions in Chat before mutating any project",
                 accent: "#b45309",
-                state: &self.unsure_call,
+                state: &unsure_call_eff,
                 detail_override: None,
                 context_fallback: &q_context_fallback,
             },
         );
+        building_models.push(BuildingModelTarget {
+            id: "lane_unsure".into(),
+            kind: "llm_building".into(),
+            label: "? Lookback Clarifier AI".into(),
+            target_id: "lane_unsure".into(),
+            harness: None,
+            current_model: unsure_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: unsure_is_override,
+            linked_prim_ids: llm_building_prim_ids("lane_unsure_ai"),
+        });
         emit_mini_factory_tool_board(
             &mut primitives,
             MiniFactoryToolBoardSpec {
@@ -6292,6 +6391,8 @@ impl IsoSceneEngine {
                 animated: true,
             });
         }
+        let (ops_call_eff, ops_is_override) =
+            self.effective_llm_call_state("system_ops", &self.ops_call);
         emit_llm_building(
             &mut primitives,
             LlmBuildingSpec {
@@ -6305,11 +6406,22 @@ impl IsoSceneEngine {
                 building_subtitle:
                     "Tool-calling primitive gate for internal config, mesh debugging, and connecting peer nodes",
                 accent: "#0284c7",
-                state: &self.ops_call,
+                state: &ops_call_eff,
                 detail_override: None,
                 context_fallback: "Live cluster topology, mesh adapters, peer capabilities & daemon config",
             },
         );
+        building_models.push(BuildingModelTarget {
+            id: "system_ops".into(),
+            kind: "llm_building".into(),
+            label: "System Ops & Cluster AI".into(),
+            target_id: "system_ops".into(),
+            harness: None,
+            current_model: ops_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: ops_is_override,
+            linked_prim_ids: llm_building_prim_ids("lane_ops_ai"),
+        });
         emit_mini_factory_tool_board(
             &mut primitives,
             MiniFactoryToolBoardSpec {
@@ -8078,6 +8190,7 @@ impl IsoSceneEngine {
             routes,
             active_route_id: self.latest_route_id.clone(),
             courier_missions,
+            building_models,
         }
     }
 
@@ -9997,6 +10110,7 @@ impl IsoSceneEngine {
         nodes: &mut Vec<DraggableNodeInfo>,
         primitives: &mut Vec<RenderPrimitive>,
         courier_missions: &mut Vec<CourierMissionViz>,
+        building_models: &mut Vec<BuildingModelTarget>,
     ) {
         let (floor_w, floor_d) = agent_hall_dimensions(agent_ids.len());
         if floor_w <= 0.0 {
@@ -10563,10 +10677,12 @@ impl IsoSceneEngine {
                 .and_then(|pid| self.project_calls.get(pid))
                 .and_then(|c| c.model.clone())
                 .or_else(|| self.categorizer_call.model.clone());
-            let resolved_model = agent
+            let explicit_agent_model = agent
                 .model
                 .clone()
-                .filter(|m| !m.trim().is_empty())
+                .filter(|m| !m.trim().is_empty());
+            let resolved_model = explicit_agent_model
+                .clone()
                 .or_else(|| {
                     llm_turn_cap
                         .and_then(|c| c.result_summary.as_deref())
@@ -10575,7 +10691,8 @@ impl IsoSceneEngine {
                         .filter(|s| !s.is_empty() && *s != "model")
                         .map(str::to_string)
                 })
-                .or(pm_fallback_model);
+                .or(pm_fallback_model)
+                .or_else(|| self.default_llm_model.clone());
 
             let llm_status = if is_running {
                 "calling"
@@ -10629,11 +10746,12 @@ Trigger: {trigger_summary}",
                 error: is_err.then(|| agent.summary.clone()),
             };
 
+            let spec_prefix = format!("spec_llm_global_{profile_id}");
             let llm_origin = IsoCoord::new(bx + 2.95, by + 2.45, 0.66);
             emit_llm_building(
                 primitives,
                 LlmBuildingSpec {
-                    prefix: &format!("spec_llm_global_{profile_id}"),
+                    prefix: &spec_prefix,
                     node_id: &hall_node_id,
                     origin: llm_origin,
                     w: 4.6,
@@ -10649,6 +10767,17 @@ Trigger: {trigger_summary}",
                     context_fallback: &description,
                 },
             );
+            building_models.push(BuildingModelTarget {
+                id: format!("agent_profile:{profile_id}"),
+                kind: "agent_profile".into(),
+                label: format!("{} (Agent Hall)", agent.profile_name),
+                target_id: profile_id.clone(),
+                harness: None,
+                current_model: spec_llm_state.model_label().to_string(),
+                default_model: self.default_llm_model.clone(),
+                is_override: explicit_agent_model.is_some(),
+                linked_prim_ids: llm_building_prim_ids(&spec_prefix),
+            });
 
             // 4b. West Flank Architectural Personality Prop (unique 3D silhouette per persona!)
             let (prop_base_h, prop_top_h, prop_face, prop_title) = match prop_kind {
@@ -12267,6 +12396,15 @@ fn build_llm_call_inspect(
 /// 2. Dark compute pedestal (`IsoPalette::Dark`)
 /// 3. Distinct Green Model Box (`IsoPalette::Green`) representing the real LLM model
 /// 4. Crisp readable [`RenderPrimitive::ModelTag`] displaying the real model name or explicit `unknown`
+fn llm_building_prim_ids(prefix: &str) -> Vec<String> {
+    vec![
+        format!("{prefix}_housing"),
+        format!("{prefix}_plinth"),
+        format!("{prefix}_model"),
+        format!("{prefix}_model_tag"),
+    ]
+}
+
 fn emit_llm_building(out: &mut Vec<RenderPrimitive>, spec: LlmBuildingSpec<'_>) {
     let inspect = build_llm_call_inspect(
         spec.building_title,

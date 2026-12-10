@@ -26,6 +26,7 @@ import { createStudioHost } from "./showcase/studioHost";
 import type {
   BehaviorRule,
   BrowserHandoffSessionDto,
+  BuildingModelTarget,
   BurstConfigDto,
   ChatArchiveSearchHit,
   ChatMessageItem,
@@ -1505,6 +1506,7 @@ export default function App() {
   const [contextsRefreshNonce, setContextsRefreshNonce] = useState<number>(0);
   const [composableContexts, setComposableContexts] = useState<ComposableContext[]>([]);
   const [highlightedContextId, setHighlightedContextId] = useState<string | null>(null);
+  const [buildingModels, setBuildingModels] = useState<Record<string, string>>({});
   const composableContextsCount = composableContexts.length;
 
   const timelineRef = useRef<VizEvent[]>([]);
@@ -1741,6 +1743,12 @@ export default function App() {
       })
       .catch(() => {});
     bridgeApi
+      .getBuildingModels()
+      .then((res) => {
+        if (res?.models && typeof res.models === "object") setBuildingModels(res.models);
+      })
+      .catch(() => {});
+    bridgeApi
       .listRecordings()
       .then((res) => {
         if (Array.isArray(res?.recordings)) setSavedRecordings(res.recordings);
@@ -1942,6 +1950,32 @@ export default function App() {
       // Ignore transient bridge init timing
     }
   }, [wasmReady, activeRecording, composableContexts, globalContext.projects, applyBundleJson]);
+
+  // Sync live per-building LLM model overrides + control-plane default model into Rust WASM
+  // so every AI building's floating ModelTag pill & interactive game menu reflect updates live.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (
+      !wasmReady ||
+      !bridge ||
+      typeof bridge.set_building_models_bundle_json !== "function"
+    ) {
+      return;
+    }
+    const defaultModel = activeRecording
+      ? activeRecording.model ?? null
+      : llmStatus?.configured && llmStatus.model && llmStatus.model !== "none"
+        ? llmStatus.model
+        : null;
+    const payload = activeRecording
+      ? { models: {}, default_model: defaultModel }
+      : { models: buildingModels, default_model: defaultModel };
+    try {
+      applyBundleJson(bridge.set_building_models_bundle_json(JSON.stringify(payload)));
+    } catch {
+      // Ignore transient bridge init timing
+    }
+  }, [wasmReady, activeRecording, buildingModels, llmStatus?.configured, llmStatus?.model, applyBundleJson]);
 
   // Hot-path WASM sync: seeks native Rust engine to `cursorRef` & parses `{ scene, telemetry }` ONCE!
   const syncSceneFromWasm = useCallback(() => {
@@ -2413,6 +2447,9 @@ export default function App() {
             if (Array.isArray(msg.composable_contexts)) {
               setComposableContexts(msg.composable_contexts);
             }
+            if (msg.building_models && typeof msg.building_models === "object") {
+              setBuildingModels(msg.building_models);
+            }
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
             renderAtCursor(filtered, filtered.length, true);
@@ -2444,6 +2481,10 @@ export default function App() {
                 setGlobalPrompt(snap.global_context_prompt);
               })
               .catch(() => {});
+          } else if (msg.kind === "building_models_updated") {
+            if (msg.models && typeof msg.models === "object") {
+              setBuildingModels(msg.models);
+            }
           } else if (msg.kind === "reset") {
             timelineRef.current = [];
             cursorRef.current = 0;
@@ -2508,6 +2549,9 @@ export default function App() {
             }
             if (Array.isArray(snap.composable_contexts)) {
               setComposableContexts(snap.composable_contexts);
+            }
+            if (snap.building_models && typeof snap.building_models === "object") {
+              setBuildingModels(snap.building_models);
             }
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
@@ -2857,6 +2901,62 @@ export default function App() {
       showToast,
       stageProjectWorktree,
     ]
+  );
+
+  const handleUpdateBuildingModel = useCallback(
+    async ({
+      target,
+      model,
+      harness,
+    }: {
+      target: BuildingModelTarget;
+      model: string | null;
+      harness?: string;
+    }) => {
+      setActionError(null);
+      if (!connectedToRustServer) {
+        setActionError("anvil-viz-server (:4177) is offline.");
+        return;
+      }
+      try {
+        if (target.kind === "builder") {
+          const nextHarness = harness || target.harness || "pi";
+          const res = await bridgeApi.setBuilderHarness(
+            target.target_id,
+            nextHarness,
+            model ?? undefined
+          );
+          const resolvedModel = res?.properties?.preferred_model ?? model ?? "";
+          showToast(
+            `Updated ${target.target_id} builder → ${nextHarness} · ${resolvedModel.split("/").pop() || resolvedModel}`
+          );
+        } else if (target.kind === "agent_profile") {
+          const list = await bridgeApi.listProjectAgents("*");
+          const existing = (list?.profiles ?? []).find((p) => p.id === target.target_id);
+          if (!existing) {
+            throw new Error(`Agent Hall profile "${target.target_id}" not found`);
+          }
+          await bridgeApi.upsertProjectAgent({
+            ...existing,
+            model: model && model.trim() ? model.trim() : null,
+          });
+          showToast(
+            `Updated ${existing.name} → ${model && model.trim() ? model.trim() : "inherit default"}`
+          );
+        } else {
+          const res = await bridgeApi.setBuildingModel(target.target_id, model);
+          if (res?.models && typeof res.models === "object") {
+            setBuildingModels(res.models);
+          }
+          showToast(
+            `Updated ${target.label} → ${model && model.trim() ? model.trim() : `default (${res.default_model})`}`
+          );
+        }
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [connectedToRustServer, showToast]
   );
 
   const changeSnapStep = (step: number) => {
@@ -3912,6 +4012,8 @@ export default function App() {
               onSelectRoute={handleSelectRoute}
               onSelectContext={setHighlightedContextId}
               onIsoAction={handleIsoAction}
+              onUpdateBuildingModel={handleUpdateBuildingModel}
+              canEditBuildingModels={connectedToRustServer && !activeRecording && !showcaseMode}
               editors={availableEditors}
               preferredEditor={preferredEditor}
               onChangePreferredEditor={handleChangePreferredEditor}

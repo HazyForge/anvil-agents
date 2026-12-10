@@ -4723,6 +4723,97 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
     }
 }
 
+#[test]
+fn building_model_targets_link_every_ai_building_and_update_model_tags_live() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON)).expect("scene engine");
+
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert("categorizer".into(), "gpt-5.4-mini".into());
+    overrides.insert("project_manager:hazy-trade".into(), "o3".into());
+    overrides.insert("system_ops".into(), "gpt-5.4".into());
+    engine.set_building_models_state(anvil_iso::BuildingModelsStateViz {
+        models: overrides,
+        default_model: Some("gpt-6.2-sol".into()),
+    });
+
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "hazy-trade".into(),
+            name: "Hazy Trade".into(),
+            summary: "Rust trading engine".into(),
+            default_agent: "pi".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ProjectPropertiesUpdated {
+            project_id: "hazy-trade".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "local".into(),
+            workspace_path: Some("/tmp/hazy-trade".into()),
+            verified_git: true,
+            preferred_harness: "pi".into(),
+            preferred_model: "google-ai-ultra/gemini-4-neon".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        }
+    );
+
+    let scene = engine.render_scene();
+    let find_target = |id: &str| {
+        scene
+            .building_models
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("expected building_model target `{id}`"))
+    };
+
+    let cat = find_target("categorizer");
+    assert_eq!(cat.kind, "llm_building");
+    assert_eq!(cat.current_model, "gpt-5.4-mini");
+    assert!(cat.is_override);
+    assert!(cat.linked_prim_ids.contains(&"machine_categorizer_model_tag".to_string()));
+
+    let pm = find_target("project_manager:hazy-trade");
+    assert_eq!(pm.current_model, "o3");
+    assert!(pm.is_override);
+    assert!(pm.linked_prim_ids.contains(&"pagent_model_tag_hazy-trade".to_string()));
+
+    let ops = find_target("system_ops");
+    assert_eq!(ops.current_model, "gpt-5.4");
+    assert!(ops.is_override);
+
+    let lane_q = find_target("lane_q");
+    assert_eq!(lane_q.current_model, "gpt-6.2-sol");
+    assert!(!lane_q.is_override);
+
+    let builder = find_target("builder:hazy-trade");
+    assert_eq!(builder.kind, "builder");
+    assert_eq!(builder.harness.as_deref(), Some("pi"));
+    assert_eq!(builder.current_model, "google-ai-ultra/gemini-4-neon");
+    assert!(builder.linked_prim_ids.contains(&"pbuilder_model_tag_hazy-trade".to_string()));
+
+    // Floating ModelTag pills render the live overridden model immediately even while idle!
+    let find_tag_label = |prim_id: &str| {
+        scene
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                anvil_iso::RenderPrimitive::ModelTag { id, model_label, .. } if id == prim_id => {
+                    Some(model_label.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected ModelTag `{prim_id}`"))
+    };
+    assert_eq!(find_tag_label("machine_categorizer_model_tag"), "gpt-5.4-mini");
+    assert_eq!(find_tag_label("pagent_model_tag_hazy-trade"), "o3");
+    assert_eq!(find_tag_label("lane_ops_ai_model_tag"), "gpt-5.4");
+    assert_eq!(find_tag_label("pbuilder_model_tag_hazy-trade"), "pi · gemini-4-neon");
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

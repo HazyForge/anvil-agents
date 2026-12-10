@@ -7,21 +7,21 @@
 //! - `MeshNetworkAdapter` (NetBird / Tailscale / Static / Auto)
 //! - Host-aware workspace availability (`Online` vs `HostOffline`) so surviving peers keep running cleanly
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anvil_categorizer::{
-    AdoptedRepoReport, AgentWakeRequest, BurstCategorizer, BurstPipeline, CategorizerEvent,
-    ChatWidget, ClusterContextProvider, HarnessCategorizer, HarnessOutboundComposer,
-    HarnessProjectDiscoverer, HarnessResponder, InitializedScratchReport, LlmProviderStatus,
-    LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
-    OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts, OutboundItem,
-    OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
+    AdoptedRepoReport, AgentWakeRequest, BuildingModelRegistry, BurstCategorizer, BurstPipeline,
+    CategorizerEvent, ChatWidget, ClusterContextProvider, HarnessCategorizer,
+    HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder, InitializedScratchReport,
+    LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent,
+    OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts,
+    OutboundItem, OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
     ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, StackReceiptVerifier,
     SystemOpsAgent, SystemOpsRequest, WorkspaceAdopter, build_live_openai_model,
-    build_outbound_instant_model,
+    build_outbound_instant_model, normalize_building_model_slot,
 };
 use anvil_messages::{
     BurstConfig, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent, MessageIngress,
@@ -56,7 +56,9 @@ use anvil_protocol::{
 };
 use anvil_workers::{
     CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
-    describe_harness_isolation, discover_available_skills, read_project_root_instructions,
+    describe_harness_isolation, discover_available_skills, normalize_agy_model,
+    normalize_claude_model, normalize_codex_model, normalize_pi_model,
+    read_project_root_instructions,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -180,6 +182,7 @@ pub struct AnvilRuntime {
     browser: BrowserRuntimeManager,
     events_tx: broadcast::Sender<DaemonEventEnvelope>,
     llm_status: LlmProviderStatus,
+    building_models_fallback: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
@@ -320,6 +323,8 @@ impl AnvilRuntime {
             Arc::clone(&daemon_store),
         ));
 
+        let persisted_building_models = load_meta_string_map(&daemon_store, "building_models_json");
+
         // Resolve live LLM components or injected test overrides once (reused across fast resets).
         let ai_components = resolve_ai_components(
             config.enable_live_llm,
@@ -331,8 +336,10 @@ impl AnvilRuntime {
             overrides.system_ops,
             Arc::clone(&history),
             workers.clone(),
+            persisted_building_models.clone(),
         );
         let llm_status = ai_components.llm_status.clone();
+        let building_models_fallback = Arc::new(std::sync::RwLock::new(persisted_building_models));
 
         let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(registry.clone());
         let outbound_bus = OutboundChatBus::spawn_with_verifier(
@@ -395,6 +402,7 @@ impl AnvilRuntime {
             browser,
             events_tx,
             llm_status,
+            building_models_fallback,
             tasks: Arc::new(Mutex::new(Vec::new())),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
@@ -454,6 +462,55 @@ impl AnvilRuntime {
 
     pub fn workers(&self) -> WorkerRegistry {
         self.core.read().expect("runtime core lock").workers.clone()
+    }
+
+    pub fn building_models_snapshot(&self) -> BTreeMap<String, String> {
+        if let Some(ref bm) = self.ai_components.building_models {
+            bm.snapshot()
+        } else {
+            self.building_models_fallback
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn set_building_model(
+        &self,
+        slot: &str,
+        model: Option<&str>,
+    ) -> Result<BTreeMap<String, String>> {
+        let Some(key) = normalize_building_model_slot(slot) else {
+            return Err(RuntimeError::InvalidArgument(
+                "building model slot must not be empty".to_string(),
+            ));
+        };
+        let clean_model = model.map(str::trim).filter(|m| !m.is_empty());
+        let updated = if let Some(ref bm) = self.ai_components.building_models {
+            bm.set_override(&key, clean_model)
+        } else {
+            let mut guard = self
+                .building_models_fallback
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            match clean_model {
+                Some(m) => {
+                    guard.insert(key, m.to_string());
+                }
+                None => {
+                    guard.remove(&key);
+                }
+            }
+            guard.clone()
+        };
+        if let Ok(mut guard) = self.building_models_fallback.write() {
+            *guard = updated.clone();
+        }
+        save_meta_string_map(&self.daemon_store, "building_models_json", &updated);
+        let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated {
+            models: updated.clone(),
+        });
+        Ok(updated)
     }
 
     pub fn outbound_bus(&self) -> OutboundChatBus {
@@ -3027,9 +3084,16 @@ impl AnvilRuntime {
                         ),
                     );
                 };
-                let resolved_model = model
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or_else(|| kind.default_model().to_string());
+                let resolved_model = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    Some(raw) => match kind {
+                        HarnessKind::Pi => normalize_pi_model(raw),
+                        HarnessKind::Codex => normalize_codex_model(raw),
+                        HarnessKind::Claude => normalize_claude_model(raw),
+                        HarnessKind::Agy => normalize_agy_model(raw),
+                        HarnessKind::OpenCode => raw.to_string(),
+                    },
+                    None => kind.default_model().to_string(),
+                };
                 match self
                     .registry()
                     .set_preferred_builder(&pid, kind, Some(resolved_model))
@@ -3087,6 +3151,31 @@ impl AnvilRuntime {
                                 kind.as_str()
                             ),
                         ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetBuildingModels => {
+                let models = self.building_models_snapshot();
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(serde_json::json!({
+                        "models": models,
+                        "default_model": self.llm_status.model,
+                    })),
+                )
+            }
+            ClientRequest::SetBuildingModel { slot, model } => {
+                match self.set_building_model(&slot, model.as_deref()) {
+                    Ok(models) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(serde_json::json!({
+                            "models": models,
+                            "default_model": self.llm_status.model,
+                        })),
                     ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
@@ -6120,6 +6209,7 @@ struct ResolvedAiComponents {
     discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops: Option<Arc<dyn SystemOpsAgent>>,
     shared_model: Option<harness::prelude::FallbackModel>,
+    building_models: Option<BuildingModelRegistry>,
     llm_status: LlmProviderStatus,
 }
 
@@ -6141,8 +6231,11 @@ fn build_pipeline_on_existing_bus(
                     .clone()
                     .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
                     .map(|model| {
-                        Arc::new(HarnessSystemOpsAgent::new(model, runtime.clone()))
-                            as Arc<dyn SystemOpsAgent>
+                        let mut agent = HarnessSystemOpsAgent::new(model, runtime.clone());
+                        if let Some(ref bm) = ai.building_models {
+                            agent = agent.with_building_models(bm.clone());
+                        }
+                        Arc::new(agent) as Arc<dyn SystemOpsAgent>
                     })
             } else {
                 None
@@ -6166,6 +6259,9 @@ fn build_pipeline_on_existing_bus(
                             .with_outbound(
                                 Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
                             );
+                        if let Some(ref bm) = ai.building_models {
+                            org = org.with_building_models(bm.clone());
+                        }
                         if let Some(ref bridge) = pm_ops_bridge {
                             org = org.with_system_ops(Arc::clone(bridge));
                         }
@@ -6261,6 +6357,7 @@ fn resolve_ai_components(
     ops_ov: Option<Arc<dyn SystemOpsAgent>>,
     history: Arc<dyn HistoryStore>,
     _workers: WorkerRegistry,
+    initial_building_models: BTreeMap<String, String>,
 ) -> ResolvedAiComponents {
     if !enable_live_llm {
         return ResolvedAiComponents {
@@ -6271,6 +6368,7 @@ fn resolve_ai_components(
             discoverer: disc_ov,
             system_ops: ops_ov,
             shared_model: None,
+            building_models: None,
             llm_status: LlmProviderStatus {
                 configured: false,
                 provider: "disabled".to_string(),
@@ -6284,16 +6382,23 @@ fn resolve_ai_components(
 
     match build_live_openai_model() {
         Ok((model, status)) => {
-            let cat = cat_ov
-                .unwrap_or_else(|| Arc::new(HarnessCategorizer::new(model.clone())));
+            let bm = BuildingModelRegistry::new(model.clone(), status.model.clone());
+            bm.replace_all(initial_building_models);
+            let cat = cat_ov.unwrap_or_else(|| {
+                Arc::new(HarnessCategorizer::new(model.clone()).with_building_models(bm.clone()))
+            });
             let resp = resp_ov.unwrap_or_else(|| {
-                Arc::new(HarnessResponder::new(model.clone()).with_history(Arc::clone(&history)))
+                Arc::new(
+                    HarnessResponder::new(model.clone())
+                        .with_building_models(bm.clone())
+                        .with_history(Arc::clone(&history)),
+                )
             });
             let comp = comp_ov.unwrap_or_else(|| {
                 let comp_model = build_outbound_instant_model()
                     .map(|(m, _)| m)
                     .unwrap_or_else(|_| model.clone());
-                Arc::new(HarnessOutboundComposer::new(comp_model))
+                Arc::new(HarnessOutboundComposer::new(comp_model).with_building_models(bm.clone()))
             });
             let disc = disc_ov.or_else(|| {
                 LocalHomeDiscoverySource::from_home().ok().map(|src| {
@@ -6311,6 +6416,7 @@ fn resolve_ai_components(
                 discoverer: disc,
                 system_ops: ops_ov,
                 shared_model: Some(model),
+                building_models: Some(bm),
                 llm_status: status,
             }
         }
@@ -6322,6 +6428,7 @@ fn resolve_ai_components(
             discoverer: disc_ov,
             system_ops: ops_ov,
             shared_model: None,
+            building_models: None,
             llm_status: LlmProviderStatus {
                 configured: false,
                 provider: "unconfigured".to_string(),
@@ -6433,6 +6540,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::SetBuilderPaused { .. }
             | ClientRequest::SetBuilderHarness { .. }
             | ClientRequest::SetHarnessPersistSessions { .. }
+            | ClientRequest::SetBuildingModel { .. }
             | ClientRequest::AbortBuilder { .. }
             | ClientRequest::TriggerFeeder { .. }
             | ClientRequest::UpsertAgentProfile { .. }
@@ -6473,6 +6581,21 @@ fn extract_host_ip(addr: &str) -> Option<String> {
         None
     } else {
         Some(host.to_string())
+    }
+}
+
+fn load_meta_string_map(store: &DaemonStore, key: &str) -> BTreeMap<String, String> {
+    store
+        .get_meta(key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_meta_string_map(store: &DaemonStore, key: &str, values: &BTreeMap<String, String>) {
+    if let Ok(json) = serde_json::to_string(values) {
+        let _ = store.set_meta(key, &json);
     }
 }
 
@@ -6671,7 +6794,7 @@ impl RuntimeProjectSystemOpsBridge {
             req.project_id, req.topic, target_label, req.directive
         );
 
-        let configured_model = ops_agent.model_name().map(str::to_string);
+        let configured_model = ops_agent.resolved_model_name();
         let _ = events.send(CategorizerEvent::ResponderStarted {
             call_id: call_id.clone(),
             burst_id: burst_id.clone(),
@@ -6798,7 +6921,7 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
                 summary: format!(
                     "Scheduled internal ops packet `{packet_id}` to System Ops (`lane_ops`). When finished, a return `OPS` packet will automatically dock at `{pid_display}`'s PM Inbox Queue to resume work."
                 ),
-                model: self.ops_agent.model_name().map(str::to_string),
+                model: self.ops_agent.resolved_model_name(),
                 tool_calls_executed: 0,
             });
         }

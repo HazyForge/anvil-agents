@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 
 use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
 use crate::error::{CategorizerError, Result};
+use crate::model_factory::{BuildingModelRegistry, DynamicModel, SLOT_CATEGORIZER};
 use crate::ports::BurstCategorizer;
 use crate::prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 use crate::types::{CategorizerEvent, CutBurst, StrictCutBurst, strict_openai_schema};
@@ -17,6 +18,7 @@ use crate::types::{CategorizerEvent, CutBurst, StrictCutBurst, strict_openai_sch
 /// with strict `schemars` JSON Schema enforcement via [`JsonSchemaHook`].
 pub struct HarnessCategorizer<M: Model + Clone + 'static> {
     model: M,
+    building_models: Option<BuildingModelRegistry>,
     schema: serde_json::Value,
     system_prompt: String,
 }
@@ -25,8 +27,21 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
     pub fn new(model: M) -> Self {
         Self {
             model,
+            building_models: None,
             schema: strict_openai_schema::<StrictCutBurst>(),
             system_prompt: CATEGORIZER_SYSTEM_PROMPT.to_string(),
+        }
+    }
+
+    pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
+        self.building_models = Some(registry);
+        self
+    }
+
+    fn active_model(&self) -> DynamicModel {
+        match &self.building_models {
+            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_CATEGORIZER)),
+            None => DynamicModel::from_model(self.model.clone()),
         }
     }
 
@@ -66,7 +81,9 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
             format!("prompt built ({} chars)", user_prompt.len()),
         );
 
-        let mut builder = Harness::builder(self.model.clone())
+        let active_model = self.active_model();
+        let active_model_name = active_model.name().to_string();
+        let mut builder = Harness::builder(active_model)
             .system_prompt(&self.system_prompt)
             .hook(JsonSchemaHook::new(
                 CategorizerCapability::JsonSchemaGuard.name(),
@@ -123,8 +140,8 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
             .map(|m| m.id.to_string())
             .collect();
         let model_id = response_model(&output.final_message)
-            .unwrap_or_else(|| self.model.name())
-            .to_string();
+            .map(str::to_string)
+            .unwrap_or(active_model_name);
 
         Ok(strict_out.into_cut_burst(
             burst.id.clone(),
@@ -141,6 +158,16 @@ impl<M: Model + Clone + 'static> BurstCategorizer for HarnessCategorizer<M> {
     fn model_name(&self) -> Option<&str> {
         let name = self.model.name().trim();
         if name.is_empty() { None } else { Some(name) }
+    }
+
+    fn resolved_model_name(&self) -> Option<String> {
+        if let Some(ref reg) = self.building_models {
+            let name = reg.effective_model_name(SLOT_CATEGORIZER);
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        self.model_name().map(str::to_string)
     }
 
     async fn categorize(

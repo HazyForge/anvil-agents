@@ -46,6 +46,10 @@ pub trait SystemOpsAgent: Send + Sync {
         None
     }
 
+    fn resolved_model_name(&self) -> Option<String> {
+        self.model_name().map(str::to_string)
+    }
+
     async fn handle(
         &self,
         req: SystemOpsRequest,

@@ -365,6 +365,12 @@ pub enum ClientRequest {
         harness: String,
         persist: bool,
     },
+    GetBuildingModels,
+    SetBuildingModel {
+        slot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
     AbortBuilder {
         project_id: String,
     },

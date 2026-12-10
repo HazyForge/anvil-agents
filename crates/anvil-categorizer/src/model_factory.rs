@@ -1,11 +1,16 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use harness::adapters::{
     DEFAULT_LOCAL_CHAT_COMPLETIONS_URL, OpenAiChatCompletionsModel, OpenAiResponsesModel,
 };
-use harness::prelude::{FallbackModel, FallbackTier, HarnessError, Model, ReloadableModel};
+use harness::prelude::{
+    FallbackModel, FallbackTier, HarnessError, Model, ModelRequest, ModelResponse, ModelStream,
+    ReloadableModel, RunContext,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,6 +19,278 @@ use crate::error::{CategorizerError, Result};
 pub const DEFAULT_MODEL: &str = "gpt-5.4-mini";
 pub const DEFAULT_CODEX_OAUTH_MODEL: &str = "gpt-6.2-sol";
 pub const DEFAULT_SECRETS_REL_PATH: &str = ".config/anvil-agents/secrets.env";
+
+/// Canonical building slot keys for control-plane LLM buildings on the Anvil Studio map.
+pub const SLOT_CATEGORIZER: &str = "categorizer";
+pub const SLOT_OUTBOUND_COMPOSER: &str = "outbound_composer";
+pub const SLOT_LANE_Q: &str = "lane_q";
+pub const SLOT_LANE_UNSURE: &str = "lane_unsure";
+pub const SLOT_SYSTEM_OPS: &str = "system_ops";
+pub const SLOT_PROJECT_MANAGER: &str = "project_manager";
+
+/// Canonical per-project slot key for a Project AI Building (`"project_manager:<project_id>"`).
+pub fn project_manager_slot(project_id: &str) -> String {
+    format!("{SLOT_PROJECT_MANAGER}:{}", project_id.trim())
+}
+
+/// Normalize a canonical building model slot key.
+pub fn normalize_building_model_slot(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pid) = trimmed
+        .strip_prefix("project_manager:")
+        .or_else(|| trimmed.strip_prefix("pm:"))
+    {
+        let pid = pid.trim();
+        if pid.is_empty() {
+            return Some(SLOT_PROJECT_MANAGER.to_string());
+        }
+        return Some(format!("{SLOT_PROJECT_MANAGER}:{pid}"));
+    }
+    match lower.as_str() {
+        "categorizer" | "belt" | "machine_categorizer" => Some(SLOT_CATEGORIZER.to_string()),
+        "outbound_composer" | "outbound_bus" | "composer" => {
+            Some(SLOT_OUTBOUND_COMPOSER.to_string())
+        }
+        "lane_q" | "lane_q_ai" | "general_q" | "q" => Some(SLOT_LANE_Q.to_string()),
+        "lane_unsure" | "lane_unsure_ai" | "unsure" | "lookback" => {
+            Some(SLOT_LANE_UNSURE.to_string())
+        }
+        "system_ops" | "lane_ops" | "lane_ops_ai" | "ops" => Some(SLOT_SYSTEM_OPS.to_string()),
+        "project_manager" | "pm" => Some(SLOT_PROJECT_MANAGER.to_string()),
+        _ => Some(lower),
+    }
+}
+
+/// Shared, hot-updatable per-building LLM model registry used by control-plane AI buildings
+/// (`Categorizer`, `Outbound Composer`, `Q&A`, `Unsure`, `System Ops`, per-project `Project Manager`,
+/// and `AgentProfile` specialists).
+///
+/// Updates take effect immediately on the very next LLM call with zero daemon restart while
+/// preserving the full `FallbackModel` chain (`codex-oauth` -> `openai-api-key` -> `local-llm`).
+#[derive(Clone)]
+pub struct BuildingModelRegistry {
+    default_model: FallbackModel,
+    default_model_name: String,
+    overrides: Arc<RwLock<BTreeMap<String, String>>>,
+    cache: Arc<RwLock<HashMap<String, FallbackModel>>>,
+}
+
+impl BuildingModelRegistry {
+    pub fn new(default_model: FallbackModel, default_model_name: impl Into<String>) -> Self {
+        let fallback_name = default_model_name.into();
+        let resolved_default = if fallback_name.trim().is_empty() {
+            default_model.name().to_string()
+        } else {
+            fallback_name
+        };
+        Self {
+            default_model,
+            default_model_name: resolved_default,
+            overrides: Arc::new(RwLock::new(BTreeMap::new())),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn default_model(&self) -> FallbackModel {
+        self.default_model.clone()
+    }
+
+    pub fn default_model_name(&self) -> &str {
+        &self.default_model_name
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<String, String> {
+        self.overrides
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn replace_all(&self, entries: BTreeMap<String, String>) {
+        if let Ok(mut guard) = self.overrides.write() {
+            guard.clear();
+            for (k, v) in entries {
+                if let Some(slot) = normalize_building_model_slot(&k) {
+                    let model = v.trim();
+                    if !model.is_empty() {
+                        guard.insert(slot, model.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Set or clear (`None` / empty) a building slot's model override and return the updated map.
+    pub fn set_override(&self, slot: &str, model: Option<&str>) -> BTreeMap<String, String> {
+        let Some(key) = normalize_building_model_slot(slot) else {
+            return self.snapshot();
+        };
+        if let Ok(mut guard) = self.overrides.write() {
+            match model.map(str::trim).filter(|m| !m.is_empty()) {
+                Some(m) => {
+                    guard.insert(key, m.to_string());
+                }
+                None => {
+                    guard.remove(&key);
+                }
+            }
+            return guard.clone();
+        }
+        self.snapshot()
+    }
+
+    /// Look up an explicit override for `slot` (falling back from `project_manager:<id>` to
+    /// `project_manager` when no per-project override is configured).
+    pub fn override_for_slot(&self, slot: &str) -> Option<String> {
+        let key = normalize_building_model_slot(slot)?;
+        let guard = self.overrides.read().ok()?;
+        if let Some(m) = guard.get(&key) {
+            return Some(m.clone());
+        }
+        if key.starts_with("project_manager:") {
+            return guard.get(SLOT_PROJECT_MANAGER).cloned();
+        }
+        None
+    }
+
+    /// Effective model name currently active for `slot`.
+    pub fn effective_model_name(&self, slot: &str) -> String {
+        self.override_for_slot(slot)
+            .unwrap_or_else(|| self.default_model_name.clone())
+    }
+
+    /// Resolve a live [`FallbackModel`] for `slot` (reusing a cached instance per model ID).
+    pub fn resolve_model_for_slot(&self, slot: &str) -> FallbackModel {
+        let Some(override_name) = self.override_for_slot(slot) else {
+            return self.default_model.clone();
+        };
+        self.resolve_named_model(&override_name)
+    }
+
+    /// Resolve a live [`FallbackModel`] preferring an explicit `model_override` (e.g. from
+    /// `AgentProfile.model`), then `fallback_slot`, then the registry default.
+    pub fn resolve_model_for_override(
+        &self,
+        explicit_override: Option<&str>,
+        fallback_slot: &str,
+    ) -> FallbackModel {
+        if let Some(m) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.resolve_named_model(m);
+        }
+        self.resolve_model_for_slot(fallback_slot)
+    }
+
+    pub fn resolve_named_model(&self, model_name: &str) -> FallbackModel {
+        let trimmed = model_name.trim();
+        if trimmed.is_empty() || trimmed == self.default_model_name {
+            return self.default_model.clone();
+        }
+        if let Ok(guard) = self.cache.read()
+            && let Some(cached) = guard.get(trimmed)
+        {
+            return cached.clone();
+        }
+        match build_live_openai_model_with_override(Some(trimmed)) {
+            Ok((built, _)) => {
+                if let Ok(mut guard) = self.cache.write() {
+                    guard.insert(trimmed.to_string(), built.clone());
+                }
+                built
+            }
+            Err(_) => self.default_model.clone(),
+        }
+    }
+
+    /// Construct a [`Model`]-implementing handle pinned to `slot` that dynamically resolves the
+    /// latest override on every call.
+    pub fn slot_model(&self, slot: impl Into<String>) -> RoutedBuildingModel {
+        let raw = slot.into();
+        let key = normalize_building_model_slot(&raw).unwrap_or(raw);
+        RoutedBuildingModel {
+            registry: self.clone(),
+            slot: key,
+            default_name: self.default_model_name.clone(),
+        }
+    }
+}
+
+/// Type-erased cloneable [`Model`] wrapper preserving the underlying model's exact `.name()`.
+#[derive(Clone)]
+pub struct DynamicModel(Arc<dyn Model>);
+
+impl DynamicModel {
+    pub fn from_model<M: Model + 'static>(model: M) -> Self {
+        Self(Arc::new(model))
+    }
+}
+
+#[async_trait]
+impl Model for DynamicModel {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        ctx: &RunContext,
+    ) -> harness::prelude::Result<ModelResponse> {
+        self.0.complete(request, ctx).await
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        ctx: &RunContext,
+    ) -> harness::prelude::Result<ModelStream> {
+        self.0.stream(request, ctx).await
+    }
+}
+
+/// Dynamic [`Model`] handle backed by [`BuildingModelRegistry`] for one building slot.
+#[derive(Clone)]
+pub struct RoutedBuildingModel {
+    registry: BuildingModelRegistry,
+    slot: String,
+    default_name: String,
+}
+
+impl RoutedBuildingModel {
+    pub fn effective_model_name(&self) -> String {
+        self.registry.effective_model_name(&self.slot)
+    }
+
+    pub fn resolve(&self) -> FallbackModel {
+        self.registry.resolve_model_for_slot(&self.slot)
+    }
+}
+
+#[async_trait]
+impl Model for RoutedBuildingModel {
+    fn name(&self) -> &str {
+        &self.default_name
+    }
+
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        ctx: &RunContext,
+    ) -> harness::prelude::Result<ModelResponse> {
+        self.resolve().complete(request, ctx).await
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        ctx: &RunContext,
+    ) -> harness::prelude::Result<ModelStream> {
+        self.resolve().stream(request, ctx).await
+    }
+}
 
 /// Observable runtime status of the configured real LLM provider (never hides missing credentials).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,11 +379,33 @@ pub fn build_outbound_instant_model() -> Result<(FallbackModel, LlmProviderStatu
     build_live_openai_model_with_override(override_model.as_deref())
 }
 
-fn build_live_openai_model_with_override(
+/// Build the live multi-tier [`FallbackModel`] with an optional explicit `model_override`.
+/// Prefixing `model_override` with `local/` or `ollama/` routes directly to the local
+/// OpenAI-compatible Chat Completions tier first.
+pub fn build_live_openai_model_with_override(
     model_override: Option<&str>,
 ) -> Result<(FallbackModel, LlmProviderStatus)> {
     let secrets_path = default_secrets_env_path();
     let secrets_exists = secrets_path.as_deref().is_some_and(Path::is_file);
+
+    let (prefer_local_override, effective_override) = match model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if let Some(rest) = raw
+                .strip_prefix("local/")
+                .or_else(|| raw.strip_prefix("ollama/"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                (true, Some(rest))
+            } else {
+                (false, Some(raw))
+            }
+        }
+        None => (false, None),
+    };
 
     let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
         .map(PathBuf::from)
@@ -117,7 +416,8 @@ fn build_live_openai_model_with_override(
         });
     let has_codex_auth = codex_auth_path.as_deref().is_some_and(Path::is_file);
     let has_api_key = read_setting("OPENAI_API_KEY", secrets_path.as_deref()).is_some();
-    let has_explicit_local = read_setting("ANVIL_LOCAL_LLM_MODEL", secrets_path.as_deref()).is_some()
+    let has_explicit_local = prefer_local_override
+        || read_setting("ANVIL_LOCAL_LLM_MODEL", secrets_path.as_deref()).is_some()
         || read_setting("ANVIL_LOCAL_LLM_URL", secrets_path.as_deref()).is_some();
 
     if !has_codex_auth && !has_api_key && !has_explicit_local {
@@ -137,29 +437,49 @@ fn build_live_openai_model_with_override(
     let oauth_tier = codex_auth_path
         .clone()
         .filter(|p| p.is_file())
-        .map(|path| build_codex_oauth_tier(path, secrets_path.clone(), model_override));
+        .map(|path| build_codex_oauth_tier(path, secrets_path.clone(), effective_override));
 
     let api_key_tier = if has_api_key || secrets_exists {
         Some(build_openai_api_key_tier(
             secrets_path.clone(),
-            model_override,
+            effective_override,
         ))
     } else {
         None
     };
 
     let local_tier = if has_explicit_local || secrets_exists {
-        Some(build_local_llm_tier(secrets_path.clone()))
+        Some(build_local_llm_tier(
+            secrets_path.clone(),
+            if prefer_local_override {
+                effective_override
+            } else {
+                None
+            },
+        ))
     } else {
         None
     };
 
     let mut tiers: Vec<(FallbackTier, String, String, String)> = Vec::new();
-    if prefer_api_key_primary {
+    if prefer_local_override {
+        if let Some(t) = local_tier {
+            tiers.push(t);
+        }
+        if let Some(t) = oauth_tier {
+            tiers.push(t);
+        }
+        if let Some(t) = api_key_tier {
+            tiers.push(t);
+        }
+    } else if prefer_api_key_primary {
         if let Some(t) = api_key_tier {
             tiers.push(t);
         }
         if let Some(t) = oauth_tier {
+            tiers.push(t);
+        }
+        if let Some(t) = local_tier {
             tiers.push(t);
         }
     } else {
@@ -169,9 +489,9 @@ fn build_live_openai_model_with_override(
         if let Some(t) = api_key_tier {
             tiers.push(t);
         }
-    }
-    if let Some(t) = local_tier {
-        tiers.push(t);
+        if let Some(t) = local_tier {
+            tiers.push(t);
+        }
     }
 
     if tiers.is_empty() {
@@ -302,9 +622,13 @@ fn build_openai_api_key_tier(
 
 fn build_local_llm_tier(
     secrets_path: Option<PathBuf>,
+    model_override: Option<&str>,
 ) -> (FallbackTier, String, String, String) {
-    let configured_model = read_setting("ANVIL_LOCAL_LLM_MODEL", secrets_path.as_deref())
+    let configured_model = model_override
+        .map(str::to_string)
+        .or_else(|| read_setting("ANVIL_LOCAL_LLM_MODEL", secrets_path.as_deref()))
         .unwrap_or_else(|| "ollama-auto".to_string());
+    let override_owned = model_override.map(str::to_string);
     let secrets_c = secrets_path.clone();
     let reloadable = Arc::new(ReloadableModel::new(
         configured_model.clone(),
@@ -312,7 +636,10 @@ fn build_local_llm_tier(
         move || {
             let endpoint = read_setting("ANVIL_LOCAL_LLM_URL", secrets_c.as_deref())
                 .unwrap_or_else(|| DEFAULT_LOCAL_CHAT_COMPLETIONS_URL.to_string());
-            let model_name = match read_setting("ANVIL_LOCAL_LLM_MODEL", secrets_c.as_deref()) {
+            let model_name = match override_owned
+                .clone()
+                .or_else(|| read_setting("ANVIL_LOCAL_LLM_MODEL", secrets_c.as_deref()))
+            {
                 Some(m) => m,
                 None => discover_local_ollama_model(&endpoint).ok_or_else(|| {
                     HarnessError::Model(
@@ -442,5 +769,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn building_model_registry_normalizes_slots_and_resolves_project_manager_fallback() {
+        assert_eq!(
+            normalize_building_model_slot("machine_categorizer").as_deref(),
+            Some(SLOT_CATEGORIZER)
+        );
+        assert_eq!(
+            normalize_building_model_slot("outbound_bus").as_deref(),
+            Some(SLOT_OUTBOUND_COMPOSER)
+        );
+        assert_eq!(
+            normalize_building_model_slot("lane_ops_ai").as_deref(),
+            Some(SLOT_SYSTEM_OPS)
+        );
+        assert_eq!(
+            normalize_building_model_slot("pm:hazy-trade").as_deref(),
+            Some("project_manager:hazy-trade")
+        );
+
+        struct DummyModel;
+        #[async_trait]
+        impl Model for DummyModel {
+            fn name(&self) -> &str {
+                "gpt-6.2-sol"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::prelude::Result<ModelResponse> {
+                Ok(ModelResponse::text("ok"))
+            }
+        }
+        let dummy_tier = FallbackTier::new("mock", Arc::new(DummyModel));
+        let fallback = FallbackModel::new(vec![dummy_tier]).unwrap();
+        let reg = BuildingModelRegistry::new(fallback, "gpt-6.2-sol");
+
+        assert_eq!(reg.effective_model_name(SLOT_CATEGORIZER), "gpt-6.2-sol");
+        reg.set_override(SLOT_CATEGORIZER, Some("gpt-5.4-mini"));
+        assert_eq!(reg.effective_model_name(SLOT_CATEGORIZER), "gpt-5.4-mini");
+
+        reg.set_override(SLOT_PROJECT_MANAGER, Some("gpt-5.4"));
+        assert_eq!(
+            reg.effective_model_name(&project_manager_slot("hazy-trade")),
+            "gpt-5.4"
+        );
+        reg.set_override(&project_manager_slot("hazy-trade"), Some("o3"));
+        assert_eq!(
+            reg.effective_model_name(&project_manager_slot("hazy-trade")),
+            "o3"
+        );
+        assert_eq!(
+            reg.effective_model_name(&project_manager_slot("scout")),
+            "gpt-5.4"
+        );
+
+        reg.set_override(&project_manager_slot("hazy-trade"), None);
+        assert_eq!(
+            reg.effective_model_name(&project_manager_slot("hazy-trade")),
+            "gpt-5.4"
+        );
+        reg.set_override(SLOT_CATEGORIZER, Some(""));
+        assert_eq!(reg.effective_model_name(SLOT_CATEGORIZER), "gpt-6.2-sol");
     }
 }

@@ -6,7 +6,8 @@ use crate::parts::IsoPart;
 use crate::render_ir::RenderScene;
 use crate::rules::BehaviorRule;
 use crate::scene::{
-    ComposableContextsStateViz, DaemonTopologyViz, IsoSceneEngine, SceneMode, SceneTelemetry,
+    BuildingModelsStateViz, ComposableContextsStateViz, DaemonTopologyViz, IsoSceneEngine,
+    SceneMode, SceneTelemetry,
 };
 use crate::{DEFAULT_LIBRARY_JSON, DEFAULT_REDRAW_JSON};
 
@@ -122,6 +123,18 @@ impl WasmIsoBridge {
         let state: ComposableContextsStateViz =
             serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.engine.set_composable_contexts_state(state);
+        self.render_bundle_json()
+    }
+
+    /// Update live per-building LLM model overrides + control-plane default model so every AI
+    /// building's `ModelTag` pill and interactive game menu reflects the active model immediately.
+    pub fn set_building_models_bundle_json(
+        &mut self,
+        state_json: &str,
+    ) -> Result<String, JsValue> {
+        let state: BuildingModelsStateViz =
+            serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.engine.set_building_models_state(state);
         self.render_bundle_json()
     }
 

@@ -49,8 +49,8 @@ pub use codex_sessions::{
 };
 pub use error::{Result, WorkerError};
 pub use pi_local::{
-    PiLocalAdapter, extract_pi_message_usage, parse_pi_rpc_event, split_provider_model,
-    summarize_pi_raw_event,
+    DEFAULT_PI_MODEL, PiLocalAdapter, extract_pi_message_usage, normalize_pi_model,
+    parse_pi_rpc_event, split_provider_model, summarize_pi_raw_event,
 };
 pub use pi_sessions::{
     default_pi_sessions_root, discover_pi_external_sessions, encode_pi_session_dir_name,

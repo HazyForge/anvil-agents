@@ -272,6 +272,7 @@ async fn worker_registry_defaults_register_both_pi_and_codex_with_distinct_capab
     assert_eq!(codex_cap.persist_external_sessions, Some(true));
 
     assert_eq!(pi_cap.transport, "pi-rpc-jsonl");
+    assert_eq!(pi_cap.default_model, "google-ai-ultra/gemini-4-neon");
     assert!(pi_cap.native_follow_up_queue);
 
     // Syncing stack contract persists stack-contract.md cleanly before thread spawn.

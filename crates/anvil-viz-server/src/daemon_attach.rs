@@ -729,6 +729,9 @@ pub enum DaemonPumpUpdate {
     RuntimeReset,
     ClusterChanged,
     ContextsChanged,
+    BuildingModelsChanged {
+        models: std::collections::BTreeMap<String, String>,
+    },
     BurstConfigUpdated {
         quiet_window_ms: u64,
         max_window_ms: u64,
@@ -789,6 +792,12 @@ where
                                     cursor = envelope.cursor;
                                 }
                                 on_update(DaemonPumpUpdate::ContextsChanged).await;
+                            }
+                            DaemonEvent::BuildingModelsUpdated { models } => {
+                                on_update(DaemonPumpUpdate::BuildingModelsChanged {
+                                    models: models.clone(),
+                                })
+                                .await;
                             }
                             DaemonEvent::OpsCodeStarted {
                                 exec_id,

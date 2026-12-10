@@ -959,6 +959,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::VizTelemetry { .. } => "viz_telemetry",
         DaemonEvent::RuntimeReset => "runtime_reset",
         DaemonEvent::BurstConfigUpdated { .. } => "burst_config_updated",
+        DaemonEvent::BuildingModelsUpdated { .. } => "building_models_updated",
     }
 }
 

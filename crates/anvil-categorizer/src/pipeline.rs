@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 
 use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
 use crate::error::Result;
+use crate::model_factory::{SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot};
 use crate::outbound::{
     OutboundBatchConfig, OutboundChatBus, OutboundDestination, OutboundFacts, OutboundItem,
     ReceiptActionKind, StackReceiptHint, StackReceiptVerifier,
@@ -160,7 +161,7 @@ impl BurstPipeline {
     /// Run one [`MessageBurst`] through the real LLM Categorizer, then deterministically route
     /// every extracted clause onto `ProjectRegistry` (building project stacks / todo queues).
     pub async fn process_burst(&self, burst: &MessageBurst) -> Result<ProcessedBurst> {
-        let categorizer_model = self.categorizer.model_name().map(str::to_string);
+        let categorizer_model = self.categorizer.resolved_model_name();
         let _ = self.events.send(CategorizerEvent::CategorizationStarted {
             burst_id: burst.id.clone(),
             model: categorizer_model.clone(),
@@ -433,7 +434,7 @@ impl BurstPipeline {
                     let mut already_published = false;
                     let mut accepted_receipt_hint = None;
                     let summary_text = if let Some(organizer) = &self.project_organizer {
-                        let configured_model = organizer.model_name().map(str::to_string);
+                        let configured_model = organizer.resolved_model_name(project_id);
                         let _ = self.events.send(CategorizerEvent::ResponderStarted {
                             call_id: call_id.clone(),
                             burst_id: burst_id.clone(),
@@ -661,7 +662,8 @@ impl BurstPipeline {
                             }
                             Err(_) => format!("Project `{project_id}` (no KB loaded)"),
                         };
-                        let configured_model = speaker.model_name().map(str::to_string);
+                        let configured_model =
+                            speaker.resolved_model_name(&project_manager_slot(project_id.as_str()));
                         let _ = self.events.send(CategorizerEvent::ResponderStarted {
                             call_id: call_id.clone(),
                             burst_id: burst_id.clone(),
@@ -726,7 +728,7 @@ impl BurstPipeline {
                 RouteAction::HandledSystemOps { topic, directive } => {
                     let ctx_dump = global_context.render_for_prompt();
                     let answer = if let Some(ops_agent) = &self.system_ops_agent {
-                        let configured_model = ops_agent.model_name().map(str::to_string);
+                        let configured_model = ops_agent.resolved_model_name();
                         let _ = self.events.send(CategorizerEvent::ResponderStarted {
                             call_id: call_id.clone(),
                             burst_id: burst_id.clone(),
@@ -790,7 +792,7 @@ impl BurstPipeline {
                 RouteAction::RoutedGeneral { question } => {
                     let ctx_dump = global_context.render_for_prompt();
                     let answer = if let Some(speaker) = &self.responder {
-                        let configured_model = speaker.model_name().map(str::to_string);
+                        let configured_model = speaker.resolved_model_name(SLOT_LANE_Q);
                         let _ = self.events.send(CategorizerEvent::ResponderStarted {
                             call_id: call_id.clone(),
                             burst_id: burst_id.clone(),
@@ -860,7 +862,7 @@ impl BurstPipeline {
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     let prompt_msg = if let Some(speaker) = &self.responder {
-                        let configured_model = speaker.model_name().map(str::to_string);
+                        let configured_model = speaker.resolved_model_name(SLOT_LANE_UNSURE);
                         let enriched_reason = match categorizer_draft {
                             Some(draft) => format!("{reason} (categorizer draft hint: {draft})"),
                             None => reason.clone(),

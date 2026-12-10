@@ -410,6 +410,18 @@ export interface CourierMissionViz {
   required_model?: string | null;
 }
 
+export interface BuildingModelTarget {
+  id: string;
+  kind: "builder" | "agent_profile" | "llm_building" | string;
+  label: string;
+  target_id: string;
+  harness?: string | null;
+  current_model: string;
+  default_model?: string | null;
+  is_override?: boolean;
+  linked_prim_ids?: string[];
+}
+
 export interface RenderScene {
   show_grid: boolean;
   show_fs_tree?: boolean;
@@ -419,6 +431,7 @@ export interface RenderScene {
   routes?: RouteDecisionViz[];
   active_route_id?: string | null;
   courier_missions?: CourierMissionViz[];
+  building_models?: BuildingModelTarget[];
 }
 
 export interface FsTreeEntryViz {
@@ -1202,6 +1215,7 @@ export type ServerWireMsg =
       ops_runs?: OpsCodeRunDto[];
       browser_handoffs?: BrowserHandoffSessionDto[];
       composable_contexts?: ComposableContext[];
+      building_models?: Record<string, string>;
     }
   | {
       kind: "event";
@@ -1227,6 +1241,11 @@ export type ServerWireMsg =
     }
   | {
       kind: "contexts_updated";
+    }
+  | {
+      kind: "building_models_updated";
+      models: Record<string, string>;
+      default_model: string;
     }
   | {
       kind: "reset";

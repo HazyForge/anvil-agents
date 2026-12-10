@@ -50,14 +50,14 @@ pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};
 pub use parts::{IsoPart, PartCatalogEntry};
 pub use render_ir::{
-    AnimHint, BeltChevronStyle, BeltRailStyle, CourierMissionViz, DraggableNodeInfo, InspectInfo,
-    IsoBounds, IsoDir, IsoInteraction, ParcelShape, RenderPrimitive, RenderScene, RouteDecisionViz,
-    SplitterExit,
+    AnimHint, BeltChevronStyle, BeltRailStyle, BuildingModelTarget, CourierMissionViz,
+    DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir, IsoInteraction, ParcelShape,
+    RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
 };
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};
 pub use scene::{
-    BuilderSlotViz, ComposableContextsStateViz, ConfiguredTriggerViz, DaemonPeerViz,
-    DaemonTopologyViz, GlobalAgentViz, IsoSceneEngine, ProjectContextOverrideViz,
+    BuilderSlotViz, BuildingModelsStateViz, ComposableContextsStateViz, ConfiguredTriggerViz,
+    DaemonPeerViz, DaemonTopologyViz, GlobalAgentViz, IsoSceneEngine, ProjectContextOverrideViz,
     ProjectSignalViz, ReadOnlyPmConsultViz, RunTokenBreakdown, SceneMode, SceneTelemetry,
     ScheduledTaskViz, SpecialistAgentViz, TokenUsageTotals, WORLD_ORIGIN,
     compute_run_tokens_from_events, default_node_anchors,

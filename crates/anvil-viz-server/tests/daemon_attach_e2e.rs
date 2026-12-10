@@ -444,6 +444,48 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
     let final_list = bridge.list_composable_contexts().await.unwrap();
     assert_eq!(final_list["contexts"].as_array().unwrap().len(), 1);
 
+    // 6. Per-building model overrides + Pi Gemini Ultra builder normalization roundtrip cleanly.
+    let (models_after, _) = bridge
+        .set_building_model("categorizer".into(), Some("gpt-5.4-mini".into()))
+        .await
+        .unwrap();
+    assert_eq!(models_after.get("categorizer").map(String::as_str), Some("gpt-5.4-mini"));
+
+    let (models_pm, _) = bridge
+        .set_building_model("project_manager:hazy-trade".into(), Some("o3".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        models_pm.get("project_manager:hazy-trade").map(String::as_str),
+        Some("o3")
+    );
+
+    let (fetched_models, _) = bridge.get_building_models().await.unwrap();
+    assert_eq!(fetched_models.get("categorizer").map(String::as_str), Some("gpt-5.4-mini"));
+    assert_eq!(
+        fetched_models.get("project_manager:hazy-trade").map(String::as_str),
+        Some("o3")
+    );
+
+    let (models_cleared, _) = bridge
+        .set_building_model("categorizer".into(), None)
+        .await
+        .unwrap();
+    assert!(!models_cleared.contains_key("categorizer"));
+
+    let pi_props = bridge
+        .set_builder_harness(
+            "hazy-trade".into(),
+            "pi".into(),
+            Some("gemini-4-hydrogen:high".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pi_props.preferred_model,
+        "google-ai-ultra/gemini-4-hydrogen:high"
+    );
+
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -674,6 +674,37 @@ pub struct CourierMissionViz {
     pub required_model: Option<String>,
 }
 
+/// Interactive model/harness switcher metadata attached to an AI building on the isometric map
+/// (linked by `linked_prim_ids` so clicking the building housing, green LLM cube, or floating
+/// `ModelTag` pill opens its game menu with instant 1-click model & harness switching).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildingModelTarget {
+    /// Stable UI key (`"builder:<project_id>"`, `"agent_profile:<profile_id>"`, `"categorizer"`,
+    /// `"outbound_composer"`, `"lane_q"`, `"lane_unsure"`, `"system_ops"`, `"project_manager:<id>"`).
+    pub id: String,
+    /// `"builder"`, `"agent_profile"`, or `"llm_building"`.
+    pub kind: String,
+    /// Human-readable building title displayed in the game menu header.
+    pub label: String,
+    /// Target identifier sent to the backend (`project_id`, `profile_id`, or control-plane slot key).
+    pub target_id: String,
+    /// Optional builder harness (`"pi"`, `"codex"`, `"claude"`, `"agy"`) for `"builder"` targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Current effective model ID rendered on this building.
+    pub current_model: String,
+    /// Default/fallback model ID (used for Reset to Default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// True if an explicit per-building model override is currently active.
+    #[serde(default)]
+    pub is_override: bool,
+    /// Isometric primitive IDs (housing, plinth, green model cube, floating `ModelTag`) that open
+    /// this building's model switcher in the game menu.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_prim_ids: Vec<String>,
+}
+
 /// Complete scene frame emitted by `IsoSceneEngine::render_scene()` for our custom 60fps viewport.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderScene {
@@ -691,4 +722,7 @@ pub struct RenderScene {
     /// Active & parked Packet Courier Bot delivery missions driven directly by live scheduler/hook/agent events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub courier_missions: Vec<CourierMissionViz>,
+    /// Interactive model/harness controls for every AI building on the isometric floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub building_models: Vec<BuildingModelTarget>,
 }

@@ -25,7 +25,11 @@ pub use discovery::{
 pub use error::{CategorizerError, Result};
 pub use harness_categorizer::HarnessCategorizer;
 pub use model_factory::{
-    DEFAULT_MODEL, LlmProviderStatus, build_live_openai_model, build_outbound_instant_model,
+    BuildingModelRegistry, DEFAULT_MODEL, DynamicModel, LlmProviderStatus, RoutedBuildingModel,
+    SLOT_CATEGORIZER, SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER,
+    SLOT_PROJECT_MANAGER, SLOT_SYSTEM_OPS, build_live_openai_model,
+    build_live_openai_model_with_override, build_outbound_instant_model,
+    normalize_building_model_slot, project_manager_slot,
 };
 pub use outbound::{
     ChatWidget, ComposedOutboundOutput, HarnessOutboundComposer, OutboundBatchConfig,

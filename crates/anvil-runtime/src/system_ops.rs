@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    CategorizerError, CategorizerEvent, ClusterContextProvider, Result as CategorizerResult,
-    SystemOpsAgent, SystemOpsOutput, SystemOpsRequest,
+    BuildingModelRegistry, CategorizerError, CategorizerEvent, ClusterContextProvider, DynamicModel,
+    Result as CategorizerResult, SLOT_SYSTEM_OPS, SystemOpsAgent, SystemOpsOutput,
+    SystemOpsRequest,
 };
 use anvil_messages::BurstConfig;
 use anvil_project_manager::{compose_project_contexts, sync_all_projects_stack_contracts};
@@ -303,12 +304,29 @@ impl Hook for SystemOpsCapabilityHook {
 /// Real tool-calling System Ops & Cluster agent built directly on bare [`harness::Harness`].
 pub struct HarnessSystemOpsAgent<M: Model + Clone + 'static> {
     model: M,
+    building_models: Option<BuildingModelRegistry>,
     runtime: AnvilRuntime,
 }
 
 impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
     pub fn new(model: M, runtime: AnvilRuntime) -> Self {
-        Self { model, runtime }
+        Self {
+            model,
+            building_models: None,
+            runtime,
+        }
+    }
+
+    pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
+        self.building_models = Some(registry);
+        self
+    }
+
+    fn active_model(&self) -> DynamicModel {
+        match &self.building_models {
+            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_SYSTEM_OPS)),
+            None => DynamicModel::from_model(self.model.clone()),
+        }
     }
 
     fn build_tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -1062,7 +1080,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
 
         let t_run_browser_cua = {
             let rt = rt.clone();
-            let model = self.model.clone();
+            let model = self.active_model();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     SystemOpsTool::RunBrowserCua.name(),
@@ -2517,6 +2535,16 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
         if name.is_empty() { None } else { Some(name) }
     }
 
+    fn resolved_model_name(&self) -> Option<String> {
+        if let Some(ref reg) = self.building_models {
+            let name = reg.effective_model_name(SLOT_SYSTEM_OPS);
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        self.model_name().map(str::to_string)
+    }
+
     async fn handle(
         &self,
         req: SystemOpsRequest,
@@ -2547,7 +2575,9 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
             )
         };
 
-        let mut builder = Harness::builder(self.model.clone())
+        let active_model = self.active_model();
+        let fallback_name = active_model.name().trim().to_string();
+        let mut builder = Harness::builder(active_model)
             .system_prompt(ops_system_prompt)
             .hook(hook)
             .max_turns(SYSTEM_OPS_MAX_TURNS)
@@ -2583,8 +2613,8 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
         let model = response_model(&out.final_message)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| self.model_name())
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
 
         Ok(SystemOpsOutput {
             content: out.final_message.content.trim().to_string(),

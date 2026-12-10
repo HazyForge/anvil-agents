@@ -1,16 +1,18 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anvil_categorizer::{
-    BurstCategorizer, BurstPipeline, CategorizerEvent, ChatWidget, ClauseSubject,
-    HarnessCategorizer, HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder,
-    LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent,
-    OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundFacts, OutboundItem,
-    OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
+    BuildingModelRegistry, BurstCategorizer, BurstPipeline, CategorizerEvent, ChatWidget,
+    ClauseSubject, HarnessCategorizer, HarnessOutboundComposer, HarnessProjectDiscoverer,
+    HarnessResponder, LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig,
+    OutboundBusEvent, OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundFacts,
+    OutboundItem, OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
     ProjectFloorTrigger, ProjectStackOrganizer, ReceiptActionKind, ResponseSpeaker, RouteAction,
     StackReceiptHint, StackReceiptVerifier, build_live_openai_model, build_outbound_instant_model,
+    normalize_building_model_slot,
 };
 use anvil_iso::{
     BurstFlushReason, ChatWidgetViz, FsTreeEntryViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
@@ -32,7 +34,8 @@ use anvil_projects::{
 };
 use anvil_workers::{
     AvailableSkillInfo, CanonicalThreadEvent, HarnessCapabilities, ThreadSnapshot, WorkerRegistry,
-    WorkspaceEvidence, describe_harness_isolation, discover_available_skills,
+    WorkspaceEvidence, describe_harness_isolation, discover_available_skills, normalize_agy_model,
+    normalize_claude_model, normalize_codex_model, normalize_pi_model,
     read_project_root_instructions,
 };
 use serde::{Deserialize, Serialize};
@@ -304,6 +307,8 @@ pub enum ServerWireMsg {
         browser_handoffs: Vec<anvil_protocol::BrowserHandoffSessionDto>,
         #[serde(default)]
         composable_contexts: Vec<ComposableContext>,
+        #[serde(default)]
+        building_models: BTreeMap<String, String>,
     },
     Event {
         event: VizEvent,
@@ -323,6 +328,10 @@ pub enum ServerWireMsg {
         cluster: Option<serde_json::Value>,
     },
     ContextsUpdated,
+    BuildingModelsUpdated {
+        models: BTreeMap<String, String>,
+        default_model: String,
+    },
     Reset {
         burst_config: BurstConfigDto,
         llm_status: LlmProviderStatus,
@@ -514,6 +523,8 @@ pub struct LiveBridge {
     organizer_factory: Option<OrganizerFactory>,
     composer: Option<Arc<dyn OutboundComposer>>,
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
+    building_models: Option<BuildingModelRegistry>,
+    building_models_cache: Arc<RwLock<BTreeMap<String, String>>>,
     llm_status: LlmProviderStatus,
     sim_status: Arc<RwLock<SimulationStatusDto>>,
     sim_task: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -531,68 +542,85 @@ impl LiveBridge {
         data_dir: Option<PathBuf>,
         burst_config: BurstConfigDto,
     ) -> Result<Self, String> {
-        let (categorizer, responder_factory, organizer_factory, composer, project_discoverer, llm_status) =
-            match build_live_openai_model() {
-                Ok((model, status)) => {
-                    let cat: Arc<dyn BurstCategorizer> =
-                        Arc::new(HarnessCategorizer::new(model.clone()));
-                    let resp_model = model.clone();
-                    let resp_factory: ResponderFactory =
-                        Arc::new(move |history: Arc<dyn HistoryStore>| {
-                            Arc::new(
-                                HarnessResponder::new(resp_model.clone()).with_history(history),
-                            ) as Arc<dyn ResponseSpeaker>
-                        });
-                    let org_model = model.clone();
-                    let factory: OrganizerFactory = Arc::new(
-                        move |workers: WorkerRegistry,
-                              outbound: Arc<dyn OutboundPublisher>,
-                              history: Arc<dyn HistoryStore>| {
-                            Arc::new(
-                                HarnessProjectOrganizer::new(org_model.clone())
-                                    .with_workers(workers)
-                                    .with_outbound(outbound)
-                                    .with_history(history),
-                            ) as Arc<dyn ProjectStackOrganizer>
-                        },
-                    );
-                    let disc: Option<Arc<dyn ProjectDiscoverer>> =
-                        LocalHomeDiscoverySource::from_home().ok().map(|src| {
-                            Arc::new(HarnessProjectDiscoverer::new(
-                                model.clone(),
-                                Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
-                            )) as Arc<dyn ProjectDiscoverer>
-                        });
-                    let comp_model = build_outbound_instant_model()
-                        .map(|(m, _)| m)
-                        .unwrap_or_else(|_| model.clone());
-                    let comp: Arc<dyn OutboundComposer> =
-                        Arc::new(HarnessOutboundComposer::new(comp_model));
-                    (
-                        Some(cat),
-                        Some(resp_factory),
-                        Some(factory),
-                        Some(comp),
-                        disc,
-                        status,
-                    )
-                }
-                Err(err) => (
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    LlmProviderStatus {
-                        configured: false,
-                        provider: "unconfigured".to_string(),
-                        model: "none".to_string(),
-                        auth_source: "none".to_string(),
-                        fallback_tiers: Vec::new(),
-                        error: Some(err.to_string()),
+        let (
+            categorizer,
+            responder_factory,
+            organizer_factory,
+            composer,
+            project_discoverer,
+            building_models,
+            llm_status,
+        ) = match build_live_openai_model() {
+            Ok((model, status)) => {
+                let bm = BuildingModelRegistry::new(model.clone(), status.model.clone());
+                let cat: Arc<dyn BurstCategorizer> = Arc::new(
+                    HarnessCategorizer::new(model.clone()).with_building_models(bm.clone()),
+                );
+                let resp_model = model.clone();
+                let resp_bm = bm.clone();
+                let resp_factory: ResponderFactory =
+                    Arc::new(move |history: Arc<dyn HistoryStore>| {
+                        Arc::new(
+                            HarnessResponder::new(resp_model.clone())
+                                .with_building_models(resp_bm.clone())
+                                .with_history(history),
+                        ) as Arc<dyn ResponseSpeaker>
+                    });
+                let org_model = model.clone();
+                let org_bm = bm.clone();
+                let factory: OrganizerFactory = Arc::new(
+                    move |workers: WorkerRegistry,
+                          outbound: Arc<dyn OutboundPublisher>,
+                          history: Arc<dyn HistoryStore>| {
+                        Arc::new(
+                            HarnessProjectOrganizer::new(org_model.clone())
+                                .with_building_models(org_bm.clone())
+                                .with_workers(workers)
+                                .with_outbound(outbound)
+                                .with_history(history),
+                        ) as Arc<dyn ProjectStackOrganizer>
                     },
-                ),
-            };
+                );
+                let disc: Option<Arc<dyn ProjectDiscoverer>> =
+                    LocalHomeDiscoverySource::from_home().ok().map(|src| {
+                        Arc::new(HarnessProjectDiscoverer::new(
+                            model.clone(),
+                            Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
+                        )) as Arc<dyn ProjectDiscoverer>
+                    });
+                let comp_model = build_outbound_instant_model()
+                    .map(|(m, _)| m)
+                    .unwrap_or_else(|_| model.clone());
+                let comp: Arc<dyn OutboundComposer> = Arc::new(
+                    HarnessOutboundComposer::new(comp_model).with_building_models(bm.clone()),
+                );
+                (
+                    Some(cat),
+                    Some(resp_factory),
+                    Some(factory),
+                    Some(comp),
+                    disc,
+                    Some(bm),
+                    status,
+                )
+            }
+            Err(err) => (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                LlmProviderStatus {
+                    configured: false,
+                    provider: "unconfigured".to_string(),
+                    model: "none".to_string(),
+                    auth_source: "none".to_string(),
+                    fallback_tiers: Vec::new(),
+                    error: Some(err.to_string()),
+                },
+            ),
+        };
 
         let (wire_tx, _) = broadcast::channel(512);
         let event_log = Arc::new(RwLock::new(EventRecorder::new()));
@@ -629,6 +657,8 @@ impl LiveBridge {
             organizer_factory,
             composer,
             project_discoverer,
+            building_models,
+            building_models_cache: Arc::new(RwLock::new(BTreeMap::new())),
             llm_status,
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
             sim_task: Arc::new(Mutex::new(None)),
@@ -706,6 +736,8 @@ impl LiveBridge {
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
         let ops_runs_bg = Arc::clone(&ops_runs);
         let browser_handoffs_bg = Arc::clone(&browser_handoffs);
+        let building_models_cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let building_models_bg = Arc::clone(&building_models_cache);
         let tx_bg = wire_tx.clone();
         let client_bg = client.clone();
         let llm_status_bg = llm_status.clone();
@@ -721,6 +753,7 @@ impl LiveBridge {
             let reset_notify = Arc::clone(&reset_notify_bg);
             let ops_runs_live = Arc::clone(&ops_runs_bg);
             let browser_handoffs_live = Arc::clone(&browser_handoffs_bg);
+            let building_models_live = Arc::clone(&building_models_bg);
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
             let llm_st = llm_status_bg.clone();
@@ -1006,6 +1039,13 @@ impl LiveBridge {
                     crate::daemon_attach::DaemonPumpUpdate::ContextsChanged => {
                         let _ = tx.send(ServerWireMsg::ContextsUpdated);
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::BuildingModelsChanged { models } => {
+                        *building_models_live.write().await = models.clone();
+                        let _ = tx.send(ServerWireMsg::BuildingModelsUpdated {
+                            models,
+                            default_model: llm_st.model.clone(),
+                        });
+                    }
                 }
             }
         });
@@ -1023,6 +1063,8 @@ impl LiveBridge {
             organizer_factory: None,
             composer: None,
             project_discoverer: None,
+            building_models: None,
+            building_models_cache,
             llm_status,
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
             sim_task: Arc::new(Mutex::new(None)),
@@ -1230,6 +1272,11 @@ impl LiveBridge {
             .ok()
             .and_then(|v| serde_json::from_value::<Vec<ComposableContext>>(v["contexts"].clone()).ok())
             .unwrap_or_default();
+        let building_models = self
+            .get_building_models()
+            .await
+            .map(|(m, _)| m)
+            .unwrap_or_default();
         ServerWireMsg::Snapshot {
             events,
             burst_config,
@@ -1239,6 +1286,7 @@ impl LiveBridge {
             ops_runs,
             browser_handoffs,
             composable_contexts,
+            building_models,
         }
     }
 
@@ -4715,9 +4763,20 @@ impl LiveBridge {
             .await
             .map_err(|e| e.to_string())?;
 
+        let normalized_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|raw| match kind {
+                HarnessKind::Pi => normalize_pi_model(raw),
+                HarnessKind::Codex => normalize_codex_model(raw),
+                HarnessKind::Claude => normalize_claude_model(raw),
+                HarnessKind::Agy => normalize_agy_model(raw),
+                HarnessKind::OpenCode => raw.to_string(),
+            });
         workers.shutdown_all_for_project(&pid).await;
         let updated = reg
-            .set_preferred_builder(&pid, kind, model)
+            .set_preferred_builder(&pid, kind, normalized_model)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -4938,6 +4997,107 @@ impl LiveBridge {
         reg.delete_agent_profile(&ProjectId::new(project_id), &profile_id)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// Return all persisted per-building LLM model overrides plus the control-plane default model.
+    pub async fn get_building_models(&self) -> Result<(BTreeMap<String, String>, String), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(anvil_protocol::ClientRequest::GetBuildingModels, None)
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let models = val
+                    .get("models")
+                    .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let default_model = val
+                    .get("default_model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&self.llm_status.model)
+                    .to_string();
+                *self.building_models_cache.write().await = models.clone();
+                return Ok((models, default_model));
+            }
+        }
+        let models = if let Some(ref bm) = self.building_models {
+            bm.snapshot()
+        } else {
+            self.building_models_cache.read().await.clone()
+        };
+        Ok((models, self.llm_status.model.clone()))
+    }
+
+    /// Update (or reset to default when `model` is `None`/empty) a control-plane AI building's model.
+    pub async fn set_building_model(
+        &self,
+        slot: String,
+        model: Option<String>,
+    ) -> Result<(BTreeMap<String, String>, String), String> {
+        let clean_slot = normalize_building_model_slot(&slot)
+            .ok_or_else(|| "building model slot must not be empty".to_string())?;
+        let clean_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::SetBuildingModel {
+                        slot: clean_slot,
+                        model: clean_model,
+                    },
+                    None,
+                )
+                .await?;
+            if let anvil_protocol::DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let models = val
+                    .get("models")
+                    .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let default_model = val
+                    .get("default_model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&self.llm_status.model)
+                    .to_string();
+                *self.building_models_cache.write().await = models.clone();
+                let _ = self.wire_tx.send(ServerWireMsg::BuildingModelsUpdated {
+                    models: models.clone(),
+                    default_model: default_model.clone(),
+                });
+                return Ok((models, default_model));
+            }
+            return Err("unexpected daemon response for SetBuildingModel".to_string());
+        }
+        let updated = if let Some(ref bm) = self.building_models {
+            bm.set_override(&clean_slot, clean_model.as_deref())
+        } else {
+            let mut guard = self.building_models_cache.write().await;
+            match clean_model {
+                Some(m) => {
+                    guard.insert(clean_slot, m);
+                }
+                None => {
+                    guard.remove(&clean_slot);
+                }
+            }
+            guard.clone()
+        };
+        *self.building_models_cache.write().await = updated.clone();
+        let default_model = self.llm_status.model.clone();
+        let _ = self.wire_tx.send(ServerWireMsg::BuildingModelsUpdated {
+            models: updated.clone(),
+            default_model: default_model.clone(),
+        });
+        Ok((updated, default_model))
     }
 
     /// List built-in Process Contexts, user-authored application-level Composable Contexts,

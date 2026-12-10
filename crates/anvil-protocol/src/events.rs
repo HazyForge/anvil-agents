@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -486,6 +488,10 @@ pub enum DaemonEvent {
         max_messages: usize,
         checkpoint_interval_secs: u64,
     },
+    /// Broadcast when per-building LLM model overrides are updated (persisted in `cluster_meta`).
+    BuildingModelsUpdated {
+        models: BTreeMap<String, String>,
+    },
 }
 
 impl DaemonEvent {
@@ -533,7 +539,9 @@ impl DaemonEvent {
             | Self::OpsCodeFinished { .. }
             | Self::BrowserHandoffUpdated { .. } => SubscriptionTopic::Cluster,
 
-            Self::VizTelemetry { .. } | Self::BurstConfigUpdated { .. } => SubscriptionTopic::Viz,
+            Self::VizTelemetry { .. }
+            | Self::BurstConfigUpdated { .. }
+            | Self::BuildingModelsUpdated { .. } => SubscriptionTopic::Viz,
         }
     }
 
@@ -556,6 +564,7 @@ impl DaemonEvent {
                 | Self::VizTelemetry { .. }
                 | Self::RuntimeReset
                 | Self::BurstConfigUpdated { .. }
+                | Self::BuildingModelsUpdated { .. }
                 | Self::LeadershipChanged { .. }
                 | Self::PeerStatusChanged { .. }
                 | Self::OpsCodeChunk { .. }

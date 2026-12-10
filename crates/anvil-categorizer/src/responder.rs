@@ -11,6 +11,9 @@ use tokio::sync::broadcast;
 
 use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
 use crate::error::Result;
+use crate::model_factory::{
+    BuildingModelRegistry, DynamicModel, SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot,
+};
 use crate::ports::{ResponseSpeaker, SpeakerOutput};
 use crate::types::CategorizerEvent;
 
@@ -124,6 +127,7 @@ pub fn format_archive_search_hits(query: &str, hits: &[ChatArchiveSearchHit]) ->
 /// Real LLM-backed outbound chat responder built on bare [`harness::Harness`].
 pub struct HarnessResponder<M: Model + Clone + 'static> {
     model: M,
+    building_models: Option<BuildingModelRegistry>,
     history: Option<Arc<dyn HistoryStore>>,
 }
 
@@ -131,7 +135,20 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
     pub fn new(model: M) -> Self {
         Self {
             model,
+            building_models: None,
             history: None,
+        }
+    }
+
+    pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
+        self.building_models = Some(registry);
+        self
+    }
+
+    fn active_model_for_slot(&self, slot: &str) -> DynamicModel {
+        match &self.building_models {
+            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(slot)),
+            None => DynamicModel::from_model(self.model.clone()),
         }
     }
 
@@ -144,6 +161,7 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
 
     async fn run_prompt(
         &self,
+        slot: &str,
         system: &str,
         user_prompt: String,
         hook_meta: Option<(HarnessFactoryId, &str, ToolDescriptor, CapabilitySink)>,
@@ -151,7 +169,9 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
         enable_chat_archive_tool: bool,
     ) -> Result<SpeakerOutput> {
         let attach_archive_tool = enable_chat_archive_tool && self.history.is_some();
-        let mut builder = Harness::builder(self.model.clone())
+        let active_model = self.active_model_for_slot(slot);
+        let fallback_name = active_model.name().trim().to_string();
+        let mut builder = Harness::builder(active_model)
             .system_prompt(system)
             .max_turns(if attach_archive_tool { 4 } else { 2 });
         if let Some((factory, call_id, desc, sink)) = hook_meta {
@@ -196,15 +216,8 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
         let model = response_model(&out.final_message)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let configured = self.model.name().trim();
-                if configured.is_empty() {
-                    None
-                } else {
-                    Some(configured)
-                }
-            })
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
         Ok(SpeakerOutput {
             content: out.final_message.content.trim().to_string(),
             model,
@@ -219,6 +232,16 @@ impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
     fn model_name(&self) -> Option<&str> {
         let name = self.model.name().trim();
         if name.is_empty() { None } else { Some(name) }
+    }
+
+    fn resolved_model_name(&self, slot: &str) -> Option<String> {
+        if let Some(ref reg) = self.building_models {
+            let name = reg.effective_model_name(slot);
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        self.model_name().map(str::to_string)
     }
 
     async fn answer_general(
@@ -280,8 +303,15 @@ impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
                 s,
             )
         });
-        self.run_prompt(GENERAL_ANSWER_PROMPT, prompt, hook_meta, active_dest, true)
-            .await
+        self.run_prompt(
+            SLOT_LANE_Q,
+            GENERAL_ANSWER_PROMPT,
+            prompt,
+            hook_meta,
+            active_dest,
+            true,
+        )
+        .await
     }
 
     async fn answer_project_question(
@@ -295,7 +325,8 @@ impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
         append_history(&mut prompt, history_tail);
         prompt.push_str("## User Question\n");
         prompt.push_str(question);
-        self.run_prompt(PROJECT_QUESTION_PROMPT, prompt, None, None, false)
+        let pm_slot = project_manager_slot(project_id);
+        self.run_prompt(&pm_slot, PROJECT_QUESTION_PROMPT, prompt, None, None, false)
             .await
     }
 
@@ -368,8 +399,15 @@ impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
                 s,
             )
         });
-        self.run_prompt(CLARIFY_PROMPT, prompt, hook_meta, active_dest, true)
-            .await
+        self.run_prompt(
+            SLOT_LANE_UNSURE,
+            CLARIFY_PROMPT,
+            prompt,
+            hook_meta,
+            active_dest,
+            true,
+        )
+        .await
     }
 }
 

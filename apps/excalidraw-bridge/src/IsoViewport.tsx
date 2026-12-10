@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type {
+  BuildingModelTarget,
   DraggableNodeInfo,
   EditorOption,
   InspectInfo,
@@ -220,6 +221,56 @@ export interface IsoViewportHandle {
   setShowcaseConveyor: (state: ShowcaseConveyorState | null) => void;
 }
 
+interface BuildingModelPreset {
+  label: string;
+  model: string;
+}
+
+const BUILDER_HARNESS_OPTIONS = ["pi", "codex", "claude", "agy"] as const;
+
+const BUILDER_DEFAULT_MODEL_BY_HARNESS: Record<string, string> = {
+  pi: "google-ai-ultra/gemini-4-neon",
+  codex: "gpt-6.2-sol",
+  claude: "claude-opus-5-5",
+  agy: "gemini-4-neon-high",
+};
+
+const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
+  pi: [
+    { label: "Gemini 4 Neon (Ultra)", model: "google-ai-ultra/gemini-4-neon" },
+    { label: "Gemini 4 Hydrogen (Ultra)", model: "google-ai-ultra/gemini-4-hydrogen" },
+    { label: "Gemini 4 Carbon (Ultra)", model: "google-ai-ultra/gemini-4-carbon" },
+    { label: "Gemini 3.5 Flash-Lite", model: "google-ai-ultra/gemini-3.5-flash-lite" },
+    { label: "GPT-6.2 Sol", model: "openai-codex/gpt-6.2-sol" },
+    { label: "DeepSeek V4 Flash", model: "deepseek/deepseek-v4-flash" },
+  ],
+  agy: [
+    { label: "Neon High", model: "gemini-4-neon-high" },
+    { label: "Neon XHigh", model: "gemini-4-neon-xhigh" },
+    { label: "Hydrogen High", model: "gemini-4-hydrogen-high" },
+    { label: "Carbon High", model: "gemini-4-carbon-high" },
+  ],
+  claude: [
+    { label: "Claude Opus 5.5", model: "claude-opus-5-5" },
+    { label: "Claude Sonnet 4.6", model: "claude-sonnet-4-6" },
+  ],
+  codex: [
+    { label: "GPT-6.2 Sol", model: "gpt-6.2-sol" },
+    { label: "GPT-5.4", model: "gpt-5.4" },
+    { label: "GPT-5.4 Mini", model: "gpt-5.4-mini" },
+    { label: "o3", model: "o3" },
+  ],
+};
+
+const LLM_BUILDING_MODEL_PRESETS: BuildingModelPreset[] = [
+  { label: "gpt-6.2-sol", model: "gpt-6.2-sol" },
+  { label: "gpt-5.4", model: "gpt-5.4" },
+  { label: "gpt-5.4-mini", model: "gpt-5.4-mini" },
+  { label: "gpt-5.3-codex", model: "gpt-5.3-codex" },
+  { label: "o3", model: "o3" },
+  { label: "o4-mini", model: "o4-mini" },
+];
+
 interface IsoViewportProps {
   scene: RenderScene | null;
   onSnapNode: (nodeId: string, worldDx: number, worldDy: number) => void;
@@ -238,6 +289,12 @@ interface IsoViewportProps {
     editor?: string;
     wtMeta?: WorktreeHoverMeta;
   }) => void;
+  onUpdateBuildingModel?: (req: {
+    target: BuildingModelTarget;
+    model: string | null;
+    harness?: string;
+  }) => Promise<void>;
+  canEditBuildingModels?: boolean;
   editors?: EditorOption[];
   preferredEditor?: string;
   onChangePreferredEditor?: (editorId: string) => void;
@@ -293,6 +350,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onSelectRoute,
       onSelectContext,
       onIsoAction,
+      onUpdateBuildingModel,
+      canEditBuildingModels = false,
       editors = [],
       preferredEditor = "auto",
       onChangePreferredEditor,
@@ -395,6 +454,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     useEffect(() => {
       if (selectedRouteId) {
         setPinned(null);
+        setPinnedModelTargetId(null);
       }
     }, [selectedRouteId]);
 
@@ -444,7 +504,74 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     const hoveredRef = useRef(hovered);
     hoveredRef.current = hovered;
     const [pinned, setPinned] = useState<InspectInfo | null>(null);
+    const [pinnedModelTargetId, setPinnedModelTargetId] = useState<string | null>(null);
+    const [draftHarness, setDraftHarness] = useState<string>("pi");
+    const [draftModel, setDraftModel] = useState<string>("");
+    const [savingBuildingModel, setSavingBuildingModel] = useState<boolean>(false);
     const [cursorStyle, setCursorStyle] = useState<string>("grab");
+
+    const buildingModelIndex = useMemo(() => {
+      const byPrim = new Map<string, BuildingModelTarget>();
+      const byId = new Map<string, BuildingModelTarget>();
+      for (const bm of scene?.building_models ?? []) {
+        byId.set(bm.id, bm);
+        for (const pid of bm.linked_prim_ids ?? []) {
+          byPrim.set(pid, bm);
+        }
+      }
+      return { byPrim, byId };
+    }, [scene?.building_models]);
+
+    const buildingModelIndexRef = useRef(buildingModelIndex);
+    buildingModelIndexRef.current = buildingModelIndex;
+
+    const activeBuildingModelTarget = pinnedModelTargetId
+      ? buildingModelIndex.byId.get(pinnedModelTargetId) ?? null
+      : null;
+
+    useEffect(() => {
+      if (!activeBuildingModelTarget) return;
+      if (activeBuildingModelTarget.kind === "builder") {
+        setDraftHarness(activeBuildingModelTarget.harness ?? "pi");
+      }
+      setDraftModel(
+        activeBuildingModelTarget.current_model === "unknown"
+          ? ""
+          : activeBuildingModelTarget.current_model
+      );
+    }, [
+      activeBuildingModelTarget?.id,
+      activeBuildingModelTarget?.harness,
+      activeBuildingModelTarget?.current_model,
+    ]);
+
+    const pinHitInspect = useCallback((hit: HitRegion | null) => {
+      if (!hit?.inspect) {
+        setPinned(null);
+        setPinnedModelTargetId(null);
+        return;
+      }
+      setPinned(hit.inspect);
+      const bm = buildingModelIndexRef.current.byPrim.get(hit.id) ?? null;
+      setPinnedModelTargetId(bm ? bm.id : null);
+    }, []);
+
+    const submitBuildingModelUpdate = useCallback(
+      async (target: BuildingModelTarget, nextModel: string | null, nextHarness?: string) => {
+        if (!onUpdateBuildingModel || !canEditBuildingModels) return;
+        setSavingBuildingModel(true);
+        try {
+          await onUpdateBuildingModel({
+            target,
+            model: nextModel,
+            harness: nextHarness,
+          });
+        } finally {
+          setSavingBuildingModel(false);
+        }
+      },
+      [onUpdateBuildingModel, canEditBuildingModels]
+    );
 
     const cancelHoverClose = useCallback(() => {
       if (hoverCloseTimerRef.current !== null) {
@@ -682,6 +809,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
         if (e.code === "Escape") {
           setPinned(null);
+          setPinnedModelTargetId(null);
         }
       };
       const onKeyUp = (e: KeyboardEvent) => {
@@ -2598,9 +2726,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               wtMeta: hit.wtMeta,
             });
             setPinned(null);
+            setPinnedModelTargetId(null);
           } else if (hit?.routeId && onSelectRoute) {
             onSelectRoute(hit.routeId);
             setPinned(null);
+            setPinnedModelTargetId(null);
           } else if (hit?.contextId) {
             if (onSelectContext) {
               onSelectContext(
@@ -2608,10 +2738,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               );
             }
             if (hit.inspect) {
-              setPinned(hit.inspect);
+              pinHitInspect(hit);
             }
           } else if (hit?.inspect) {
-            setPinned(hit.inspect);
+            pinHitInspect(hit);
           }
         }
       } else if (!drag.moved) {
@@ -2625,9 +2755,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             wtMeta: hit.wtMeta,
           });
           setPinned(null);
+          setPinnedModelTargetId(null);
         } else if (hit?.routeId && onSelectRoute) {
           onSelectRoute(hit.routeId);
           setPinned(null);
+          setPinnedModelTargetId(null);
         } else if (hit?.contextId) {
           if (onSelectContext) {
             onSelectContext(
@@ -2635,15 +2767,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             );
           }
           if (hit.inspect) {
-            setPinned(hit.inspect);
+            pinHitInspect(hit);
           }
         } else if (panOnly && hit?.inspect) {
-          setPinned(hit.inspect);
+          pinHitInspect(hit);
+        } else if (hit?.inspect && buildingModelIndexRef.current.byPrim.has(hit.id)) {
+          pinHitInspect(hit);
         } else {
           if (onSelectContext && highlightedContextIdRef.current) {
             onSelectContext(null);
           }
           setPinned(null);
+          setPinnedModelTargetId(null);
         }
       }
     };
@@ -2804,6 +2939,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     <strong>{v}</strong>
                   </div>
                 ))}
+              </div>
+            )}
+            {canEditBuildingModels && buildingModelIndex.byPrim.has(hovered.id) && (
+              <div className="iso-tooltip-model-hint">
+                Click building or model pill to switch model
               </div>
             )}
             {hovered.fsMeta && onIsoAction && (
@@ -3001,11 +3141,13 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           </div>
         )}
 
-        {/* Click-Pinned Bottom-Left Inspector Card */}
+        {/* Click-Pinned Bottom-Left Inspector & Building Game Menu Card */}
         {pinned && (
           <div
             className="pinned-inspector"
             style={{ borderLeftColor: pinned.accent }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
           >
             <div className="iso-tooltip-head">
               <strong>{pinned.title}</strong>
@@ -3018,7 +3160,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 </span>
                 <button
                   className="pin-close"
-                  onClick={() => setPinned(null)}
+                  onClick={() => {
+                    setPinned(null);
+                    setPinnedModelTargetId(null);
+                  }}
                   title="Close (Esc)"
                 >
                   ×
@@ -3029,12 +3174,151 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             {pinned.body && <div className="iso-tooltip-body">{pinned.body}</div>}
             {pinned.fields && pinned.fields.length > 0 && (
               <div className="iso-tooltip-fields">
-                {pinned.fields.map(([k, v]) => (
-                  <div className="iso-tooltip-field" key={k}>
-                    <span>{k}</span>
-                    <strong>{v}</strong>
+                {pinned.fields.map(([k, v]) => {
+                  const displayVal =
+                    k === "Model" && activeBuildingModelTarget
+                      ? activeBuildingModelTarget.current_model
+                      : k === "Harness" && activeBuildingModelTarget?.harness
+                        ? activeBuildingModelTarget.harness
+                        : v;
+                  return (
+                    <div className="iso-tooltip-field" key={k}>
+                      <span>{k}</span>
+                      <strong>{displayVal}</strong>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {activeBuildingModelTarget && onUpdateBuildingModel && (
+              <div className="building-model-menu">
+                <div className="building-model-menu-head">
+                  <span>
+                    {activeBuildingModelTarget.kind === "builder"
+                      ? "Builder Harness & Model"
+                      : "Building AI Model"}
+                  </span>
+                  <span>
+                    {activeBuildingModelTarget.is_override ? "CUSTOM" : "DEFAULT"}
+                  </span>
+                </div>
+
+                {activeBuildingModelTarget.kind === "builder" && (
+                  <div className="building-model-pill-row">
+                    {BUILDER_HARNESS_OPTIONS.map((h) => {
+                      const isActive = draftHarness === h;
+                      return (
+                        <button
+                          key={h}
+                          type="button"
+                          className={`building-model-chip harness-chip ${isActive ? "active" : ""}`}
+                          disabled={!canEditBuildingModels || savingBuildingModel}
+                          onClick={() => {
+                            setDraftHarness(h);
+                            const nextDef = BUILDER_DEFAULT_MODEL_BY_HARNESS[h] ?? "";
+                            setDraftModel(nextDef);
+                            void submitBuildingModelUpdate(
+                              activeBuildingModelTarget,
+                              nextDef,
+                              h
+                            );
+                          }}
+                          title={`Switch builder harness to ${h} (${BUILDER_DEFAULT_MODEL_BY_HARNESS[h]})`}
+                        >
+                          {h}
+                        </button>
+                      );
+                    })}
                   </div>
-                ))}
+                )}
+
+                <div className="building-model-pill-row">
+                  {(activeBuildingModelTarget.kind === "builder"
+                    ? BUILDER_MODEL_PRESETS[draftHarness] ?? []
+                    : LLM_BUILDING_MODEL_PRESETS
+                  ).map((preset) => {
+                    const isCurrent =
+                      activeBuildingModelTarget.current_model === preset.model &&
+                      (activeBuildingModelTarget.kind !== "builder" ||
+                        (activeBuildingModelTarget.harness ?? "pi") === draftHarness);
+                    return (
+                      <button
+                        key={preset.model}
+                        type="button"
+                        className={`building-model-chip ${isCurrent ? "active" : ""}`}
+                        disabled={!canEditBuildingModels || savingBuildingModel}
+                        onClick={() => {
+                          setDraftModel(preset.model);
+                          void submitBuildingModelUpdate(
+                            activeBuildingModelTarget,
+                            preset.model,
+                            activeBuildingModelTarget.kind === "builder"
+                              ? draftHarness
+                              : undefined
+                          );
+                        }}
+                        title={`Set model to ${preset.model}`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                  {activeBuildingModelTarget.kind !== "builder" &&
+                    activeBuildingModelTarget.is_override && (
+                      <button
+                        type="button"
+                        className="building-model-chip"
+                        disabled={!canEditBuildingModels || savingBuildingModel}
+                        onClick={() => {
+                          setDraftModel(activeBuildingModelTarget.default_model ?? "");
+                          void submitBuildingModelUpdate(activeBuildingModelTarget, null);
+                        }}
+                        title={`Reset to control-plane default (${activeBuildingModelTarget.default_model ?? "default"})`}
+                      >
+                        Reset Default
+                      </button>
+                    )}
+                </div>
+
+                <form
+                  className="building-model-custom-row"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    const trimmed = draftModel.trim();
+                    if (!trimmed && activeBuildingModelTarget.kind === "builder") return;
+                    void submitBuildingModelUpdate(
+                      activeBuildingModelTarget,
+                      trimmed || null,
+                      activeBuildingModelTarget.kind === "builder"
+                        ? draftHarness
+                        : undefined
+                    );
+                  }}
+                >
+                  <input
+                    className="building-model-input"
+                    type="text"
+                    value={draftModel}
+                    disabled={!canEditBuildingModels || savingBuildingModel}
+                    placeholder={
+                      activeBuildingModelTarget.kind === "builder"
+                        ? "provider/model (e.g. google-ai-ultra/gemini-4-neon:high)"
+                        : "model ID (or local/<ollama-model>)"
+                    }
+                    onChange={(ev) => setDraftModel(ev.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="iso-tooltip-btn primary"
+                    disabled={
+                      !canEditBuildingModels ||
+                      savingBuildingModel ||
+                      (activeBuildingModelTarget.kind === "builder" && !draftModel.trim())
+                    }
+                  >
+                    {savingBuildingModel ? "…" : "Apply"}
+                  </button>
+                </form>
               </div>
             )}
           </div>

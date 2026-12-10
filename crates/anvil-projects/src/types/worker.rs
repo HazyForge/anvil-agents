@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::id::{ProjectId, WorkItemId};
 
 pub const LOCAL_WORKER_ID: &str = "local";
-pub const DEFAULT_BUILDER_MODEL: &str = "openai-codex/gpt-6.2-sol";
+pub const DEFAULT_BUILDER_MODEL: &str = "google-ai-ultra/gemini-4-neon";
 pub const DEFAULT_DESIRED_WORKTREE_LIMIT: u8 = 3;
 
 /// Identifier for the host / worker machine where a workspace or builder thread lives.

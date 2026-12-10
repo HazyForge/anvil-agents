@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
-    AgentWakeRequest, CategorizerEvent, OutboundDestination, OutboundFacts, OutboundItem,
-    OutboundPublisher, PmInboxItemSummary, ProjectFloorTrigger, ProjectOrganizeRequest,
-    ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind, Result, StackReceiptHint,
+    AgentWakeRequest, BuildingModelRegistry, CategorizerEvent, DynamicModel, OutboundDestination,
+    OutboundFacts, OutboundItem, OutboundPublisher, PmInboxItemSummary, ProjectFloorTrigger,
+    ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind,
+    Result, StackReceiptHint, project_manager_slot,
 };
 use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
@@ -118,7 +119,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
    - Write `publish_update` content in clear product/feature terms (avoid exposing `wi-N` IDs, `lease-...`, `"lease settled"`, or internal harness names unless the user specifically asked about them).
 
 6. Multi-Harness Addressing (`harness` parameter & `set_builder_harness`):
-   - Supported local coding builders: `pi`, `codex` (default `gpt-6.2-sol`), `claude` (Claude Code, default `claude-opus-5-5`), and `agy` (Antigravity CLI, default `gemini-4-neon-high`).
+   - Supported local coding builders: `pi` (default `google-ai-ultra/gemini-4-neon`), `codex` (default `gpt-6.2-sol`), `claude` (Claude Code, default `claude-opus-5-5`), and `agy` (Antigravity CLI, default `gemini-4-neon-high`).
    - Address specific builders directly by passing `harness="codex"` or `harness="claude"` to `broker_lease`, `feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`, and `abort_builder`, and tag `agent_name` in `add_todo`.
    - **HARD OBLIGATION — Explicit `required_harness` / `required_model` ONLY WHEN EXPLICITLY REQUESTED:**
      - **NEVER set `required_harness` or `required_model` on `add_todo` for ordinary user tasks where the user did NOT name a specific harness or model!** Leave `required_harness: null` and `required_model: null` so you remain free to pick whichever harness is live-authenticated and working on the target machine (e.g., switching to `codex` on `archlinux` if `pi` isn't authenticated there!).
@@ -380,6 +381,7 @@ impl Drop for PmInboxTurnGuard {
 /// Unified Project Floor Agent built on bare [`harness::Harness`] + [`Hook`] + optional [`WorkerRegistry`].
 pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     model: M,
+    building_models: Option<BuildingModelRegistry>,
     workers: Option<WorkerRegistry>,
     outbound: Option<Arc<dyn OutboundPublisher>>,
     system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
@@ -392,12 +394,41 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
     pub fn new(model: M) -> Self {
         Self {
             model,
+            building_models: None,
             workers: None,
             outbound: None,
             system_ops: None,
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
             pm_inboxes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
+        self.building_models = Some(registry);
+        self
+    }
+
+    fn active_pm_model(&self, project_id: &ProjectId) -> DynamicModel {
+        match &self.building_models {
+            Some(reg) => DynamicModel::from_model(
+                reg.resolve_model_for_slot(&project_manager_slot(project_id.as_str())),
+            ),
+            None => DynamicModel::from_model(self.model.clone()),
+        }
+    }
+
+    fn active_specialist_model(
+        &self,
+        project_id: &ProjectId,
+        explicit_profile_model: Option<&str>,
+    ) -> DynamicModel {
+        match &self.building_models {
+            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_override(
+                explicit_profile_model,
+                &project_manager_slot(project_id.as_str()),
+            )),
+            None => DynamicModel::from_model(self.model.clone()),
         }
     }
 
@@ -583,7 +614,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             )
         };
 
-        let mut builder = Harness::builder(self.model.clone())
+        let active_pm_model = self.active_pm_model(&project_id);
+        let active_pm_model_name = active_pm_model.name().trim().to_string();
+        let mut builder = Harness::builder(active_pm_model)
             .system_prompt(pm_system_prompt)
             .max_turns(PROJECT_FLOOR_MAX_TURNS)
             .tool_timeout(Some(std::time::Duration::from_secs(240)))
@@ -1518,7 +1551,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         {
             let reg = registry.clone();
             let pid = project_id.clone();
-            let spec_model = self.model.clone();
+            let spec_fallback_model = self.model.clone();
+            let spec_building_models = self.building_models.clone();
             let w_opt = self.workers.clone();
             let hist_opt = self.history.clone();
             let spec_dest = active_chat_dest.clone();
@@ -1550,7 +1584,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 move |args: Value, _ctx: RunContext| {
                     let reg = reg.clone();
                     let pid = pid.clone();
-                    let spec_model = spec_model.clone();
+                    let spec_fallback_model = spec_fallback_model.clone();
+                    let spec_building_models = spec_building_models.clone();
                     let w_opt = w_opt.clone();
                     let hist_opt = hist_opt.clone();
                     let spec_dest = spec_dest.clone();
@@ -1605,6 +1640,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .as_acquired()
                                 .map(|b| b.path.clone());
                         }
+                        let spec_model = match &spec_building_models {
+                            Some(bm) => DynamicModel::from_model(bm.resolve_model_for_override(
+                                profile.model.as_deref(),
+                                &project_manager_slot(pid.as_str()),
+                            )),
+                            None => DynamicModel::from_model(spec_fallback_model),
+                        };
                         let report = run_specialist_agent(
                             spec_model,
                             &pid,
@@ -2219,7 +2261,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "type": "object",
                             "properties": {
                                 "harness": { "type": "string", "enum": ["pi", "codex", "claude", "agy"] },
-                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. claude-opus-5-5 for claude, gpt-6.2-sol for codex, gemini-4-neon-high for agy)" }
+                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5 for claude, gpt-6.2-sol for codex, gemini-4-neon-high for agy)" }
                             },
                             "required": ["harness"],
                             "additionalProperties": false
@@ -3426,15 +3468,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let model = response_model(&out.final_message)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let configured = self.model.name().trim();
-                if configured.is_empty() {
-                    None
-                } else {
-                    Some(configured)
-                }
-            })
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| (!active_pm_model_name.is_empty()).then_some(active_pm_model_name));
 
         let summary = out.final_message.content.trim().to_string();
 
@@ -3857,6 +3892,16 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         if name.is_empty() { None } else { Some(name) }
     }
 
+    fn resolved_model_name(&self, project_id: &ProjectId) -> Option<String> {
+        if let Some(ref reg) = self.building_models {
+            let name = reg.effective_model_name(&project_manager_slot(project_id.as_str()));
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        self.model_name().map(str::to_string)
+    }
+
     async fn organize(
         &self,
         mut req: ProjectOrganizeRequest,
@@ -3980,7 +4025,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let builder_ctx = self.render_builder_context(&project_id, registry).await;
                 let burst_id = BurstId::generate();
                 let call_id = format!("floor-prop-{project_id}-{}", uuid::Uuid::new_v4().simple());
-                let configured_model = self.model_name().map(str::to_string);
+                let configured_model = self.resolved_model_name(&project_id);
                 let _ = events.send(CategorizerEvent::ResponderStarted {
                     call_id: call_id.clone(),
                     burst_id: burst_id.clone(),
@@ -4148,7 +4193,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                                 truncate_str(delta_text.trim(), 1600)
                             );
                             let report = run_specialist_agent(
-                                self.model.clone(),
+                                self.active_specialist_model(&project_id, profile.model.as_deref()),
                                 &project_id,
                                 &profile,
                                 ws_path.as_deref().map(Path::new),
@@ -4192,7 +4237,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let builder_ctx = self.render_builder_context(&project_id, registry).await;
                 let burst_id = BurstId::generate();
                 let call_id = format!("floor-chk-{project_id}-{}", uuid::Uuid::new_v4().simple());
-                let configured_model = self.model_name().map(str::to_string);
+                let configured_model = self.resolved_model_name(&project_id);
                 let _ = events.send(CategorizerEvent::ResponderStarted {
                     call_id: call_id.clone(),
                     burst_id: burst_id.clone(),
@@ -4357,7 +4402,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let builder_ctx = self.render_builder_context(&project_id, registry).await;
                 let burst_id = BurstId::generate();
                 let call_id = format!("floor-feed-{project_id}-{}", uuid::Uuid::new_v4().simple());
-                let configured_model = self.model_name().map(str::to_string);
+                let configured_model = self.resolved_model_name(&project_id);
                 let _ = events.send(CategorizerEvent::ResponderStarted {
                     call_id: call_id.clone(),
                     burst_id: burst_id.clone(),
@@ -4514,7 +4559,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let builder_ctx = self.render_builder_context(&project_id, registry).await;
                 let burst_id = BurstId::generate();
                 let call_id = format!("floor-sig-{project_id}-{}", uuid::Uuid::new_v4().simple());
-                let configured_model = self.model_name().map(str::to_string);
+                let configured_model = self.resolved_model_name(&project_id);
                 let _ = events.send(CategorizerEvent::ResponderStarted {
                     call_id: call_id.clone(),
                     burst_id: burst_id.clone(),
@@ -4831,7 +4876,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
 
         // 2. Run the read-only Specialist Agent on the Shared Agent Hall.
         let report = run_specialist_agent(
-            self.model.clone(),
+            self.active_specialist_model(&req.project_id, profile.model.as_deref()),
             &req.project_id,
             &profile,
             ws_path.as_deref().map(Path::new),

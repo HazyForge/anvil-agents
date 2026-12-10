@@ -9,6 +9,8 @@ use anvil_projects::{
     ContextPolicy, DEFAULT_BUILDER_MODEL, HarnessKind, ProjectId, ThreadStatus, TrackedThread,
     WorkerId, WorkspaceBinding,
 };
+
+pub const DEFAULT_PI_MODEL: &str = DEFAULT_BUILDER_MODEL;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -288,12 +290,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         if !ws_path.is_dir() {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
-        let desired_model = if model.trim().is_empty() {
-            DEFAULT_BUILDER_MODEL
-        } else {
-            model.trim()
-        };
-        let (provider_opt, model_id) = split_provider_model(desired_model);
+        let desired_model = normalize_pi_model(model);
+        let (provider_opt, model_id) = split_provider_model(&desired_model);
 
         let mut cmd = Command::new(&self.pi_binary);
         cmd.arg("--mode")
@@ -406,11 +404,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         binding: &WorkspaceBinding,
         model: &str,
     ) -> Result<TrackedThread> {
-        let desired_model = if model.trim().is_empty() {
-            DEFAULT_BUILDER_MODEL
-        } else {
-            model.trim()
-        };
+        let desired_model = normalize_pi_model(model);
 
         let desired_scope = self
             .launch_scopes
@@ -420,13 +414,21 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .cloned()
             .unwrap_or_default();
 
-        // Reuse existing live subprocess if pointing at the same workspace path & compatible scope.
+        // Reuse existing live subprocess if pointing at the same workspace path, compatible scope,
+        // and matching model (unless actively mid-turn).
         if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
-            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            let (same_ws, model_compatible) = {
+                let st = existing.state.read().await;
+                let same_ws = st.workspace_path == binding.path;
+                let desired_base = desired_model.split(':').next().unwrap_or(&desired_model);
+                let current_base = st.model.split(':').next().unwrap_or(&st.model);
+                let model_compatible = st.is_busy || current_base == desired_base;
+                (same_ws, model_compatible)
+            };
             let scope_compatible = !existing
                 .launch_scope
                 .requires_respawn_compared_to(&desired_scope);
-            if same_ws && scope_compatible && existing.is_alive().await {
+            if same_ws && scope_compatible && model_compatible && existing.is_alive().await {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -458,7 +460,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         let session_dir = self.project_session_dir(project_id);
         let ext_path = self.ensure_stack_extension_file(project_id).await?;
 
-        let (provider_opt, model_id) = split_provider_model(desired_model);
+        let (provider_opt, model_id) = split_provider_model(&desired_model);
 
         let mut cmd = Command::new(&self.pi_binary);
         cmd.arg("--mode")
@@ -1240,6 +1242,40 @@ fn summarize_tool_args(args: Option<&Value>) -> String {
         return truncate_line(&v.to_string(), 90);
     }
     truncate_line(&v.to_string(), 90)
+}
+
+/// Normalize a Pi model string, routing bare Google AI Ultra Gemini pilot slugs
+/// (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.5-flash-lite`, plus
+/// optional `:<thinking>` suffixes) explicitly to the `google-ai-ultra` subscription provider.
+pub fn normalize_pi_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_PI_MODEL.to_string();
+    }
+    if trimmed.contains('/') {
+        return trimmed.to_string();
+    }
+    let (base, thinking_suffix) = match trimmed.split_once(':') {
+        Some((b, t)) if !t.trim().is_empty() => (b.trim(), Some(t.trim())),
+        _ => (trimmed, None),
+    };
+    let normalized_ultra = match base.to_ascii_lowercase().as_str() {
+        "neon" | "gemini-4-neon" | "gemini 4 neon" => Some("google-ai-ultra/gemini-4-neon"),
+        "hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen" => {
+            Some("google-ai-ultra/gemini-4-hydrogen")
+        }
+        "carbon" | "gemini-4-carbon" | "gemini 4 carbon" => Some("google-ai-ultra/gemini-4-carbon"),
+        "flash-lite" | "gemini-3.5-flash-lite" | "gemini-flash-lite-latest"
+        | "gemini 3.5 flash-lite" => Some("google-ai-ultra/gemini-3.5-flash-lite"),
+        _ => None,
+    };
+    if let Some(ultra_model) = normalized_ultra {
+        return match thinking_suffix {
+            Some(t) => format!("{ultra_model}:{t}"),
+            None => ultra_model.to_string(),
+        };
+    }
+    trimmed.to_string()
 }
 
 pub fn split_provider_model(raw: &str) -> (Option<&str>, &str) {

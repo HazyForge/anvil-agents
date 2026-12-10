@@ -966,6 +966,17 @@ pub struct ProjectContextOverrideViz {
     pub default_skills: Vec<String>,
 }
 
+/// Live per-building LLM model overrides + control-plane default model synced from daemon/Studio
+/// into [`IsoSceneEngine`]. Persists across timeline rewinds (`reset_state`) just like
+/// [`DaemonTopologyViz`] and [`ComposableContextsStateViz`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildingModelsStateViz {
+    #[serde(default)]
+    pub models: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
 /// Live application-level Composable Contexts + per-project override state synced from Studio /
 /// daemon into [`IsoSceneEngine`]. Persists across timeline rewinds (`reset_state`) just like
 /// [`DaemonTopologyViz`].
@@ -1079,6 +1090,8 @@ pub struct IsoSceneEngine {
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
     pub(crate) composable_contexts: Vec<anvil_tools::ComposableContext>,
     pub(crate) project_context_overrides: BTreeMap<String, ProjectContextOverrideViz>,
+    pub(crate) building_models: BTreeMap<String, String>,
+    pub(crate) default_llm_model: Option<String>,
     pub(crate) recent_replications: Vec<WorkspaceReplicationViz>,
     pub(crate) run_tokens: RunTokenTracker,
 }
@@ -1141,6 +1154,8 @@ impl IsoSceneEngine {
             daemon_topology: None,
             composable_contexts: Vec::new(),
             project_context_overrides: BTreeMap::new(),
+            building_models: BTreeMap::new(),
+            default_llm_model: None,
             recent_replications: Vec::new(),
             run_tokens: RunTokenTracker::default(),
         })
@@ -1148,6 +1163,56 @@ impl IsoSceneEngine {
 
     pub fn set_daemon_topology(&mut self, topology: Option<DaemonTopologyViz>) {
         self.daemon_topology = topology.filter(|t| t.attached);
+    }
+
+    /// Replace live per-building LLM model overrides and the control-plane default model.
+    pub fn set_building_models_state(&mut self, state: BuildingModelsStateViz) {
+        self.building_models = state.models;
+        self.default_llm_model = state
+            .default_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "none" && s != "unknown");
+    }
+
+    pub(crate) fn building_model_override(&self, slot: &str) -> Option<String> {
+        if let Some(m) = self.building_models.get(slot)
+            && !m.trim().is_empty()
+        {
+            return Some(m.trim().to_string());
+        }
+        if slot.starts_with("project_manager:")
+            && let Some(m) = self.building_models.get("project_manager")
+            && !m.trim().is_empty()
+        {
+            return Some(m.trim().to_string());
+        }
+        None
+    }
+
+    /// Resolve an effective [`LlmCallSiteState`] for `slot` so configured building model overrides
+    /// (or the control-plane default model) appear immediately on the building's `ModelTag` pill
+    /// even before the next LLM call starts.
+    pub(crate) fn effective_llm_call_state(
+        &self,
+        slot: &str,
+        raw: &LlmCallSiteState,
+    ) -> (LlmCallSiteState, bool) {
+        let mut eff = raw.clone();
+        if let Some(ov) = self.building_model_override(slot) {
+            eff.model = Some(ov);
+            return (eff, true);
+        }
+        if eff
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+            && let Some(ref def) = self.default_llm_model
+        {
+            eff.model = Some(def.clone());
+        }
+        (eff, false)
     }
 
     /// Replace the live application-level Composable Contexts and per-project overrides rendered
@@ -2859,6 +2924,10 @@ impl IsoSceneEngine {
                 proj.verified_git = verified_git;
                 proj.builder_harness = preferred_harness;
                 proj.builder_model = preferred_model;
+                let pref_h_key = normalize_harness_key(&proj.builder_harness);
+                if let Some(slot) = proj.builder_slots.get_mut(&pref_h_key) {
+                    slot.model = proj.builder_model.clone();
+                }
                 proj.builder_paused = builder_paused;
                 if desired_worktree_limit > 0 {
                     proj.desired_worktree_limit = desired_worktree_limit;
