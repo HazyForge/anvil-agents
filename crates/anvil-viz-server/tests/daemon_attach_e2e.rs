@@ -533,6 +533,22 @@ async fn studio_profiles_and_snapshots_atomic_ws_reload() {
         .ingest_message("main profile message".into(), None)
         .await
         .expect("ingest msg");
+    let _ = bridge
+        .run_ops_code(anvil_protocol::OpsCodeExecRequest {
+            exec_id: "profile-ops-1".into(),
+            language: anvil_protocol::OpsCodeLanguage::Python,
+            code: "print('MAIN_OPS_LINE')\n".into(),
+            args: vec![],
+            cwd: None,
+            timeout_secs: Some(15),
+            target_node: None,
+            principal: anvil_protocol::OpsCallerPrincipal::local_admin(
+                Some(anvil_protocol::ClientSurface::Studio),
+                None,
+            ),
+        })
+        .await
+        .expect("run ops code on main");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Capture a snapshot of Main via LiveBridge.
@@ -605,6 +621,7 @@ async fn studio_profiles_and_snapshots_atomic_ws_reload() {
     let ServerWireMsg::Snapshot {
         events,
         global_context,
+        ops_runs,
         profiles_catalog,
         ..
     } = bridge.snapshot().await
@@ -621,6 +638,10 @@ async fn studio_profiles_and_snapshots_atomic_ws_reload() {
         e,
         VizEvent::MessageStored { content, .. } if content.contains("main profile message")
     )));
+    assert!(
+        ops_runs.iter().any(|r| r.exec_id == "profile-ops-1"),
+        "restoring Main profile must also re-hydrate durable Ops code runs"
+    );
 
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

@@ -729,6 +729,7 @@ pub enum DaemonPumpUpdate {
     RuntimeReset,
     StateReloaded {
         events: Vec<VizEvent>,
+        ops_events: Vec<OpsCodeStreamEventDto>,
     },
     ProfilesCatalogChanged,
     ClusterChanged,
@@ -758,6 +759,7 @@ where
         let mut cursor = EventCursor::ZERO;
         let mut state_reload_pending = false;
         let mut reload_events: Vec<VizEvent> = Vec::new();
+        let mut reload_ops_events: Vec<OpsCodeStreamEventDto> = Vec::new();
         loop {
             let mut immediate_reconnect = false;
             if let Ok(mut stream) = client
@@ -775,7 +777,9 @@ where
                             if state_reload_pending {
                                 state_reload_pending = false;
                                 let events = std::mem::take(&mut reload_events);
-                                on_update(DaemonPumpUpdate::StateReloaded { events }).await;
+                                let ops_events = std::mem::take(&mut reload_ops_events);
+                                on_update(DaemonPumpUpdate::StateReloaded { events, ops_events })
+                                    .await;
                             }
                         }
                         DaemonWireFrame::Event { envelope } => {
@@ -783,6 +787,7 @@ where
                                 cursor = EventCursor::ZERO;
                                 state_reload_pending = true;
                                 reload_events.clear();
+                                reload_ops_events.clear();
                                 immediate_reconnect = true;
                                 break;
                             }
@@ -790,7 +795,61 @@ where
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                     cursor = envelope.cursor;
                                 }
-                                reload_events.extend(map_daemon_event_to_viz(&envelope));
+                                match &envelope.event {
+                                    DaemonEvent::OpsCodeStarted {
+                                        exec_id,
+                                        target_node_id,
+                                        target_node_label,
+                                        language,
+                                        caller,
+                                        code_preview,
+                                        cwd,
+                                    } => {
+                                        reload_ops_events.push(OpsCodeStreamEventDto::Started {
+                                            exec_id: exec_id.clone(),
+                                            node_id: target_node_id.to_string(),
+                                            node_label: target_node_label.clone(),
+                                            language: language.as_str().to_string(),
+                                            caller: caller.clone(),
+                                            code_preview: code_preview.clone(),
+                                            cwd: cwd.clone(),
+                                            timestamp_ms: envelope.timestamp.timestamp_millis(),
+                                        });
+                                    }
+                                    DaemonEvent::OpsCodeFinished {
+                                        exec_id,
+                                        target_node_id,
+                                        target_node_label,
+                                        language,
+                                        ok,
+                                        exit_code,
+                                        timed_out,
+                                        cancelled,
+                                        truncated,
+                                        duration_ms,
+                                        output_excerpt,
+                                        error,
+                                    } => {
+                                        reload_ops_events.push(OpsCodeStreamEventDto::Finished {
+                                            exec_id: exec_id.clone(),
+                                            node_id: target_node_id.to_string(),
+                                            node_label: target_node_label.clone(),
+                                            language: language.as_str().to_string(),
+                                            ok: *ok,
+                                            exit_code: *exit_code,
+                                            timed_out: *timed_out,
+                                            cancelled: *cancelled,
+                                            truncated: *truncated,
+                                            duration_ms: *duration_ms,
+                                            output_excerpt: output_excerpt.clone(),
+                                            error: error.clone(),
+                                            timestamp_ms: envelope.timestamp.timestamp_millis(),
+                                        });
+                                    }
+                                    _ => {
+                                        reload_events.extend(map_daemon_event_to_viz(&envelope));
+                                    }
+                                }
                                 continue;
                             }
                             match &envelope.event {

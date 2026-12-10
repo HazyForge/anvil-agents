@@ -1029,11 +1029,21 @@ impl LiveBridge {
                         });
                         reset_notify.notify_waiters();
                     }
-                    crate::daemon_attach::DaemonPumpUpdate::StateReloaded { events } => {
+                    crate::daemon_attach::DaemonPumpUpdate::StateReloaded {
+                        events,
+                        ops_events,
+                    } => {
                         log.write().await.replace_all(events.clone());
-                        ops_runs_live.write().await.clear();
+                        let restored_ops_runs = {
+                            let mut runs = ops_runs_live.write().await;
+                            runs.clear();
+                            for ops_ev in &ops_events {
+                                apply_ops_code_event(&mut runs, ops_ev);
+                            }
+                            runs.clone()
+                        };
                         fs_fp.lock().await.clear();
-                        {
+                        let workspaces_to_scan: Vec<(String, String)> = {
                             let mut wm = ws_map.lock().await;
                             wm.clear();
                             let mut tm = th_map.lock().await;
@@ -1059,7 +1069,8 @@ impl LiveBridge {
                                     _ => {}
                                 }
                             }
-                        }
+                            wm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        };
                         *trk.lock().await = OpenBurstTracker::default();
                         bseq.store(0, Ordering::SeqCst);
                         let fresh_handoffs = cli.list_browser_handoffs().await.unwrap_or_default();
@@ -1103,16 +1114,75 @@ impl LiveBridge {
                         let _ = tx.send(ServerWireMsg::Snapshot {
                             events,
                             burst_config: cfg,
-                            global_context_prompt,
-                            global_context,
+                            global_context_prompt: global_context_prompt.clone(),
+                            global_context: global_context.clone(),
                             llm_status: llm_st,
-                            ops_runs: Vec::new(),
+                            ops_runs: restored_ops_runs,
                             browser_handoffs: fresh_handoffs,
                             composable_contexts,
                             building_models,
                             profiles_catalog,
                         });
                         state_loaded_notify.notify_waiters();
+
+                        // Re-hydrate local 3D FS trees & worktrees asynchronously for restored workspaces.
+                        for (pid_str, ws_path) in workspaces_to_scan {
+                            let ws_bg = PathBuf::from(&ws_path);
+                            if ws_bg.exists() && fs_inflight.lock().await.insert(pid_str.clone()) {
+                                let fs_fp_task = Arc::clone(&fs_fp);
+                                let fs_inflight_task = Arc::clone(&fs_inflight);
+                                let log_task = Arc::clone(&log);
+                                let tx_task = tx.clone();
+                                let gc_prompt_task = global_context_prompt.clone();
+                                let gc_task = global_context.clone();
+                                tokio::spawn(async move {
+                                    let ws_str_bg = ws_path.clone();
+                                    let scan_res = tokio::task::spawn_blocking(move || {
+                                        let delta = crate::fs_tree::scan_workspace_delta(
+                                            &ws_bg, None, None, false,
+                                        );
+                                        let worktrees =
+                                            crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg);
+                                        (delta, worktrees)
+                                    })
+                                    .await;
+                                    fs_inflight_task.lock().await.remove(&pid_str);
+                                    if let Ok((delta, worktrees)) = scan_res {
+                                        fs_fp_task
+                                            .lock()
+                                            .await
+                                            .insert(pid_str.clone(), delta.fingerprint);
+                                        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+                                            project_id: pid_str.clone(),
+                                            workspace_path: ws_path.clone(),
+                                            entries: delta.entries,
+                                        };
+                                        log_task.write().await.push(snap_viz.clone());
+                                        let _ = tx_task.send(ServerWireMsg::Event {
+                                            event: snap_viz,
+                                            global_context_prompt: gc_prompt_task.clone(),
+                                            global_context: gc_task.clone(),
+                                        });
+                                        if !worktrees.is_empty() {
+                                            let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                                                project_id: pid_str,
+                                                active_workspace_path: ws_path,
+                                                staged_worktree_path: None,
+                                                worktrees,
+                                                desired_worktree_limit:
+                                                    anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
+                                            };
+                                            log_task.write().await.push(wt_viz.clone());
+                                            let _ = tx_task.send(ServerWireMsg::Event {
+                                                event: wt_viz,
+                                                global_context_prompt: gc_prompt_task,
+                                                global_context: gc_task,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        }
                     }
                     crate::daemon_attach::DaemonPumpUpdate::ProfilesCatalogChanged => {
                         if let Ok(catalog) = cli.list_profiles().await {
