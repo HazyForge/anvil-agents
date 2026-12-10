@@ -18,6 +18,7 @@ use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodeP
 use crate::ops::{
     OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
 };
+use crate::profiles::{ProfileCatalogDto, ProfileSeedMode, RuntimeProfileDto, RuntimeSnapshotDto};
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +81,12 @@ pub struct DaemonHealthDto {
     pub mesh_ip: Option<String>,
     #[serde(default)]
     pub platform: NodePlatform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub state_epoch: u64,
 }
 
 /// Summary of one per-node workspace replica of a project.
@@ -221,6 +228,63 @@ pub enum ClientRequest {
         checkpoint_interval_secs: Option<u64>,
     },
     ResetRuntime,
+    // --- Runtime Profiles & Immutable Snapshots ---
+    ListProfiles,
+    CreateProfile {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        seed_mode: ProfileSeedMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_snapshot_id: Option<String>,
+        #[serde(default)]
+        switch_immediately: bool,
+    },
+    SwitchProfile {
+        profile_id: String,
+    },
+    UpdateProfile {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<Vec<String>>,
+    },
+    DeleteProfile {
+        profile_id: String,
+    },
+    CaptureSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    RestoreSnapshot {
+        snapshot_id: String,
+        #[serde(default)]
+        backup_current: bool,
+    },
+    UpdateSnapshot {
+        snapshot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<Vec<String>>,
+    },
+    DeleteSnapshot {
+        snapshot_id: String,
+    },
     PublishOutbound {
         source: String,
         kind: String,
@@ -544,6 +608,9 @@ pub enum ClientResponsePayload {
     },
     BrowserHandoff(BrowserHandoffSessionDto),
     BrowserHandoffFrame(BrowserHandoffFrameDto),
+    ProfileCatalog(ProfileCatalogDto),
+    RuntimeProfile(RuntimeProfileDto),
+    RuntimeSnapshot(RuntimeSnapshotDto),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

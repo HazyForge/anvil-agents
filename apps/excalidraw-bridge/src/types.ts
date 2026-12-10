@@ -1204,6 +1204,61 @@ export type BrowserHandoffInput =
   | { action: "forward" }
   | { action: "reload" };
 
+export type ProfileSeedMode =
+  | "blank"
+  | "seeded_fixtures"
+  | "clone_current"
+  | "clone_profile"
+  | "from_snapshot";
+
+export interface ProfileStateSummary {
+  project_count: number;
+  work_item_count: number;
+  open_work_item_count: number;
+  message_count: number;
+  chat_stack_count: number;
+  kb_doc_count: number;
+  context_count: number;
+  agent_profile_count: number;
+  schedule_count: number;
+  event_count: number;
+}
+
+export interface RuntimeProfileDto {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  is_default: boolean;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+  last_activated_at?: string | null;
+  origin_snapshot_id?: string | null;
+  origin_profile_id?: string | null;
+  summary: ProfileStateSummary;
+}
+
+export interface RuntimeSnapshotDto {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  source_profile_id: string;
+  source_profile_name: string;
+  captured_at: string;
+  size_bytes: number;
+  summary: ProfileStateSummary;
+}
+
+export interface ProfileCatalogDto {
+  active_profile_id: string;
+  active_profile_name: string;
+  state_epoch: number;
+  profiles: RuntimeProfileDto[];
+  snapshots: RuntimeSnapshotDto[];
+}
+
 export type ServerWireMsg =
   | {
       kind: "snapshot";
@@ -1216,6 +1271,7 @@ export type ServerWireMsg =
       browser_handoffs?: BrowserHandoffSessionDto[];
       composable_contexts?: ComposableContext[];
       building_models?: Record<string, string>;
+      profiles_catalog?: ProfileCatalogDto | null;
     }
   | {
       kind: "event";
@@ -1241,6 +1297,10 @@ export type ServerWireMsg =
     }
   | {
       kind: "contexts_updated";
+    }
+  | {
+      kind: "profiles_updated";
+      catalog: ProfileCatalogDto;
     }
   | {
       kind: "building_models_updated";

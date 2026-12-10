@@ -489,3 +489,139 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn studio_profiles_and_snapshots_atomic_ws_reload() {
+    use anvil_protocol::{DEFAULT_PROFILE_ID, ProfileSeedMode};
+
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-profiles-e2e-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sock = dir.join("daemon.sock");
+
+    let cfg = DaemonConfig {
+        data_dir: Some(dir.clone()),
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        node_id: Some("viz-profiles-node".into()),
+        node_label: Some("viz-profiles".into()),
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+    let client = DaemonClient::unix(&sock);
+    let bridge = LiveBridge::start_attached(client.clone(), BurstConfigDto::default())
+        .await
+        .expect("attach viz bridge");
+
+    // Seed Main with one project and one message.
+    let _ = client
+        .call(
+            anvil_protocol::ClientRequest::RegisterProject {
+                id: "my-build-proj".into(),
+                name: Some("My Build Proj".into()),
+                summary: Some("Active building project".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("register project");
+    bridge
+        .ingest_message("main profile message".into(), None)
+        .await
+        .expect("ingest msg");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Capture a snapshot of Main via LiveBridge.
+    let snap = bridge
+        .capture_snapshot(
+            Some("Main Snap".into()),
+            Some("Baseline".into()),
+            vec!["main".into()],
+        )
+        .await
+        .expect("capture snapshot via LiveBridge");
+    assert_eq!(snap.source_profile_id, DEFAULT_PROFILE_ID);
+
+    // Subscribe to Studio WS broadcasts and switch to a new SeededFixtures profile.
+    let mut ws_rx = bridge.subscribe();
+    let cat_fix = bridge
+        .create_profile(
+            "Fixture Sandbox".into(),
+            Some("3-project sandbox".into()),
+            vec!["fixtures".into()],
+            ProfileSeedMode::SeededFixtures,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("create & switch fixtures profile");
+    assert_eq!(cat_fix.active_profile_id, "fixture-sandbox");
+
+    let mut saw_fixture_snapshot = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, ws_rx.recv()).await {
+            Ok(Ok(ServerWireMsg::Snapshot {
+                events,
+                global_context,
+                profiles_catalog,
+                ..
+            })) => {
+                if profiles_catalog
+                    .as_ref()
+                    .is_some_and(|c| c.active_profile_id == "fixture-sandbox")
+                {
+                    assert_eq!(global_context.projects.len(), 3);
+                    assert!(events.iter().any(|e| matches!(
+                        e,
+                        VizEvent::ProjectUpserted { project_id, .. } if project_id == "hazy-trade"
+                    )));
+                    saw_fixture_snapshot = true;
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_fixture_snapshot,
+        "switching profiles must broadcast an atomic ServerWireMsg::Snapshot with the new profile state"
+    );
+
+    // Switch back to Main and verify Studio snapshot restores Main's project & message cleanly!
+    let cat_main = bridge
+        .switch_profile(DEFAULT_PROFILE_ID)
+        .await
+        .expect("switch back to main");
+    assert_eq!(cat_main.active_profile_id, DEFAULT_PROFILE_ID);
+
+    let ServerWireMsg::Snapshot {
+        events,
+        global_context,
+        profiles_catalog,
+        ..
+    } = bridge.snapshot().await
+    else {
+        panic!("expected Snapshot");
+    };
+    assert_eq!(
+        profiles_catalog.as_ref().map(|c| c.active_profile_id.as_str()),
+        Some(DEFAULT_PROFILE_ID)
+    );
+    assert_eq!(global_context.projects.len(), 1);
+    assert_eq!(global_context.projects[0].project.id.as_str(), "my-build-proj");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VizEvent::MessageStored { content, .. } if content.contains("main profile message")
+    )));
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

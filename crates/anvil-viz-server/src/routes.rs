@@ -129,6 +129,15 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/outbound/publish", post(publish_outbound))
         .route("/api/outbound/flush", post(flush_outbound))
         .route("/api/demos/queue-receipts", post(run_queue_receipts_demo))
+        .route("/api/profiles", get(list_profiles))
+        .route("/api/profiles/create", post(create_profile))
+        .route("/api/profiles/switch", post(switch_profile))
+        .route("/api/profiles/update", post(update_profile))
+        .route("/api/profiles/delete", post(delete_profile))
+        .route("/api/snapshots/capture", post(capture_snapshot))
+        .route("/api/snapshots/restore", post(restore_snapshot))
+        .route("/api/snapshots/update", post(update_snapshot))
+        .route("/api/snapshots/delete", post(delete_snapshot))
         .route("/api/reset", post(reset_all))
         .route("/ws", get(ws_upgrade))
         .layer(cors)
@@ -1803,6 +1812,231 @@ async fn consolidate_project_worktree(
                 "source_branch": source_branch,
                 "target_branch": target_branch,
             })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateProfileReq {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    seed_mode: Option<String>,
+    #[serde(default)]
+    source_profile_id: Option<String>,
+    #[serde(default)]
+    source_snapshot_id: Option<String>,
+    #[serde(default)]
+    switch_immediately: bool,
+}
+
+#[derive(Deserialize)]
+struct SwitchProfileReq {
+    profile_id: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateProfileReq {
+    profile_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct DeleteProfileReq {
+    profile_id: String,
+}
+
+#[derive(Deserialize)]
+struct CaptureSnapshotReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RestoreSnapshotReq {
+    snapshot_id: String,
+    #[serde(default)]
+    backup_current: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateSnapshotReq {
+    snapshot_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct DeleteSnapshotReq {
+    snapshot_id: String,
+}
+
+async fn list_profiles(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.list_profiles().await {
+        Ok(catalog) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "catalog": catalog })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        ),
+    }
+}
+
+async fn create_profile(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<CreateProfileReq>,
+) -> impl IntoResponse {
+    let seed_mode = match req.seed_mode.as_deref() {
+        Some(raw) => match anvil_protocol::ProfileSeedMode::parse_loose(raw) {
+            Some(m) => m,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("unknown seed_mode '{raw}' (expected blank|seeded_fixtures|clone_current|clone_profile|from_snapshot)")
+                    })),
+                );
+            }
+        },
+        None => anvil_protocol::ProfileSeedMode::Blank,
+    };
+    match bridge
+        .create_profile(
+            req.name,
+            req.description,
+            req.tags,
+            seed_mode,
+            req.source_profile_id,
+            req.source_snapshot_id,
+            req.switch_immediately,
+        )
+        .await
+    {
+        Ok(catalog) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "catalog": catalog })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn switch_profile(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SwitchProfileReq>,
+) -> impl IntoResponse {
+    match bridge.switch_profile(&req.profile_id).await {
+        Ok(catalog) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "catalog": catalog })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn update_profile(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<UpdateProfileReq>,
+) -> impl IntoResponse {
+    match bridge
+        .update_profile(&req.profile_id, req.name, req.description, req.tags)
+        .await
+    {
+        Ok(profile) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "profile": profile })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn delete_profile(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<DeleteProfileReq>,
+) -> impl IntoResponse {
+    match bridge.delete_profile(&req.profile_id).await {
+        Ok(catalog) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "catalog": catalog })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn capture_snapshot(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<CaptureSnapshotReq>,
+) -> impl IntoResponse {
+    match bridge
+        .capture_snapshot(req.name, req.description, req.tags)
+        .await
+    {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "snapshot": snapshot })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn restore_snapshot(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<RestoreSnapshotReq>,
+) -> impl IntoResponse {
+    match bridge
+        .restore_snapshot(&req.snapshot_id, req.backup_current)
+        .await
+    {
+        Ok(catalog) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "catalog": catalog })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn update_snapshot(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<UpdateSnapshotReq>,
+) -> impl IntoResponse {
+    match bridge
+        .update_snapshot(&req.snapshot_id, req.name, req.description, req.tags)
+        .await
+    {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "snapshot": snapshot })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn delete_snapshot(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<DeleteSnapshotReq>,
+) -> impl IntoResponse {
+    match bridge.delete_snapshot(&req.snapshot_id).await {
+        Ok(catalog) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "catalog": catalog })),
         ),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }

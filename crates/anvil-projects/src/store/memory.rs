@@ -381,6 +381,28 @@ impl ProjectStore for InMemoryProjectStore {
         Ok(rec)
     }
 
+    async fn upsert_harness_event(&self, record: &HarnessEventRecord) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        let list = guard
+            .harness_events
+            .entry(record.project_id.clone())
+            .or_default();
+        if let Some(slot) = list.iter_mut().find(|e| e.seq == record.seq) {
+            *slot = record.clone();
+        } else {
+            list.push(record.clone());
+            list.sort_by_key(|e| e.seq);
+        }
+        let seq_entry = guard
+            .harness_event_seq
+            .entry(record.project_id.clone())
+            .or_insert(0);
+        if record.seq > *seq_entry {
+            *seq_entry = record.seq;
+        }
+        Ok(())
+    }
+
     async fn list_harness_events(
         &self,
         project_id: &ProjectId,

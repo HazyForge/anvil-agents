@@ -11,7 +11,8 @@ use anvil_protocol::{
     ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope,
     DaemonHealthDto, DaemonWireFrame, EventCursor, OpsCodeBatchResult, OpsCodeExecRequest,
     OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PendingReplyItem,
-    ProjectOverviewDto, SubscriptionTopic,
+    ProfileCatalogDto, ProfileSeedMode, ProjectOverviewDto, RuntimeProfileDto, RuntimeSnapshotDto,
+    SubscriptionTopic,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -819,6 +820,244 @@ impl DaemonClient {
                 ..
             } => Err(format!("{:?}: {}", err.code, err.message)),
             other => Err(format!("unexpected close handoff response: {other:?}")),
+        }
+    }
+
+    // --- Runtime Profiles & Immutable Snapshots ---
+
+    pub async fn list_profiles(&self) -> Result<ProfileCatalogDto, String> {
+        match self.call(ClientRequest::ListProfiles, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
+                ..
+            } => Ok(catalog),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected list_profiles response: {other:?}")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_profile(
+        &self,
+        name: String,
+        description: Option<String>,
+        tags: Vec<String>,
+        seed_mode: ProfileSeedMode,
+        source_profile_id: Option<String>,
+        source_snapshot_id: Option<String>,
+        switch_immediately: bool,
+    ) -> Result<ProfileCatalogDto, String> {
+        match self
+            .call(
+                ClientRequest::CreateProfile {
+                    name,
+                    description,
+                    tags,
+                    seed_mode,
+                    source_profile_id,
+                    source_snapshot_id,
+                    switch_immediately,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
+                ..
+            } => Ok(catalog),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected create_profile response: {other:?}")),
+        }
+    }
+
+    pub async fn switch_profile(&self, profile_id: &str) -> Result<ProfileCatalogDto, String> {
+        match self
+            .call(
+                ClientRequest::SwitchProfile {
+                    profile_id: profile_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
+                ..
+            } => Ok(catalog),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected switch_profile response: {other:?}")),
+        }
+    }
+
+    pub async fn update_profile(
+        &self,
+        profile_id: &str,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<RuntimeProfileDto, String> {
+        match self
+            .call(
+                ClientRequest::UpdateProfile {
+                    profile_id: profile_id.to_string(),
+                    name,
+                    description,
+                    tags,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::RuntimeProfile(profile)),
+                ..
+            } => Ok(profile),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected update_profile response: {other:?}")),
+        }
+    }
+
+    pub async fn delete_profile(&self, profile_id: &str) -> Result<ProfileCatalogDto, String> {
+        match self
+            .call(
+                ClientRequest::DeleteProfile {
+                    profile_id: profile_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
+                ..
+            } => Ok(catalog),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected delete_profile response: {other:?}")),
+        }
+    }
+
+    pub async fn capture_snapshot(
+        &self,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<RuntimeSnapshotDto, String> {
+        match self
+            .call(
+                ClientRequest::CaptureSnapshot {
+                    name,
+                    description,
+                    tags,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::RuntimeSnapshot(snap)),
+                ..
+            } => Ok(snap),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected capture_snapshot response: {other:?}")),
+        }
+    }
+
+    pub async fn restore_snapshot(
+        &self,
+        snapshot_id: &str,
+        backup_current: bool,
+    ) -> Result<ProfileCatalogDto, String> {
+        match self
+            .call(
+                ClientRequest::RestoreSnapshot {
+                    snapshot_id: snapshot_id.to_string(),
+                    backup_current,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
+                ..
+            } => Ok(catalog),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected restore_snapshot response: {other:?}")),
+        }
+    }
+
+    pub async fn update_snapshot(
+        &self,
+        snapshot_id: &str,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<RuntimeSnapshotDto, String> {
+        match self
+            .call(
+                ClientRequest::UpdateSnapshot {
+                    snapshot_id: snapshot_id.to_string(),
+                    name,
+                    description,
+                    tags,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::RuntimeSnapshot(snap)),
+                ..
+            } => Ok(snap),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected update_snapshot response: {other:?}")),
+        }
+    }
+
+    pub async fn delete_snapshot(&self, snapshot_id: &str) -> Result<ProfileCatalogDto, String> {
+        match self
+            .call(
+                ClientRequest::DeleteSnapshot {
+                    snapshot_id: snapshot_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
+                ..
+            } => Ok(catalog),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected delete_snapshot response: {other:?}")),
         }
     }
 

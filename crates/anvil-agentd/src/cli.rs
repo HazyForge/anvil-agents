@@ -40,6 +40,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "chat" => cmd_chat(rest).await,
         "watch" => cmd_watch(rest).await,
         "projects" => cmd_projects(rest).await,
+        "profile" | "profiles" => cmd_profile(rest).await,
         "contexts" => cmd_contexts(rest).await,
         "sync" => cmd_sync(rest).await,
         "ops" => cmd_ops(rest).await,
@@ -73,6 +74,8 @@ MESSAGE & CLIENT COMMANDS:
   chat [conn-opts]          Interactive terminal chat attached to the `chat` topic stream
   watch [--topics LIST]     Stream live events with optional `--since-seq N` cursor replay
   projects [conn-opts]      List tracked projects, stack counts, and workspace host/replica status
+  profile <list|create|switch|delete|snapshot|snapshots|restore|delete-snapshot> [options]
+                            Switch Anvil runtime profiles (`Main`, fixtures, debug) & revisit snapshots
   contexts <list|templates|add|delete|preview|skills> [options]
                             Manage application-level Composable Contexts (laws, guardrails, skills)
   sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
@@ -1685,6 +1688,243 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
         other => {
             return Err(format!(
                 "unknown contexts subcommand '{other}' (expected list|templates|add|delete|preview|skills)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_profile(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let sub_args = if rest.len() > 1 { &rest[1..] } else { &[] };
+
+    match sub {
+        "list" | "ls" => {
+            let catalog = client.list_profiles().await?;
+            println!(
+                "Active profile: {} ({})  [state_epoch={}]",
+                catalog.active_profile_name, catalog.active_profile_id, catalog.state_epoch
+            );
+            println!("\nProfiles ({}):", catalog.profiles.len());
+            for p in &catalog.profiles {
+                let marker = if p.is_active { "*" } else { " " };
+                let def = if p.is_default { " [default]" } else { "" };
+                println!(
+                    "  {marker} {:<24} {} ({}p, {} items, {} msgs, {} ctx, {} ev){}",
+                    p.id,
+                    p.name,
+                    p.summary.project_count,
+                    p.summary.work_item_count,
+                    p.summary.message_count,
+                    p.summary.context_count,
+                    p.summary.event_count,
+                    def
+                );
+            }
+            if !catalog.snapshots.is_empty() {
+                println!("\nSnapshots ({}):", catalog.snapshots.len());
+                for s in &catalog.snapshots {
+                    println!(
+                        "    {:<28} {}  [from {} · {}p {} msgs {} ev]",
+                        s.id,
+                        s.name,
+                        s.source_profile_name,
+                        s.summary.project_count,
+                        s.summary.message_count,
+                        s.summary.event_count
+                    );
+                }
+            }
+        }
+        "create" | "new" => {
+            let mut name = String::new();
+            let mut description: Option<String> = None;
+            let mut tags: Vec<String> = Vec::new();
+            let mut seed_mode = anvil_protocol::ProfileSeedMode::Blank;
+            let mut source_profile_id: Option<String> = None;
+            let mut source_snapshot_id: Option<String> = None;
+            let mut switch_immediately = false;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--description" | "--desc" => {
+                        i += 1;
+                        description = sub_args.get(i).cloned();
+                    }
+                    "--tag" => {
+                        i += 1;
+                        if let Some(t) = sub_args.get(i) {
+                            tags.push(t.clone());
+                        }
+                    }
+                    "--seed" | "--mode" => {
+                        i += 1;
+                        let raw = sub_args
+                            .get(i)
+                            .ok_or("--seed requires blank|fixtures|clone|profile|snapshot")?;
+                        seed_mode = anvil_protocol::ProfileSeedMode::parse_loose(raw)
+                            .ok_or_else(|| format!("unknown --seed mode '{raw}'"))?;
+                    }
+                    "--from-profile" => {
+                        i += 1;
+                        source_profile_id = sub_args.get(i).cloned();
+                        seed_mode = anvil_protocol::ProfileSeedMode::CloneProfile;
+                    }
+                    "--from-snapshot" => {
+                        i += 1;
+                        source_snapshot_id = sub_args.get(i).cloned();
+                        seed_mode = anvil_protocol::ProfileSeedMode::FromSnapshot;
+                    }
+                    "--switch" => {
+                        switch_immediately = true;
+                    }
+                    other if name.is_empty() && !other.starts_with("--") => {
+                        name = other.to_string();
+                    }
+                    other => return Err(format!("unexpected profile create arg '{other}'")),
+                }
+                i += 1;
+            }
+            if name.trim().is_empty() {
+                return Err(
+                    "usage: anvil-agentd profile create <NAME> [--seed blank|fixtures|clone] [--from-snapshot ID] [--switch]"
+                        .to_string(),
+                );
+            }
+            let catalog = client
+                .create_profile(
+                    name,
+                    description,
+                    tags,
+                    seed_mode,
+                    source_profile_id,
+                    source_snapshot_id,
+                    switch_immediately,
+                )
+                .await?;
+            println!(
+                "Profile created. Active: {} ({}) · total profiles: {}",
+                catalog.active_profile_name,
+                catalog.active_profile_id,
+                catalog.profiles.len()
+            );
+        }
+        "switch" | "use" => {
+            let id = sub_args
+                .first()
+                .ok_or("usage: anvil-agentd profile switch <PROFILE_ID>")?;
+            let catalog = client.switch_profile(id).await?;
+            println!(
+                "Switched active profile to {} ({}) [state_epoch={}]",
+                catalog.active_profile_name, catalog.active_profile_id, catalog.state_epoch
+            );
+        }
+        "delete" | "rm" => {
+            let id = sub_args
+                .first()
+                .ok_or("usage: anvil-agentd profile delete <PROFILE_ID>")?;
+            let catalog = client.delete_profile(id).await?;
+            println!(
+                "Deleted profile '{id}'. Remaining profiles: {}",
+                catalog.profiles.len()
+            );
+        }
+        "snapshot" | "snap" | "capture" => {
+            let mut name: Option<String> = None;
+            let mut description: Option<String> = None;
+            let mut tags: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--description" | "--desc" => {
+                        i += 1;
+                        description = sub_args.get(i).cloned();
+                    }
+                    "--tag" => {
+                        i += 1;
+                        if let Some(t) = sub_args.get(i) {
+                            tags.push(t.clone());
+                        }
+                    }
+                    other if name.is_none() && !other.starts_with("--") => {
+                        name = Some(other.to_string());
+                    }
+                    other => return Err(format!("unexpected profile snapshot arg '{other}'")),
+                }
+                i += 1;
+            }
+            let snap = client.capture_snapshot(name, description, tags).await?;
+            println!(
+                "Captured snapshot '{}' ({}) from {} ({} projects, {} items, {} msgs, {} ev)",
+                snap.name,
+                snap.id,
+                snap.source_profile_name,
+                snap.summary.project_count,
+                snap.summary.work_item_count,
+                snap.summary.message_count,
+                snap.summary.event_count
+            );
+        }
+        "snapshots" => {
+            let catalog = client.list_profiles().await?;
+            if catalog.snapshots.is_empty() {
+                println!("No snapshots saved yet. Run `anvil-agentd profile snapshot \"<name>\"`.");
+            } else {
+                for s in &catalog.snapshots {
+                    println!(
+                        "{:<28} {}  [from {} · {}p {} items {} msgs {} ctx {} ev]",
+                        s.id,
+                        s.name,
+                        s.source_profile_name,
+                        s.summary.project_count,
+                        s.summary.work_item_count,
+                        s.summary.message_count,
+                        s.summary.context_count,
+                        s.summary.event_count
+                    );
+                }
+            }
+        }
+        "restore" | "revisit" => {
+            let mut snapshot_id = String::new();
+            let mut backup_current = false;
+            for arg in sub_args {
+                match arg.as_str() {
+                    "--backup" => backup_current = true,
+                    other if snapshot_id.is_empty() && !other.starts_with("--") => {
+                        snapshot_id = other.to_string();
+                    }
+                    other => return Err(format!("unexpected profile restore arg '{other}'")),
+                }
+            }
+            if snapshot_id.is_empty() {
+                return Err(
+                    "usage: anvil-agentd profile restore <SNAPSHOT_ID> [--backup]".to_string(),
+                );
+            }
+            let catalog = client.restore_snapshot(&snapshot_id, backup_current).await?;
+            println!(
+                "Restored snapshot '{}' into active profile {} ({}) [state_epoch={}]",
+                snapshot_id,
+                catalog.active_profile_name,
+                catalog.active_profile_id,
+                catalog.state_epoch
+            );
+        }
+        "delete-snapshot" | "rm-snapshot" => {
+            let id = sub_args
+                .first()
+                .ok_or("usage: anvil-agentd profile delete-snapshot <SNAPSHOT_ID>")?;
+            let catalog = client.delete_snapshot(id).await?;
+            println!(
+                "Deleted snapshot '{id}'. Remaining snapshots: {}",
+                catalog.snapshots.len()
+            );
+        }
+        other => {
+            return Err(format!(
+                "unknown profile subcommand '{other}' (expected list|create|switch|delete|snapshot|snapshots|restore|delete-snapshot)"
             ));
         }
     }

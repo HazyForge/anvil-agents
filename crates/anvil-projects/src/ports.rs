@@ -117,6 +117,10 @@ pub trait ProjectStore: Send + Sync {
     /// Durably append one verbatim event record emitted by a builder harness.
     async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord>;
 
+    /// Insert or replace a harness event record preserving its exact `(project_id, seq)` and timestamp
+    /// (used for profile switching and snapshot restore).
+    async fn upsert_harness_event(&self, record: &HarnessEventRecord) -> Result<()>;
+
     /// Query stored verbatim harness events for a project (`seq > after_seq`, ascending, capped at `limit`).
     async fn list_harness_events(
         &self,

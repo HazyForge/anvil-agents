@@ -100,6 +100,7 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/chats", get(list_chats).post(create_chat))
         .route("/v1/chats/search", get(search_chat_archive))
         .route("/v1/projects", get(list_projects))
+        .route("/v1/profiles", get(list_profiles))
         .route("/v1/browser/handoffs", get(list_browser_handoffs))
         .route("/v1/browser/handoffs/{id}/frame", get(browser_handoff_frame))
         .route("/v1/browser/handoffs/{id}/input", post(browser_handoff_input))
@@ -525,6 +526,46 @@ async fn search_chat_archive(
     }
 }
 
+async fn list_profiles(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-list-profiles".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::ListProfiles,
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(catalog).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected list_profiles response" })),
+        ),
+    }
+}
+
 async fn list_projects(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -763,13 +804,18 @@ async fn peer_heartbeat(
     let leader_addr = req.leader_addr.clone();
     let leader_harnesses = req.leader_harnesses.clone();
     let leader_platform = req.leader_platform.clone();
+    let leader_state_epoch = req.state_epoch;
     let my_cursor = state.mesh.runtime().head_cursor();
+    let my_epoch = state.mesh.runtime().state_epoch();
     let my_mesh = Some(state.mesh.runtime().mesh().provider_kind());
     let (resp, role_changed) = state
         .mesh
         .runtime()
         .leadership()
         .handle_heartbeat(req, my_cursor, my_mesh);
+    if resp.accepted && leader_state_epoch != my_epoch {
+        state.mesh.invalidate_snapshot_sync();
+    }
     let effective_leader_addr = state
         .mesh
         .resolve_effective_peer_addr(&leader_id, &leader_addr)
@@ -799,6 +845,8 @@ struct PeerEventsQuery {
     after_seq: u64,
     #[serde(default = "default_peer_events_limit")]
     limit: usize,
+    #[serde(default)]
+    state_epoch: Option<u64>,
 }
 
 fn default_peer_events_limit() -> usize {
@@ -815,7 +863,9 @@ async fn peer_events(
     }
     let rt = state.mesh.runtime();
     let head_cursor = rt.head_cursor();
-    let snapshot_required = q.after_seq > head_cursor.seq;
+    let state_epoch = rt.state_epoch();
+    let snapshot_required = q.after_seq > head_cursor.seq
+        || q.state_epoch.is_some_and(|e| e != state_epoch);
     let chat_activities = rt.active_chat_activities();
     match rt.store().all_events_after(q.after_seq, q.limit) {
         Ok(events) => {
@@ -825,6 +875,7 @@ async fn peer_events(
                 events,
                 head_cursor,
                 snapshot_required,
+                state_epoch,
                 chat_activities,
             };
             (

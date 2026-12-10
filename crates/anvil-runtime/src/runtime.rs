@@ -24,8 +24,8 @@ use anvil_categorizer::{
     build_outbound_instant_model, normalize_building_model_slot,
 };
 use anvil_messages::{
-    BurstConfig, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent, MessageIngress,
-    Sender, SqliteHistoryStore, StoredMessage,
+    BurstConfig, ChatStackSummary, HistoryStore, InMemoryHistoryStore, InboundMessage,
+    IngressEvent, MessageIngress, Sender, SqliteHistoryStore, StoredMessage,
 };
 use anvil_project_manager::{
     HarnessProjectOrganizer, ProjectSystemOpsPort, ProjectSystemOpsReport,
@@ -33,26 +33,26 @@ use anvil_project_manager::{
 };
 use anvil_projects::{
     AgentProfile, AgentTrigger, ClusterNodeSummary, ComposableContext, ContextPolicy,
-    GLOBAL_AGENT_SCOPE, HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase,
-    LeaseAccess, LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project,
-    ProjectEvent, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
-    ProjectStore, ScheduleKind, ScheduleTarget, ScheduledTask, SqliteProjectStore, StackLease,
-    ThreadStatus, TrackedThread, WorkItem, WorkItemId, WorkerId, WorkspaceBinding,
-    WorkspaceReplica, sanitize_profile_id,
+    GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
+    InMemoryProjectStore, KnowledgeBase, LeaseAccess, LocalGitLogReader, MarkdownKb,
+    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
+    ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ScheduleKind, ScheduleTarget,
+    ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
+    WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
     BrowserHandoffStatus, BrowserStackInstallBatchResult, BrowserStackInstallRequest,
-    BrowserStackNodeResult, ChatActivityState, ChatArchiveSearchHitDto, ChatDeliveryItemDto,
-    ChatReceiptDto, ChatStackSummaryDto,
-    ChatReceiptItemDto, ChatWidgetDto, ClientRequest, ClientRequestFrame, ClientResponsePayload,
-    ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame,
-    DiscoveredMeshPeer, EventCursor, FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity,
-    NodePlatform, OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage,
-    OpsCodeNodeResult, OpsPolicySummary, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
-    PeerChatActivity, PeerOpsWsServerFrame, PeerRuntimeSnapshot, PmInboxItemDto,
-    ProjectOverviewDto, PROTOCOL_VERSION, ReplicatedKbDoc, WireError, WireErrorCode,
-    WorkspaceHostStatus, WorkspaceReplicaDto,
+    BrowserStackNodeResult, BurstConfigSnapshot, ChatActivityState, ChatArchiveSearchHitDto,
+    ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto, ChatWidgetDto,
+    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterStatus, DEFAULT_PROFILE_ID,
+    DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer,
+    EventCursor, FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity, NodePlatform,
+    OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult,
+    OpsPolicySummary, PROTOCOL_VERSION, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
+    PeerChatActivity, PeerOpsWsServerFrame, PeerRuntimeSnapshot, PmInboxItemDto, ProfileCatalogDto,
+    ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto, ReplicatedKbDoc, RuntimeProfileDto,
+    RuntimeSnapshotDto, WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
 };
 use anvil_workers::{
     CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
@@ -78,6 +78,9 @@ use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
 use crate::notifications::dispatch_notification_hooks;
 use crate::ops_code::{OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner, preview_code_snippet};
+use crate::profiles::{
+    ProfileCatalogStore, build_empty_snapshot, build_seeded_fixtures_snapshot,
+};
 use crate::system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
     RuntimeClusterContextProvider,
@@ -173,6 +176,7 @@ pub struct AnvilRuntime {
     outbound_batch_config: OutboundBatchConfig,
     ai_components: ResolvedAiComponents,
     daemon_store: Arc<DaemonStore>,
+    profiles: Arc<ProfileCatalogStore>,
     core: Arc<std::sync::RwLock<RuntimeCore>>,
     lifecycle_lock: Arc<Mutex<()>>,
     leadership: Arc<LeadershipController>,
@@ -210,6 +214,7 @@ impl AnvilRuntime {
             Some(dir) => DaemonStore::open(dir.join("daemon.db"))?,
             None => DaemonStore::open_in_memory()?,
         });
+        let profiles = Arc::new(ProfileCatalogStore::open(config.data_dir.as_deref())?);
 
         let history: Arc<dyn HistoryStore> = match &config.data_dir {
             Some(dir) => Arc::new(
@@ -393,6 +398,7 @@ impl AnvilRuntime {
             outbound_batch_config: config.outbound_batch_config,
             ai_components: ai_components.clone(),
             daemon_store,
+            profiles,
             core: Arc::new(std::sync::RwLock::new(core)),
             lifecycle_lock: Arc::new(Mutex::new(())),
             leadership,
@@ -552,12 +558,126 @@ impl AnvilRuntime {
             .checkpoint_interval_secs
     }
 
+    pub fn state_epoch(&self) -> u64 {
+        self.daemon_store
+            .get_meta("runtime:state_epoch")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn set_state_epoch(&self, epoch: u64) {
+        let _ = self
+            .daemon_store
+            .set_meta("runtime:state_epoch", &epoch.to_string());
+    }
+
+    fn bump_state_epoch(&self) -> u64 {
+        let next = self.state_epoch().saturating_add(1);
+        self.set_state_epoch(next);
+        next
+    }
+
+    pub fn active_profile_info(&self) -> (String, String) {
+        self.profiles.active_profile_info()
+    }
+
+    fn current_burst_snapshot(&self) -> BurstConfigSnapshot {
+        let g = self.core.read().expect("runtime core lock");
+        BurstConfigSnapshot {
+            quiet_window_ms: g.burst_config.quiet_window.as_millis() as u64,
+            max_window_ms: g.burst_config.max_window.as_millis() as u64,
+            max_messages: g.burst_config.max_messages,
+            checkpoint_interval_secs: g.checkpoint_interval_secs,
+        }
+    }
+
+    fn apply_building_models_state(&self, models: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        if let Some(ref bm) = self.ai_components.building_models {
+            bm.replace_all(models.clone());
+        }
+        if let Ok(mut guard) = self.building_models_fallback.write() {
+            *guard = models.clone();
+        }
+        save_meta_string_map(&self.daemon_store, "building_models_json", &models);
+        models
+    }
+
+    /// Fast summary of the currently active profile directly from live stores.
+    pub async fn live_profile_summary(&self) -> ProfileStateSummary {
+        let projects = self.registry().list_projects().await.unwrap_or_default();
+        let mut work_item_count = 0usize;
+        let mut open_work_item_count = 0usize;
+        let mut kb_doc_count = 0usize;
+        let mut agent_profile_count = self
+            .registry()
+            .store()
+            .list_agent_profiles(&ProjectId::new(GLOBAL_AGENT_SCOPE))
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+
+        for p in &projects {
+            if let Ok(items) = self.registry().store().list_work_items(&p.id).await {
+                work_item_count += items.len();
+                open_work_item_count += items
+                    .iter()
+                    .filter(|w| matches!(w.status, WorkItemStatus::Active | WorkItemStatus::Queued))
+                    .count();
+            }
+            if let Ok(docs) = self.registry().kb().list_docs(&p.id).await {
+                kb_doc_count += docs.len();
+            }
+            if let Ok(profs) = self.registry().store().list_agent_profiles(&p.id).await {
+                agent_profile_count += profs.len();
+            }
+        }
+
+        let message_count = self.history().count().await.unwrap_or(0) as usize;
+        let chat_stack_count = self
+            .history()
+            .list_chat_stacks(500)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let context_count = self
+            .registry()
+            .list_composable_contexts()
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let schedule_count = self
+            .registry()
+            .list_scheduled_tasks(None)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let event_count = self.daemon_store.count_events().unwrap_or(0);
+
+        ProfileStateSummary {
+            project_count: projects.len(),
+            work_item_count,
+            open_work_item_count,
+            message_count,
+            chat_stack_count,
+            kb_doc_count,
+            context_count,
+            agent_profile_count,
+            schedule_count,
+            event_count,
+        }
+    }
+
     /// Cleanly reset all conversational/project runtime state (messages, projects, work items,
     /// Markdown KB, active builders, burst crate, outbound bus, and event log) while preserving
     /// this daemon's `NodeId`, paired devices, notification hooks, and cluster topology.
     pub async fn reset_runtime(&self) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        self.reset_runtime_locked(true).await
+    }
 
+    async fn reset_runtime_locked(&self, emit_reset_event: bool) -> Result<()> {
         let (old_ingress, old_outbound, old_registry, old_workers, burst_cfg, checkpoint_secs) = {
             let g = self.core.read().expect("runtime core lock");
             (
@@ -593,11 +713,15 @@ impl AnvilRuntime {
             }
         }
         self.host_status_cache.lock().await.clear();
+        if let Ok(mut cache) = self.chat_activity_cache.write() {
+            cache.clear();
+        }
 
         // 2. Clear conversational ledger tables while keeping identity, paired devices, and hooks.
         self.daemon_store.clear_runtime_tables()?;
 
         // 3. Remove durable runtime DBs & Markdown KB before reopening clean stores.
+        //    (Never touches git repo files or workspaces/ on disk.)
         if let Some(ref dir) = self.data_dir {
             for rel in [
                 "messages.db",
@@ -684,8 +808,616 @@ impl AnvilRuntime {
         )
         .await;
 
-        let _ = self.emit_event(DaemonEvent::RuntimeReset);
+        if emit_reset_event {
+            let epoch = self.bump_state_epoch();
+            let (active_id, active_name) = self.profiles.active_profile_info();
+            let empty_snap = build_empty_snapshot(
+                &self.identity.node_id,
+                self.leadership.current_term(),
+                epoch,
+                Some(active_id.clone()),
+                Some(active_name),
+                Some(self.current_burst_snapshot()),
+            );
+            let _ = self.profiles.save_profile_state(&active_id, &empty_snap);
+            let _ = self.emit_event(DaemonEvent::RuntimeReset);
+            let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        }
         Ok(())
+    }
+
+    /// Atomically replace 100% of live Anvil runtime state with `snapshot` while holding
+    /// `self.lifecycle_lock`. Never modifies any external or scratch git repo files on disk.
+    async fn replace_runtime_state_locked(
+        &self,
+        snapshot: PeerRuntimeSnapshot,
+        target_epoch: u64,
+        loaded_notice: Option<(String, String, Option<String>, String)>,
+    ) -> Result<()> {
+        let (old_ingress, old_outbound, old_registry, old_workers, default_burst, default_chk) = {
+            let g = self.core.read().expect("runtime core lock");
+            (
+                g.ingress.clone(),
+                g.outbound_bus.clone(),
+                g.registry.clone(),
+                g.workers.clone(),
+                g.burst_config.clone(),
+                g.checkpoint_interval_secs,
+            )
+        };
+
+        // 1. Stop running builders, ingress/outbound buses, and background loops.
+        if let Ok(projects) = old_registry.list_projects().await {
+            for p in projects {
+                let wid = p
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.worker_id.clone())
+                    .unwrap_or_else(WorkerId::local);
+                let _ = old_workers
+                    .abort(&p.id, &wid, p.properties.preferred_harness)
+                    .await;
+            }
+        }
+        let _ = old_ingress.shutdown().await;
+        let _ = old_outbound.shutdown().await;
+        {
+            let mut tasks = self.tasks.lock().await;
+            for h in tasks.drain(..) {
+                h.abort();
+            }
+        }
+        self.host_status_cache.lock().await.clear();
+        if let Ok(mut cache) = self.chat_activity_cache.write() {
+            cache.clear();
+        }
+
+        // 2. Wipe runtime tables & SQLite/KB files (preserving node identity, devices, hooks, peers).
+        self.daemon_store.clear_runtime_tables()?;
+        if let Some(ref dir) = self.data_dir {
+            for rel in [
+                "messages.db",
+                "messages.db-wal",
+                "messages.db-shm",
+                "projects.db",
+                "projects.db-wal",
+                "projects.db-shm",
+            ] {
+                let p = dir.join(rel);
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            let kb_projects = dir.join("projects");
+            if kb_projects.exists() {
+                let _ = std::fs::remove_dir_all(&kb_projects);
+            }
+        }
+
+        let history: Arc<dyn HistoryStore> = match &self.data_dir {
+            Some(dir) => Arc::new(
+                SqliteHistoryStore::open(dir.join("messages.db"))
+                    .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
+            ),
+            None => Arc::new(InMemoryHistoryStore::new()),
+        };
+        let project_store: Arc<dyn ProjectStore> = match &self.data_dir {
+            Some(dir) => Arc::new(
+                SqliteProjectStore::open(dir.join("projects.db"))
+                    .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
+            ),
+            None => Arc::new(InMemoryProjectStore::new()),
+        };
+        let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
+            Some(dir) => Arc::new(MarkdownKb::new(dir)),
+            None => Arc::new(InMemoryKnowledgeBase::new()),
+        };
+        let git = Arc::new(LocalGitLogReader::new());
+        let registry = ProjectRegistry::new(project_store, kb, git);
+
+        // 3. Hydrate messages + chat stacks in exact seq order.
+        let mut parsed_msgs: Vec<StoredMessage> = snapshot
+            .messages_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<StoredMessage>(v).ok())
+            .collect();
+        parsed_msgs.sort_by_key(|m| m.seq);
+        for stored in parsed_msgs {
+            if history.get(&stored.id).await.ok().flatten().is_none() {
+                let mut inbound = InboundMessage::new(stored.sender, stored.content)
+                    .with_id(stored.id)
+                    .with_timestamp(stored.created_at);
+                inbound.metadata = stored.metadata;
+                let _ = history.append(inbound).await;
+            }
+        }
+        for raw_chat in snapshot.chat_stacks_json {
+            if let Ok(chat) = serde_json::from_value::<ChatStackSummary>(raw_chat) {
+                let title = if chat.title.trim().is_empty() {
+                    None
+                } else {
+                    Some(chat.title.as_str())
+                };
+                let _ = history.register_chat_stack(&chat.destination, title).await;
+            }
+        }
+
+        // 4. Hydrate projects, stacks, leases, threads, harness events, specialists, schedules, contexts, watermarks, KB.
+        for raw_proj in snapshot.projects_json {
+            if let Ok(proj) = serde_json::from_value::<Project>(raw_proj) {
+                let _ = registry.store().upsert_project(&proj).await;
+                let _ = registry.kb().ensure_project_kb(&proj).await;
+            }
+        }
+        for raw_wi in snapshot.work_items_json {
+            if let Ok(wi) = serde_json::from_value::<WorkItem>(raw_wi) {
+                let _ = registry.store().upsert_work_item(&wi).await;
+            }
+        }
+        for raw_lease in snapshot.leases_json {
+            if let Ok(lease) = serde_json::from_value::<StackLease>(raw_lease) {
+                let _ = registry.store().upsert_lease(&lease).await;
+            }
+        }
+        for raw_thread in snapshot.threads_json {
+            if let Ok(thread) = serde_json::from_value::<TrackedThread>(raw_thread) {
+                let _ = registry.store().upsert_thread(&thread).await;
+            }
+        }
+        for raw_he in snapshot.harness_events_json {
+            if let Ok(he) = serde_json::from_value::<HarnessEventRecord>(raw_he) {
+                let _ = registry.store().upsert_harness_event(&he).await;
+            }
+        }
+        for raw_profile in snapshot.agent_profiles_json {
+            if let Ok(profile) = serde_json::from_value::<AgentProfile>(raw_profile) {
+                let _ = registry.store().upsert_agent_profile(&profile).await;
+            }
+        }
+        for raw_task in snapshot.schedules_json {
+            if let Ok(task) = serde_json::from_value::<ScheduledTask>(raw_task) {
+                let _ = registry.store().upsert_scheduled_task(&task).await;
+            }
+        }
+        for raw_ctx in snapshot.composable_contexts_json {
+            if let Ok(ctx) = serde_json::from_value::<ComposableContext>(raw_ctx) {
+                let _ = registry.store().upsert_composable_context(&ctx).await;
+            }
+        }
+        for (pid, wid) in snapshot.watermarks {
+            let _ = registry
+                .store()
+                .set_stack_drain_watermark(&ProjectId::new(pid), &wid)
+                .await;
+        }
+        for doc in snapshot.kb_docs {
+            let pid = ProjectId::new(doc.project_id);
+            let _ = registry
+                .kb()
+                .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
+                .await;
+        }
+
+        // 5. Hydrate daemon event log & pending replies.
+        for env in snapshot.events {
+            let _ = self.daemon_store.insert_replicated_event(&env)?;
+        }
+        for pending in snapshot.pending_replies {
+            let _ = self.daemon_store.upsert_pending_reply(&pending);
+        }
+
+        // 6. Restore building models & burst config.
+        let restored_models = self.apply_building_models_state(snapshot.building_models);
+        let (next_burst, next_chk) = match snapshot.burst_config {
+            Some(bc) => {
+                let candidate = BurstConfig {
+                    quiet_window: Duration::from_millis(bc.quiet_window_ms),
+                    max_window: Duration::from_millis(bc.max_window_ms),
+                    max_messages: bc.max_messages,
+                };
+                if candidate.validate().is_ok() {
+                    (candidate, bc.checkpoint_interval_secs)
+                } else {
+                    (default_burst, default_chk)
+                }
+            }
+            None => (default_burst, default_chk),
+        };
+
+        let (ingress, burst_rx) =
+            MessageIngress::spawn(Arc::clone(&history), next_burst.clone())
+                .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
+
+        let BuiltPipelineStack {
+            outbound_bus,
+            pipeline,
+            final_organizer,
+        } = build_pipeline_stack(
+            self,
+            &self.identity.node_id,
+            self.enable_live_llm,
+            self.outbound_batch_config,
+            &self.ai_components,
+            Arc::clone(&history),
+            registry.clone(),
+            old_workers.clone(),
+        )?;
+        let (floor_tx, floor_rx) = mpsc::unbounded_channel();
+        let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
+
+        {
+            let mut g = self.core.write().expect("runtime core lock");
+            g.history = history;
+            g.registry = registry;
+            g.ingress = ingress;
+            g.outbound_bus = outbound_bus;
+            g.floor_tx = floor_tx;
+            g.agent_wake_tx = agent_wake_tx;
+            g.burst_config = next_burst.clone();
+            g.checkpoint_interval_secs = next_chk;
+        }
+
+        self.stack_drained_watermarks.lock().await.clear();
+        self.timer_last_fired.lock().await.clear();
+        self.in_flight_schedules.lock().await.clear();
+        self.set_state_epoch(target_epoch);
+
+        self.spawn_background_loops(
+            burst_rx,
+            floor_rx,
+            agent_wake_rx,
+            pipeline,
+            final_organizer,
+            next_chk,
+        )
+        .await;
+        self.refresh_workspace_host_statuses().await;
+
+        let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated {
+            models: restored_models,
+        });
+        let _ = self.emit_event(DaemonEvent::BurstConfigUpdated {
+            quiet_window_ms: next_burst.quiet_window.as_millis() as u64,
+            max_window_ms: next_burst.max_window.as_millis() as u64,
+            max_messages: next_burst.max_messages,
+            checkpoint_interval_secs: next_chk,
+        });
+        if let Some((active_profile_id, active_profile_name, restored_snapshot_id, reason)) =
+            loaded_notice
+        {
+            let _ = self.emit_event(DaemonEvent::RuntimeStateLoaded {
+                active_profile_id,
+                active_profile_name,
+                state_epoch: target_epoch,
+                restored_snapshot_id,
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    // --- Runtime Profiles & Immutable Snapshots ---
+
+    pub async fn list_profiles(&self) -> Result<ProfileCatalogDto> {
+        let live_summary = self.live_profile_summary().await;
+        Ok(self
+            .profiles
+            .list_catalog(self.state_epoch(), Some(live_summary)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_profile(
+        &self,
+        name: String,
+        description: Option<String>,
+        tags: Vec<String>,
+        seed_mode: ProfileSeedMode,
+        source_profile_id: Option<String>,
+        source_snapshot_id: Option<String>,
+        switch_immediately: bool,
+    ) -> Result<(RuntimeProfileDto, ProfileCatalogDto)> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let term = self.leadership.current_term();
+        let epoch = self.state_epoch();
+        let burst_snap = Some(self.current_burst_snapshot());
+        let (active_id, _active_name) = self.profiles.active_profile_info();
+
+        let (initial_state, origin_snapshot_id, origin_profile_id) = match seed_mode {
+            ProfileSeedMode::Blank => (
+                build_empty_snapshot(
+                    &self.identity.node_id,
+                    term,
+                    epoch,
+                    None,
+                    None,
+                    burst_snap,
+                ),
+                None,
+                None,
+            ),
+            ProfileSeedMode::SeededFixtures => (
+                build_seeded_fixtures_snapshot(
+                    &self.identity.node_id,
+                    term,
+                    epoch,
+                    None,
+                    None,
+                    burst_snap,
+                ),
+                None,
+                None,
+            ),
+            ProfileSeedMode::CloneCurrent => {
+                let live = self.export_snapshot_inner().await?;
+                (live, None, Some(active_id.clone()))
+            }
+            ProfileSeedMode::CloneProfile => {
+                let src_id = source_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(active_id.as_str())
+                    .to_string();
+                let state = if src_id == active_id {
+                    self.export_snapshot_inner().await?
+                } else {
+                    if self.profiles.get_profile(&src_id).is_none() {
+                        return Err(RuntimeError::NotFound(format!(
+                            "source profile '{src_id}' not found"
+                        )));
+                    }
+                    self.profiles
+                        .load_profile_state(&src_id)?
+                        .unwrap_or_else(|| {
+                            build_empty_snapshot(
+                                &self.identity.node_id,
+                                term,
+                                epoch,
+                                Some(src_id.clone()),
+                                None,
+                                burst_snap,
+                            )
+                        })
+                };
+                (state, None, Some(src_id))
+            }
+            ProfileSeedMode::FromSnapshot => {
+                let snap_id = source_snapshot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidArgument(
+                            "source_snapshot_id is required for seed_mode='from_snapshot'"
+                                .to_string(),
+                        )
+                    })?
+                    .to_string();
+                let stored = self.profiles.load_snapshot(&snap_id)?;
+                (stored.state, Some(snap_id), Some(stored.meta.source_profile_id))
+            }
+        };
+
+        let created = self.profiles.create_profile(
+            name,
+            description.unwrap_or_default(),
+            tags,
+            origin_snapshot_id,
+            origin_profile_id,
+            initial_state,
+        )?;
+
+        if switch_immediately {
+            self.switch_profile_locked(&created.id).await?;
+        } else {
+            let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        }
+
+        let live_summary = self.live_profile_summary().await;
+        let catalog = self
+            .profiles
+            .list_catalog(self.state_epoch(), Some(live_summary));
+        let refreshed = catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == created.id)
+            .cloned()
+            .unwrap_or(created);
+        Ok((refreshed, catalog))
+    }
+
+    pub async fn switch_profile(&self, profile_id: &str) -> Result<ProfileCatalogDto> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.switch_profile_locked(profile_id).await?;
+        let live_summary = self.live_profile_summary().await;
+        Ok(self
+            .profiles
+            .list_catalog(self.state_epoch(), Some(live_summary)))
+    }
+
+    async fn switch_profile_locked(&self, target_profile_id: &str) -> Result<()> {
+        let (current_id, _current_name) = self.profiles.active_profile_info();
+        if current_id == target_profile_id {
+            return Ok(());
+        }
+        let target_meta = self.profiles.get_profile(target_profile_id).ok_or_else(|| {
+            RuntimeError::NotFound(format!("profile '{target_profile_id}' not found"))
+        })?;
+
+        // 1. Auto-checkpoint the outgoing active profile so zero work is ever lost.
+        let outgoing_snapshot = self.export_snapshot_inner().await?;
+        self.profiles
+            .save_profile_state(&current_id, &outgoing_snapshot)?;
+
+        // 2. Load the target profile's saved runtime state (or clean empty snapshot if brand-new).
+        let target_epoch = self.bump_state_epoch();
+        let mut target_state = self
+            .profiles
+            .load_profile_state(&target_meta.id)?
+            .unwrap_or_else(|| {
+                build_empty_snapshot(
+                    &self.identity.node_id,
+                    self.leadership.current_term(),
+                    target_epoch,
+                    Some(target_meta.id.clone()),
+                    Some(target_meta.name.clone()),
+                    Some(self.current_burst_snapshot()),
+                )
+            });
+        target_state.state_epoch = target_epoch;
+        target_state.active_profile_id = Some(target_meta.id.clone());
+        target_state.active_profile_name = Some(target_meta.name.clone());
+
+        // 3. Mark target active and swap runtime state atomically.
+        self.profiles.set_active_profile(&target_meta.id)?;
+        self.replace_runtime_state_locked(
+            target_state,
+            target_epoch,
+            Some((
+                target_meta.id.clone(),
+                target_meta.name.clone(),
+                None,
+                "profile_switched".to_string(),
+            )),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_profile(
+        &self,
+        profile_id: &str,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<RuntimeProfileDto> {
+        let mut updated = self
+            .profiles
+            .update_profile(profile_id, name, description, tags)?;
+        if updated.is_active {
+            updated.summary = self.live_profile_summary().await;
+        }
+        let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        Ok(updated)
+    }
+
+    pub async fn delete_profile(&self, profile_id: &str) -> Result<ProfileCatalogDto> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let removed = self.profiles.delete_profile(profile_id)?;
+        if !removed {
+            return Err(RuntimeError::NotFound(format!(
+                "profile '{profile_id}' not found"
+            )));
+        }
+        let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        let live_summary = self.live_profile_summary().await;
+        Ok(self
+            .profiles
+            .list_catalog(self.state_epoch(), Some(live_summary)))
+    }
+
+    /// Capture an immutable, reusable snapshot of the currently active profile's complete Anvil
+    /// runtime state without interrupting running state or modifying any git repositories on disk.
+    pub async fn capture_snapshot(
+        &self,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<RuntimeSnapshotDto> {
+        let (active_id, active_name) = self.profiles.active_profile_info();
+        let state = self.export_snapshot().await?;
+        // Also refresh the active profile's durable checkpoint on disk opportunistically.
+        let _ = self.profiles.save_profile_state(&active_id, &state);
+        let meta = self.profiles.save_snapshot(
+            name,
+            description,
+            tags,
+            active_id,
+            active_name,
+            state,
+        )?;
+        let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        Ok(meta)
+    }
+
+    /// Revisit (restore) an immutable saved snapshot into the currently active profile.
+    /// The snapshot itself remains immutable and reusable for unlimited future revisits.
+    pub async fn restore_snapshot(
+        &self,
+        snapshot_id: &str,
+        backup_current: bool,
+    ) -> Result<ProfileCatalogDto> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let stored = self.profiles.load_snapshot(snapshot_id)?;
+        let (active_id, active_name) = self.profiles.active_profile_info();
+
+        if backup_current {
+            let current_state = self.export_snapshot_inner().await?;
+            let _ = self.profiles.save_snapshot(
+                Some(format!("Auto-backup ({active_name}) before {}", stored.meta.name)),
+                Some(format!(
+                    "Automatic safety backup captured before revisiting snapshot '{}'",
+                    stored.meta.id
+                )),
+                vec!["auto-backup".to_string()],
+                active_id.clone(),
+                active_name.clone(),
+                current_state,
+            );
+        }
+
+        let target_epoch = self.bump_state_epoch();
+        let mut next_state = stored.state;
+        next_state.state_epoch = target_epoch;
+        next_state.active_profile_id = Some(active_id.clone());
+        next_state.active_profile_name = Some(active_name.clone());
+
+        self.profiles.save_profile_state(&active_id, &next_state)?;
+        self.replace_runtime_state_locked(
+            next_state,
+            target_epoch,
+            Some((
+                active_id,
+                active_name,
+                Some(stored.meta.id.clone()),
+                "snapshot_restored".to_string(),
+            )),
+        )
+        .await?;
+
+        let live_summary = self.live_profile_summary().await;
+        Ok(self
+            .profiles
+            .list_catalog(self.state_epoch(), Some(live_summary)))
+    }
+
+    pub async fn update_snapshot(
+        &self,
+        snapshot_id: &str,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<RuntimeSnapshotDto> {
+        let updated = self
+            .profiles
+            .update_snapshot(snapshot_id, name, description, tags)?;
+        let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        Ok(updated)
+    }
+
+    pub async fn delete_snapshot(&self, snapshot_id: &str) -> Result<ProfileCatalogDto> {
+        let removed = self.profiles.delete_snapshot(snapshot_id)?;
+        if !removed {
+            return Err(RuntimeError::NotFound(format!(
+                "snapshot '{snapshot_id}' not found"
+            )));
+        }
+        let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        let live_summary = self.live_profile_summary().await;
+        Ok(self
+            .profiles
+            .list_catalog(self.state_epoch(), Some(live_summary)))
     }
 
     /// Live-update the daemon's `MessageIngress` burst window and periodic checkpoint interval
@@ -1959,6 +2691,7 @@ impl AnvilRuntime {
 
     pub async fn health(&self) -> DaemonHealthDto {
         let mesh = self.mesh.inspect_self().await;
+        let (active_profile_id, active_profile_name) = self.profiles.active_profile_info();
         DaemonHealthDto {
             ok: true,
             service: "anvil-agentd".to_string(),
@@ -1975,6 +2708,9 @@ impl AnvilRuntime {
             mesh_online: mesh.online,
             mesh_ip: mesh.ip,
             platform: self.leadership.self_platform(),
+            active_profile_id: Some(active_profile_id),
+            active_profile_name: Some(active_profile_name),
+            state_epoch: self.state_epoch(),
         }
     }
 
@@ -2577,6 +3313,109 @@ impl AnvilRuntime {
                     WireError::new(WireErrorCode::Internal, err.to_string()),
                 ),
             },
+            ClientRequest::ListProfiles => match self.list_profiles().await {
+                Ok(catalog) => DaemonWireFrame::ok(req_id, ClientResponsePayload::ProfileCatalog(catalog)),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
+            ClientRequest::CreateProfile {
+                name,
+                description,
+                tags,
+                seed_mode,
+                source_profile_id,
+                source_snapshot_id,
+                switch_immediately,
+            } => match self
+                .create_profile(
+                    name,
+                    description,
+                    tags,
+                    seed_mode,
+                    source_profile_id,
+                    source_snapshot_id,
+                    switch_immediately,
+                )
+                .await
+            {
+                Ok((_profile, catalog)) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::ProfileCatalog(catalog))
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::SwitchProfile { profile_id } => {
+                match self.switch_profile(&profile_id).await {
+                    Ok(catalog) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::ProfileCatalog(catalog),
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::UpdateProfile {
+                profile_id,
+                name,
+                description,
+                tags,
+            } => match self.update_profile(&profile_id, name, description, tags).await {
+                Ok(profile) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::RuntimeProfile(profile))
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::DeleteProfile { profile_id } => {
+                match self.delete_profile(&profile_id).await {
+                    Ok(catalog) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::ProfileCatalog(catalog),
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::CaptureSnapshot {
+                name,
+                description,
+                tags,
+            } => match self.capture_snapshot(name, description, tags).await {
+                Ok(snap) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::RuntimeSnapshot(snap))
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::RestoreSnapshot {
+                snapshot_id,
+                backup_current,
+            } => match self.restore_snapshot(&snapshot_id, backup_current).await {
+                Ok(catalog) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::ProfileCatalog(catalog))
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::UpdateSnapshot {
+                snapshot_id,
+                name,
+                description,
+                tags,
+            } => match self
+                .update_snapshot(&snapshot_id, name, description, tags)
+                .await
+            {
+                Ok(snap) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::RuntimeSnapshot(snap))
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::DeleteSnapshot { snapshot_id } => {
+                match self.delete_snapshot(&snapshot_id).await {
+                    Ok(catalog) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::ProfileCatalog(catalog),
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
             ClientRequest::PublishOutbound {
                 source,
                 kind,
@@ -3950,14 +4789,40 @@ impl AnvilRuntime {
     // --- Peer State Snapshot & Incremental Event Replication ---
 
     /// Export full portable state snapshot from this peer (typically the Leader) so a newly joined
-    /// or lagging peer can hydrate its local SQLite + Markdown KB + schedules + specialists + event ledger completely.
+    /// or lagging peer (or a saved Profile / Snapshot) captures 100% of Anvil's runtime state.
     pub async fn export_snapshot(&self) -> Result<PeerRuntimeSnapshot> {
+        self.export_snapshot_inner().await
+    }
+
+    async fn export_snapshot_inner(&self) -> Result<PeerRuntimeSnapshot> {
         let head = self.head_cursor();
-        let messages = self
+        let mut messages = Vec::new();
+        let mut msg_after = 0u64;
+        for _ in 0..50 {
+            let batch = self
+                .history()
+                .range_after(msg_after, 2000)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+            if batch.is_empty() {
+                break;
+            }
+            msg_after = batch.last().map(|m| m.seq).unwrap_or(msg_after);
+            let done = batch.len() < 2000;
+            messages.extend(batch);
+            if done {
+                break;
+            }
+        }
+        let chat_stacks_json: Vec<serde_json::Value> = self
             .history()
-            .range_after(0, 10_000)
+            .list_chat_stacks(500)
             .await
-            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| serde_json::to_value(c).ok())
+            .collect();
+
         let projects = self
             .registry()
             .list_projects()
@@ -3966,6 +4831,9 @@ impl AnvilRuntime {
 
         let mut work_items_json = Vec::new();
         let mut leases_json = Vec::new();
+        let mut threads_json = Vec::new();
+        let mut harness_events_json = Vec::new();
+        let mut watermarks: BTreeMap<String, String> = BTreeMap::new();
         let mut kb_docs = Vec::new();
         let mut projects_json = Vec::with_capacity(projects.len());
         let mut agent_profiles_json = Vec::new();
@@ -4018,12 +4886,29 @@ impl AnvilRuntime {
                     }
                 }
             }
-            if let Ok(leases) = self.registry().list_leases(&p.id, 50).await {
+            if let Ok(leases) = self.registry().list_leases(&p.id, 500).await {
                 for l in leases {
                     if let Ok(v) = serde_json::to_value(l) {
                         leases_json.push(v);
                     }
                 }
+            }
+            if let Ok(threads) = self.registry().store().list_threads(&p.id).await {
+                for t in threads {
+                    if let Ok(v) = serde_json::to_value(t) {
+                        threads_json.push(v);
+                    }
+                }
+            }
+            if let Ok((recent_he, _)) = self.registry().store().list_recent_harness_events(&p.id, 1000).await {
+                for he in recent_he {
+                    if let Ok(v) = serde_json::to_value(he) {
+                        harness_events_json.push(v);
+                    }
+                }
+            }
+            if let Ok(Some(wm)) = self.registry().store().get_stack_drain_watermark(&p.id).await {
+                watermarks.insert(p.id.to_string(), wm);
             }
             if let Ok(docs) = self.registry().kb().list_docs(&p.id).await {
                 for doc in docs {
@@ -4065,48 +4950,112 @@ impl AnvilRuntime {
             .filter_map(|c| serde_json::to_value(c).ok())
             .collect();
 
-        let events = self.daemon_store.all_events_after(0, 2000)?;
+        let mut events = Vec::new();
+        let mut ev_after = 0u64;
+        for _ in 0..50 {
+            let batch = self.daemon_store.all_events_after(ev_after, 2000)?;
+            if batch.is_empty() {
+                break;
+            }
+            ev_after = batch.last().map(|e| e.cursor.seq).unwrap_or(ev_after);
+            let done = batch.len() < 2000;
+            events.extend(batch);
+            if done {
+                break;
+            }
+        }
         let pending_replies = self.daemon_store.list_pending_replies(None)?;
+        let (active_profile_id, active_profile_name) = self.profiles.active_profile_info();
 
         Ok(PeerRuntimeSnapshot {
             term: self.leadership.current_term().max(head.term),
             seq: head.seq,
+            state_epoch: self.state_epoch(),
+            active_profile_id: Some(active_profile_id),
+            active_profile_name: Some(active_profile_name),
             origin_node: self.identity.node_id.clone(),
             captured_at: Utc::now(),
             messages_json: messages
                 .into_iter()
                 .filter_map(|m| serde_json::to_value(m).ok())
                 .collect(),
+            chat_stacks_json,
             projects_json,
             work_items_json,
             leases_json,
+            threads_json,
+            harness_events_json,
+            watermarks,
             kb_docs,
             events,
             pending_replies,
             schedules_json,
             agent_profiles_json,
             composable_contexts_json,
+            building_models: self.building_models_snapshot(),
+            burst_config: Some(self.current_burst_snapshot()),
         })
     }
 
     /// Hydrate this Follower's local SQLite stores + Markdown KB + schedules + specialists + durable event log from a Leader snapshot.
     pub async fn apply_snapshot(&self, snapshot: PeerRuntimeSnapshot) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let local_head = self.head_cursor();
-        if snapshot.seq < local_head.seq {
-            // Leader reset its runtime log; cleanly reset local messages/projects/KB/runtime tables
-            // before re-hydrating from the leader's fresh snapshot!
-            self.reset_runtime().await?;
+        let local_epoch = self.state_epoch();
+        let snap_epoch = snapshot.state_epoch;
+        let profile_id = snapshot
+            .active_profile_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+        let profile_name = snapshot.active_profile_name.clone();
+
+        self.profiles
+            .sync_active_profile_hint(&profile_id, profile_name.as_deref());
+        let (_, resolved_name) = self.profiles.active_profile_info();
+
+        let needs_full_replace = snap_epoch != local_epoch || snapshot.seq < local_head.seq;
+        if needs_full_replace {
+            self.replace_runtime_state_locked(
+                snapshot,
+                snap_epoch,
+                Some((
+                    profile_id,
+                    resolved_name,
+                    None,
+                    "peer_snapshot_replicated".to_string(),
+                )),
+            )
+            .await?;
+            return Ok(());
         }
 
-        for raw_msg in snapshot.messages_json {
-            if let Ok(stored) = serde_json::from_value::<StoredMessage>(raw_msg)
-                && self.history().get(&stored.id).await.ok().flatten().is_none()
-            {
+        // Incremental additive hydration when joining fresh at the same state_epoch.
+        let mut parsed_msgs: Vec<StoredMessage> = snapshot
+            .messages_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<StoredMessage>(v).ok())
+            .collect();
+        parsed_msgs.sort_by_key(|m| m.seq);
+        for stored in parsed_msgs {
+            if self.history().get(&stored.id).await.ok().flatten().is_none() {
                 let mut inbound = InboundMessage::new(stored.sender, stored.content)
                     .with_id(stored.id)
                     .with_timestamp(stored.created_at);
                 inbound.metadata = stored.metadata;
                 let _ = self.history().append(inbound).await;
+            }
+        }
+        for raw_chat in snapshot.chat_stacks_json {
+            if let Ok(chat) = serde_json::from_value::<ChatStackSummary>(raw_chat) {
+                let title = if chat.title.trim().is_empty() {
+                    None
+                } else {
+                    Some(chat.title.as_str())
+                };
+                let _ = self
+                    .history()
+                    .register_chat_stack(&chat.destination, title)
+                    .await;
             }
         }
 
@@ -4116,37 +5065,48 @@ impl AnvilRuntime {
                 let _ = self.registry().kb().ensure_project_kb(&proj).await;
             }
         }
-
         for raw_wi in snapshot.work_items_json {
             if let Ok(wi) = serde_json::from_value::<WorkItem>(raw_wi) {
                 let _ = self.registry().store().upsert_work_item(&wi).await;
             }
         }
-
         for raw_lease in snapshot.leases_json {
             if let Ok(lease) = serde_json::from_value::<StackLease>(raw_lease) {
                 let _ = self.registry().store().upsert_lease(&lease).await;
             }
         }
-
+        for raw_thread in snapshot.threads_json {
+            if let Ok(thread) = serde_json::from_value::<TrackedThread>(raw_thread) {
+                let _ = self.registry().store().upsert_thread(&thread).await;
+            }
+        }
+        for raw_he in snapshot.harness_events_json {
+            if let Ok(he) = serde_json::from_value::<HarnessEventRecord>(raw_he) {
+                let _ = self.registry().store().upsert_harness_event(&he).await;
+            }
+        }
         for raw_profile in snapshot.agent_profiles_json {
             if let Ok(profile) = serde_json::from_value::<AgentProfile>(raw_profile) {
                 let _ = self.registry().store().upsert_agent_profile(&profile).await;
             }
         }
-
         for raw_task in snapshot.schedules_json {
             if let Ok(task) = serde_json::from_value::<ScheduledTask>(raw_task) {
                 let _ = self.registry().store().upsert_scheduled_task(&task).await;
             }
         }
-
         for raw_ctx in snapshot.composable_contexts_json {
             if let Ok(ctx) = serde_json::from_value::<ComposableContext>(raw_ctx) {
                 let _ = self.registry().store().upsert_composable_context(&ctx).await;
             }
         }
-
+        for (pid, wid) in snapshot.watermarks {
+            let _ = self
+                .registry()
+                .store()
+                .set_stack_drain_watermark(&ProjectId::new(pid), &wid)
+                .await;
+        }
         for doc in snapshot.kb_docs {
             let pid = ProjectId::new(doc.project_id);
             let _ = self
@@ -4155,16 +5115,18 @@ impl AnvilRuntime {
                 .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
                 .await;
         }
-
         for env in snapshot.events {
             let inserted = self.daemon_store.insert_replicated_event(&env)?;
             if inserted {
                 let _ = self.events_tx.send(env);
             }
         }
-
         for pending in snapshot.pending_replies {
             let _ = self.daemon_store.upsert_pending_reply(&pending);
+        }
+        if !snapshot.building_models.is_empty() {
+            let restored = self.apply_building_models_state(snapshot.building_models);
+            let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated { models: restored });
         }
 
         self.refresh_workspace_host_statuses().await;
@@ -6509,6 +7471,16 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
     }
 }
 
+fn runtime_err_to_wire(err: RuntimeError) -> WireError {
+    match err {
+        RuntimeError::InvalidArgument(msg) => WireError::new(WireErrorCode::InvalidRequest, msg),
+        RuntimeError::Unauthorized(msg) => WireError::new(WireErrorCode::Unauthorized, msg),
+        RuntimeError::NotFound(msg) => WireError::new(WireErrorCode::NotFound, msg),
+        RuntimeError::NotLeader(msg) => WireError::new(WireErrorCode::NotLeader, msg),
+        other => WireError::new(WireErrorCode::Internal, other.to_string()),
+    }
+}
+
 fn request_requires_leader(req: &ClientRequest) -> bool {
     matches!(
         req,
@@ -6516,6 +7488,15 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::FlushBurst
             | ClientRequest::UpdateBurstConfig { .. }
             | ClientRequest::ResetRuntime
+            | ClientRequest::ListProfiles
+            | ClientRequest::CreateProfile { .. }
+            | ClientRequest::SwitchProfile { .. }
+            | ClientRequest::UpdateProfile { .. }
+            | ClientRequest::DeleteProfile { .. }
+            | ClientRequest::CaptureSnapshot { .. }
+            | ClientRequest::RestoreSnapshot { .. }
+            | ClientRequest::UpdateSnapshot { .. }
+            | ClientRequest::DeleteSnapshot { .. }
             | ClientRequest::ConnectPeer { .. }
             | ClientRequest::RemovePeer { .. }
             | ClientRequest::RunOpsCode { .. }

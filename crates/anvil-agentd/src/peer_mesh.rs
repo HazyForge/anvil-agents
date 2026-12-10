@@ -442,10 +442,11 @@ impl PeerMeshManager {
     async fn broadcast_heartbeats(&self, peers: &[String]) {
         let head = self.runtime.head_cursor();
         let mesh_provider = Some(self.runtime.mesh().provider_kind());
+        let state_epoch = self.runtime.state_epoch();
         let Some(hb_req) = self
             .runtime
             .leadership()
-            .build_heartbeat_request(head, mesh_provider)
+            .build_heartbeat_request(head, mesh_provider, state_epoch)
         else {
             return;
         };
@@ -782,8 +783,12 @@ impl PeerMeshManager {
         }
 
         // Incremental `(term, seq)` tail replication.
+        let local_epoch = self.runtime.state_epoch();
         let fetch_events = |target_base: &str| {
-            let events_url = format!("{target_base}/v1/peer/events?after_seq={}&limit=500", head.seq);
+            let events_url = format!(
+                "{target_base}/v1/peer/events?after_seq={}&limit=500&state_epoch={}",
+                head.seq, local_epoch
+            );
             let mut req = self.http.get(&events_url).timeout(Duration::from_secs(5));
             if let Some(tok) = &self.cluster_token {
                 req = req.header(CLUSTER_TOKEN_HEADER, tok);
@@ -808,7 +813,7 @@ impl PeerMeshManager {
             return Err(format!("HTTP {}", resp.status()));
         }
         let batch: PeerEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
-        if batch.snapshot_required {
+        if batch.snapshot_required || batch.state_epoch != local_epoch {
             self.snapshot_synced.store(false, Ordering::SeqCst);
             return Ok(0);
         }
@@ -828,13 +833,18 @@ impl PeerMeshManager {
         Ok(applied)
     }
 
+    pub fn invalidate_snapshot_sync(&self) {
+        self.snapshot_synced.store(false, Ordering::SeqCst);
+    }
+
     async fn send_single_heartbeat(&self, addr: &str) -> Result<PeerHeartbeatResponse, String> {
         let head = self.runtime.head_cursor();
         let mesh_provider = Some(self.runtime.mesh().provider_kind());
+        let state_epoch = self.runtime.state_epoch();
         let hb_req = self
             .runtime
             .leadership()
-            .build_heartbeat_request(head, mesh_provider)
+            .build_heartbeat_request(head, mesh_provider, state_epoch)
             .ok_or_else(|| "this node is not currently the cluster leader".to_string())?;
         let url = format!("{}/v1/peer/heartbeat", addr.trim_end_matches('/'));
         let mut req = self

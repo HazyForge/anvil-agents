@@ -309,6 +309,8 @@ pub enum ServerWireMsg {
         composable_contexts: Vec<ComposableContext>,
         #[serde(default)]
         building_models: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profiles_catalog: Option<anvil_protocol::ProfileCatalogDto>,
     },
     Event {
         event: VizEvent,
@@ -328,6 +330,9 @@ pub enum ServerWireMsg {
         cluster: Option<serde_json::Value>,
     },
     ContextsUpdated,
+    ProfilesUpdated {
+        catalog: anvil_protocol::ProfileCatalogDto,
+    },
     BuildingModelsUpdated {
         models: BTreeMap<String, String>,
         default_model: String,
@@ -376,6 +381,12 @@ impl EventRecorder {
         self.started_at = Instant::now();
         self.events.clear();
         self.offsets_ms.clear();
+    }
+
+    fn replace_all(&mut self, events: Vec<VizEvent>) {
+        self.started_at = Instant::now();
+        self.offsets_ms = vec![0; events.len()];
+        self.events = events;
     }
 
     fn events_cloned(&self) -> Vec<VizEvent> {
@@ -531,6 +542,7 @@ pub struct LiveBridge {
     fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
     daemon_client: Option<anvil_agentd::DaemonClient>,
     daemon_reset_notify: Arc<tokio::sync::Notify>,
+    daemon_state_loaded_notify: Arc<tokio::sync::Notify>,
     ops_runs: Arc<RwLock<Vec<OpsCodeRunDto>>>,
     browser_handoffs: Arc<RwLock<Vec<anvil_protocol::BrowserHandoffSessionDto>>>,
     _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -665,6 +677,7 @@ impl LiveBridge {
             fs_fingerprints,
             daemon_client: None,
             daemon_reset_notify: Arc::new(tokio::sync::Notify::new()),
+            daemon_state_loaded_notify: Arc::new(tokio::sync::Notify::new()),
             ops_runs: Arc::new(RwLock::new(Vec::new())),
             browser_handoffs: Arc::new(RwLock::new(Vec::new())),
             _daemon_pump: Arc::new(Mutex::new(None)),
@@ -714,6 +727,7 @@ impl LiveBridge {
 
         let inner_arc = Arc::new(RwLock::new(inner_val));
         let daemon_reset_notify = Arc::new(tokio::sync::Notify::new());
+        let daemon_state_loaded_notify = Arc::new(tokio::sync::Notify::new());
         let ops_runs = Arc::new(RwLock::new(Vec::<OpsCodeRunDto>::new()));
         let initial_handoffs = client.list_browser_handoffs().await.unwrap_or_default();
         let browser_handoffs = Arc::new(RwLock::new(initial_handoffs));
@@ -734,6 +748,7 @@ impl LiveBridge {
         let th_map_bg = Arc::clone(&daemon_thread_harnesses);
         let fs_inflight_bg = Arc::clone(&fs_scan_inflight);
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
+        let state_loaded_notify_bg = Arc::clone(&daemon_state_loaded_notify);
         let ops_runs_bg = Arc::clone(&ops_runs);
         let browser_handoffs_bg = Arc::clone(&browser_handoffs);
         let building_models_cache = Arc::new(RwLock::new(BTreeMap::new()));
@@ -751,6 +766,7 @@ impl LiveBridge {
             let th_map = Arc::clone(&th_map_bg);
             let fs_inflight = Arc::clone(&fs_inflight_bg);
             let reset_notify = Arc::clone(&reset_notify_bg);
+            let state_loaded_notify = Arc::clone(&state_loaded_notify_bg);
             let ops_runs_live = Arc::clone(&ops_runs_bg);
             let browser_handoffs_live = Arc::clone(&browser_handoffs_bg);
             let building_models_live = Arc::clone(&building_models_bg);
@@ -1013,6 +1029,96 @@ impl LiveBridge {
                         });
                         reset_notify.notify_waiters();
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::StateReloaded { events } => {
+                        log.write().await.replace_all(events.clone());
+                        ops_runs_live.write().await.clear();
+                        fs_fp.lock().await.clear();
+                        {
+                            let mut wm = ws_map.lock().await;
+                            wm.clear();
+                            let mut tm = th_map.lock().await;
+                            tm.clear();
+                            for ev in &events {
+                                match ev {
+                                    VizEvent::ProjectPropertiesUpdated {
+                                        project_id,
+                                        workspace_path: Some(ws),
+                                        ..
+                                    } if !ws.trim().is_empty() => {
+                                        wm.insert(project_id.clone(), ws.clone());
+                                    }
+                                    VizEvent::BuilderThreadUpdated {
+                                        thread_id,
+                                        harness,
+                                        ..
+                                    } if !thread_id.trim().is_empty()
+                                        && !harness.trim().is_empty() =>
+                                    {
+                                        tm.insert(thread_id.clone(), harness.clone());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        *trk.lock().await = OpenBurstTracker::default();
+                        bseq.store(0, Ordering::SeqCst);
+                        let fresh_handoffs = cli.list_browser_handoffs().await.unwrap_or_default();
+                        *browser_handoffs_live.write().await = fresh_handoffs.clone();
+                        let (global_context, global_context_prompt) =
+                            crate::daemon_attach::fetch_daemon_global_context(&cli).await;
+                        let composable_contexts = match cli
+                            .call(anvil_protocol::ClientRequest::ListComposableContexts, None)
+                            .await
+                        {
+                            Ok(anvil_protocol::DaemonWireFrame::Response {
+                                ok: true,
+                                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                                ..
+                            }) => serde_json::from_value::<Vec<ComposableContext>>(
+                                val["contexts"].clone(),
+                            )
+                            .unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        let building_models = match cli
+                            .call(anvil_protocol::ClientRequest::GetBuildingModels, None)
+                            .await
+                        {
+                            Ok(anvil_protocol::DaemonWireFrame::Response {
+                                ok: true,
+                                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                                ..
+                            }) => {
+                                let m = serde_json::from_value::<BTreeMap<String, String>>(
+                                    val["models"].clone(),
+                                )
+                                .unwrap_or_default();
+                                *building_models_live.write().await = m.clone();
+                                m
+                            }
+                            _ => building_models_live.read().await.clone(),
+                        };
+                        let profiles_catalog = cli.list_profiles().await.ok();
+                        let cfg = inner.read().await.burst_config;
+                        let _ = tx.send(ServerWireMsg::Snapshot {
+                            events,
+                            burst_config: cfg,
+                            global_context_prompt,
+                            global_context,
+                            llm_status: llm_st,
+                            ops_runs: Vec::new(),
+                            browser_handoffs: fresh_handoffs,
+                            composable_contexts,
+                            building_models,
+                            profiles_catalog,
+                        });
+                        state_loaded_notify.notify_waiters();
+                    }
+                    crate::daemon_attach::DaemonPumpUpdate::ProfilesCatalogChanged => {
+                        if let Ok(catalog) = cli.list_profiles().await {
+                            let _ = tx.send(ServerWireMsg::ProfilesUpdated { catalog });
+                        }
+                    }
                     crate::daemon_attach::DaemonPumpUpdate::BurstConfigUpdated {
                         quiet_window_ms,
                         max_window_ms,
@@ -1071,6 +1177,7 @@ impl LiveBridge {
             fs_fingerprints,
             daemon_client: Some(client),
             daemon_reset_notify,
+            daemon_state_loaded_notify,
             ops_runs,
             browser_handoffs,
             _daemon_pump: Arc::new(Mutex::new(Some(pump))),
@@ -1277,6 +1384,7 @@ impl LiveBridge {
             .await
             .map(|(m, _)| m)
             .unwrap_or_default();
+        let profiles_catalog = self.list_profiles().await.ok();
         ServerWireMsg::Snapshot {
             events,
             burst_config,
@@ -1287,7 +1395,233 @@ impl LiveBridge {
             browser_handoffs,
             composable_contexts,
             building_models,
+            profiles_catalog,
         }
+    }
+
+    pub async fn list_profiles(&self) -> Result<anvil_protocol::ProfileCatalogDto, String> {
+        if let Some(ref cli) = self.daemon_client {
+            return cli.list_profiles().await;
+        }
+        let now = chrono::Utc::now();
+        let registry = self.registry().await;
+        let projects = registry.list_projects().await.unwrap_or_default();
+        let event_count = self.event_log.read().await.events_cloned().len();
+        Ok(anvil_protocol::ProfileCatalogDto {
+            active_profile_id: anvil_protocol::DEFAULT_PROFILE_ID.to_string(),
+            active_profile_name: anvil_protocol::DEFAULT_PROFILE_NAME.to_string(),
+            state_epoch: 0,
+            profiles: vec![anvil_protocol::RuntimeProfileDto {
+                id: anvil_protocol::DEFAULT_PROFILE_ID.to_string(),
+                name: anvil_protocol::DEFAULT_PROFILE_NAME.to_string(),
+                description: "Standalone Studio workspace".to_string(),
+                tags: vec!["building".to_string()],
+                is_default: true,
+                is_active: true,
+                created_at: now,
+                updated_at: now,
+                last_activated_at: Some(now),
+                origin_snapshot_id: None,
+                origin_profile_id: None,
+                summary: anvil_protocol::ProfileStateSummary {
+                    project_count: projects.len(),
+                    event_count,
+                    ..Default::default()
+                },
+            }],
+            snapshots: Vec::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_profile(
+        &self,
+        name: String,
+        description: Option<String>,
+        tags: Vec<String>,
+        seed_mode: anvil_protocol::ProfileSeedMode,
+        source_profile_id: Option<String>,
+        source_snapshot_id: Option<String>,
+        switch_immediately: bool,
+    ) -> Result<anvil_protocol::ProfileCatalogDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        if switch_immediately {
+            if let Some(sim_handle) = self.sim_task.lock().await.take() {
+                sim_handle.abort();
+            }
+            *self.sim_status.write().await = SimulationStatusDto::default();
+            let notified = self.daemon_state_loaded_notify.notified();
+            let catalog = cli
+                .create_profile(
+                    name,
+                    description,
+                    tags,
+                    seed_mode,
+                    source_profile_id,
+                    source_snapshot_id,
+                    true,
+                )
+                .await?;
+            let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
+            return Ok(catalog);
+        }
+        let catalog = cli
+            .create_profile(
+                name,
+                description,
+                tags,
+                seed_mode,
+                source_profile_id,
+                source_snapshot_id,
+                false,
+            )
+            .await?;
+        let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated {
+            catalog: catalog.clone(),
+        });
+        Ok(catalog)
+    }
+
+    pub async fn switch_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<anvil_protocol::ProfileCatalogDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        if let Some(sim_handle) = self.sim_task.lock().await.take() {
+            sim_handle.abort();
+        }
+        *self.sim_status.write().await = SimulationStatusDto::default();
+        let prev_active = cli
+            .list_profiles()
+            .await
+            .ok()
+            .map(|c| c.active_profile_id);
+        let notified = self.daemon_state_loaded_notify.notified();
+        let catalog = cli.switch_profile(profile_id).await?;
+        if prev_active.as_deref() != Some(catalog.active_profile_id.as_str()) {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
+        }
+        Ok(catalog)
+    }
+
+    pub async fn update_profile(
+        &self,
+        profile_id: &str,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<anvil_protocol::RuntimeProfileDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        let updated = cli
+            .update_profile(profile_id, name, description, tags)
+            .await?;
+        if let Ok(catalog) = cli.list_profiles().await {
+            let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated { catalog });
+        }
+        Ok(updated)
+    }
+
+    pub async fn delete_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<anvil_protocol::ProfileCatalogDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        let catalog = cli.delete_profile(profile_id).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated {
+            catalog: catalog.clone(),
+        });
+        Ok(catalog)
+    }
+
+    pub async fn capture_snapshot(
+        &self,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<anvil_protocol::RuntimeSnapshotDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        let snap = cli.capture_snapshot(name, description, tags).await?;
+        if let Ok(catalog) = cli.list_profiles().await {
+            let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated { catalog });
+        }
+        Ok(snap)
+    }
+
+    pub async fn restore_snapshot(
+        &self,
+        snapshot_id: &str,
+        backup_current: bool,
+    ) -> Result<anvil_protocol::ProfileCatalogDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        if let Some(sim_handle) = self.sim_task.lock().await.take() {
+            sim_handle.abort();
+        }
+        *self.sim_status.write().await = SimulationStatusDto::default();
+        let notified = self.daemon_state_loaded_notify.notified();
+        let catalog = cli.restore_snapshot(snapshot_id, backup_current).await?;
+        let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
+        Ok(catalog)
+    }
+
+    pub async fn update_snapshot(
+        &self,
+        snapshot_id: &str,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<anvil_protocol::RuntimeSnapshotDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        let updated = cli
+            .update_snapshot(snapshot_id, name, description, tags)
+            .await?;
+        if let Ok(catalog) = cli.list_profiles().await {
+            let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated { catalog });
+        }
+        Ok(updated)
+    }
+
+    pub async fn delete_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<anvil_protocol::ProfileCatalogDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
+            );
+        };
+        let catalog = cli.delete_snapshot(snapshot_id).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated {
+            catalog: catalog.clone(),
+        });
+        Ok(catalog)
     }
 
     pub async fn ops_runs_snapshot(&self) -> Vec<OpsCodeRunDto> {

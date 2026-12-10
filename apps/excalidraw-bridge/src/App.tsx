@@ -6,6 +6,7 @@ import { IsoViewport, type IsoViewportHandle } from "./IsoViewport";
 import type { ConveyorMotionMode } from "./conveyorRender";
 import { FileDiffModal } from "./FileDiffModal";
 import { AdoptRepoModal } from "./AdoptRepoModal";
+import { ProfilesModal } from "./ProfilesModal";
 import { DeleteWorktreeModal } from "./DeleteWorktreeModal";
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
@@ -45,6 +46,7 @@ import type {
   OpsCodeRunDto,
   OutboundDeliveryTelemetry,
   PartCatalogEntry,
+  ProfileCatalogDto,
   RecordedSimulation,
   RenderScene,
   RouteDecisionViz,
@@ -1574,7 +1576,12 @@ export default function App() {
   const [snapToast, setSnapToast] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [sendingPromptId, setSendingPromptId] = useState<string | null>(null);
-  const [seedingAction, setSeedingAction] = useState<"seed" | "reset" | null>(null);
+  const [seedingAction, setSeedingAction] = useState<
+    "seed" | "reset" | "snapshot" | "fixture_profile" | "clean_profile" | null
+  >(null);
+  const [profilesCatalog, setProfilesCatalog] = useState<ProfileCatalogDto | null>(null);
+  const [profilesModalOpen, setProfilesModalOpen] = useState(false);
+  const lastStateEpochRef = useRef<number | null>(null);
   const [promptsOpen, setPromptsOpen] = useState(true);
   const [scenarioIdx, setScenarioIdx] = useState<number>(0);
   const [activeRecording, setActiveRecording] = useState<{
@@ -1758,6 +1765,15 @@ export default function App() {
       .listChats(50)
       .then((res) => {
         if (Array.isArray(res?.chats)) setChatStacks(res.chats);
+      })
+      .catch(() => {});
+    bridgeApi
+      .listProfiles()
+      .then((res) => {
+        if (res?.catalog) {
+          lastStateEpochRef.current = res.catalog.state_epoch;
+          setProfilesCatalog(res.catalog);
+        }
       })
       .catch(() => {});
 
@@ -2450,6 +2466,35 @@ export default function App() {
             if (msg.building_models && typeof msg.building_models === "object") {
               setBuildingModels(msg.building_models);
             }
+            if (msg.profiles_catalog) {
+              const epochChanged =
+                lastStateEpochRef.current !== null &&
+                msg.profiles_catalog.state_epoch !== lastStateEpochRef.current;
+              lastStateEpochRef.current = msg.profiles_catalog.state_epoch;
+              setProfilesCatalog(msg.profiles_catalog);
+              if (epochChanged) {
+                setExpandedBuilderStacks({});
+                setArchiveSearchHits([]);
+                setArchiveSearchSubmitted(null);
+                setFloatingReply(null);
+                setUnreadReplies(0);
+                setActiveHandoffId(null);
+                setContextsRefreshNonce((n) => n + 1);
+              }
+            }
+            void bridgeApi
+              .listChats(50)
+              .then((res) => {
+                if (Array.isArray(res?.chats)) {
+                  setChatStacks(res.chats);
+                  setActiveChatDestination((cur) => {
+                    if (cur === "local_chat") return cur;
+                    const exists = res.chats.some((c) => c.destination === cur);
+                    return exists ? cur : "local_chat";
+                  });
+                }
+              })
+              .catch(() => {});
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
             renderAtCursor(filtered, filtered.length, true);
@@ -2481,6 +2526,11 @@ export default function App() {
                 setGlobalPrompt(snap.global_context_prompt);
               })
               .catch(() => {});
+          } else if (msg.kind === "profiles_updated") {
+            if (msg.catalog) {
+              lastStateEpochRef.current = msg.catalog.state_epoch;
+              setProfilesCatalog(msg.catalog);
+            }
           } else if (msg.kind === "building_models_updated") {
             if (msg.models && typeof msg.models === "object") {
               setBuildingModels(msg.models);
@@ -3426,7 +3476,21 @@ export default function App() {
     setSeedingAction(null);
   };
 
+  const activeProfileId = profilesCatalog?.active_profile_id ?? "main";
+  const activeProfileName = profilesCatalog?.active_profile_name ?? "Main";
+  const activeProfileIsMain = activeProfileId === "main";
+  const savedSnapshotsCount = profilesCatalog?.snapshots.length ?? 0;
+
   const handleResetCleanSlate = async () => {
+    if (
+      activeProfileIsMain &&
+      (globalContext.projects.length > 0 || chatMessages.length > 0) &&
+      !window.confirm(
+        `You are currently on your Main building profile ("${activeProfileName}").\n\nResetting to Clean Slate will clear Main's current Anvil runtime state (git repo files on disk are NOT touched).\n\nTip: Cancel to take a Snapshot or switch to a Debug Profile first. Reset "${activeProfileName}" anyway?`
+      )
+    ) {
+      return;
+    }
     if (activeRecordingRef.current) {
       activeRecordingRef.current = null;
       setActiveRecording(null);
@@ -3434,7 +3498,67 @@ export default function App() {
     setSeedingAction("reset");
     await runServerAction(async () => {
       await bridgeApi.reset();
-      showToast("Cleared workspace back to clean slate (0 projects, 0 history)");
+      showToast(`Cleared "${activeProfileName}" back to clean slate (0 projects, 0 history)`);
+    });
+    setSeedingAction(null);
+  };
+
+  const handleQuickSnapshotActive = async () => {
+    setSeedingAction("snapshot");
+    await runServerAction(async () => {
+      const res = await bridgeApi.captureSnapshot({});
+      const latest = await bridgeApi.listProfiles();
+      setProfilesCatalog(latest.catalog);
+      showToast(`Captured snapshot "${res.snapshot.name}"`);
+    });
+    setSeedingAction(null);
+  };
+
+  const handleUseFixtureProfile = async () => {
+    if (activeRecordingRef.current) {
+      activeRecordingRef.current = null;
+      setActiveRecording(null);
+    }
+    setSeedingAction("fixture_profile");
+    await runServerAction(async () => {
+      const existing = profilesCatalog?.profiles.find(
+        (p) => !p.is_default && (p.tags.includes("fixtures") || p.id.startsWith("3-project-fixtures"))
+      );
+      if (existing) {
+        const res = await bridgeApi.switchProfile(existing.id);
+        setProfilesCatalog(res.catalog);
+        showToast(`Switched to fixture profile "${existing.name}" (Main preserved)`);
+      } else {
+        const res = await bridgeApi.createProfile({
+          name: "3-Project Fixtures",
+          description: "Seeded fixture profile (hazy-trade, hazy-chat, scout) for scenario testing",
+          tags: ["fixtures", "scenarios"],
+          seed_mode: "seeded_fixtures",
+          switch_immediately: true,
+        });
+        setProfilesCatalog(res.catalog);
+        showToast('Created & switched to "3-Project Fixtures" profile (Main preserved)');
+      }
+    });
+    setSeedingAction(null);
+  };
+
+  const handleCreateCleanDebugProfile = async () => {
+    if (activeRecordingRef.current) {
+      activeRecordingRef.current = null;
+      setActiveRecording(null);
+    }
+    setSeedingAction("clean_profile");
+    await runServerAction(async () => {
+      const res = await bridgeApi.createProfile({
+        name: "Debug Clean Slate",
+        description: "Isolated clean-slate debug profile",
+        tags: ["debug"],
+        seed_mode: "blank",
+        switch_immediately: true,
+      });
+      setProfilesCatalog(res.catalog);
+      showToast('Created & switched to "Debug Clean Slate" profile (Main preserved)');
     });
     setSeedingAction(null);
   };
@@ -3771,6 +3895,18 @@ export default function App() {
                   : ""}
               </span>
             )}
+            <button
+              className={`profile-switcher-pill ${activeProfileIsMain ? "is-main" : "is-alt"}`}
+              disabled={!connectedToRustServer}
+              onClick={() => setProfilesModalOpen(true)}
+              title={`Active Profile: ${activeProfileName} (${activeProfileId}) · ${savedSnapshotsCount} saved snapshot${savedSnapshotsCount === 1 ? "" : "s"} — Click to switch profiles or capture/revisit snapshots`}
+            >
+              <span className="profile-pill-dot" />
+              <span>{activeProfileName}</span>
+              {savedSnapshotsCount > 0 && (
+                <span className="profile-pill-count">{savedSnapshotsCount}</span>
+              )}
+            </button>
             {liveUi && anyAiBusy && (
               <span className="status-dot llm-busy">
                 ● {activeCallModel ?? llmStatus?.model ?? "AI ACTIVE"}
@@ -3861,6 +3997,21 @@ export default function App() {
                 <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
                   {connectedToRustServer ? "● RUST LIVE :4177" : "● SERVER OFFLINE"}
                 </span>
+              )}
+              {!showcaseMode && (
+                <button
+                  className={`profile-switcher-pill ${activeProfileIsMain ? "is-main" : "is-alt"}`}
+                  disabled={!connectedToRustServer}
+                  onClick={() => setProfilesModalOpen(true)}
+                  title={`Active Profile: ${activeProfileName} (${activeProfileId}) · ${profilesCatalog?.profiles.length ?? 1} profile(s), ${savedSnapshotsCount} snapshot(s) — Click to switch profiles or capture/revisit snapshots`}
+                >
+                  <span className="profile-pill-dot" />
+                  <span className="profile-pill-prefix">Profile:</span>
+                  <strong>{activeProfileName}</strong>
+                  {savedSnapshotsCount > 0 && (
+                    <span className="profile-pill-count">{savedSnapshotsCount} snap</span>
+                  )}
+                </button>
               )}
             </>
           )}
@@ -4727,16 +4878,18 @@ export default function App() {
                   onToggle={(e) => setPromptsOpen(e.currentTarget.open)}
                 >
                   <summary>
-                    Seeding &amp; Scenario Runner · ({acceptedCount}/{VERIFICATION_SCENARIOS.length}{" "}
-                    accepted)
+                    Profiles, Fixtures &amp; Scenario Runner · ({acceptedCount}/
+                    {VERIFICATION_SCENARIOS.length} accepted)
                   </summary>
 
-                  {/* ZONE 1: WORKSPACE SEEDING (Fixture Setup — Visually Separated from Scenario Running) */}
-                  <div className="seed-panel">
+                  {/* ZONE 1: ACTIVE PROFILE & FIXTURES (Profiles supersede legacy one-off Seeding) */}
+                  <div className={`seed-panel ${activeProfileIsMain ? "" : "alt-profile"}`}>
                     <div className="seed-panel-head">
                       <div className="seed-panel-title">
-                        <span className="seed-kicker">SEEDING</span>
-                        <strong>Workspace Fixtures</strong>
+                        <span className="seed-kicker">
+                          {activeProfileIsMain ? "PROFILE · MAIN" : "PROFILE · DEBUG"}
+                        </span>
+                        <strong>{activeProfileName}</strong>
                       </div>
                       <span
                         className={`seed-status-pill ${
@@ -4748,12 +4901,60 @@ export default function App() {
                         }`}
                       >
                         {allSeededPresent
-                          ? `Seeded (${seededPresentCount}/3)`
+                          ? `Fixtures (${seededPresentCount}/3)`
                           : isCleanSlate
                             ? "Clean Slate (0)"
                             : `${globalContext.projects.length} tracked`}
                       </span>
                     </div>
+                    {activeProfileIsMain && daemonAttached && (
+                      <div className="profile-main-guard">
+                        On <strong>Main</strong> building profile — snapshot first or jump to an
+                        isolated profile before debugging scenarios.
+                      </div>
+                    )}
+                    {daemonAttached && (
+                      <div className="seed-actions-row">
+                        <button
+                          className="btn seed-btn"
+                          disabled={!connectedToRustServer || seedingAction !== null}
+                          onClick={() => setProfilesModalOpen(true)}
+                          title="Open Profiles & Snapshots to switch profiles, take snapshots, or revisit/fork saved situations"
+                        >
+                          Profiles &amp; Snapshots ({savedSnapshotsCount})
+                        </button>
+                        <button
+                          className="btn"
+                          disabled={!connectedToRustServer || seedingAction !== null}
+                          onClick={() => void handleQuickSnapshotActive()}
+                          title={`Capture an immutable snapshot of "${activeProfileName}" right now`}
+                        >
+                          {seedingAction === "snapshot" ? "Saving…" : "Snapshot"}
+                        </button>
+                      </div>
+                    )}
+                    {activeProfileIsMain && daemonAttached && (
+                      <div className="seed-actions-row">
+                        <button
+                          className="btn"
+                          disabled={!connectedToRustServer || seedingAction !== null}
+                          onClick={() => void handleUseFixtureProfile()}
+                          title="Switch into an isolated 3-project fixture profile without touching Main"
+                        >
+                          {seedingAction === "fixture_profile"
+                            ? "Switching…"
+                            : "Use Fixture Profile"}
+                        </button>
+                        <button
+                          className="btn"
+                          disabled={!connectedToRustServer || seedingAction !== null}
+                          onClick={() => void handleCreateCleanDebugProfile()}
+                          title="Spin up a brand-new blank debug profile without touching Main"
+                        >
+                          {seedingAction === "clean_profile" ? "Creating…" : "+ Clean Profile"}
+                        </button>
+                      </div>
+                    )}
                     <div className="seed-fixture-chips">
                       {SEEDED_FIXTURE_PROJECTS.map((pid) => {
                         const present = trackedProjectIdSet.has(pid);
@@ -4774,22 +4975,22 @@ export default function App() {
                     </div>
                     <div className="seed-actions-row">
                       <button
-                        className="btn seed-btn"
+                        className="btn"
                         disabled={!connectedToRustServer || seedingAction !== null}
                         onClick={() => void handleSeedFixtureWorkspace()}
-                        title="Prepare 3 empty tracked projects (hazy-trade, hazy-chat, scout) with zero fake tasks before running fixture-based scenarios"
+                        title={`Add the 3 empty fixture projects (hazy-trade, hazy-chat, scout) into "${activeProfileName}"`}
                       >
                         {seedingAction === "seed"
                           ? "Seeding…"
                           : allSeededPresent
-                            ? "Re-Seed 3 Empty Projects"
-                            : "+ Seed 3 Empty Projects"}
+                            ? "Re-Seed Fixtures Here"
+                            : "+ Seed 3 Fixtures Here"}
                       </button>
                       <button
                         className="btn"
                         disabled={!connectedToRustServer || seedingAction !== null}
                         onClick={() => void handleResetCleanSlate()}
-                        title="Wipe projects, history, and timeline back to a 0-project clean slate"
+                        title={`Wipe "${activeProfileName}" back to a 0-project clean slate (never touches git repos on disk)`}
                       >
                         {seedingAction === "reset" ? "Clearing…" : "Clean Slate"}
                       </button>
@@ -4856,8 +5057,9 @@ export default function App() {
                     {activeScenario.fixture === "seeded_workspace" && !allSeededPresent && (
                       <div className="scenario-prereq-hint">
                         Expects seeded projects (<code>hazy-trade</code>, <code>hazy-chat</code>,{" "}
-                        <code>scout</code>) — click <strong>Seed 3 Empty Projects</strong> in the
-                        Seeding box above first.
+                        <code>scout</code>) — click <strong>Use Fixture Profile</strong> or{" "}
+                        <strong>+ Seed 3 Fixtures Here</strong> in the Profile &amp; Fixtures box
+                        above first.
                       </div>
                     )}
                     {activeScenario.realRepoNotice && (
@@ -7910,6 +8112,16 @@ export default function App() {
           connected={connectedToRustServer}
           onAdoptViaBelt={handleAdoptRepoViaBelt}
           onClose={() => setAdoptModalOpen(false)}
+        />
+      )}
+      {profilesModalOpen && (
+        <ProfilesModal
+          connected={connectedToRustServer}
+          daemonAttached={daemonAttached}
+          catalog={profilesCatalog}
+          onCatalogUpdated={setProfilesCatalog}
+          onNotify={showToast}
+          onClose={() => setProfilesModalOpen(false)}
         />
       )}
       {deleteWorktreeModal && (

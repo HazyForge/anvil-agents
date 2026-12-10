@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,6 +8,7 @@ use crate::chat::{ChatActivityState, PendingReplyItem};
 use crate::cursor::EventCursor;
 use crate::events::DaemonEventEnvelope;
 use crate::node::{MeshProviderKind, NodeId, NodePlatform, PeerInfo};
+use crate::profiles::BurstConfigSnapshot;
 use crate::wire::{ClientRequestFrame, DaemonWireFrame};
 
 /// Leader election vote request sent between symmetric `anvil-agentd` peers.
@@ -49,6 +52,10 @@ pub struct PeerHeartbeatRequest {
     pub mesh_provider: Option<MeshProviderKind>,
     #[serde(default)]
     pub leader_platform: NodePlatform,
+    /// Monotonic state epoch bumped on reset, profile switch, or snapshot restore so followers
+    /// immediately resync cleanly even if the new profile's `seq` is >= the follower's old `seq`.
+    #[serde(default)]
+    pub state_epoch: u64,
 }
 
 /// Follower acknowledgment to Leader heartbeat, advertising its applied cursor & local harnesses.
@@ -86,6 +93,8 @@ pub struct PeerEventsResponse {
     pub head_cursor: EventCursor,
     #[serde(default)]
     pub snapshot_required: bool,
+    #[serde(default)]
+    pub state_epoch: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_activities: Vec<PeerChatActivity>,
 }
@@ -104,16 +113,30 @@ pub struct ReplicatedKbDoc {
 pub struct PeerRuntimeSnapshot {
     pub term: u64,
     pub seq: u64,
+    #[serde(default)]
+    pub state_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_name: Option<String>,
     pub origin_node: NodeId,
     pub captured_at: DateTime<Utc>,
     #[serde(default)]
     pub messages_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_stacks_json: Vec<Value>,
     #[serde(default)]
     pub projects_json: Vec<Value>,
     #[serde(default)]
     pub work_items_json: Vec<Value>,
     #[serde(default)]
     pub leases_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harness_events_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watermarks: BTreeMap<String, String>,
     #[serde(default)]
     pub kb_docs: Vec<ReplicatedKbDoc>,
     #[serde(default)]
@@ -126,6 +149,10 @@ pub struct PeerRuntimeSnapshot {
     pub agent_profiles_json: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub composable_contexts_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub building_models: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_config: Option<BurstConfigSnapshot>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and

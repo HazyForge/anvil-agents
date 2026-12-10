@@ -19,9 +19,13 @@ import type {
   LocalDirBrowseListing,
   OpenInEditorResult,
   OpsCodeRunDto,
+  ProfileCatalogDto,
+  ProfileSeedMode,
   ProjectMetaSnapshot,
   ProjectPropertiesSnapshot,
   RecordedSimulation,
+  RuntimeProfileDto,
+  RuntimeSnapshotDto,
   SavedRecordingMeta,
   ServerWireMsg,
   SimulationStatus,
@@ -167,6 +171,70 @@ export const bridgeApi = {
   flushBurst: () => postJson("/api/messages/flush"),
   updateBurstConfig: (cfg: BurstConfigDto) => postJson("/api/messages/config", cfg),
   seedWorkspace: () => postJson("/api/projects/seed-workspace"),
+  listProfiles: () =>
+    getJson<{ ok: boolean; catalog: ProfileCatalogDto }>("/api/profiles"),
+  createProfile: (payload: {
+    name: string;
+    description?: string;
+    tags?: string[];
+    seed_mode?: ProfileSeedMode;
+    source_profile_id?: string;
+    source_snapshot_id?: string;
+    switch_immediately?: boolean;
+  }) =>
+    postJson<{ ok: boolean; catalog: ProfileCatalogDto }>(
+      "/api/profiles/create",
+      payload
+    ),
+  switchProfile: (profile_id: string) =>
+    postJson<{ ok: boolean; catalog: ProfileCatalogDto }>(
+      "/api/profiles/switch",
+      { profile_id }
+    ),
+  updateProfile: (payload: {
+    profile_id: string;
+    name?: string;
+    description?: string;
+    tags?: string[];
+  }) =>
+    postJson<{ ok: boolean; profile: RuntimeProfileDto }>(
+      "/api/profiles/update",
+      payload
+    ),
+  deleteProfile: (profile_id: string) =>
+    postJson<{ ok: boolean; catalog: ProfileCatalogDto }>(
+      "/api/profiles/delete",
+      { profile_id }
+    ),
+  captureSnapshot: (payload?: {
+    name?: string;
+    description?: string;
+    tags?: string[];
+  }) =>
+    postJson<{ ok: boolean; snapshot: RuntimeSnapshotDto }>(
+      "/api/snapshots/capture",
+      payload ?? {}
+    ),
+  restoreSnapshot: (snapshot_id: string, backup_current = false) =>
+    postJson<{ ok: boolean; catalog: ProfileCatalogDto }>(
+      "/api/snapshots/restore",
+      { snapshot_id, backup_current }
+    ),
+  updateSnapshot: (payload: {
+    snapshot_id: string;
+    name?: string;
+    description?: string;
+    tags?: string[];
+  }) =>
+    postJson<{ ok: boolean; snapshot: RuntimeSnapshotDto }>(
+      "/api/snapshots/update",
+      payload
+    ),
+  deleteSnapshot: (snapshot_id: string) =>
+    postJson<{ ok: boolean; catalog: ProfileCatalogDto }>(
+      "/api/snapshots/delete",
+      { snapshot_id }
+    ),
   getStateSnapshot: () =>
     getJson<Extract<ServerWireMsg, { kind: "snapshot" }>>("/api/state"),
   exportRecording: () => getJson<RecordedSimulation>("/api/recording"),

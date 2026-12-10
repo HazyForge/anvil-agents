@@ -590,6 +590,7 @@ impl LeadershipController {
         &self,
         head_cursor: EventCursor,
         mesh_provider: Option<MeshProviderKind>,
+        state_epoch: u64,
     ) -> Option<PeerHeartbeatRequest> {
         let guard = self.state.read().expect("leadership lock");
         if !guard.role.is_leader() {
@@ -605,6 +606,7 @@ impl LeadershipController {
             leader_harnesses: guard.self_harnesses.clone(),
             mesh_provider,
             leader_platform: guard.self_platform.clone(),
+            state_epoch,
         })
     }
 

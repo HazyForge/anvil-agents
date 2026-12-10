@@ -11,6 +11,7 @@ pub mod events;
 pub mod node;
 pub mod ops;
 pub mod peer;
+pub mod profiles;
 pub mod wire;
 
 pub use auth::{
@@ -46,6 +47,10 @@ pub use peer::{
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteRequest,
     PeerVoteResponse, ReplicatedKbDoc,
+};
+pub use profiles::{
+    BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,
+    ProfileSeedMode, ProfileStateSummary, RuntimeProfileDto, RuntimeSnapshotDto,
 };
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,

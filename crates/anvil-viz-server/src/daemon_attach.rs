@@ -727,6 +727,10 @@ pub enum DaemonPumpUpdate {
     OpsCode(OpsCodeStreamEventDto),
     BrowserHandoff(BrowserHandoffSessionDto),
     RuntimeReset,
+    StateReloaded {
+        events: Vec<VizEvent>,
+    },
+    ProfilesCatalogChanged,
     ClusterChanged,
     ContextsChanged,
     BuildingModelsChanged {
@@ -752,7 +756,10 @@ where
 {
     tokio::spawn(async move {
         let mut cursor = EventCursor::ZERO;
+        let mut state_reload_pending = false;
+        let mut reload_events: Vec<VizEvent> = Vec::new();
         loop {
+            let mut immediate_reconnect = false;
             if let Ok(mut stream) = client
                 .subscribe(
                     SubscriptionTopic::all(),
@@ -763,152 +770,182 @@ where
                 .await
             {
                 while let Some(frame) = stream.recv().await {
-                    if let DaemonWireFrame::Event { envelope } = frame {
-                        match &envelope.event {
-                            DaemonEvent::RuntimeReset => {
+                    match frame {
+                        DaemonWireFrame::ReplayComplete { .. } => {
+                            if state_reload_pending {
+                                state_reload_pending = false;
+                                let events = std::mem::take(&mut reload_events);
+                                on_update(DaemonPumpUpdate::StateReloaded { events }).await;
+                            }
+                        }
+                        DaemonWireFrame::Event { envelope } => {
+                            if matches!(envelope.event, DaemonEvent::RuntimeStateLoaded { .. }) {
                                 cursor = EventCursor::ZERO;
-                                on_update(DaemonPumpUpdate::RuntimeReset).await;
+                                state_reload_pending = true;
+                                reload_events.clear();
+                                immediate_reconnect = true;
+                                break;
                             }
-                            DaemonEvent::BurstConfigUpdated {
-                                quiet_window_ms,
-                                max_window_ms,
-                                max_messages,
-                                checkpoint_interval_secs,
-                            } => {
-                                on_update(DaemonPumpUpdate::BurstConfigUpdated {
-                                    quiet_window_ms: *quiet_window_ms,
-                                    max_window_ms: *max_window_ms,
-                                    max_messages: *max_messages,
-                                    checkpoint_interval_secs: *checkpoint_interval_secs,
-                                })
-                                .await;
-                            }
-                            DaemonEvent::PeerStatusChanged { .. }
-                            | DaemonEvent::LeadershipChanged { .. } => {
-                                on_update(DaemonPumpUpdate::ClusterChanged).await;
-                            }
-                            DaemonEvent::ComposableContextChanged { .. } => {
+                            if state_reload_pending {
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                     cursor = envelope.cursor;
                                 }
-                                on_update(DaemonPumpUpdate::ContextsChanged).await;
+                                reload_events.extend(map_daemon_event_to_viz(&envelope));
+                                continue;
                             }
-                            DaemonEvent::BuildingModelsUpdated { models } => {
-                                on_update(DaemonPumpUpdate::BuildingModelsChanged {
-                                    models: models.clone(),
-                                })
-                                .await;
-                            }
-                            DaemonEvent::OpsCodeStarted {
-                                exec_id,
-                                target_node_id,
-                                target_node_label,
-                                language,
-                                caller,
-                                code_preview,
-                                cwd,
-                            } => {
-                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
-                                    cursor = envelope.cursor;
+                            match &envelope.event {
+                                DaemonEvent::RuntimeReset => {
+                                    cursor = EventCursor::ZERO;
+                                    on_update(DaemonPumpUpdate::RuntimeReset).await;
                                 }
-                                on_update(DaemonPumpUpdate::OpsCode(
-                                    OpsCodeStreamEventDto::Started {
-                                        exec_id: exec_id.clone(),
-                                        node_id: target_node_id.to_string(),
-                                        node_label: target_node_label.clone(),
-                                        language: language.as_str().to_string(),
-                                        caller: caller.clone(),
-                                        code_preview: code_preview.clone(),
-                                        cwd: cwd.clone(),
-                                        timestamp_ms: envelope.timestamp.timestamp_millis(),
-                                    },
-                                ))
-                                .await;
-                            }
-                            DaemonEvent::OpsCodeChunk {
-                                exec_id,
-                                target_node_id,
-                                target_node_label,
-                                stream,
-                                seq,
-                                data,
-                            } => {
-                                on_update(DaemonPumpUpdate::OpsCode(
-                                    OpsCodeStreamEventDto::Chunk {
-                                        exec_id: exec_id.clone(),
-                                        node_id: target_node_id.to_string(),
-                                        node_label: target_node_label.clone(),
-                                        stream: stream.as_str().to_string(),
-                                        seq: *seq,
-                                        data: data.clone(),
-                                    },
-                                ))
-                                .await;
-                            }
-                            DaemonEvent::OpsCodeFinished {
-                                exec_id,
-                                target_node_id,
-                                target_node_label,
-                                language,
-                                ok,
-                                exit_code,
-                                timed_out,
-                                cancelled,
-                                truncated,
-                                duration_ms,
-                                output_excerpt,
-                                error,
-                            } => {
-                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
-                                    cursor = envelope.cursor;
+                                DaemonEvent::ProfilesCatalogChanged => {
+                                    on_update(DaemonPumpUpdate::ProfilesCatalogChanged).await;
                                 }
-                                on_update(DaemonPumpUpdate::OpsCode(
-                                    OpsCodeStreamEventDto::Finished {
-                                        exec_id: exec_id.clone(),
-                                        node_id: target_node_id.to_string(),
-                                        node_label: target_node_label.clone(),
-                                        language: language.as_str().to_string(),
-                                        ok: *ok,
-                                        exit_code: *exit_code,
-                                        timed_out: *timed_out,
-                                        cancelled: *cancelled,
-                                        truncated: *truncated,
-                                        duration_ms: *duration_ms,
-                                        output_excerpt: output_excerpt.clone(),
-                                        error: error.clone(),
-                                        timestamp_ms: envelope.timestamp.timestamp_millis(),
-                                    },
-                                ))
-                                .await;
-                            }
-                            DaemonEvent::BrowserHandoffUpdated { session } => {
-                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
-                                    cursor = envelope.cursor;
+                                DaemonEvent::BurstConfigUpdated {
+                                    quiet_window_ms,
+                                    max_window_ms,
+                                    max_messages,
+                                    checkpoint_interval_secs,
+                                } => {
+                                    on_update(DaemonPumpUpdate::BurstConfigUpdated {
+                                        quiet_window_ms: *quiet_window_ms,
+                                        max_window_ms: *max_window_ms,
+                                        max_messages: *max_messages,
+                                        checkpoint_interval_secs: *checkpoint_interval_secs,
+                                    })
+                                    .await;
                                 }
-                                on_update(DaemonPumpUpdate::BrowserHandoff(session.clone())).await;
-                            }
-                            DaemonEvent::WorkspaceReplicated { .. } => {
-                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
-                                    cursor = envelope.cursor;
+                                DaemonEvent::PeerStatusChanged { .. }
+                                | DaemonEvent::LeadershipChanged { .. } => {
+                                    on_update(DaemonPumpUpdate::ClusterChanged).await;
                                 }
-                                for viz in map_daemon_event_to_viz(&envelope) {
-                                    on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                DaemonEvent::ComposableContextChanged { .. } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::ContextsChanged).await;
                                 }
-                                on_update(DaemonPumpUpdate::ClusterChanged).await;
-                            }
-                            _ => {
-                                if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
-                                    cursor = envelope.cursor;
+                                DaemonEvent::BuildingModelsUpdated { models } => {
+                                    on_update(DaemonPumpUpdate::BuildingModelsChanged {
+                                        models: models.clone(),
+                                    })
+                                    .await;
                                 }
-                                for viz in map_daemon_event_to_viz(&envelope) {
-                                    on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                DaemonEvent::OpsCodeStarted {
+                                    exec_id,
+                                    target_node_id,
+                                    target_node_label,
+                                    language,
+                                    caller,
+                                    code_preview,
+                                    cwd,
+                                } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::OpsCode(
+                                        OpsCodeStreamEventDto::Started {
+                                            exec_id: exec_id.clone(),
+                                            node_id: target_node_id.to_string(),
+                                            node_label: target_node_label.clone(),
+                                            language: language.as_str().to_string(),
+                                            caller: caller.clone(),
+                                            code_preview: code_preview.clone(),
+                                            cwd: cwd.clone(),
+                                            timestamp_ms: envelope.timestamp.timestamp_millis(),
+                                        },
+                                    ))
+                                    .await;
+                                }
+                                DaemonEvent::OpsCodeChunk {
+                                    exec_id,
+                                    target_node_id,
+                                    target_node_label,
+                                    stream,
+                                    seq,
+                                    data,
+                                } => {
+                                    on_update(DaemonPumpUpdate::OpsCode(
+                                        OpsCodeStreamEventDto::Chunk {
+                                            exec_id: exec_id.clone(),
+                                            node_id: target_node_id.to_string(),
+                                            node_label: target_node_label.clone(),
+                                            stream: stream.as_str().to_string(),
+                                            seq: *seq,
+                                            data: data.clone(),
+                                        },
+                                    ))
+                                    .await;
+                                }
+                                DaemonEvent::OpsCodeFinished {
+                                    exec_id,
+                                    target_node_id,
+                                    target_node_label,
+                                    language,
+                                    ok,
+                                    exit_code,
+                                    timed_out,
+                                    cancelled,
+                                    truncated,
+                                    duration_ms,
+                                    output_excerpt,
+                                    error,
+                                } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::OpsCode(
+                                        OpsCodeStreamEventDto::Finished {
+                                            exec_id: exec_id.clone(),
+                                            node_id: target_node_id.to_string(),
+                                            node_label: target_node_label.clone(),
+                                            language: language.as_str().to_string(),
+                                            ok: *ok,
+                                            exit_code: *exit_code,
+                                            timed_out: *timed_out,
+                                            cancelled: *cancelled,
+                                            truncated: *truncated,
+                                            duration_ms: *duration_ms,
+                                            output_excerpt: output_excerpt.clone(),
+                                            error: error.clone(),
+                                            timestamp_ms: envelope.timestamp.timestamp_millis(),
+                                        },
+                                    ))
+                                    .await;
+                                }
+                                DaemonEvent::BrowserHandoffUpdated { session } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::BrowserHandoff(session.clone()))
+                                        .await;
+                                }
+                                DaemonEvent::WorkspaceReplicated { .. } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                    }
+                                    on_update(DaemonPumpUpdate::ClusterChanged).await;
+                                }
+                                _ => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                    }
                                 }
                             }
                         }
+                        _ => {}
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !immediate_reconnect {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
         }
     })
 }

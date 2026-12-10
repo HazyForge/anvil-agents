@@ -2370,3 +2370,137 @@ async fn sync_path_between_nodes_transfers_git_repo_and_tar_gz_dir_across_cluste
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn profile_switch_and_snapshot_restore_replicate_to_follower_via_state_epoch() {
+    use anvil_protocol::{DEFAULT_PROFILE_ID, ProfileSeedMode};
+
+    let dir_wsl = temp_dir("profile-repl-wsl");
+    let dir_arch = temp_dir("profile-repl-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-wsl-profiles",
+        port_wsl,
+        vec![addr_arch.clone()],
+        None,
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.advertise_addr = Some(addr_wsl.clone());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+    cfg_wsl.heartbeat_interval = Duration::from_millis(120);
+    cfg_wsl.replication_interval = Duration::from_millis(80);
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start leader");
+
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let mut elected = false;
+    for _ in 0..50 {
+        if wsl_client.health().await.ok().is_some_and(|h| h.role.is_leader()) {
+            elected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(elected, "ubuntu-wsl should become leader");
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-profiles",
+        port_arch,
+        vec![addr_wsl.clone()],
+        None,
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.advertise_addr = Some(addr_arch.clone());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.heartbeat_interval = Duration::from_millis(120);
+    cfg_arch.replication_interval = Duration::from_millis(80);
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start follower");
+    let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+
+    // Register a Main-only project and verify follower replicates it.
+    let _ = wsl_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "main-only-app".into(),
+                name: Some("Main Only App".into()),
+                summary: Some("Only exists in Main profile".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("register main project");
+
+    let mut replicated_main = false;
+    for _ in 0..60 {
+        let projs = arch_client.list_projects().await.unwrap_or_default();
+        if projs.iter().any(|p| p.project_id == "main-only-app") {
+            replicated_main = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(replicated_main, "follower should replicate Main profile project");
+
+    // Create & switch to a SeededFixtures profile on Leader (seq=3 > previous seq=1!).
+    let cat_fix = wsl_client
+        .create_profile(
+            "Fixtures Debug".into(),
+            None,
+            vec!["fixtures".into()],
+            ProfileSeedMode::SeededFixtures,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("create and switch fixtures profile");
+    assert_ne!(cat_fix.active_profile_id, DEFAULT_PROFILE_ID);
+
+    // Follower MUST detect the bumped `state_epoch`, drop `main-only-app`, and mirror the 3 fixtures!
+    let mut follower_switched = false;
+    for _ in 0..80 {
+        let projs = arch_client.list_projects().await.unwrap_or_default();
+        let has_main = projs.iter().any(|p| p.project_id == "main-only-app");
+        let has_trade = projs.iter().any(|p| p.project_id == "hazy-trade");
+        if !has_main && has_trade && projs.len() == 3 {
+            follower_switched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        follower_switched,
+        "follower must cleanly replace stale Main state with Fixtures profile via state_epoch"
+    );
+
+    // Switch back to Main on Leader -> Follower restores `main-only-app` and drops fixtures!
+    let _ = wsl_client
+        .switch_profile(DEFAULT_PROFILE_ID)
+        .await
+        .expect("switch leader back to main");
+
+    let mut follower_back_to_main = false;
+    for _ in 0..80 {
+        let projs = arch_client.list_projects().await.unwrap_or_default();
+        if projs.len() == 1 && projs[0].project_id == "main-only-app" {
+            follower_back_to_main = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        follower_back_to_main,
+        "follower must cleanly switch back to Main profile"
+    );
+
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

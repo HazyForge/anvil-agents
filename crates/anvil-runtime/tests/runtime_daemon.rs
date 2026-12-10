@@ -540,6 +540,7 @@ async fn snapshot_replication_leader_failover_and_host_offline_handling() {
             leader_harnesses: vec!["pi".into()],
             leader_platform: Default::default(),
             mesh_provider: Some(MeshProviderKind::NetBird),
+            state_epoch: 0,
         },
         EventCursor::ZERO,
         Some(MeshProviderKind::NetBird),
@@ -1211,8 +1212,317 @@ async fn builder_runtime_error_updates_tracked_thread_and_wakes_pm_once_for_dupl
         "back-to-back duplicate builder errors must wake PM exactly once, got: {seen:?}"
     );
     assert_eq!(seen[0].0, "builder_error:codex");
-    assert!(seen[0].1.contains("refresh token was already used"));
+    assert_eq!(seen[0].1.contains("refresh token was already used"), true);
     assert!(seen[0].1.contains("archlinux"));
 
     rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn profiles_and_snapshots_roundtrip_isolate_state_without_touching_repos() {
+    use anvil_projects::ProjectId;
+    use anvil_protocol::{DEFAULT_PROFILE_ID, ProfileSeedMode};
+    use anvil_tools::{ComposableContext, ContextKind};
+
+    let data_dir = temp_dir("profiles-snapshots-data");
+    let external_repo = temp_dir("profiles-external-repo");
+    let sentinel_file = external_repo.join("uncommitted.txt");
+    std::fs::write(&sentinel_file, "keep me untouched").unwrap();
+
+    let rt = AnvilRuntime::start(test_config(Some(data_dir.clone()), "node-profiles"))
+        .await
+        .expect("start runtime");
+
+    // 1. Auto-bootstrapped default profile is `main` ("Main").
+    let cat0 = rt.list_profiles().await.expect("list initial profiles");
+    assert_eq!(cat0.active_profile_id, DEFAULT_PROFILE_ID);
+    assert_eq!(cat0.profiles.len(), 1);
+    assert!(cat0.profiles[0].is_default && cat0.profiles[0].is_active);
+
+    // 2. Populate Main with rich Anvil runtime state (project bound to external repo, work item,
+    //    KB doc, composable context, building model override, custom chat stack + message).
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p1".into(),
+                idempotency_key: None,
+                request: ClientRequest::RegisterProject {
+                    id: "main-app".into(),
+                    name: Some("Main App".into()),
+                    summary: Some("Primary production build app".into()),
+                    aliases: vec!["main app".into()],
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p2".into(),
+                idempotency_key: None,
+                request: ClientRequest::BindWorkspace {
+                    project_id: "main-app".into(),
+                    path: external_repo.to_string_lossy().to_string(),
+                    worker_id: None,
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p3".into(),
+                idempotency_key: None,
+                request: ClientRequest::EnqueueWork {
+                    project_id: "main-app".into(),
+                    title: "Ship billing v2".into(),
+                    prompt: "Implement billing v2".into(),
+                    priority: 10,
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p4".into(),
+                idempotency_key: None,
+                request: ClientRequest::WriteKbDoc {
+                    project_id: "main-app".into(),
+                    slug: "notes".into(),
+                    title: "Notes".into(),
+                    content: "Main KB invariant".into(),
+                },
+            },
+            true,
+        )
+        .await;
+    let ctx = ComposableContext::new(
+        "law-no-force",
+        "No Force Push",
+        ContextKind::Law,
+        "Never force-push master.",
+    );
+    rt.registry()
+        .store()
+        .upsert_composable_context(&ctx)
+        .await
+        .expect("upsert context");
+    let _ = rt.set_building_model("categorizer", Some("gpt-5.4-mini".into()));
+    let _ = rt
+        .history()
+        .register_chat_stack("chat-arch", Some("Architecture Chat"))
+        .await;
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "p5".into(),
+                idempotency_key: None,
+                request: ClientRequest::SendMessage {
+                    content: "Keep Main App clean".into(),
+                    sender: None,
+                    destination: Some("chat-arch".into()),
+                    source_surface: None,
+                    target_worker: None,
+                },
+            },
+            true,
+        )
+        .await;
+
+    // 3. Capture immutable snapshot of Main.
+    let snap_main = rt
+        .capture_snapshot(
+            Some("Main Before Debug".into()),
+            Some("Clean main state before switching".into()),
+            vec!["main".into(), "baseline".into()],
+        )
+        .await
+        .expect("capture main snapshot");
+    assert_eq!(snap_main.summary.project_count, 1);
+    assert_eq!(snap_main.summary.work_item_count, 1);
+    assert_eq!(snap_main.summary.context_count, 1);
+    assert!(snap_main.summary.message_count >= 1);
+
+    // 4. Create & switch immediately to a 3-project Seeded Fixtures profile.
+    let (fix_prof, cat_fix) = rt
+        .create_profile(
+            "3-Project Fixtures".into(),
+            Some("Fixture testing workspace".into()),
+            vec!["fixtures".into()],
+            ProfileSeedMode::SeededFixtures,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("create seeded fixtures profile");
+    assert_eq!(cat_fix.active_profile_id, fix_prof.id);
+    let fix_projects = rt.registry().list_projects().await.unwrap();
+    assert_eq!(fix_projects.len(), 3);
+    assert!(fix_projects.iter().any(|p| p.id.as_str() == "hazy-trade"));
+    assert!(fix_projects.iter().any(|p| p.id.as_str() == "hazy-chat"));
+    assert!(fix_projects.iter().any(|p| p.id.as_str() == "scout"));
+    assert!(!fix_projects.iter().any(|p| p.id.as_str() == "main-app"));
+    assert!(rt.building_models_snapshot().is_empty());
+    assert!(rt.registry().list_composable_contexts().await.unwrap().is_empty());
+
+    // 5. Mutate fixtures profile, snapshot it, mutate further, then revisit snapshot TWICE!
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "f1".into(),
+                idempotency_key: None,
+                request: ClientRequest::EnqueueWork {
+                    project_id: "hazy-trade".into(),
+                    title: "Repro bug step 1".into(),
+                    prompt: "Reproduce chart race".into(),
+                    priority: 5,
+                },
+            },
+            true,
+        )
+        .await;
+    let snap_repro = rt
+        .capture_snapshot(Some("Chart Race Repro".into()), None, vec!["debug".into()])
+        .await
+        .expect("capture repro snapshot");
+
+    // Mutate past the repro point.
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "f2".into(),
+                idempotency_key: None,
+                request: ClientRequest::EnqueueWork {
+                    project_id: "hazy-trade".into(),
+                    title: "Extra noisy task".into(),
+                    prompt: "Noise".into(),
+                    priority: 1,
+                },
+            },
+            true,
+        )
+        .await;
+    assert_eq!(
+        rt.registry()
+            .store()
+            .list_work_items(&ProjectId::new("hazy-trade"))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Revisit 1st time (with backup_current=true -> creates an auto-backup snapshot).
+    let cat_revisited_1 = rt
+        .restore_snapshot(&snap_repro.id, true)
+        .await
+        .expect("restore repro snapshot 1");
+    assert_eq!(
+        rt.registry()
+            .store()
+            .list_work_items(&ProjectId::new("hazy-trade"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        cat_revisited_1
+            .snapshots
+            .iter()
+            .any(|s| s.tags.iter().any(|t| t == "auto-backup")),
+        "backup_current=true must capture an auto-backup snapshot"
+    );
+
+    // Mutate again and revisit 2nd time to prove the snapshot is immutable and reusable.
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "f3".into(),
+                idempotency_key: None,
+                request: ClientRequest::RegisterProject {
+                    id: "temp-throwaway".into(),
+                    name: None,
+                    summary: None,
+                    aliases: vec![],
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt
+        .restore_snapshot(&snap_repro.id, false)
+        .await
+        .expect("restore repro snapshot 2");
+    assert_eq!(rt.registry().list_projects().await.unwrap().len(), 3);
+
+    // 6. Fork Main's snapshot into a new isolated profile and verify every piece of state came back!
+    let (fork_prof, _) = rt
+        .create_profile(
+            "Debug Main Fork".into(),
+            None,
+            vec!["debug".into()],
+            ProfileSeedMode::FromSnapshot,
+            None,
+            Some(snap_main.id.clone()),
+            true,
+        )
+        .await
+        .expect("fork main snapshot as new profile");
+    assert_eq!(fork_prof.origin_snapshot_id.as_deref(), Some(snap_main.id.as_str()));
+    assert!(rt.registry().get_project(&ProjectId::new("main-app")).await.unwrap().is_some());
+    assert!(
+        rt.registry()
+            .kb()
+            .read_doc(&ProjectId::new("main-app"), "notes")
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .contains("Main KB invariant")
+    );
+    assert_eq!(
+        rt.building_models_snapshot().get("categorizer").map(String::as_str),
+        Some("gpt-5.4-mini")
+    );
+    assert_eq!(rt.registry().list_composable_contexts().await.unwrap().len(), 1);
+    let chats = rt.history().list_chat_stacks(50).await.unwrap();
+    assert!(chats.iter().any(|c| c.destination == "chat-arch" && c.title == "Architecture Chat"));
+
+    // 7. Delete protections: cannot delete `main` or active profile.
+    assert!(rt.delete_profile(DEFAULT_PROFILE_ID).await.is_err());
+    assert!(rt.delete_profile(&fork_prof.id).await.is_err());
+
+    // 8. Switch back to Main and verify Main survived completely intact, and delete inactive fork.
+    let cat_main = rt
+        .switch_profile(DEFAULT_PROFILE_ID)
+        .await
+        .expect("switch back to main");
+    assert_eq!(cat_main.active_profile_id, DEFAULT_PROFILE_ID);
+    assert!(rt.registry().get_project(&ProjectId::new("main-app")).await.unwrap().is_some());
+    let _ = rt.delete_profile(&fork_prof.id).await.expect("delete inactive fork");
+
+    // 9. External repo file must NEVER be touched by any profile switch or snapshot restore!
+    assert_eq!(std::fs::read_to_string(&sentinel_file).unwrap(), "keep me untouched");
+
+    rt.shutdown().await;
+
+    // 10. Reboot runtime on same data_dir and verify catalog + active profile + snapshots persist!
+    let rt2 = AnvilRuntime::start(test_config(Some(data_dir.clone()), "node-profiles"))
+        .await
+        .expect("restart runtime");
+    let cat_after_restart = rt2.list_profiles().await.expect("list after restart");
+    assert_eq!(cat_after_restart.active_profile_id, DEFAULT_PROFILE_ID);
+    assert!(cat_after_restart.profiles.iter().any(|p| p.id == fix_prof.id));
+    assert!(cat_after_restart.snapshots.iter().any(|s| s.id == snap_main.id));
+    assert!(cat_after_restart.snapshots.iter().any(|s| s.id == snap_repro.id));
+    rt2.shutdown().await;
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&external_repo);
 }

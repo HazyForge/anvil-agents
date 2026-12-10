@@ -175,6 +175,16 @@ impl DaemonStore {
         })
     }
 
+    /// Count total persisted durable events in `daemon_events`.
+    pub fn count_events(&self) -> Result<usize> {
+        self.with_conn(|conn| {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM daemon_events", [], |r| r.get(0))
+                .map_err(sqlite_err)?;
+            Ok(count.max(0) as usize)
+        })
+    }
+
     /// Clear conversational runtime tables (`daemon_events`, `idempotency_keys`, `pending_replies`)
     /// for a clean-slate runtime reset while preserving `cluster_meta`, `paired_devices`,
     /// `pairing_codes`, and `notification_hooks`.
@@ -958,6 +968,8 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::BrowserHandoffUpdated { .. } => "browser_handoff_updated",
         DaemonEvent::VizTelemetry { .. } => "viz_telemetry",
         DaemonEvent::RuntimeReset => "runtime_reset",
+        DaemonEvent::RuntimeStateLoaded { .. } => "runtime_state_loaded",
+        DaemonEvent::ProfilesCatalogChanged => "profiles_catalog_changed",
         DaemonEvent::BurstConfigUpdated { .. } => "burst_config_updated",
         DaemonEvent::BuildingModelsUpdated { .. } => "building_models_updated",
     }

@@ -481,6 +481,19 @@ pub enum DaemonEvent {
     /// Broadcast when the Leader cleanly resets runtime state (messages, projects, KB, builders)
     /// while preserving node identity, paired devices, notification hooks, and cluster topology.
     RuntimeReset,
+    /// Broadcast when the Leader switches active runtime profiles or restores an immutable snapshot,
+    /// signalling attached Studio/CLI/Mobile clients to reload their cursor & full runtime state.
+    RuntimeStateLoaded {
+        active_profile_id: String,
+        active_profile_name: String,
+        state_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored_snapshot_id: Option<String>,
+        reason: String,
+    },
+    /// Broadcast when profiles or snapshots are created, captured, renamed, or deleted without
+    /// replacing the active live runtime state.
+    ProfilesCatalogChanged,
     /// Broadcast when the Leader updates MessageIngress burst window / checkpoint settings.
     BurstConfigUpdated {
         quiet_window_ms: u64,
@@ -502,7 +515,8 @@ impl DaemonEvent {
             | Self::OutboundDelivered { .. }
             | Self::ChatActivityChanged { .. }
             | Self::PendingReplyResolved { .. }
-            | Self::RuntimeReset => SubscriptionTopic::Chat,
+            | Self::RuntimeReset
+            | Self::RuntimeStateLoaded { .. } => SubscriptionTopic::Chat,
 
             Self::ProjectUpserted { .. }
             | Self::WorkItemChanged { .. }
@@ -540,6 +554,7 @@ impl DaemonEvent {
             | Self::BrowserHandoffUpdated { .. } => SubscriptionTopic::Cluster,
 
             Self::VizTelemetry { .. }
+            | Self::ProfilesCatalogChanged
             | Self::BurstConfigUpdated { .. }
             | Self::BuildingModelsUpdated { .. } => SubscriptionTopic::Viz,
         }
@@ -563,6 +578,8 @@ impl DaemonEvent {
             Self::ChatActivityChanged { .. }
                 | Self::VizTelemetry { .. }
                 | Self::RuntimeReset
+                | Self::RuntimeStateLoaded { .. }
+                | Self::ProfilesCatalogChanged
                 | Self::BurstConfigUpdated { .. }
                 | Self::BuildingModelsUpdated { .. }
                 | Self::LeadershipChanged { .. }
