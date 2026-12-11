@@ -7735,8 +7735,6 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::BindWorkspace { .. }
             | ClientRequest::InitScratchWorkspace { .. }
             | ClientRequest::SyncProjectWorkspace { .. }
-            | ClientRequest::InspectWorkspaceFsTree { .. }
-            | ClientRequest::InspectWorkspaceFileDiff { .. }
             | ClientRequest::EnqueueWork { .. }
             | ClientRequest::SteerWork { .. }
             | ClientRequest::CancelWork { .. }

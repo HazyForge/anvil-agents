@@ -244,19 +244,34 @@ pub fn list_local_git_worktrees(
         let mut behind_count = 0usize;
         let mut touched_files: Vec<String> = Vec::new();
 
+        let is_active_workspace =
+            canon_path == active_canon || st.path == active_workspace_path.trim();
+
         if exists_dir && !is_prunable && idx < MAX_WORKTREES_DIRTY_SCAN {
-            let status_map = read_git_status_map(&raw_pb);
-            dirty_count = status_map.len();
-            touched_files.extend(status_map.into_keys());
+            // Sibling worktrees located on slow cross-OS mounts (e.g. WSL `/mnt/d/...` drvfs) can
+            // take 10-30s for `git status` and stall FS inspection; only run full status on native
+            // mounts or when the cross-OS worktree itself is the explicitly active workspace.
+            if is_active_workspace || !is_slow_cross_os_mount(&raw_pb) {
+                let timeout = if is_active_workspace {
+                    std::time::Duration::from_secs(4)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                let status_map = read_git_status_map_with_timeout(&raw_pb, timeout);
+                dirty_count = status_map.len();
+                touched_files.extend(status_map.into_keys());
+            }
 
             if let Some(ref target_ref) = target_branch
                 && st.head.is_some()
                 && branch.as_deref() != Some(target_ref.as_str())
             {
                 let rev_range = format!("{target_ref}...HEAD");
-                if let Some(counts_out) =
-                    run_git_string(&raw_pb, &["rev-list", "--left-right", "--count", &rev_range])
-                {
+                if let Some(counts_out) = run_git_string_with_timeout(
+                    &raw_pb,
+                    &["rev-list", "--left-right", "--count", &rev_range],
+                    std::time::Duration::from_secs(2),
+                ) {
                     let mut parts = counts_out.split_whitespace();
                     if let (Some(behind_s), Some(ahead_s)) = (parts.next(), parts.next()) {
                         behind_count = behind_s.parse::<usize>().unwrap_or(0);
@@ -264,8 +279,11 @@ pub fn list_local_git_worktrees(
                     }
                 }
                 if ahead_count > 0
-                    && let Some(diff_names) =
-                        run_git_string(&raw_pb, &["diff", "--name-only", &rev_range])
+                    && let Some(diff_names) = run_git_string_with_timeout(
+                        &raw_pb,
+                        &["diff", "--name-only", &rev_range],
+                        std::time::Duration::from_secs(2),
+                    )
                 {
                     touched_files.extend(
                         diff_names
@@ -278,8 +296,6 @@ pub fn list_local_git_worktrees(
         }
 
         let touched_areas = summarize_touched_areas(touched_files, 8);
-        let is_active_workspace =
-            canon_path == active_canon || st.path == active_workspace_path.trim();
 
         out.push(PeerWorktreeInfo {
             path: canon_path,
@@ -717,9 +733,27 @@ fn walk_dir(
     }
 }
 
+fn is_slow_cross_os_mount(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    bytes.len() >= 7
+        && raw.starts_with("/mnt/")
+        && bytes[5].is_ascii_alphabetic()
+        && bytes[6] == b'/'
+}
+
 pub fn read_git_status_map(root: &Path) -> BTreeMap<String, String> {
+    read_git_status_map_with_timeout(root, std::time::Duration::from_secs(4))
+}
+
+fn read_git_status_map_with_timeout(
+    root: &Path,
+    timeout: std::time::Duration,
+) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let Some(out) = run_git_string(root, &["status", "--porcelain=v1", "-uall"]) else {
+    let Some(out) =
+        run_git_string_with_timeout(root, &["status", "--porcelain=v1", "-uall"], timeout)
+    else {
         return map;
     };
     for line in out.lines() {
@@ -785,15 +819,58 @@ fn git_has_head(root: &Path) -> bool {
 }
 
 pub fn run_git_string(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    run_git_string_with_timeout(root, args, std::time::Duration::from_secs(5))
+}
+
+fn run_git_string_with_timeout(
+    root: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
         .args(args)
         .current_dir(root)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let bytes = rx
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .ok()?;
+                return Some(String::from_utf8_lossy(&bytes).to_string());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 fn run_git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {

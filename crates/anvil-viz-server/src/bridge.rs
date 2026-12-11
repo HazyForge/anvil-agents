@@ -541,6 +541,8 @@ pub struct LiveBridge {
     sim_status: Arc<RwLock<SimulationStatusDto>>,
     sim_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+    daemon_workspaces: Arc<Mutex<std::collections::HashMap<(String, String), String>>>,
+    daemon_self_node_id: Option<String>,
     daemon_client: Option<anvil_agentd::DaemonClient>,
     daemon_reset_notify: Arc<tokio::sync::Notify>,
     daemon_state_loaded_notify: Arc<tokio::sync::Notify>,
@@ -676,6 +678,8 @@ impl LiveBridge {
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
             sim_task: Arc::new(Mutex::new(None)),
             fs_fingerprints,
+            daemon_workspaces: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            daemon_self_node_id: None,
             daemon_client: None,
             daemon_reset_notify: Arc::new(tokio::sync::Notify::new()),
             daemon_state_loaded_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1221,12 +1225,47 @@ impl LiveBridge {
                         let _ = tx.send(ServerWireMsg::ConfigUpdated { burst_config: cfg });
                     }
                     crate::daemon_attach::DaemonPumpUpdate::ClusterChanged => {
-                        let cluster = cli
+                        let cluster_val = cli
                             .cluster_status()
                             .await
                             .ok()
                             .and_then(|c| serde_json::to_value(c).ok());
-                        let _ = tx.send(ServerWireMsg::ClusterUpdated { cluster });
+                        let _ = tx.send(ServerWireMsg::ClusterUpdated {
+                            cluster: cluster_val,
+                        });
+                        // Backfill FS scans for any known node workspaces that have not populated
+                        // yet (for instance, when a peer boots after `anvil-viz-server` starts).
+                        let missing_scans: Vec<(String, String, String)> = {
+                            let wm = ws_map.lock().await;
+                            let fp = fs_fp.lock().await;
+                            wm.iter()
+                                .filter(|((pid, wid), _)| !fp.contains_key(&format!("{pid}@{wid}")))
+                                .map(|((pid, wid), path)| (pid.clone(), wid.clone(), path.clone()))
+                                .collect()
+                        };
+                        if !missing_scans.is_empty() {
+                            let (gc, gcp) = crate::daemon_attach::fetch_daemon_global_context(&cli).await;
+                            for (pid_str, wid_str, ws_path) in missing_scans {
+                                spawn_attached_node_fs_scan(
+                                    cli.clone(),
+                                    Arc::clone(&fs_fp),
+                                    Arc::clone(&fs_inflight),
+                                    Arc::clone(&log),
+                                    tx.clone(),
+                                    gcp.clone(),
+                                    gc.clone(),
+                                    pid_str,
+                                    wid_str,
+                                    ws_path,
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    false,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
                     }
                     crate::daemon_attach::DaemonPumpUpdate::ContextsChanged => {
                         let _ = tx.send(ServerWireMsg::ContextsUpdated);
@@ -1261,6 +1300,8 @@ impl LiveBridge {
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
             sim_task: Arc::new(Mutex::new(None)),
             fs_fingerprints,
+            daemon_workspaces,
+            daemon_self_node_id: Some(self_node_id),
             daemon_client: Some(client),
             daemon_reset_notify,
             daemon_state_loaded_notify,
@@ -6062,11 +6103,26 @@ impl LiveBridge {
         let req_wid = worker_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let req_ws = workspace_path
+            .map(|raw| {
+                self.daemon_self_node_id
+                    .as_deref()
+                    .map(|sn| canonicalize_attached_worker_id(raw, sn))
+                    .unwrap_or_else(|| raw.to_string())
+            });
+        let mut req_ws = workspace_path
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        if req_ws.is_none()
+            && let Some(ref wid) = req_wid
+        {
+            req_ws = self
+                .daemon_workspaces
+                .lock()
+                .await
+                .get(&(project_id.to_string(), wid.clone()))
+                .cloned();
+        }
 
         if let Some(cli) = &self.daemon_client {
             let resp = cli
@@ -6623,11 +6679,26 @@ impl LiveBridge {
         let req_wid = worker_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let req_ws = workspace_path
+            .map(|raw| {
+                self.daemon_self_node_id
+                    .as_deref()
+                    .map(|sn| canonicalize_attached_worker_id(raw, sn))
+                    .unwrap_or_else(|| raw.to_string())
+            });
+        let mut req_ws = workspace_path
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        if req_ws.is_none()
+            && let Some(ref wid) = req_wid
+        {
+            req_ws = self
+                .daemon_workspaces
+                .lock()
+                .await
+                .get(&(project_id.to_string(), wid.clone()))
+                .cloned();
+        }
 
         if let Some(cli) = &self.daemon_client {
             let resp = cli

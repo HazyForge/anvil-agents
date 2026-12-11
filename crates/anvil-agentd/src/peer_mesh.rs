@@ -1394,7 +1394,7 @@ impl PeerOpsPort for PeerMeshManager {
         let mut req = self
             .http
             .post(&url)
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(20))
             .json(&request);
         if let Some(tok) = &self.cluster_token {
             req = req.header(CLUSTER_TOKEN_HEADER, tok);
@@ -1476,7 +1476,7 @@ impl PeerOpsPort for PeerMeshManager {
         let mut req = self
             .http
             .post(&url)
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(20))
             .json(&request);
         if let Some(tok) = &self.cluster_token {
             req = req.header(CLUSTER_TOKEN_HEADER, tok);
