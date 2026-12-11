@@ -44,6 +44,31 @@ function fmtCountdown(executeAt?: string | null, nowMs?: number): string {
   return `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, "0")}`;
 }
 
+function renderInlineDecisionMarkdown(text: string): React.ReactNode[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          style={{
+            background: "rgba(15, 23, 42, 0.08)",
+            borderRadius: 3,
+            padding: "0 3px",
+            fontSize: "0.94em",
+          }}
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   connected,
   projects,
@@ -350,7 +375,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               marginBottom: 8,
             }}
           >
-            <strong>Latest decision:</strong> {overview.config.last_decision_summary}
+            <strong>Latest decision:</strong>{" "}
+            {renderInlineDecisionMarkdown(overview.config.last_decision_summary)}
           </div>
         )}
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

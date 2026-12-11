@@ -4426,6 +4426,7 @@ export default function App() {
               preferredEditor={preferredEditor}
               onChangePreferredEditor={handleChangePreferredEditor}
               panOnly={liveIsoMode}
+              profileResetKey={`${activeProfileId}:${profilesCatalog?.state_epoch ?? 0}`}
             />
           )}
 

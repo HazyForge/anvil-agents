@@ -27,7 +27,9 @@ use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::DaemonAuthMode;
-use crate::mobile_web::{mobile_chat_html, mobile_manifest_json};
+use crate::mobile_web::{
+    mobile_chat_html, mobile_favicon_png, mobile_icon_192_png, mobile_manifest_json,
+};
 use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
 use crate::remote_ops::{serve_peer_ops_events_ws, serve_peer_ops_exec_ws};
 use crate::remote_worker::{
@@ -89,6 +91,9 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/mobile", get(mobile_chat_html))
         .route("/mobile/", get(mobile_chat_html))
         .route("/mobile/manifest.json", get(mobile_manifest_json))
+        .route("/mobile/favicon.png", get(mobile_favicon_png))
+        .route("/mobile/icon-192.png", get(mobile_icon_192_png))
+        .route("/favicon.png", get(mobile_favicon_png))
         // Public health & one-time pairing claim
         .route("/v1/health", get(health))
         .route("/v1/pair/claim", post(claim_pairing_code))
@@ -1782,18 +1787,41 @@ async fn get_goals_overview(
     headers: HeaderMap,
     Query(q): Query<DaysQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    let ov = state
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-goals-overview".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::GetGoalDirectorOverview {
+            days: q.days.unwrap_or(7),
+        },
+    };
+    match state
         .mesh
-        .runtime()
-        .goal_director_overview(q.days.unwrap_or(7))
-        .await;
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(ov).unwrap_or_else(|_| json!({}))),
-    )
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::GoalDirectorOverview(ov)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(ov).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected goals overview response" })),
+        ),
+    }
 }
 
 async fn upsert_goal_http(
@@ -1803,17 +1831,34 @@ async fn upsert_goal_http(
     Query(q): Query<DaysQuery>,
     Json(goal): Json<anvil_protocol::GlobalGoalDto>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    match state.mesh.runtime().upsert_global_goal(goal) {
-        Ok(saved) => (
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-upsert-goal".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::UpsertGlobalGoal { goal },
+    };
+    match state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::GlobalGoal { goal }),
+            ..
+        } => (
             StatusCode::OK,
-            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+            Json(serde_json::to_value(goal).unwrap_or_else(|_| json!({}))),
         ),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected upsert_goal response" })),
         ),
     }
 }
@@ -1825,14 +1870,36 @@ async fn update_goal_config_http(
     Query(q): Query<DaysQuery>,
     Json(cfg): Json<anvil_protocol::GoalDirectorConfigDto>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-update-goal-config".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::UpdateGoalDirectorConfig { config: cfg },
+    };
+    match state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::GoalDirectorConfig(saved)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected goal config response" })),
+        ),
     }
-    let saved = state.mesh.runtime().update_goal_director_config(cfg);
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
-    )
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1850,23 +1917,37 @@ async fn trigger_goal_sweep_http(
     Query(q): Query<DaysQuery>,
     Json(body): Json<SweepBody>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-goal-sweep".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::TriggerGoalDirectorSweep {
+            reason: body.reason,
+            force: body.force,
+        },
+    };
     match state
         .mesh
-        .runtime()
-        .trigger_goal_director_sweep(
-            body.reason.as_deref().unwrap_or("http_trigger"),
-            body.force,
-            None,
-        )
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
         .await
     {
-        Ok(v) => (StatusCode::OK, Json(v)),
-        Err(err) => (
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Json(v)),
+            ..
+        } => (StatusCode::OK, Json(v)),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected goal sweep response" })),
         ),
     }
 }
@@ -1885,17 +1966,37 @@ async fn veto_goal_dispatch_http(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<VetoBody>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    match state.mesh.runtime().veto_goal_dispatch(&id, body.reason).await {
-        Ok(d) => (
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-veto-goal-dispatch".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::VetoGoalDispatch {
+            dispatch_id: id,
+            reason: body.reason,
+        },
+    };
+    match state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::GoalDispatch(d)),
+            ..
+        } => (
             StatusCode::OK,
             Json(serde_json::to_value(d).unwrap_or_else(|_| json!({}))),
         ),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected veto response" })),
         ),
     }
 }
@@ -1907,17 +2008,34 @@ async fn execute_goal_dispatch_http(
     Query(q): Query<DaysQuery>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    match state.mesh.runtime().execute_goal_dispatch_now(&id).await {
-        Ok(d) => (
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-run-goal-dispatch".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::ExecuteGoalDispatchNow { dispatch_id: id },
+    };
+    match state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::GoalDispatch(d)),
+            ..
+        } => (
             StatusCode::OK,
             Json(serde_json::to_value(d).unwrap_or_else(|_| json!({}))),
         ),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected run-now response" })),
         ),
     }
 }

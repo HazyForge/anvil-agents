@@ -18,6 +18,31 @@ pub async fn mobile_chat_html() -> impl IntoResponse {
     )
 }
 
+const MOBILE_FAVICON_PNG: &[u8] =
+    include_bytes!("../../../apps/excalidraw-bridge/public/favicon.png");
+const MOBILE_ICON_192_PNG: &[u8] =
+    include_bytes!("../../../apps/excalidraw-bridge/public/icon-192.png");
+
+pub async fn mobile_favicon_png() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        MOBILE_FAVICON_PNG,
+    )
+}
+
+pub async fn mobile_icon_192_png() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        MOBILE_ICON_192_PNG,
+    )
+}
+
 pub async fn mobile_manifest_json() -> impl IntoResponse {
     (
         [
@@ -35,7 +60,11 @@ const MOBILE_MANIFEST_JSON: &str = r##"{
   "scope": "/mobile",
   "display": "standalone",
   "background_color": "#0b0e14",
-  "theme_color": "#0b0e14"
+  "theme_color": "#0b0e14",
+  "icons": [
+    { "src": "/mobile/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/mobile/favicon.png", "sizes": "64x64", "type": "image/png" }
+  ]
 }"##;
 
 const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
@@ -47,6 +76,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Anvil Agents" />
   <meta name="theme-color" content="#0b0e14" />
+  <link rel="icon" type="image/png" href="/mobile/favicon.png" />
+  <link rel="apple-touch-icon" href="/mobile/icon-192.png" />
   <link rel="manifest" href="/mobile/manifest.json" />
   <title>Anvil Agents</title>
   <style>
@@ -419,6 +450,28 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(99, 102, 241, 0.35);
       border-left: 3px solid #818cf8; display: flex; flex-direction: column; gap: 8px;
     }
+    .gd-card {
+      margin-top: 8px; padding: 10px 11px; border-radius: 12px;
+      background: rgba(15, 23, 42, 0.78); border: 1px solid rgba(245, 158, 11, 0.42);
+      display: flex; flex-direction: column; gap: 6px; font-size: 13px;
+    }
+    .gd-card.status-completed { border-color: rgba(52, 211, 153, 0.45); }
+    .gd-card.status-vetoed, .gd-card.status-failed, .gd-card.status-skipped { border-color: rgba(148, 163, 184, 0.35); }
+    .gd-card.status-dispatched { border-color: rgba(56, 189, 248, 0.45); }
+    .gd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
+    .gd-label { color: #cbd5e1; font-weight: 700; }
+    .gd-badge { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .gd-badge.status-completed { background: rgba(52, 211, 153, 0.18); color: #34d399; }
+    .gd-badge.status-dispatched { background: rgba(56, 189, 248, 0.18); color: #38bdf8; }
+    .gd-badge.status-vetoed, .gd-badge.status-failed, .gd-badge.status-skipped { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+    .gd-title { font-weight: 700; color: #f8fafc; font-size: 13px; }
+    .gd-rationale { font-size: 12px; color: var(--muted); line-height: 1.38; }
+    .gd-meta { font-size: 11px; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .gd-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+    .gd-btn { border: none; border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 700; cursor: pointer; }
+    .gd-btn.veto { background: rgba(239, 68, 68, 0.2); color: #fecaca; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .gd-btn.run { background: rgba(56, 189, 248, 0.22); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.45); }
+    .gd-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .qp-card.source-builder_harness.status-pending {
       border-color: rgba(245, 158, 11, 0.45); border-left-color: #f59e0b;
     }
@@ -620,6 +673,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     opsRuns: new Map(), // `${exec_id}:${node_id}` -> live ops stream
     opsDismissedBeforeMs: 0,
     handoffs: new Map(), // session_id -> BrowserHandoffSessionDto
+    goalDispatches: new Map(), // dispatch_id -> GoalDispatchDto
     activeHandoffId: null,
     activeHandoffFrame: null,
     handoffTimer: null,
@@ -888,6 +942,126 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       ${items}
       ${next}
     </div>`;
+  }
+
+  function renderGoalDispatchNode(w) {
+    const live = w.dispatch_id ? state.goalDispatches.get(w.dispatch_id) : null;
+    const status = (live && live.status) || w.status || "pending_veto";
+    const isPending = status === "pending_veto" || status === "awaiting_approval";
+    const statusLabel =
+      status === "pending_veto" ? "Pending Veto"
+      : status === "awaiting_approval" ? "Awaiting Approval"
+      : status === "dispatched" ? "Dispatched"
+      : status === "completed" ? "✓ Completed"
+      : status === "vetoed" ? "Stopped / Vetoed"
+      : status === "failed" ? "Failed"
+      : status === "skipped" ? "Skipped"
+      : String(status).replace(/_/g, " ");
+
+    const card = document.createElement("div");
+    card.className = `gd-card status-${status}`;
+
+    const head = document.createElement("div");
+    head.className = "gd-head";
+    const label = document.createElement("span");
+    label.className = "gd-label";
+    label.textContent = `Goal Director · ${w.goal_title || "Global Goal"}`;
+    const badge = document.createElement("span");
+    badge.className = `gd-badge status-${status}`;
+    badge.textContent = statusLabel;
+    head.appendChild(label);
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    const title = document.createElement("div");
+    title.className = "gd-title";
+    title.textContent = `${w.title || "Goal task"} → ${w.project_id || ""}`;
+    card.appendChild(title);
+
+    if (w.rationale) {
+      const rat = document.createElement("div");
+      rat.className = "gd-rationale";
+      rat.textContent = w.rationale;
+      card.appendChild(rat);
+    }
+
+    const metaParts = [
+      w.provider,
+      w.required_harness,
+      w.remaining_percent_label,
+      w.reset_countdown_label ? `resets in ${w.reset_countdown_label}` : null,
+    ].filter(Boolean);
+    if (metaParts.length > 0) {
+      const meta = document.createElement("div");
+      meta.className = "gd-meta";
+      meta.textContent = metaParts.join(" · ");
+      card.appendChild(meta);
+    }
+
+    if (live && live.resolution_note && !isPending) {
+      const note = document.createElement("div");
+      note.className = "gd-rationale";
+      note.textContent = live.resolution_note;
+      card.appendChild(note);
+    }
+
+    if (isPending && w.dispatch_id) {
+      const actions = document.createElement("div");
+      actions.className = "gd-actions";
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.className = "gd-btn veto";
+      stopBtn.textContent = "Stop / Veto";
+      const runBtn = document.createElement("button");
+      runBtn.type = "button";
+      runBtn.className = "gd-btn run";
+      runBtn.textContent = "Run Now";
+
+      stopBtn.onclick = async () => {
+        stopBtn.disabled = true;
+        runBtn.disabled = true;
+        try {
+          const updated = await apiPost(
+            `/v1/goals/dispatches/${encodeURIComponent(w.dispatch_id)}/veto`,
+            { reason: "Stopped from Mobile Web" }
+          );
+          if (updated && updated.id) {
+            state.goalDispatches.set(updated.id, updated);
+          } else {
+            state.goalDispatches.set(w.dispatch_id, { id: w.dispatch_id, status: "vetoed" });
+          }
+          renderTimeline(false);
+        } catch (err) {
+          stopBtn.disabled = false;
+          runBtn.disabled = false;
+        }
+      };
+
+      runBtn.onclick = async () => {
+        stopBtn.disabled = true;
+        runBtn.disabled = true;
+        try {
+          const updated = await apiPost(
+            `/v1/goals/dispatches/${encodeURIComponent(w.dispatch_id)}/run-now`,
+            {}
+          );
+          if (updated && updated.id) {
+            state.goalDispatches.set(updated.id, updated);
+          } else {
+            state.goalDispatches.set(w.dispatch_id, { id: w.dispatch_id, status: "dispatched" });
+          }
+          renderTimeline(false);
+        } catch (err) {
+          stopBtn.disabled = false;
+          runBtn.disabled = false;
+        }
+      };
+
+      actions.appendChild(stopBtn);
+      actions.appendChild(runBtn);
+      card.appendChild(actions);
+    }
+    return card;
   }
 
   function applyQuestionPromptUpdate(prompt) {
@@ -1265,6 +1439,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         for (const w of widgets) {
           if (w && w.widget === "question_prompt") {
             bubble.appendChild(renderQuestionPromptNode(w));
+          } else if (w && w.widget === "goal_dispatch_notice") {
+            bubble.appendChild(renderGoalDispatchNode(w));
           }
         }
       }
@@ -1286,7 +1462,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       } else {
         const badges = [timeStr];
         if (!isUser && m.project_id) badges.push(m.project_id);
-        if (m.requires_reply) badges.push("awaiting reply");
+        const qWidgets = (Array.isArray(m.widgets) ? m.widgets : []).filter((w) => w && w.widget === "question_prompt");
+        const allQuestionsResolved = qWidgets.length > 0 && qWidgets.every((w) => w.status && w.status !== "pending");
+        if (m.requires_reply && !allQuestionsResolved) badges.push("awaiting reply");
         meta.textContent = badges.filter(Boolean).join(" · ");
       }
       row.appendChild(meta);
@@ -1628,6 +1806,16 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       renderPending();
     } else if (ev.event === "question_prompt_updated") {
       if (ev.prompt) applyQuestionPromptUpdate(ev.prompt);
+    } else if (ev.event === "goal_dispatch_updated" && ev.dispatch && ev.dispatch.id) {
+      state.goalDispatches.set(ev.dispatch.id, ev.dispatch);
+      renderTimeline(false);
+    } else if (ev.event === "profile_loaded") {
+      state.entries.clear();
+      state.opsRuns.clear();
+      state.handoffs.clear();
+      state.goalDispatches.clear();
+      closeHandoffModal();
+      hydrateAndConnect();
     } else if (ev.event === "ops_code_started") {
       const key = `${ev.exec_id}:${ev.target_node_id}`;
       state.opsRuns.set(key, {
@@ -1739,24 +1927,30 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     setPhase("connecting");
 
     try {
-      const [health, cluster, page, pending, handoffsResp] = await Promise.all([
+      const [health, cluster, page, pending, handoffsResp, goalsResp] = await Promise.all([
         apiGet("/v1/health"),
         apiGet("/v1/cluster"),
         apiGet(`/v1/chat/timeline?destination=${encodeURIComponent(DEST)}&limit=50`),
         apiGet(`/v1/chat/pending?destination=${encodeURIComponent(DEST)}`),
         apiGet("/v1/browser/handoffs").catch(() => ({ sessions: [] })),
+        apiGet("/v1/goals").catch(() => ({ dispatches: [] })),
       ]);
       state.health = health;
       state.cluster = cluster;
       state.headCursor = page.head_cursor || health.head_cursor || { term: 0, seq: 0 };
       state.hasMore = !!page.has_more;
       state.oldestSeq = page.oldest_seq || null;
+      state.entries.clear();
       for (const e of page.entries || []) {
         upsertEntry({ ...e, createdMs: Date.parse(e.created_at) || 0, delivery: "sent" });
       }
       state.handoffs.clear();
       for (const s of handoffsResp.sessions || []) {
         state.handoffs.set(s.session_id, s);
+      }
+      state.goalDispatches.clear();
+      for (const d of goalsResp.dispatches || []) {
+        if (d && d.id) state.goalDispatches.set(d.id, d);
       }
       state.pendingReplies = pending.items || [];
       renderTopology();

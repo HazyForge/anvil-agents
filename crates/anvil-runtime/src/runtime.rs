@@ -1083,9 +1083,11 @@ impl AnvilRuntime {
             .filter_map(|v| serde_json::from_value::<GoalDispatchDto>(v).ok())
             .collect();
         let _ = self.daemon_store.replace_goal_dispatches(&restored_dispatches);
-        if let Some(gd_cfg) = snapshot.goal_director_config {
-            let _ = self.update_goal_director_config(gd_cfg);
-        }
+        let next_gd_cfg = snapshot
+            .goal_director_config
+            .unwrap_or_default()
+            .clamped();
+        let _ = self.update_goal_director_config(next_gd_cfg);
 
         // 6. Restore building models & burst config.
         let restored_models = self.apply_building_models_state(snapshot.building_models);
@@ -1332,7 +1334,11 @@ impl AnvilRuntime {
             .save_profile_state(&current_id, &outgoing_snapshot)?;
 
         // 2. Load the target profile's saved runtime state (or clean empty snapshot if brand-new).
-        let target_epoch = self.bump_state_epoch();
+        //    Compute `target_epoch` WITHOUT writing it early to `cluster_meta`: only
+        //    `replace_runtime_state_locked` publishes the new epoch AFTER the new DBs & core
+        //    are atomically swapped, preventing followers from pulling a pre-swap snapshot
+        //    tagged with the new epoch.
+        let target_epoch = self.state_epoch().saturating_add(1);
         let mut target_state = self
             .profiles
             .load_profile_state(&target_meta.id)?
@@ -1448,7 +1454,7 @@ impl AnvilRuntime {
             );
         }
 
-        let target_epoch = self.bump_state_epoch();
+        let target_epoch = self.state_epoch().saturating_add(1);
         let mut next_state = stored.state;
         next_state.state_epoch = target_epoch;
         next_state.active_profile_id = Some(active_id.clone());
@@ -2765,17 +2771,31 @@ impl AnvilRuntime {
             return;
         };
         let pid_str = project_id.as_str();
-        let matched = dispatches.into_iter().find(|d| {
-            if d.status != GoalDispatchStatus::Dispatched || d.project_id != pid_str {
-                return false;
-            }
-            let tag = format!("[goal_dispatch:{}]", d.id);
-            let alt_tag = format!("Dispatch: {}", d.id);
-            prompt.contains(&tag)
-                || prompt.contains(&alt_tag)
-                || title.eq_ignore_ascii_case(&d.title)
-                || d.work_item_id.as_deref() == Some(work_item_id)
-        });
+        let project_dispatched: Vec<GoalDispatchDto> = dispatches
+            .into_iter()
+            .filter(|d| d.status == GoalDispatchStatus::Dispatched && d.project_id == pid_str)
+            .collect();
+        let matched = project_dispatched
+            .iter()
+            .find(|d| {
+                let tag = format!("[goal_dispatch:{}]", d.id);
+                let alt_tag = format!("Dispatch: {}", d.id);
+                prompt.contains(&tag)
+                    || prompt.contains(&alt_tag)
+                    || prompt.contains(&d.id)
+                    || title.eq_ignore_ascii_case(&d.title)
+                    || d.work_item_id.as_deref() == Some(work_item_id)
+            })
+            .cloned()
+            .or_else(|| {
+                // If the PM rephrased the work item title without copying the dispatch tag and
+                // this project only has one active Goal Director dispatch, reconcile it cleanly.
+                if project_dispatched.len() == 1 {
+                    project_dispatched.into_iter().next()
+                } else {
+                    None
+                }
+            });
         let Some(mut dispatch) = matched else {
             return;
         };
@@ -2832,6 +2852,157 @@ impl AnvilRuntime {
         }
     }
 
+    /// Reconcile any `Dispatched` Goal Director runs whose work item already finished or that have
+    /// been stalled/blocked with no active builder on the target project (e.g. login/auth blocker
+    /// rolled the lease back to `Queued`), so a blocked dispatch never deadlocks the autopilot.
+    pub async fn reconcile_stale_or_blocked_goal_dispatches(&self) -> usize {
+        const STALLED_NO_BUILDER_GRACE_SECS: i64 = 300;
+        const HARD_MAX_DISPATCH_SECS: i64 = 7200;
+
+        let Ok(in_flight) = self.daemon_store.active_or_pending_goal_dispatches() else {
+            return 0;
+        };
+        let now = Utc::now();
+        let active_handoffs = self.browser.list_handoffs().await;
+        let mut resolved = 0usize;
+
+        for mut dispatch in in_flight {
+            if dispatch.status != GoalDispatchStatus::Dispatched {
+                continue;
+            }
+            let started_at = dispatch.dispatched_at.unwrap_or(dispatch.created_at);
+            let elapsed_secs = now.signed_duration_since(started_at).num_seconds().max(0);
+            let pid = ProjectId::new(dispatch.project_id.clone());
+            let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
+
+            let match_item = |wi: &WorkItem| -> bool {
+                let tag = format!("[goal_dispatch:{}]", dispatch.id);
+                let alt_tag = format!("Dispatch: {}", dispatch.id);
+                wi.prompt.contains(&tag)
+                    || wi.prompt.contains(&alt_tag)
+                    || wi.prompt.contains(&dispatch.id)
+                    || wi.title.eq_ignore_ascii_case(&dispatch.title)
+                    || dispatch.work_item_id.as_deref() == Some(wi.id.as_str())
+            };
+
+            let mut terminal: Option<(GoalDispatchStatus, Option<String>, String)> = None;
+
+            if let Some(ref snap) = snap {
+                if let Some(done) = snap
+                    .stack
+                    .recent_terminal
+                    .iter()
+                    .find(|wi| match_item(wi) && wi.updated_at >= started_at)
+                {
+                    let is_ok = done.status == anvil_projects::WorkItemStatus::Completed;
+                    let summary = done
+                        .result_summary
+                        .clone()
+                        .unwrap_or_else(|| {
+                            if is_ok {
+                                format!("Completed `{}`", done.title)
+                            } else {
+                                format!("Ended ({}) `{}`", done.status.as_str(), done.title)
+                            }
+                        });
+                    terminal = Some((
+                        if is_ok {
+                            GoalDispatchStatus::Completed
+                        } else {
+                            GoalDispatchStatus::Failed
+                        },
+                        Some(done.id.to_string()),
+                        summary,
+                    ));
+                } else if snap.stack.active.is_none()
+                    && elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS
+                {
+                    let waiting_handoff = active_handoffs.iter().find(|h| {
+                        h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser
+                    });
+                    let reason = if let Some(h) = waiting_handoff {
+                        format!(
+                            "Blocked awaiting manual browser handoff (`{}`) with no active builder after {}m",
+                            h.title,
+                            elapsed_secs / 60
+                        )
+                    } else if snap.project.properties.builder_paused {
+                        "Target project builder is paused with no active run".to_string()
+                    } else if !snap.stack.queued.is_empty() {
+                        format!(
+                            "Blocked or rolled back to queued ({} queued, no active builder after {}m)",
+                            snap.stack.queued.len(),
+                            elapsed_secs / 60
+                        )
+                    } else {
+                        format!(
+                            "No active builder or work item after {}m; releasing Goal Director slot",
+                            elapsed_secs / 60
+                        )
+                    };
+                    terminal = Some((GoalDispatchStatus::Failed, dispatch.work_item_id.clone(), reason));
+                } else if elapsed_secs >= HARD_MAX_DISPATCH_SECS {
+                    terminal = Some((
+                        GoalDispatchStatus::Failed,
+                        dispatch.work_item_id.clone(),
+                        format!(
+                            "Timed out after {}m without completing",
+                            elapsed_secs / 60
+                        ),
+                    ));
+                }
+            } else if elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS {
+                terminal = Some((
+                    GoalDispatchStatus::Failed,
+                    dispatch.work_item_id.clone(),
+                    format!("Target project `{}` is no longer tracked", dispatch.project_id),
+                ));
+            }
+
+            let Some((new_status, work_id, note)) = terminal else {
+                continue;
+            };
+
+            let succeeded = new_status == GoalDispatchStatus::Completed;
+            dispatch.status = new_status;
+            dispatch.work_item_id = work_id;
+            dispatch.resolved_at = Some(now);
+            let clipped: String = note.trim().chars().take(280).collect();
+            dispatch.resolution_note = Some(clipped.clone());
+            let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+            let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                dispatch: dispatch.clone(),
+            });
+
+            if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+                if succeeded {
+                    goal.completed_count = goal.completed_count.saturating_add(1);
+                }
+                goal.push_note(GoalProgressNoteDto {
+                    id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    timestamp: now,
+                    kind: if succeeded { "completed" } else { "failed" }.to_string(),
+                    project_id: Some(dispatch.project_id.clone()),
+                    provider: Some(dispatch.provider.clone()),
+                    harness: Some(dispatch.required_harness.clone()),
+                    model: dispatch.required_model.clone(),
+                    summary: format!(
+                        "{} `{}` on `{}`: {}",
+                        if succeeded { "Completed" } else { "Released stalled/blocked" },
+                        dispatch.title,
+                        dispatch.project_id,
+                        clipped
+                    ),
+                });
+                if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                    let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+                }
+            }
+            resolved += 1;
+        }
+        resolved
+    }
+
     /// Run one Goal Director evaluation sweep (zero-LLM pre-gate unless `force=true`, then live Goal Director AI).
     pub async fn trigger_goal_director_sweep(
         &self,
@@ -2858,6 +3029,8 @@ impl AnvilRuntime {
                 "reason": "No active Global Goals configured yet",
             }));
         }
+
+        let _ = self.reconcile_stale_or_blocked_goal_dispatches().await;
 
         let in_flight = self.daemon_store.active_or_pending_goal_dispatches()?;
         if !force && in_flight.len() >= cfg.max_concurrent_goal_runs as usize {
@@ -6753,6 +6926,7 @@ impl AnvilRuntime {
     /// Export full portable state snapshot from this peer (typically the Leader) so a newly joined
     /// or lagging peer (or a saved Profile / Snapshot) captures 100% of Anvil's runtime state.
     pub async fn export_snapshot(&self) -> Result<PeerRuntimeSnapshot> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         self.export_snapshot_inner().await
     }
 
@@ -6979,6 +7153,7 @@ impl AnvilRuntime {
         let _lifecycle = self.lifecycle_lock.lock().await;
         let local_head = self.head_cursor();
         let local_epoch = self.state_epoch();
+        let (local_profile_id, _) = self.profiles.active_profile_info();
         let snap_epoch = snapshot.state_epoch;
         let profile_id = snapshot
             .active_profile_id
@@ -6990,7 +7165,9 @@ impl AnvilRuntime {
             .sync_active_profile_hint(&profile_id, profile_name.as_deref());
         let (_, resolved_name) = self.profiles.active_profile_info();
 
-        let needs_full_replace = snap_epoch != local_epoch || snapshot.seq < local_head.seq;
+        let needs_full_replace = snap_epoch != local_epoch
+            || snapshot.seq < local_head.seq
+            || profile_id != local_profile_id;
         if needs_full_replace {
             self.replace_runtime_state_locked(
                 snapshot,
@@ -7369,6 +7546,45 @@ impl AnvilRuntime {
             }
             DaemonEvent::GoalDispatchUpdated { dispatch } => {
                 let _ = self.daemon_store.upsert_goal_dispatch(dispatch);
+            }
+            DaemonEvent::BuildingModelsUpdated { models } => {
+                let _ = self.apply_building_models_state(models.clone());
+            }
+            DaemonEvent::ScheduledTaskChanged {
+                task_id,
+                action,
+                task_json,
+                ..
+            } => {
+                if action == "deleted" {
+                    let _ = self.registry().store().delete_scheduled_task(task_id).await;
+                } else if let Some(raw) = task_json
+                    && let Ok(parsed) = serde_json::from_value::<ScheduledTask>(raw.clone())
+                {
+                    let _ = self.registry().store().upsert_scheduled_task(&parsed).await;
+                }
+            }
+            DaemonEvent::ComposableContextChanged {
+                context_id,
+                action,
+                context_json,
+                ..
+            } => {
+                if action == "deleted" {
+                    let _ = self
+                        .registry()
+                        .store()
+                        .delete_composable_context(context_id)
+                        .await;
+                } else if let Some(raw) = context_json
+                    && let Ok(parsed) = serde_json::from_value::<ComposableContext>(raw.clone())
+                {
+                    let _ = self
+                        .registry()
+                        .store()
+                        .upsert_composable_context(&parsed)
+                        .await;
+                }
             }
             _ => {}
         }
@@ -8368,6 +8584,7 @@ impl AnvilRuntime {
                     if !has_active_goals {
                         continue;
                     }
+                    let _ = rt.reconcile_stale_or_blocked_goal_dispatches().await;
                     let in_flight = rt
                         .daemon_store
                         .active_or_pending_goal_dispatches()
@@ -9099,6 +9316,7 @@ impl AnvilRuntime {
                 }
             }
             ProjectEvent::ScheduledTaskChanged { task, action } => {
+                let task_json = serde_json::to_value(&task).ok();
                 let (schedule_kind, interval_secs, next_run_at) = match task.schedule {
                     ScheduleKind::OneShot { run_at } => {
                         ("one_shot".to_string(), None, run_at.to_rfc3339())
@@ -9139,9 +9357,11 @@ impl AnvilRuntime {
                     enabled: task.enabled,
                     fire_count: task.fire_count,
                     action,
+                    task_json,
                 });
             }
             ProjectEvent::ComposableContextChanged { context, action } => {
+                let context_json = serde_json::to_value(&context).ok();
                 let _ = self.emit_event(DaemonEvent::ComposableContextChanged {
                     context_id: context.id,
                     name: context.name,
@@ -9149,6 +9369,7 @@ impl AnvilRuntime {
                     scope: context.scope.as_str().to_string(),
                     enabled: context.enabled,
                     action,
+                    context_json,
                 });
             }
         }
@@ -10186,18 +10407,22 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::SetBuilderPaused { .. }
             | ClientRequest::SetBuilderHarness { .. }
             | ClientRequest::SetHarnessPersistSessions { .. }
+            | ClientRequest::GetBuildingModels
             | ClientRequest::SetBuildingModel { .. }
             | ClientRequest::AbortBuilder { .. }
             | ClientRequest::TriggerFeeder { .. }
             | ClientRequest::UpsertAgentProfile { .. }
             | ClientRequest::DeleteAgentProfile { .. }
             | ClientRequest::FireProjectSignal { .. }
+            | ClientRequest::ListScheduledTasks { .. }
             | ClientRequest::UpsertScheduledTask { .. }
             | ClientRequest::DeleteScheduledTask { .. }
             | ClientRequest::FireScheduledTask { .. }
+            | ClientRequest::ListComposableContexts
             | ClientRequest::UpsertComposableContext { .. }
             | ClientRequest::DeleteComposableContext { .. }
             | ClientRequest::UpdateProjectContextConfig { .. }
+            | ClientRequest::GetGoalDirectorOverview { .. }
             | ClientRequest::UpsertGlobalGoal { .. }
             | ClientRequest::DeleteGlobalGoal { .. }
             | ClientRequest::UpdateGoalDirectorConfig { .. }
@@ -10320,36 +10545,101 @@ impl WorkspaceAdopter for RuntimeLocalWorkspaceAdopter {
         &self,
         raw_path: &str,
     ) -> std::result::Result<AdoptedRepoReport, String> {
-        let expanded = expand_tilde(raw_path);
-        if !expanded.is_dir() {
-            return Err(format!("directory does not exist: {}", expanded.display()));
+        let trimmed_raw = raw_path
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        let expanded = expand_tilde(trimmed_raw);
+        if expanded.is_dir() {
+            let canon = expanded
+                .canonicalize()
+                .map_err(|e| format!("canonicalize failed: {e}"))?;
+            let canon_str = canon.to_string_lossy().to_string();
+            let check = anvil_workers::verify_local_workspace(&canon_str)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut binding = WorkspaceBinding::on_worker(
+                WorkerId::new(self.self_node.as_str()),
+                canon_str.clone(),
+            )
+            .with_git_verified(check.is_git_repo);
+            if let Some(b) = &check.default_branch {
+                binding = binding.with_branch(b.clone());
+            }
+            if let Some(r) = &check.git_remote {
+                binding = binding.with_remote(r.clone());
+            }
+            return Ok(AdoptedRepoReport {
+                canonical_path: canon_str,
+                verified_git: check.is_git_repo,
+                branch: check.default_branch,
+                head_commit: None,
+                dirty_files: 0,
+                detected_stack: None,
+                readme_summary: None,
+                binding,
+            });
         }
-        let canon = expanded
-            .canonicalize()
-            .map_err(|e| format!("canonicalize failed: {e}"))?;
-        let canon_str = canon.to_string_lossy().to_string();
-        let check = anvil_workers::verify_local_workspace(&canon_str)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut binding =
-            WorkspaceBinding::on_worker(WorkerId::new(self.self_node.as_str()), canon_str.clone())
-                .with_git_verified(check.is_git_repo);
-        if let Some(b) = &check.default_branch {
-            binding = binding.with_branch(b.clone());
+
+        // Not present on this (Leader) node's local disk — probe online peer nodes over the mesh
+        // (`POST /v1/peer/fs/tree`) so adopting a repository on a peer (e.g. `ubuntu-wsl` while
+        // `archlinux` leads) works seamlessly without bouncing back to Lookback.
+        if let Some(ops) = self.runtime.peer_ops() {
+            let peers = self.runtime.leadership().cluster_node_summaries();
+            for peer in peers.into_iter().filter(|p| !p.is_local && p.online) {
+                let req = PeerFsTreeRequest {
+                    path: trimmed_raw.to_string(),
+                    worktree_path: None,
+                    include_worktrees: true,
+                };
+                let resp = ops
+                    .inspect_peer_fs_tree(&peer.node_id, &peer.label, req)
+                    .await;
+                if resp.ok {
+                    let resolved = if !resp.resolved_path.trim().is_empty() {
+                        resp.resolved_path.clone()
+                    } else {
+                        trimmed_raw.to_string()
+                    };
+                    let verified_git = !resp.worktrees.is_empty()
+                        || resp
+                            .entries
+                            .iter()
+                            .any(|e| e.path == ".git" || e.path.starts_with(".git/"));
+                    let branch = resp
+                        .worktrees
+                        .first()
+                        .and_then(|w| w.branch.clone())
+                        .filter(|b| !b.is_empty());
+                    let mut binding = WorkspaceBinding::on_worker(
+                        WorkerId::new(peer.node_id.as_str()),
+                        resolved.clone(),
+                    )
+                    .with_git_verified(verified_git);
+                    if let Some(b) = &branch {
+                        binding = binding.with_branch(b.clone());
+                    }
+                    return Ok(AdoptedRepoReport {
+                        canonical_path: resolved,
+                        verified_git,
+                        branch,
+                        head_commit: resp.worktrees.first().and_then(|w| w.head_commit.clone()),
+                        dirty_files: resp
+                            .entries
+                            .iter()
+                            .filter(|e| !e.is_dir && e.status != "clean")
+                            .count(),
+                        detected_stack: None,
+                        readme_summary: None,
+                        binding,
+                    });
+                }
+            }
         }
-        if let Some(r) = &check.git_remote {
-            binding = binding.with_remote(r.clone());
-        }
-        Ok(AdoptedRepoReport {
-            canonical_path: canon_str,
-            verified_git: check.is_git_repo,
-            branch: check.default_branch,
-            head_commit: None,
-            dirty_files: 0,
-            detected_stack: None,
-            readme_summary: None,
-            binding,
-        })
+
+        Err(format!(
+            "directory does not exist locally or on any online cluster peer: {}",
+            expanded.display()
+        ))
     }
 
     async fn init_scratch_on_worker(

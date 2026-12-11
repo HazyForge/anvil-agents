@@ -271,6 +271,8 @@ pub enum DaemonEvent {
         scope: String,
         enabled: bool,
         action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_json: Option<serde_json::Value>,
     },
     ScheduledTaskChanged {
         task_id: String,
@@ -293,6 +295,8 @@ pub enum DaemonEvent {
         enabled: bool,
         fire_count: u64,
         action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_json: Option<serde_json::Value>,
     },
     /// Global Scheduler (or a project hook) pinged a reusable read-only Specialist Agent on the
     /// Shared Agent Hall with context & references to wake it up before it reports back to the PM.
@@ -624,7 +628,6 @@ impl DaemonEvent {
                 | Self::RuntimeStateLoaded { .. }
                 | Self::ProfilesCatalogChanged
                 | Self::BurstConfigUpdated { .. }
-                | Self::BuildingModelsUpdated { .. }
                 | Self::LeadershipChanged { .. }
                 | Self::PeerStatusChanged { .. }
                 | Self::OpsCodeChunk { .. }

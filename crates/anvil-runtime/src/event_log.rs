@@ -283,7 +283,9 @@ impl DaemonStore {
                 "DELETE FROM daemon_events;
                  DELETE FROM idempotency_keys;
                  DELETE FROM pending_replies;
-                 DELETE FROM question_prompts;",
+                 DELETE FROM question_prompts;
+                 DELETE FROM global_goals;
+                 DELETE FROM goal_dispatches;",
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -1436,28 +1438,6 @@ impl DaemonStore {
                     continue;
                 }
                 for w in &sub.windows {
-                    // Find most recent previous remaining_percent for this (provider, window_id)
-                    let prev_remaining: Option<f64> = tx
-                        .query_row(
-                            "SELECT last_remaining FROM quota_daily_rollup
-                             WHERE provider = ?1 AND window_id = ?2
-                             ORDER BY date_utc DESC LIMIT 1",
-                            params![sub.provider, w.id],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(sqlite_err)?;
-
-                    let mut delta_used = 0.0_f64;
-                    let mut reset_inc = 0_i64;
-                    if let Some(prev) = prev_remaining {
-                        if w.remaining_percent + 0.05 < prev {
-                            delta_used = (prev - w.remaining_percent).max(0.0);
-                        } else if w.remaining_percent > prev + 10.0 {
-                            reset_inc = 1;
-                        }
-                    }
-
                     tx.execute(
                         "INSERT INTO quota_usage_samples (
                             date_utc, sampled_at, provider, window_id, window_kind,
@@ -1477,78 +1457,77 @@ impl DaemonStore {
                     )
                     .map_err(sqlite_err)?;
 
-                    let existing_today: Option<(i64, f64, f64, f64, i64)> = tx
+                    // Seed from the most recent prior-day rollup so overnight drawdown before the
+                    // first sample of a new UTC day is still attributed accurately without
+                    // double-counting intra-day rolling-window oscillations or API jitter.
+                    let prev_day_baseline: Option<(f64, Option<String>)> = tx
                         .query_row(
-                            "SELECT samples_count, min_remaining, max_remaining, estimated_used_delta, resets_detected
-                             FROM quota_daily_rollup
-                             WHERE date_utc = ?1 AND provider = ?2 AND window_id = ?3",
+                            "SELECT last_remaining, latest_resets_at FROM quota_daily_rollup
+                             WHERE date_utc < ?1 AND provider = ?2 AND window_id = ?3
+                             ORDER BY date_utc DESC LIMIT 1",
                             params![date_utc, sub.provider, w.id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .optional()
                         .map_err(sqlite_err)?;
 
-                    match existing_today {
-                        Some((cnt, min_r, max_r, used_sum, resets)) => {
-                            let new_min = min_r.min(w.remaining_percent);
-                            let new_max = max_r.max(w.remaining_percent);
-                            let new_used = ((used_sum + delta_used) * 100.0).round() / 100.0;
-                            tx.execute(
-                                "UPDATE quota_daily_rollup SET
-                                    window_kind = ?4,
-                                    samples_count = ?5,
-                                    min_remaining = ?6,
-                                    max_remaining = ?7,
-                                    last_remaining = ?8,
-                                    estimated_used_delta = ?9,
-                                    resets_detected = ?10,
-                                    latest_resets_at = ?11,
-                                    latest_reset_after_secs = ?12,
-                                    updated_at = ?13
-                                 WHERE date_utc = ?1 AND provider = ?2 AND window_id = ?3",
-                                params![
-                                    date_utc,
-                                    sub.provider,
-                                    w.id,
-                                    w.window,
-                                    cnt + 1,
-                                    new_min,
-                                    new_max,
-                                    w.remaining_percent,
-                                    new_used,
-                                    resets + reset_inc,
-                                    w.resets_at,
-                                    w.reset_after_secs.map(|v| v as i64),
-                                    now_iso,
-                                ],
+                    let mut samples: Vec<(f64, Option<String>)> = Vec::new();
+                    {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT remaining_percent, resets_at FROM quota_usage_samples
+                                 WHERE date_utc = ?1 AND provider = ?2 AND window_id = ?3
+                                 ORDER BY id ASC",
                             )
                             .map_err(sqlite_err)?;
-                        }
-                        None => {
-                            let init_used = (delta_used * 100.0).round() / 100.0;
-                            tx.execute(
-                                "INSERT INTO quota_daily_rollup (
-                                    date_utc, provider, window_id, window_kind,
-                                    samples_count, min_remaining, max_remaining, last_remaining,
-                                    estimated_used_delta, resets_detected,
-                                    latest_resets_at, latest_reset_after_secs, updated_at
-                                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
-                                params![
-                                    date_utc,
-                                    sub.provider,
-                                    w.id,
-                                    w.window,
-                                    w.remaining_percent,
-                                    init_used,
-                                    reset_inc,
-                                    w.resets_at,
-                                    w.reset_after_secs.map(|v| v as i64),
-                                    now_iso,
-                                ],
-                            )
+                        let rows = stmt
+                            .query_map(params![date_utc, sub.provider, w.id], |r| {
+                                Ok((r.get::<_, f64>(0)?, r.get::<_, Option<String>>(1)?))
+                            })
                             .map_err(sqlite_err)?;
+                        for row in rows {
+                            samples.push(row.map_err(sqlite_err)?);
                         }
                     }
+
+                    let (samples_count, new_min, new_max, new_used, resets_detected) =
+                        compute_segment_daily_burn(&samples, prev_day_baseline);
+
+                    tx.execute(
+                        "INSERT INTO quota_daily_rollup (
+                            date_utc, provider, window_id, window_kind,
+                            samples_count, min_remaining, max_remaining, last_remaining,
+                            estimated_used_delta, resets_detected,
+                            latest_resets_at, latest_reset_after_secs, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                         ON CONFLICT(date_utc, provider, window_id) DO UPDATE SET
+                            window_kind = excluded.window_kind,
+                            samples_count = excluded.samples_count,
+                            min_remaining = excluded.min_remaining,
+                            max_remaining = excluded.max_remaining,
+                            last_remaining = excluded.last_remaining,
+                            estimated_used_delta = excluded.estimated_used_delta,
+                            resets_detected = excluded.resets_detected,
+                            latest_resets_at = excluded.latest_resets_at,
+                            latest_reset_after_secs = excluded.latest_reset_after_secs,
+                            updated_at = excluded.updated_at",
+                        params![
+                            date_utc,
+                            sub.provider,
+                            w.id,
+                            w.window,
+                            samples_count,
+                            new_min,
+                            new_max,
+                            w.remaining_percent,
+                            new_used,
+                            resets_detected,
+                            w.resets_at,
+                            w.reset_after_secs.map(|v| v as i64),
+                            now_iso,
+                        ],
+                    )
+                    .map_err(sqlite_err)?;
                 }
             }
 
@@ -2111,4 +2090,142 @@ fn upsert_question_prompt_conn(
     )
     .map_err(sqlite_err)?;
     Ok(())
+}
+
+/// Compute noise-immune daily quota burn across ordered `(remaining_percent, resets_at)` samples
+/// for one UTC day, optionally seeded by the previous day's closing `(last_remaining, resets_at)`.
+///
+/// Within each continuous window segment (between real quota resets), burn is the segment's net
+/// peak-to-trough drawdown `(seg_max - seg_min)` rather than a raw sum of every small negative
+/// tick, so sliding/rolling quota windows and minor API jitter never inflate daily burn.
+fn compute_segment_daily_burn(
+    samples: &[(f64, Option<String>)],
+    prev_day_baseline: Option<(f64, Option<String>)>,
+) -> (i64, f64, f64, f64, i64) {
+    if samples.is_empty() {
+        return (0, 100.0, 100.0, 0.0, 0);
+    }
+
+    let is_real_reset = |prev_rem: f64,
+                         prev_resets_at: Option<&str>,
+                         curr_rem: f64,
+                         curr_resets_at: Option<&str>|
+     -> bool {
+        if curr_rem > prev_rem + 15.0 {
+            return true;
+        }
+        if curr_rem > prev_rem + 2.0
+            && let (Some(p_str), Some(c_str)) = (prev_resets_at, curr_resets_at)
+            && let (Ok(p_dt), Ok(c_dt)) = (
+                DateTime::parse_from_rfc3339(p_str),
+                DateTime::parse_from_rfc3339(c_str),
+            )
+            && c_dt.signed_duration_since(p_dt).num_seconds() >= 1800
+        {
+            return true;
+        }
+        false
+    };
+
+    let (first_rem, ref first_resets_at) = samples[0];
+    let mut day_min = first_rem;
+    let mut day_max = first_rem;
+    let mut resets: i64 = 0;
+
+    let (mut seg_max, mut seg_min) = match prev_day_baseline {
+        Some((prev_rem, ref prev_resets_at)) => {
+            if is_real_reset(
+                prev_rem,
+                prev_resets_at.as_deref(),
+                first_rem,
+                first_resets_at.as_deref(),
+            ) {
+                resets += 1;
+                (first_rem, first_rem)
+            } else {
+                // Only inherit prior-day baseline upward if remaining actually dropped overnight.
+                (prev_rem.max(first_rem), first_rem)
+            }
+        }
+        None => (first_rem, first_rem),
+    };
+
+    let mut total_burn = 0.0_f64;
+    let mut prev_rem = first_rem;
+    let mut prev_resets_at = first_resets_at.as_deref();
+
+    for (curr_rem, curr_resets_at) in samples.iter().skip(1) {
+        let curr_rem = *curr_rem;
+        day_min = day_min.min(curr_rem);
+        day_max = day_max.max(curr_rem);
+        if is_real_reset(prev_rem, prev_resets_at, curr_rem, curr_resets_at.as_deref()) {
+            total_burn += (seg_max - seg_min).max(0.0);
+            resets += 1;
+            seg_max = curr_rem;
+            seg_min = curr_rem;
+        } else {
+            seg_max = seg_max.max(curr_rem);
+            seg_min = seg_min.min(curr_rem);
+        }
+        prev_rem = curr_rem;
+        prev_resets_at = curr_resets_at.as_deref();
+    }
+    total_burn += (seg_max - seg_min).max(0.0);
+
+    let rounded_burn = (total_burn * 100.0).round() / 100.0;
+    (samples.len() as i64, day_min, day_max, rounded_burn, resets)
+}
+
+#[cfg(test)]
+mod quota_burn_tests {
+    use super::compute_segment_daily_burn;
+
+    #[test]
+    fn oscillating_rolling_window_does_not_inflate_daily_burn() {
+        let mut samples = Vec::new();
+        let reset = Some("2026-12-16T22:21:18Z".to_string());
+        // Simulate 200 cycles of API/rolling-window oscillation between 90.4% and 85.3%.
+        for i in 0..400 {
+            let rem = if i % 2 == 0 {
+                90.4 - (i as f64 / 400.0) * 4.0
+            } else {
+                89.5 - (i as f64 / 400.0) * 4.2
+            };
+            samples.push((rem, reset.clone()));
+        }
+        samples.push((85.3, reset.clone()));
+        samples.push((85.8, reset));
+
+        let (cnt, min_r, max_r, burn, resets) = compute_segment_daily_burn(&samples, None);
+        assert_eq!(cnt, 402);
+        assert_eq!(resets, 0);
+        assert!((max_r - 90.4).abs() < 0.01);
+        assert!((min_r - 85.3).abs() < 0.01);
+        assert!(
+            (burn - 5.1).abs() < 0.05,
+            "expected ~5.1% net drawdown, got {burn}%"
+        );
+    }
+
+    #[test]
+    fn multi_reset_five_hour_window_sums_distinct_segments() {
+        let r1 = Some("2026-12-11T15:00:00Z".to_string());
+        let r2 = Some("2026-12-11T20:00:00Z".to_string());
+        let samples = vec![
+            (100.0, r1.clone()),
+            (92.0, r1.clone()),
+            (93.0, r1.clone()), // small rolling recovery
+            (78.4, r1),
+            (100.0, r2.clone()), // real 5h reset (+21.6%)
+            (99.0, r2.clone()),
+            (100.0, r2.clone()),
+            (99.0, r2),
+        ];
+        let (_, _, _, burn, resets) = compute_segment_daily_burn(&samples, None);
+        assert_eq!(resets, 1);
+        assert!(
+            (burn - 22.6).abs() < 0.05,
+            "expected 21.6 + 1.0 = 22.6% across 2 segments, got {burn}%"
+        );
+    }
 }

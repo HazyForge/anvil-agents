@@ -261,6 +261,12 @@ impl BurstPipeline {
             apply_pm_question_provenance_to_cut_burst(&mut cut_burst, open_q, &global_context);
         }
 
+        // Guard against duplicate Human Trier dispatches in the same burst: if a burst already
+        // routes a `NewProject` or `Project` clause for project `P` that mentions Human Trier / QA
+        // review, drop any redundant parallel `HumanTrier` clause targeting `P` so the PM owns
+        // stack queueing + `dispatch_human_trier` cleanly without running two parallel QA sessions.
+        dedup_redundant_human_trier_clauses(&mut cut_burst);
+
         let _ = self.events.send(CategorizerEvent::BurstCategorized {
             cut_burst: cut_burst.clone(),
         });
@@ -2048,6 +2054,65 @@ fn resolve_explicit_new_project_target(
 /// 2. Immediately preceding unanswered `Sender::Assistant` message in `history_tail` stamped by
 ///    `OutboundChatBus` with `requires_reply == true` and an unambiguous single `asking_project_id`.
 ///
+/// Drop redundant direct `HumanTrier` clauses when the same burst already routes a `Project` or
+/// `NewProject` clause for the same target project that covers Human Trier / QA review (or adopts
+/// the project first), preventing parallel duplicate Human Trier executions.
+fn dedup_redundant_human_trier_clauses(cut_burst: &mut CutBurst) {
+    let mut pm_owned_trier_targets: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut newly_adopted_projects: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for c in &cut_burst.clauses {
+        match &c.subject {
+            ClauseSubject::NewProject { suggested_name, .. } => {
+                newly_adopted_projects.insert(suggested_name.trim().to_ascii_lowercase());
+                let lower = format!("{} {}", c.title, c.directive).to_ascii_lowercase();
+                if lower.contains("human trier")
+                    || lower.contains("trier")
+                    || lower.contains("qa review")
+                {
+                    pm_owned_trier_targets.insert(suggested_name.trim().to_ascii_lowercase());
+                }
+            }
+            ClauseSubject::Project { label } => {
+                let lower = format!("{} {}", c.title, c.directive).to_ascii_lowercase();
+                if lower.contains("human trier")
+                    || lower.contains("trier")
+                    || lower.contains("qa review")
+                {
+                    pm_owned_trier_targets.insert(label.trim().to_ascii_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if pm_owned_trier_targets.is_empty() && newly_adopted_projects.is_empty() {
+        return;
+    }
+
+    let total_clauses = cut_burst.clauses.len();
+    cut_burst.clauses.retain(|c| match &c.subject {
+        ClauseSubject::HumanTrier { project_ref, .. } => {
+            if let Some(pref) = project_ref
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                if pm_owned_trier_targets.contains(&pref)
+                    || newly_adopted_projects.contains(&pref)
+                {
+                    return false;
+                }
+            } else if !pm_owned_trier_targets.is_empty() && total_clauses > 1 {
+                return false;
+            }
+            true
+        }
+        _ => true,
+    });
+}
+
 /// Returns `None` whenever no PM question provenance applies (or multiple projects asked in the
 /// same turn without an explicit reply pointer), signaling the pipeline to fall back to Categorizer
 /// LLM deduction.

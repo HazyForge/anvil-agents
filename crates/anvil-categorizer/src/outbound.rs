@@ -2500,13 +2500,13 @@ fn build_verified_fallback_text(
             .facts
             .blocker
             .as_deref()
-            .map(|s| sanitize_plain_text(s, 220))
+            .map(|s| sanitize_plain_text(s, 420))
             .filter(|s| !s.is_empty())
         {
             detail_parts.push(format!("Blocked: {b}."));
         }
         for raw_fact in &item.facts.facts {
-            let clean = sanitize_plain_text(raw_fact, 220);
+            let clean = sanitize_plain_text(raw_fact, 420);
             if !clean.is_empty() {
                 detail_parts.push(clean);
             }
@@ -2942,9 +2942,80 @@ pub fn sanitize_plain_text(raw: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
-        let mut s: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
+        truncate_preserving_links(&collapsed, max_chars)
+    }
+}
+
+/// Truncate `text` to roughly `max_chars` without ever slicing through the middle of a
+/// markdown link (`[label](url)`) or raw `http(s)://...` URL, preserving clickable OAuth /
+/// handoff URLs cleanly at word boundaries.
+fn truncate_preserving_links(text: &str, max_chars: usize) -> String {
+    let target = max_chars.saturating_sub(1);
+    let mut byte_idx = text
+        .char_indices()
+        .nth(target)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+
+    // 1. Check if `byte_idx` lands inside a markdown link `[label](url)`
+    let prefix = &text[..byte_idx];
+    if let Some(open_bracket) = prefix.rfind('[') {
+        let after_bracket = &text[open_bracket..];
+        let closed_before_cut = prefix[open_bracket..].contains("](")
+            && prefix[open_bracket..].rfind(')').is_some_and(|p| {
+                prefix[open_bracket..]
+                    .find("](")
+                    .is_some_and(|mid| p > mid)
+            });
+        if !closed_before_cut
+            && let Some(mid) = after_bracket.find("](")
+            && let Some(rel_close) = after_bracket[mid + 2..].find(')')
+        {
+            let link_end = open_bracket + mid + 2 + rel_close + 1;
+            if link_end <= text.len() {
+                let extra_chars = text[byte_idx..link_end].chars().count();
+                if extra_chars <= 260 {
+                    byte_idx = link_end;
+                } else {
+                    byte_idx = open_bracket;
+                }
+            }
+        }
+    }
+
+    // 2. Check if `byte_idx` lands inside a raw `http://` or `https://` token
+    if byte_idx < text.len() && !text[byte_idx..].starts_with(char::is_whitespace) {
+        let token_start = text[..byte_idx]
+            .rfind(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let token_end = text[byte_idx..]
+            .find(char::is_whitespace)
+            .map(|rel| byte_idx + rel)
+            .unwrap_or(text.len());
+        let token = &text[token_start..token_end];
+        if token.contains("http://") || token.contains("https://") {
+            let extra_chars = text[byte_idx..token_end].chars().count();
+            if extra_chars <= 260 {
+                byte_idx = token_end;
+            } else {
+                byte_idx = token_start;
+            }
+        } else if token_start > 0 {
+            // Avoid cutting mid-word when we aren't preserving a URL.
+            byte_idx = token_start;
+        }
+    }
+
+    if byte_idx >= text.len() {
+        return text.to_string();
+    }
+    let trimmed = text[..byte_idx].trim_end();
+    if trimmed.is_empty() {
+        let fallback: String = text.chars().take(target).collect();
+        format!("{fallback}…")
+    } else {
+        format!("{trimmed}…")
     }
 }
 

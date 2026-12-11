@@ -1214,3 +1214,17 @@ async fn question_prompt_widget_passes_through_outbound_bus_and_preserves_requir
 
     bus.shutdown().await;
 }
+
+#[test]
+fn sanitize_plain_text_never_truncates_mid_markdown_oauth_link() {
+    let raw = "Claude Code starts on `archlinux`, but the periodic worker shutdown review is still queued because the live check returned `Not logged in · Please run /login`. Complete [Claude sign-in](https://claude.ai/oauth/authorize?code_challenge=z-DiWJ7iotttjiCfynlgFsfczjQ1oxdcYd1GykgwD_dqI&state=abc123) and reply done.";
+    let out = anvil_categorizer::sanitize_plain_text(raw, 220);
+    assert!(
+        out.contains("[Claude sign-in](https://claude.ai/oauth/authorize?code_challenge=z-DiWJ7iotttjiCfynlgFsfczjQ1oxdcYd1GykgwD_dqI&state=abc123)"),
+        "expected full unbroken markdown link, got: {out}"
+    );
+    assert!(
+        !out.contains("(https://claude.ai/oauth/authorize…"),
+        "must never slice inside OAuth URL: {out}"
+    );
+}

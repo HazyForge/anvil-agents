@@ -305,6 +305,8 @@ interface IsoViewportProps {
   onChangePreferredEditor?: (editorId: string) => void;
   /** Always-on scrollable Live Iso mode: dragging anywhere pans, scroll wheel pans, pinch zooms. */
   panOnly?: boolean;
+  /** Changes when the active runtime profile or state epoch switches; clears stale pinned inspectors. */
+  profileResetKey?: string;
 }
 
 function findSceneNode(nodes: DraggableNodeInfo[], nodeId: string): DraggableNodeInfo | undefined {
@@ -371,6 +373,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       preferredEditor = "auto",
       onChangePreferredEditor,
       panOnly = false,
+      profileResetKey,
     },
     ref
   ) {
@@ -472,6 +475,12 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         setPinnedModelTargetId(null);
       }
     }, [selectedRouteId]);
+
+    useEffect(() => {
+      setPinned(null);
+      setPinnedModelTargetId(null);
+      setHovered(null);
+    }, [profileResetKey]);
 
     // Preload the Anvil Packet Courier Bot 8-dir sprite atlas once and redraw when ready.
     useEffect(() => {

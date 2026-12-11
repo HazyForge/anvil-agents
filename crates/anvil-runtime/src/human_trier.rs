@@ -210,6 +210,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         default_node: Option<String>,
         browser_profile: String,
         linked_work_ids: Vec<String>,
+        dispatch_directive: String,
         observations: Arc<StdMutex<Vec<HumanTrierObservation>>>,
         steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>>,
         deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>>,
@@ -1145,6 +1146,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let rt = rt.clone();
                     let pid_opt = pid_opt.clone();
                     let linked_work_ids = linked_work_ids.clone();
+                    let dispatch_directive = dispatch_directive.clone();
                     let obs_ref = Arc::clone(&obs_ref);
                     let steps_ref = Arc::clone(&steps_ref);
                     let deployed_ref = Arc::clone(&deployed_ref);
@@ -1202,6 +1204,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             &steps_snap,
                             &open_questions,
                             recommended_focus.as_deref(),
+                            Some(&dispatch_directive),
                         );
 
                         if let Ok(mut slot) = deployed_ref.lock() {
@@ -1474,6 +1477,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             default_node.clone(),
             browser_profile,
             req.work_ids.clone(),
+            req.directive.clone(),
             Arc::clone(&observations),
             Arc::clone(&steps_taken),
             Arc::clone(&deployed_slot),
@@ -1603,6 +1607,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 &steps_snap,
                 &[],
                 None,
+                Some(&req.directive),
             );
             finalize_linked_trier_work_items(
                 &self.runtime,
@@ -1872,6 +1877,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
         // emitting a visual Docking Pad receipt for Iso Studio (without waking a duplicate PM turn).
         let pid = req.project_id.clone();
         let linked_work_ids = req.work_ids.clone();
+        let goal_for_packet = req.goal.clone();
         let out = match Self::run_trier_once(
             self.runtime.clone(),
             Arc::clone(&self.trier_agent),
@@ -1905,6 +1911,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
             &out.steps_taken,
             &[],
             None,
+            Some(&goal_for_packet),
         );
         let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
             signal_id: final_pkt_id.clone(),
@@ -1964,12 +1971,19 @@ pub fn render_feedback_packet_markdown(
     steps_taken: &[HumanTrierStepRecord],
     open_questions: &[String],
     recommended_focus: Option<&str>,
+    dispatch_directive: Option<&str>,
 ) -> String {
     let mut out = format!(
         "### Human Trier Feedback Packet `{packet_id}` — verdict=`{verdict}`\n\
          - **Tester Summary:** {}\n",
         summary.trim()
     );
+    if let Some(scope) = dispatch_directive.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "- **Original Dispatch Scope / Constraints:** {}\n",
+            truncate_chars(scope, 420)
+        ));
+    }
     if let Some(focus) = recommended_focus.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!("- **Recommended Focus:** {focus}\n"));
     }
@@ -2187,8 +2201,11 @@ mod tests {
             }],
             &["Should guest checkout remain enabled without email verification?".into()],
             Some("Fix mobile button overflow first"),
+            Some("Report findings only; do not edit files yet."),
         );
         assert!(md.contains("trier-pkt-abc123"));
+        assert!(md.contains("Original Dispatch Scope / Constraints"));
+        assert!(md.contains("do not edit files yet"));
         assert!(md.contains("Submit button clipped on mobile"));
         assert!(md.contains("Should guest checkout remain enabled"));
         assert!(md.contains("Step 1 [`open_target_app` · ok]"));

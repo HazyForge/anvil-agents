@@ -3021,3 +3021,183 @@ async fn structured_question_prompts_pm_auto_answer_builder_proxy_and_anvil_nati
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn follower_replicates_schedules_models_and_clean_profile_switches_and_reconciles_stalled_goal_dispatch() {
+    use anvil_projects::{Project, ProjectId, ScheduleTarget, ScheduledTask};
+    use anvil_protocol::{
+        GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto,
+        GoalDispatchDto, GoalDispatchStatus, ProfileSeedMode,
+    };
+
+    let dir_leader = temp_dir("qa-leader");
+    let dir_follower = temp_dir("qa-follower");
+
+    let leader = AnvilRuntime::start(test_config(Some(dir_leader.clone()), "node-leader"))
+        .await
+        .expect("start leader");
+    let follower = AnvilRuntime::start(test_config(Some(dir_follower.clone()), "node-follower"))
+        .await
+        .expect("start follower");
+
+    leader
+        .registry()
+        .register_project(Project::new("demo", "Demo"))
+        .await
+        .unwrap();
+    let mut rx = leader.subscribe();
+    let task = ScheduledTask::new_interval(
+        ProjectId::new("*"),
+        "Fleet Hygiene",
+        "Check scratch files",
+        3600,
+        ScheduleTarget::PingProject,
+    );
+    let task_id = task.id.clone();
+    leader.registry().upsert_scheduled_task(task).await.unwrap();
+    let mut ctx = anvil_tools::starter_context_templates()
+        .into_iter()
+        .next()
+        .expect("starter context template");
+    ctx.id = "qa-law".into();
+    leader
+        .registry()
+        .upsert_composable_context(ctx)
+        .await
+        .unwrap();
+    leader
+        .set_building_model("general_q", Some("gpt-6.2-sol"))
+        .unwrap();
+
+    let mut cfg = GoalDirectorConfigDto::default();
+    cfg.last_decision_summary = Some("Main-only decision".into());
+    leader.update_goal_director_config(cfg);
+
+    let goal = GlobalGoalDto {
+        id: "goal-test-1".into(),
+        title: "Idle Reviews".into(),
+        description: "Review docs".into(),
+        kind: GlobalGoalKind::Evergreen,
+        status: GlobalGoalStatus::Active,
+        priority: 20,
+        target_projects: vec!["*".into()],
+        excluded_projects: Vec::new(),
+        preferred_providers: Vec::new(),
+        preferred_harnesses: Vec::new(),
+        autonomy: GoalAutonomyMode::PreFlightVeto,
+        cooldown_secs: 1800,
+        last_dispatched_at: None,
+        dispatch_count: 1,
+        completed_count: 0,
+        vetoed_count: 0,
+        progress_notes: Vec::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    leader.upsert_global_goal(goal).unwrap();
+
+    let stalled = GoalDispatchDto {
+        id: "gd-stalled-1".into(),
+        goal_id: "goal-test-1".into(),
+        goal_title: "Idle Reviews".into(),
+        project_id: "demo".into(),
+        title: "Stalled auth review".into(),
+        prompt: "Review auth".into(),
+        provider: "anthropic-claude".into(),
+        window_id: Some("claude-seven_day".into()),
+        required_harness: "claude".into(),
+        required_model: None,
+        remaining_percent_at_plan: Some(80.0),
+        reset_after_secs_at_plan: Some(86400),
+        rationale: "Unused weekly quota".into(),
+        status: GoalDispatchStatus::Dispatched,
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(20),
+        execute_at: None,
+        dispatched_at: Some(chrono::Utc::now() - chrono::Duration::minutes(15)),
+        resolved_at: None,
+        resolution_note: None,
+        work_item_id: None,
+        signal_id: Some("sig-gd-test".into()),
+    };
+    leader.store().upsert_goal_dispatch(&stalled).unwrap();
+
+    let reconciled = leader.reconcile_stale_or_blocked_goal_dispatches().await;
+    assert_eq!(reconciled, 1);
+    assert!(
+        leader
+            .store()
+            .active_or_pending_goal_dispatches()
+            .unwrap()
+            .is_empty(),
+        "stalled dispatch must release concurrency slot"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    while let Ok(env) = rx.try_recv() {
+        let _ = follower.apply_replicated_event(env).await;
+    }
+    let follower_tasks = follower.registry().list_scheduled_tasks(None).await.unwrap();
+    assert!(
+        follower_tasks.iter().any(|t| t.id == task_id),
+        "expected ScheduledTaskChanged to replicate to follower"
+    );
+    let follower_ctxs = follower
+        .registry()
+        .list_composable_contexts()
+        .await
+        .unwrap();
+    assert!(
+        follower_ctxs.iter().any(|c| c.id == "qa-law"),
+        "expected ComposableContextChanged to replicate to follower"
+    );
+    assert_eq!(
+        follower
+            .building_models_snapshot()
+            .get("lane_q")
+            .map(String::as_str),
+        Some("gpt-6.2-sol"),
+        "expected BuildingModelsUpdated to replicate to follower"
+    );
+
+    leader
+        .create_profile(
+            "Clean QA".into(),
+            None,
+            Vec::new(),
+            ProfileSeedMode::Blank,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(leader.registry().list_projects().await.unwrap().is_empty());
+    assert!(leader.goal_director_config().last_decision_summary.is_none());
+
+    let blank_snap = leader.export_snapshot().await.unwrap();
+    follower.apply_snapshot(blank_snap).await.unwrap();
+    assert!(follower.registry().list_projects().await.unwrap().is_empty());
+    assert!(
+        follower
+            .registry()
+            .list_scheduled_tasks(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        follower
+            .registry()
+            .list_composable_contexts()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(follower.store().list_global_goals().unwrap().is_empty());
+    assert!(follower.goal_director_config().last_decision_summary.is_none());
+
+    leader.shutdown().await;
+    follower.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_leader);
+    let _ = std::fs::remove_dir_all(&dir_follower);
+}

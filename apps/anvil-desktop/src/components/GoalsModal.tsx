@@ -34,6 +34,19 @@ function fmtSecs(secs?: number | null): string {
   return `${Math.max(1, m)}m`;
 }
 
+function renderInlineDecisionMarkdown(text: string): React.ReactNode[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 function fmtCountdown(executeAt?: string | null, nowMs?: number): string {
   if (!executeAt) return "";
   const ts = Date.parse(executeAt);
@@ -230,7 +243,8 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
 
             {overview?.config.last_decision_summary && (
               <div className="probe-line">
-                <strong>Latest decision:</strong> {overview.config.last_decision_summary}
+                <strong>Latest decision:</strong>{" "}
+                {renderInlineDecisionMarkdown(overview.config.last_decision_summary)}
               </div>
             )}
 

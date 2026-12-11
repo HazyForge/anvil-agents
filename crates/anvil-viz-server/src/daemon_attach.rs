@@ -534,6 +534,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             enabled,
             fire_count,
             action,
+            ..
         } => vec![VizEvent::ScheduledTaskChanged {
             task_id: task_id.clone(),
             project_id: project_id.clone(),
