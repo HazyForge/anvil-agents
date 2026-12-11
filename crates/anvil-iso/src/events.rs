@@ -951,12 +951,20 @@ pub enum VizEvent {
     },
     /// Live status update from the cross-project Goal Director station (active goals, pending vetoes, sweep state).
     GoalDirectorStatus {
-        #[serde(default)]
-        enabled: bool,
-        #[serde(default)]
-        active_goals: usize,
-        #[serde(default)]
-        pending_vetos: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_goals: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_vetos: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_status: Option<String>,
         #[serde(default)]
         status: String,
         #[serde(default)]

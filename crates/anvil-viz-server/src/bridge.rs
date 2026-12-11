@@ -1666,42 +1666,11 @@ impl LiveBridge {
         days: u32,
     ) -> Result<anvil_protocol::GoalDirectorOverviewDto, String> {
         let Some(ref cli) = self.daemon_client else {
-            return Err("Global Goals & Goal Director require an attached anvil-agentd daemon".to_string());
+            return Err(
+                "Global Goals & Goal Director require an attached anvil-agentd daemon".to_string(),
+            );
         };
-        let ov = cli.goal_director_overview(days).await?;
-        let active_goals = ov
-            .goals
-            .iter()
-            .filter(|g| g.status == anvil_protocol::GlobalGoalStatus::Active)
-            .count();
-        let pending_vetos = ov
-            .dispatches
-            .iter()
-            .filter(|d| d.status.is_pending())
-            .count();
-        let viz = VizEvent::GoalDirectorStatus {
-            enabled: ov.config.enabled,
-            active_goals,
-            pending_vetos,
-            status: "synced".to_string(),
-            summary: ov
-                .config
-                .last_decision_summary
-                .clone()
-                .unwrap_or_default(),
-            model: None,
-            input_tokens: 0,
-            output_tokens: 0,
-        };
-        self.event_log.write().await.push(viz.clone());
-        let reg = self.registry().await;
-        let (global_context, global_context_prompt) = read_global(&reg).await;
-        let _ = self.wire_tx.send(ServerWireMsg::Event {
-            event: viz,
-            global_context_prompt,
-            global_context,
-        });
-        Ok(ov)
+        cli.goal_director_overview(days).await
     }
 
     pub async fn upsert_global_goal(

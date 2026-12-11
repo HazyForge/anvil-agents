@@ -44,6 +44,8 @@ import type {
   FileDiffPreviewViz,
   FileVisualDiff,
   GlobalProjectContextSnapshot,
+  GoalDirectorOverviewDto,
+  GoalDispatchStatus,
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
   LlmProviderStatus,
@@ -765,19 +767,23 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         ? (ev.completed_work_ids as string[])
         : [];
       const badge =
-        kind === "scheduler"
-          ? "SCHEDULER → DOCK"
-          : kind === "timer"
-            ? "TIMER → DOCK"
-            : kind === "agent"
-              ? "AGENT → DOCK"
-              : "HOOK → DOCK";
+        kind === "goal_director"
+          ? "GOAL DIRECTOR → DOCK"
+          : kind === "scheduler"
+            ? "SCHEDULER → DOCK"
+            : kind === "timer"
+              ? "TIMER → DOCK"
+              : kind === "agent"
+                ? "AGENT → DOCK"
+                : "HOOK → DOCK";
       const color =
-        kind === "scheduler" || kind === "timer"
-          ? "#1d4ed8"
-          : kind === "agent"
-            ? "#7e22ce"
-            : "#0e7490";
+        kind === "goal_director"
+          ? "#d97706"
+          : kind === "scheduler" || kind === "timer"
+            ? "#1d4ed8"
+            : kind === "agent"
+              ? "#7e22ce"
+              : "#0e7490";
       const tail =
         proposed.length > 0
           ? `proposes: ${proposed.join(", ")}`
@@ -787,6 +793,56 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
       return {
         badge,
         detail: `${pid} · ${label} (${reason}) → DOCK${tail ? ` · ${tail.slice(0, 96)}` : ""}`,
+        color,
+      };
+    }
+    case "goal_director_status": {
+      const status = (s("status") || "updated").toLowerCase();
+      const summary = s("summary");
+      const model = s("model");
+      const outTok = n("output_tokens");
+      const badge =
+        status === "started" || status === "calling"
+          ? "GOAL DIRECTOR · RUN"
+          : status === "completed"
+            ? "GOAL DIRECTOR · DONE"
+            : status === "failed"
+              ? "GOAL DIRECTOR · ERR"
+              : status === "pending_veto"
+                ? "GOAL VETO · COUNTDOWN"
+                : status === "awaiting_approval"
+                  ? "GOAL PROPOSAL"
+                  : status === "vetoed"
+                    ? "GOAL VETOED"
+                    : status === "dispatched"
+                      ? "GOAL DISPATCHED"
+                      : status === "goal_updated"
+                        ? "GLOBAL GOAL"
+                        : status === "goal_deleted"
+                          ? "GOAL DELETED"
+                          : status === "policy_updated"
+                            ? "GOAL POLICY"
+                            : "GOAL DIRECTOR";
+      const color =
+        status === "started" ||
+        status === "calling" ||
+        status === "pending_veto" ||
+        status === "awaiting_approval"
+          ? "#d97706"
+          : status === "completed"
+            ? "#15803d"
+            : status === "dispatched"
+              ? "#0284c7"
+              : status === "failed"
+                ? "#dc2626"
+                : status === "goal_updated"
+                  ? "#7c3aed"
+                  : "#475569";
+      const tokPart = outTok > 0 ? ` (${outTok} out)` : "";
+      const modelPart = model ? `${model}${tokPart} · ` : "";
+      return {
+        badge,
+        detail: `${modelPart}${summary ? summary.slice(0, 120) : status}`,
         color,
       };
     }
@@ -1586,22 +1642,34 @@ export default function App() {
   const [goalsRefreshNonce, setGoalsRefreshNonce] = useState(0);
   const [activeGoalsCount, setActiveGoalsCount] = useState(0);
   const [pendingGoalVetosCount, setPendingGoalVetosCount] = useState(0);
+  const [liveGoalDispatchStatuses, setLiveGoalDispatchStatuses] = useState<
+    Record<string, GoalDispatchStatus>
+  >({});
+
+  const applyGoalsOverviewState = useCallback((ov: GoalDirectorOverviewDto) => {
+    setActiveGoalsCount(ov.goals.filter((g) => g.status === "active").length);
+    setPendingGoalVetosCount(
+      ov.dispatches.filter(
+        (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
+      ).length
+    );
+    const statuses: Record<string, GoalDispatchStatus> = {};
+    for (const d of ov.dispatches) {
+      statuses[d.id] = d.status;
+    }
+    setLiveGoalDispatchStatuses(statuses);
+  }, []);
 
   const syncGoalsBadge = useCallback(async () => {
     try {
       const res = await bridgeApi.getGoalsOverview(7);
       if (res?.overview) {
-        setActiveGoalsCount(res.overview.goals.filter((g) => g.status === "active").length);
-        setPendingGoalVetosCount(
-          res.overview.dispatches.filter(
-            (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
-          ).length
-        );
+        applyGoalsOverviewState(res.overview);
       }
     } catch {
       // ignore offline
     }
-  }, []);
+  }, [applyGoalsOverviewState]);
 
   useEffect(() => {
     if (!connectedToRustServer) return;
@@ -5615,6 +5683,7 @@ export default function App() {
                                 {!textFallbackPreview && m.widgets && m.widgets.length > 0 && (
                                   <ChatWidgetList
                                     widgets={m.widgets}
+                                    liveGoalDispatchStatuses={liveGoalDispatchStatuses}
                                     onVetoGoalDispatch={async (dispatchId) => {
                                       await bridgeApi.vetoGoalDispatch(
                                         dispatchId,
@@ -6598,14 +6667,7 @@ export default function App() {
                       viewportRef.current?.focusNode("goal_director");
                     }}
                     onToast={showToast}
-                    onOverviewChanged={(ov) => {
-                      setActiveGoalsCount(ov.goals.filter((g) => g.status === "active").length);
-                      setPendingGoalVetosCount(
-                        ov.dispatches.filter(
-                          (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
-                        ).length
-                      );
-                    }}
+                    onOverviewChanged={applyGoalsOverviewState}
                   />
                 )}
 

@@ -2887,7 +2887,7 @@ impl AnvilRuntime {
                 }
                 if !out.content.trim().is_empty() {
                     updated_cfg.last_decision_summary =
-                        Some(out.content.trim().chars().take(280).collect());
+                        Some(truncate_summary_clean(out.content.trim(), 600));
                 }
                 let _ = self.update_goal_director_config(updated_cfg);
 
@@ -5606,7 +5606,9 @@ impl AnvilRuntime {
                 )
             }
             ClientRequest::UpsertGlobalGoal { goal } => match self.upsert_global_goal(goal) {
-                Ok(saved) => DaemonWireFrame::ok(req_id, ClientResponsePayload::GlobalGoal(saved)),
+                Ok(saved) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::GlobalGoal { goal: saved })
+                }
                 Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
             },
             ClientRequest::DeleteGlobalGoal { goal_id } => {
@@ -9724,6 +9726,23 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
         input_tokens: delivery.input_tokens,
         output_tokens: delivery.output_tokens,
     }
+}
+
+/// Truncate a summary string cleanly at a word boundary (up to `max_chars` Unicode scalar values),
+/// appending `…` when clipped so UI cards never end mid-word.
+fn truncate_summary_clean(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let slice: String = trimmed.chars().take(max_chars).collect();
+    if let Some(pos) = slice.rfind(|c: char| c.is_whitespace())
+        && pos > max_chars / 2
+    {
+        let clean = slice[..pos].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
+        return format!("{clean}…");
+    }
+    format!("{}…", slice.trim_end())
 }
 
 fn runtime_err_to_wire(err: RuntimeError) -> WireError {

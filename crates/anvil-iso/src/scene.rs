@@ -1131,6 +1131,8 @@ pub struct IsoSceneEngine {
     pub(crate) goal_director_active_goals: usize,
     pub(crate) goal_director_pending_vetos: usize,
     pub(crate) goal_director_summary: Option<String>,
+    pub(crate) goal_director_goal_statuses: BTreeMap<String, String>,
+    pub(crate) goal_director_dispatch_statuses: BTreeMap<String, String>,
     pub(crate) project_calls: BTreeMap<String, LlmCallSiteState>,
     pub(crate) project_tool_calls: Vec<ProjectToolCallViz>,
     pub(crate) factory_capability_calls: Vec<FactoryCapabilityCallViz>,
@@ -1201,6 +1203,8 @@ impl IsoSceneEngine {
             goal_director_active_goals: 0,
             goal_director_pending_vetos: 0,
             goal_director_summary: None,
+            goal_director_goal_statuses: BTreeMap::new(),
+            goal_director_dispatch_statuses: BTreeMap::new(),
             project_calls: BTreeMap::new(),
             project_tool_calls: Vec::new(),
             factory_capability_calls: Vec::new(),
@@ -2209,7 +2213,12 @@ impl IsoSceneEngine {
         self.unsure_call = LlmCallSiteState::default();
         self.ops_call = LlmCallSiteState::default();
         self.goal_director_call = LlmCallSiteState::default();
+        self.goal_director_enabled = true;
+        self.goal_director_active_goals = 0;
+        self.goal_director_pending_vetos = 0;
         self.goal_director_summary = None;
+        self.goal_director_goal_statuses.clear();
+        self.goal_director_dispatch_statuses.clear();
         self.project_calls.clear();
         self.project_tool_calls.clear();
         self.factory_capability_calls.clear();
@@ -4830,15 +4839,50 @@ impl IsoSceneEngine {
                 enabled,
                 active_goals,
                 pending_vetos,
+                goal_id,
+                goal_status,
+                dispatch_id,
+                dispatch_status,
                 status,
                 summary,
                 model,
                 input_tokens,
                 output_tokens,
             } => {
-                self.goal_director_enabled = enabled;
-                self.goal_director_active_goals = active_goals;
-                self.goal_director_pending_vetos = pending_vetos;
+                if let Some(en) = enabled {
+                    self.goal_director_enabled = en;
+                }
+                if let Some(gid) = goal_id {
+                    match goal_status.as_deref() {
+                        Some("deleted") | None => {
+                            self.goal_director_goal_statuses.remove(&gid);
+                        }
+                        Some(st) => {
+                            self.goal_director_goal_statuses.insert(gid, st.to_string());
+                        }
+                    }
+                    self.goal_director_active_goals = self
+                        .goal_director_goal_statuses
+                        .values()
+                        .filter(|s| s.as_str() == "active")
+                        .count();
+                } else if let Some(cnt) = active_goals {
+                    self.goal_director_active_goals = cnt;
+                }
+                if let Some(did) = dispatch_id {
+                    if let Some(st) = dispatch_status {
+                        self.goal_director_dispatch_statuses.insert(did, st);
+                    }
+                    self.goal_director_pending_vetos = self
+                        .goal_director_dispatch_statuses
+                        .values()
+                        .filter(|s| {
+                            matches!(s.as_str(), "pending_veto" | "awaiting_approval")
+                        })
+                        .count();
+                } else if let Some(cnt) = pending_vetos {
+                    self.goal_director_pending_vetos = cnt;
+                }
                 if !summary.trim().is_empty() {
                     self.goal_director_summary = Some(summary.clone());
                 }

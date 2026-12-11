@@ -89,6 +89,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     return map;
   }, [snapshot.messages]);
 
+  const liveGoalDispatchStatusById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of snapshot.goals_overview?.dispatches ?? []) {
+      map.set(d.id, d.status);
+    }
+    return map;
+  }, [snapshot.goals_overview]);
+
   const pendingForActiveChat = useMemo(
     () =>
       snapshot.pending_replies.filter(
@@ -441,59 +449,90 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                   supersededByStatus={supersededStatusByKey.get(w.receipt_key)}
                                   onSelectProject={onSelectProject}
                                 />
-                              ) : w.widget === "goal_dispatch_notice" ? (
-                                <div
-                                  key={w.dispatch_id}
-                                  className="queue-receipt-card"
-                                  style={{ borderColor: "#f59e0b" }}
-                                  role="status"
-                                >
-                                  <div className="queue-receipt-head">
-                                    <span className="queue-receipt-project-btn">
-                                      Goal Director · {w.goal_title}
-                                    </span>
-                                    <span className="receipt-pill">{w.status}</span>
-                                  </div>
-                                  <div className="queue-receipt-goal">
-                                    {w.title} → {w.project_id}
-                                  </div>
-                                  {w.rationale && (
-                                    <div className="queue-receipt-understood">{w.rationale}</div>
-                                  )}
-                                  <div className="queue-receipt-foot" style={{ gap: 8 }}>
-                                    <span className="queue-receipt-next">
-                                      {w.provider} · {w.required_harness}
-                                      {w.remaining_percent_label
-                                        ? ` · ${w.remaining_percent_label}`
-                                        : ""}
-                                    </span>
-                                    {(w.status === "pending_veto" ||
-                                      w.status === "awaiting_approval") && (
-                                      <span style={{ display: "inline-flex", gap: 6, marginLeft: "auto" }}>
-                                        {onVetoGoalDispatch && (
-                                          <button
-                                            type="button"
-                                            className="btn-ghost-sm"
-                                            style={{ color: "#ef4444" }}
-                                            onClick={() => void onVetoGoalDispatch(w.dispatch_id)}
-                                          >
-                                            Stop / Veto
-                                          </button>
-                                        )}
-                                        {onRunGoalDispatchNow && (
-                                          <button
-                                            type="button"
-                                            className="btn-primary-sm"
-                                            onClick={() => void onRunGoalDispatchNow(w.dispatch_id)}
-                                          >
-                                            Run Now
-                                          </button>
-                                        )}
+                              ) : w.widget === "goal_dispatch_notice" ? (() => {
+                                const liveStatus =
+                                  liveGoalDispatchStatusById.get(w.dispatch_id) ?? w.status;
+                                const isPending =
+                                  liveStatus === "pending_veto" ||
+                                  liveStatus === "awaiting_approval";
+                                const statusLabel =
+                                  liveStatus === "pending_veto"
+                                    ? "Pending veto"
+                                    : liveStatus === "awaiting_approval"
+                                    ? "Awaiting approval"
+                                    : liveStatus === "vetoed"
+                                    ? "Stopped / Vetoed"
+                                    : liveStatus === "dispatched"
+                                    ? "Dispatched"
+                                    : liveStatus === "completed"
+                                    ? "✓ Completed"
+                                    : liveStatus === "failed"
+                                    ? "Failed"
+                                    : liveStatus;
+                                return (
+                                  <div
+                                    key={w.dispatch_id}
+                                    className="queue-receipt-card"
+                                    style={{
+                                      borderColor: isPending
+                                        ? "#f59e0b"
+                                        : liveStatus === "completed"
+                                        ? "#22c55e"
+                                        : liveStatus === "dispatched"
+                                        ? "#38bdf8"
+                                        : undefined,
+                                    }}
+                                    role="status"
+                                  >
+                                    <div className="queue-receipt-head">
+                                      <span className="queue-receipt-project-btn">
+                                        Goal Director · {w.goal_title}
                                       </span>
+                                      <span className="receipt-pill">{statusLabel}</span>
+                                    </div>
+                                    <div className="queue-receipt-goal">
+                                      {w.title} → {w.project_id}
+                                    </div>
+                                    {w.rationale && (
+                                      <div className="queue-receipt-understood">{w.rationale}</div>
                                     )}
+                                    <div className="queue-receipt-foot" style={{ gap: 8 }}>
+                                      <span className="queue-receipt-next">
+                                        {w.provider} · {w.required_harness}
+                                        {w.remaining_percent_label
+                                          ? ` · ${w.remaining_percent_label}`
+                                          : ""}
+                                        {w.reset_countdown_label
+                                          ? ` · resets in ${w.reset_countdown_label}`
+                                          : ""}
+                                      </span>
+                                      {isPending && (
+                                        <span style={{ display: "inline-flex", gap: 6, marginLeft: "auto" }}>
+                                          {onVetoGoalDispatch && (
+                                            <button
+                                              type="button"
+                                              className="btn-ghost-sm"
+                                              style={{ color: "#ef4444" }}
+                                              onClick={() => void onVetoGoalDispatch(w.dispatch_id)}
+                                            >
+                                              Stop / Veto
+                                            </button>
+                                          )}
+                                          {onRunGoalDispatchNow && (
+                                            <button
+                                              type="button"
+                                              className="btn-primary-sm"
+                                              onClick={() => void onRunGoalDispatchNow(w.dispatch_id)}
+                                            >
+                                              Run Now
+                                            </button>
+                                          )}
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
-                                </div>
-                              ) : null
+                                );
+                              })() : null
                             )}
                           </div>
                         )}

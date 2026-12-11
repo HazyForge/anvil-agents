@@ -731,6 +731,93 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             bytes_transferred: *bytes_transferred as u64,
             sync_generation: env.cursor.seq,
         }],
+        DaemonEvent::GlobalGoalUpdated { goal } => vec![VizEvent::GoalDirectorStatus {
+            enabled: None,
+            active_goals: None,
+            pending_vetos: None,
+            goal_id: Some(goal.id.clone()),
+            goal_status: Some(goal.status.as_str().to_string()),
+            dispatch_id: None,
+            dispatch_status: None,
+            status: "goal_updated".to_string(),
+            summary: format!("{} ({})", goal.title, goal.status.as_str()),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }],
+        DaemonEvent::GlobalGoalDeleted { goal_id } => vec![VizEvent::GoalDirectorStatus {
+            enabled: None,
+            active_goals: None,
+            pending_vetos: None,
+            goal_id: Some(goal_id.clone()),
+            goal_status: Some("deleted".to_string()),
+            dispatch_id: None,
+            dispatch_status: None,
+            status: "goal_deleted".to_string(),
+            summary: format!("Removed Global Goal {goal_id}"),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }],
+        DaemonEvent::GoalDirectorConfigUpdated { config } => vec![VizEvent::GoalDirectorStatus {
+            enabled: Some(config.enabled),
+            active_goals: None,
+            pending_vetos: None,
+            goal_id: None,
+            goal_status: None,
+            dispatch_id: None,
+            dispatch_status: None,
+            status: "policy_updated".to_string(),
+            summary: config.last_decision_summary.clone().unwrap_or_else(|| {
+                format!(
+                    "Autopilot {} · veto {}s · reserve {:.0}%",
+                    if config.enabled { "ON" } else { "PAUSED" },
+                    config.veto_window_secs,
+                    config.reserve_floor_percent
+                )
+            }),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }],
+        DaemonEvent::GoalDispatchUpdated { dispatch } => vec![VizEvent::GoalDirectorStatus {
+            enabled: None,
+            active_goals: None,
+            pending_vetos: None,
+            goal_id: None,
+            goal_status: None,
+            dispatch_id: Some(dispatch.id.clone()),
+            dispatch_status: Some(dispatch.status.as_str().to_string()),
+            status: dispatch.status.as_str().to_string(),
+            summary: format!(
+                "{} → {} ({})",
+                dispatch.title, dispatch.project_id, dispatch.required_harness
+            ),
+            model: dispatch.required_model.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+        }],
+        DaemonEvent::GoalDirectorRunStatus {
+            status,
+            summary,
+            model,
+            input_tokens,
+            output_tokens,
+            ..
+        } => vec![VizEvent::GoalDirectorStatus {
+            enabled: None,
+            active_goals: None,
+            pending_vetos: None,
+            goal_id: None,
+            goal_status: None,
+            dispatch_id: None,
+            dispatch_status: None,
+            status: status.clone(),
+            summary: summary.clone(),
+            model: model.clone(),
+            input_tokens: *input_tokens,
+            output_tokens: *output_tokens,
+        }],
         DaemonEvent::VizTelemetry { kind, payload } => match kind.as_str() {
             "categorizer_event" => serde_json::from_value::<CategorizerEvent>(payload.clone())
                 .ok()
@@ -914,36 +1001,14 @@ where
                                 DaemonEvent::GlobalGoalUpdated { .. }
                                 | DaemonEvent::GlobalGoalDeleted { .. }
                                 | DaemonEvent::GoalDirectorConfigUpdated { .. }
-                                | DaemonEvent::GoalDispatchUpdated { .. } => {
+                                | DaemonEvent::GoalDispatchUpdated { .. }
+                                | DaemonEvent::GoalDirectorRunStatus { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
                                     }
-                                    on_update(DaemonPumpUpdate::GoalsChanged).await;
-                                }
-                                DaemonEvent::GoalDirectorRunStatus {
-                                    status,
-                                    summary,
-                                    model,
-                                    input_tokens,
-                                    output_tokens,
-                                    ..
-                                } => {
-                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
-                                        cursor = envelope.cursor;
+                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
                                     }
-                                    on_update(DaemonPumpUpdate::Viz(
-                                        VizEvent::GoalDirectorStatus {
-                                            enabled: true,
-                                            active_goals: 0,
-                                            pending_vetos: 0,
-                                            status: status.clone(),
-                                            summary: summary.clone(),
-                                            model: model.clone(),
-                                            input_tokens: *input_tokens,
-                                            output_tokens: *output_tokens,
-                                        },
-                                    ))
-                                    .await;
                                     on_update(DaemonPumpUpdate::GoalsChanged).await;
                                 }
                                 DaemonEvent::BuildingModelsUpdated { models } => {

@@ -703,7 +703,9 @@ pub enum ClientResponsePayload {
     SubscriptionQuotas(SubscriptionQuotasSnapshot),
     NodeResources(ClusterResourcesSnapshot),
     GoalDirectorOverview(GoalDirectorOverviewDto),
-    GlobalGoal(GlobalGoalDto),
+    GlobalGoal {
+        goal: GlobalGoalDto,
+    },
     GoalDirectorConfig(GoalDirectorConfigDto),
     GoalDispatch(GoalDispatchDto),
     DailyUsageAnalytics(DailyUsageAnalyticsDto),

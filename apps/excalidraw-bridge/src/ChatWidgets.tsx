@@ -220,12 +220,34 @@ ProjectQueueReceiptCard.displayName = "ProjectQueueReceiptCard";
 
 interface GoalDispatchCardProps {
   notice: GoalDispatchNoticeWidget;
+  liveStatus?: GoalDispatchStatus;
   onVeto?: (dispatchId: string) => Promise<void> | void;
   onRunNow?: (dispatchId: string) => Promise<void> | void;
 }
 
+function goalDispatchStatusLabel(status: GoalDispatchStatus, countdownText: string): string {
+  switch (status) {
+    case "pending_veto":
+      return countdownText ? `Starts in ${countdownText}` : "Pending veto";
+    case "awaiting_approval":
+      return "Awaiting approval";
+    case "dispatched":
+      return "Dispatched";
+    case "completed":
+      return "✓ Completed";
+    case "vetoed":
+      return "Stopped / Vetoed";
+    case "failed":
+      return "Failed";
+    case "skipped":
+      return "Skipped";
+    default:
+      return status;
+  }
+}
+
 const GoalDispatchNoticeCard: React.FC<GoalDispatchCardProps> = React.memo(
-  ({ notice, onVeto, onRunNow }) => {
+  ({ notice, liveStatus, onVeto, onRunNow }) => {
     const [nowMs, setNowMs] = useState(() => Date.now());
     const [busyAction, setBusyAction] = useState<"veto" | "run" | null>(null);
     const [localStatus, setLocalStatus] = useState<GoalDispatchStatus>(notice.status);
@@ -234,8 +256,9 @@ const GoalDispatchNoticeCard: React.FC<GoalDispatchCardProps> = React.memo(
       setLocalStatus(notice.status);
     }, [notice.status]);
 
+    const effectiveStatus: GoalDispatchStatus = liveStatus ?? localStatus;
     const execMs = notice.execute_at ? Date.parse(notice.execute_at) : NaN;
-    const isPendingVeto = localStatus === "pending_veto" && Number.isFinite(execMs);
+    const isPendingVeto = effectiveStatus === "pending_veto" && Number.isFinite(execMs);
     const remainingSec = isPendingVeto ? Math.max(0, Math.ceil((execMs - nowMs) / 1000)) : 0;
 
     useEffect(() => {
@@ -252,14 +275,44 @@ const GoalDispatchNoticeCard: React.FC<GoalDispatchCardProps> = React.memo(
         : "";
 
     const canAct =
-      (localStatus === "pending_veto" && remainingSec > 0) ||
-      localStatus === "awaiting_approval";
+      (effectiveStatus === "pending_veto" && remainingSec > 0) ||
+      effectiveStatus === "awaiting_approval";
+    const isCompleted = effectiveStatus === "completed";
+    const isDispatched = effectiveStatus === "dispatched";
+    const isFailed = effectiveStatus === "failed";
+    const badgeBg = canAct
+      ? "#fef3c7"
+      : isCompleted
+      ? "#dcfce7"
+      : isDispatched
+      ? "#e0f2fe"
+      : isFailed
+      ? "#fee2e2"
+      : "#f1f5f9";
+    const badgeColor = canAct
+      ? "#92400e"
+      : isCompleted
+      ? "#166534"
+      : isDispatched
+      ? "#075985"
+      : isFailed
+      ? "#991b1b"
+      : "#475569";
+    const badgeBorder = canAct
+      ? "#f59e0b"
+      : isCompleted
+      ? "#22c55e"
+      : isDispatched
+      ? "#38bdf8"
+      : isFailed
+      ? "#ef4444"
+      : "#cbd5e1";
 
     return (
       <div
         className="queue-receipt-card"
         style={{
-          borderColor: canAct ? "#d97706" : "#94a3b8",
+          borderColor: canAct ? "#d97706" : badgeBorder,
           background: canAct ? "rgba(254, 243, 199, 0.55)" : undefined,
         }}
         role="status"
@@ -268,7 +321,7 @@ const GoalDispatchNoticeCard: React.FC<GoalDispatchCardProps> = React.memo(
           <span className="queue-receipt-project">
             <span
               className="queue-receipt-dot"
-              style={{ background: canAct ? "#d97706" : "#64748b" }}
+              style={{ background: canAct ? "#d97706" : badgeColor }}
               aria-hidden="true"
             />
             <span>Goal Director · {notice.goal_title}</span>
@@ -276,16 +329,12 @@ const GoalDispatchNoticeCard: React.FC<GoalDispatchCardProps> = React.memo(
           <span
             className="queue-receipt-badge"
             style={{
-              background: canAct ? "#fef3c7" : "#f1f5f9",
-              color: canAct ? "#92400e" : "#475569",
-              borderColor: canAct ? "#f59e0b" : "#cbd5e1",
+              background: badgeBg,
+              color: badgeColor,
+              borderColor: badgeBorder,
             }}
           >
-            {localStatus === "pending_veto"
-              ? `Starts in ${countdownText}`
-              : localStatus === "awaiting_approval"
-              ? "Awaiting approval"
-              : localStatus}
+            {goalDispatchStatusLabel(effectiveStatus, countdownText)}
           </span>
         </div>
         <div className="queue-receipt-goal">
@@ -350,12 +399,13 @@ GoalDispatchNoticeCard.displayName = "GoalDispatchNoticeCard";
 
 interface ChatWidgetListProps {
   widgets: ChatWidget[];
+  liveGoalDispatchStatuses?: Record<string, GoalDispatchStatus>;
   onVetoGoalDispatch?: (dispatchId: string) => Promise<void> | void;
   onExecuteGoalDispatchNow?: (dispatchId: string) => Promise<void> | void;
 }
 
 export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
-  ({ widgets, onVetoGoalDispatch, onExecuteGoalDispatchNow }) => {
+  ({ widgets, liveGoalDispatchStatuses, onVetoGoalDispatch, onExecuteGoalDispatchNow }) => {
     if (widgets.length === 0) return null;
     return (
       <div className="chat-widget-list">
@@ -368,6 +418,7 @@ export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
                 <GoalDispatchNoticeCard
                   key={w.dispatch_id}
                   notice={w}
+                  liveStatus={liveGoalDispatchStatuses?.[w.dispatch_id]}
                   onVeto={onVetoGoalDispatch}
                   onRunNow={onExecuteGoalDispatchNow}
                 />

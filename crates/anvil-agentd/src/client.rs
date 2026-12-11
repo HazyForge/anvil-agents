@@ -754,7 +754,7 @@ impl DaemonClient {
         {
             DaemonWireFrame::Response {
                 ok: true,
-                payload: Some(ClientResponsePayload::GlobalGoal(saved)),
+                payload: Some(ClientResponsePayload::GlobalGoal { goal: saved }),
                 ..
             } => Ok(saved),
             DaemonWireFrame::Response {

@@ -253,3 +253,218 @@ fn browser_cua_handoff_and_peer_rpc_roundtrip() {
         serde_json::from_str(&resp_json).expect("decode rpc resp");
     assert_eq!(resp_back, rpc_resp);
 }
+
+#[test]
+fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
+    use anvil_protocol::{
+        ChatWidgetDto, ClientRequest, ClientResponsePayload, DailyModelUsageDto,
+        DailyProviderUsageDto, DailyUsageAnalyticsDto, DaemonEvent, DaemonWireFrame,
+        GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode,
+        GoalDirectorConfigDto, GoalDirectorOverviewDto, GoalDispatchDto,
+        GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
+        ProviderPaceInsightDto, SubscriptionTopic,
+    };
+
+    let now = Utc::now();
+    let goal = GlobalGoalDto {
+        id: "goal-roundtrip1".into(),
+        title: "Idle Code & Docs Review".into(),
+        description: "Review random modules and docs when quota would otherwise expire.".into(),
+        kind: GlobalGoalKind::Evergreen,
+        status: GlobalGoalStatus::Active,
+        priority: 20,
+        target_projects: vec!["*".into()],
+        excluded_projects: Vec::new(),
+        preferred_providers: vec!["anthropic-claude".into()],
+        preferred_harnesses: vec!["claude".into()],
+        autonomy: GoalAutonomyMode::PreFlightVeto,
+        cooldown_secs: 1800,
+        dispatch_count: 1,
+        completed_count: 0,
+        vetoed_count: 0,
+        last_dispatched_at: Some(now),
+        progress_notes: vec![GoalProgressNoteDto {
+            id: "gn-1".into(),
+            timestamp: now,
+            kind: "planned".into(),
+            project_id: Some("hazy-trade".into()),
+            provider: Some("anthropic-claude".into()),
+            harness: Some("claude".into()),
+            model: None,
+            summary: "Staged contributor test doc verification".into(),
+        }],
+        created_at: now,
+        updated_at: now,
+    };
+    let config = GoalDirectorConfigDto {
+        last_decision_summary: Some("Staged one task on hazy-trade.".into()),
+        ..GoalDirectorConfigDto::default()
+    };
+    let dispatch = GoalDispatchDto {
+        id: "gd-roundtrip1".into(),
+        goal_id: goal.id.clone(),
+        goal_title: goal.title.clone(),
+        project_id: "hazy-trade".into(),
+        title: "Verify offline test instructions".into(),
+        prompt: "Check README test commands.".into(),
+        provider: "anthropic-claude".into(),
+        window_id: Some("claude-seven_day".into()),
+        required_harness: "claude".into(),
+        required_model: None,
+        rationale: "78% weekly quota unused before reset.".into(),
+        status: GoalDispatchStatus::PendingVeto,
+        created_at: now,
+        execute_at: Some(now + chrono::Duration::seconds(300)),
+        dispatched_at: None,
+        resolved_at: None,
+        resolution_note: None,
+        signal_id: None,
+        work_item_id: None,
+        remaining_percent_at_plan: Some(80.2),
+        reset_after_secs_at_plan: Some(97_000),
+    };
+    let analytics = DailyUsageAnalyticsDto {
+        generated_at: now,
+        days: 7,
+        provider_daily: vec![DailyProviderUsageDto {
+            date: "2026-12-11".into(),
+            provider: "anthropic-claude".into(),
+            window_id: "claude-seven_day".into(),
+            window_kind: "weekly".into(),
+            samples_count: 4,
+            min_remaining_percent: 80.2,
+            max_remaining_percent: 82.2,
+            latest_remaining_percent: 80.2,
+            estimated_used_delta_percent: 2.0,
+            resets_detected: 0,
+            latest_resets_at: None,
+            latest_reset_after_secs: Some(97_000),
+        }],
+        model_daily: vec![DailyModelUsageDto {
+            date: "2026-12-11".into(),
+            provider: "openai-codex".into(),
+            harness: "ctrl:goal_director".into(),
+            model: "gpt-6.2-astra".into(),
+            runs_count: 1,
+            input_tokens: 26_897,
+            output_tokens: 390,
+            cached_input_tokens: 0,
+        }],
+        pace_insights: vec![ProviderPaceInsightDto {
+            provider: "anthropic-claude".into(),
+            display_name: "Anthropic Claude".into(),
+            harnesses: vec!["claude".into()],
+            window_id: "claude-seven_day".into(),
+            window_label: "7-Day All Models".into(),
+            window_kind: "weekly".into(),
+            remaining_percent: 80.2,
+            used_percent: 19.8,
+            resets_at: None,
+            reset_after_secs: Some(97_000),
+            today_burn_percent: 2.0,
+            avg_daily_burn_percent_7d: 2.0,
+            projected_unspent_at_reset_percent: Some(77.9),
+            above_reserve_floor: true,
+        }],
+    };
+    let overview = GoalDirectorOverviewDto {
+        config: config.clone(),
+        goals: vec![goal.clone()],
+        dispatches: vec![dispatch.clone()],
+        analytics: analytics.clone(),
+        cluster_idle: true,
+        idle_secs: 4200,
+        active_builders_count: 0,
+    };
+
+    // Every ClientResponsePayload wrapped in DaemonWireFrame must roundtrip cleanly
+    // (specifically catches duplicate `kind` tag collisions like GlobalGoalDto.kind).
+    let frames = vec![
+        DaemonWireFrame::ok("r1", ClientResponsePayload::GlobalGoal { goal: goal.clone() }),
+        DaemonWireFrame::ok("r2", ClientResponsePayload::GoalDirectorOverview(overview)),
+        DaemonWireFrame::ok("r3", ClientResponsePayload::GoalDirectorConfig(config.clone())),
+        DaemonWireFrame::ok("r4", ClientResponsePayload::GoalDispatch(dispatch.clone())),
+        DaemonWireFrame::ok("r5", ClientResponsePayload::DailyUsageAnalytics(analytics)),
+    ];
+    for frame in frames {
+        let json = serde_json::to_string(&frame).expect("encode goal response frame");
+        let back: DaemonWireFrame =
+            serde_json::from_str(&json).expect("decode goal response frame");
+        assert_eq!(back, frame);
+    }
+
+    // ClientRequest variants roundtrip
+    let reqs = vec![
+        ClientRequest::GetGoalDirectorOverview { days: 7 },
+        ClientRequest::UpsertGlobalGoal { goal: goal.clone() },
+        ClientRequest::DeleteGlobalGoal {
+            goal_id: goal.id.clone(),
+        },
+        ClientRequest::UpdateGoalDirectorConfig {
+            config: config.clone(),
+        },
+        ClientRequest::TriggerGoalDirectorSweep {
+            reason: Some("manual".into()),
+            force: true,
+        },
+        ClientRequest::VetoGoalDispatch {
+            dispatch_id: dispatch.id.clone(),
+            reason: Some("testing".into()),
+        },
+        ClientRequest::ExecuteGoalDispatchNow {
+            dispatch_id: dispatch.id.clone(),
+        },
+        ClientRequest::GetDailyUsageAnalytics { days: 7 },
+    ];
+    for req in reqs {
+        let json = serde_json::to_string(&req).expect("encode goal client request");
+        let back: ClientRequest =
+            serde_json::from_str(&json).expect("decode goal client request");
+        assert_eq!(back, req);
+    }
+
+    // DaemonEvent variants + ChatWidgetDto::GoalDispatchNotice roundtrip
+    let widget = ChatWidgetDto::GoalDispatchNotice(GoalDispatchNoticeDto {
+        dispatch_id: dispatch.id.clone(),
+        goal_id: goal.id.clone(),
+        goal_title: goal.title.clone(),
+        project_id: dispatch.project_id.clone(),
+        title: dispatch.title.clone(),
+        provider: dispatch.provider.clone(),
+        required_harness: dispatch.required_harness.clone(),
+        required_model: None,
+        rationale: dispatch.rationale.clone(),
+        status: GoalDispatchStatus::PendingVeto,
+        execute_at: dispatch.execute_at,
+        remaining_percent_label: Some("80% left".into()),
+        reset_countdown_label: Some("1d 3h".into()),
+    });
+    let wjson = serde_json::to_string(&widget).expect("encode goal notice widget");
+    let wback: ChatWidgetDto = serde_json::from_str(&wjson).expect("decode goal notice widget");
+    assert_eq!(wback, widget);
+
+    let events = vec![
+        DaemonEvent::GlobalGoalUpdated { goal: goal.clone() },
+        DaemonEvent::GlobalGoalDeleted {
+            goal_id: goal.id.clone(),
+        },
+        DaemonEvent::GoalDirectorConfigUpdated { config },
+        DaemonEvent::GoalDispatchUpdated { dispatch },
+        DaemonEvent::GoalDirectorRunStatus {
+            run_id: "gd-sweep-1".into(),
+            status: "completed".into(),
+            summary: "Staged 1 dispatch".into(),
+            provider: Some("anthropic-claude".into()),
+            model: Some("gpt-6.2-astra".into()),
+            input_tokens: 1000,
+            output_tokens: 100,
+        },
+    ];
+    for ev in events {
+        assert_eq!(ev.topic(), SubscriptionTopic::Projects);
+        assert!(ev.is_durable());
+        let json = serde_json::to_string(&ev).expect("encode goal event");
+        let back: DaemonEvent = serde_json::from_str(&json).expect("decode goal event");
+        assert_eq!(back, ev);
+    }
+}

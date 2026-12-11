@@ -430,7 +430,10 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                       <div>
                         <div className="telemetry-title">{p.display_name}</div>
                         <div className="telemetry-sub">
-                          {p.window_label} · resets in {fmtSecs(p.reset_after_secs)}
+                          {p.window_label}
+                          {typeof p.reset_after_secs === "number" && p.reset_after_secs > 0
+                            ? ` · resets in ${fmtSecs(p.reset_after_secs)}`
+                            : ""}
                         </div>
                       </div>
                       <span className="mono-chip">{Math.round(p.remaining_percent)}% left</span>

@@ -5884,6 +5884,8 @@ impl IsoSceneEngine {
             format!("{} VETO COUNTDOWN", self.goal_director_pending_vetos)
         } else if !self.goal_director_enabled {
             "PAUSED".to_string()
+        } else if self.goal_director_active_goals == 1 {
+            "1 GOAL ACTIVE".to_string()
         } else {
             format!("{} GOALS ACTIVE", self.goal_director_active_goals)
         };
@@ -5981,7 +5983,7 @@ impl IsoSceneEngine {
             MiniFactoryToolBoardSpec {
                 factory: HarnessFactoryId::GoalDirector,
                 node_id: "goal_director",
-                deck_origin: goal_director_cell.add(1.9, 8.4, 0.0),
+                deck_origin: goal_director_cell.add(0.68, 8.4, 0.0),
                 llm_anchor: goal_director_cell.add(6.9, 3.9, 4.1),
                 accent: "#d97706",
                 llm_state: &self.goal_director_call,

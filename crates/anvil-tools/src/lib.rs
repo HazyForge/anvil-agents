@@ -888,10 +888,10 @@ pub enum SystemOpsTool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalDirectorTool {
-    // Row 0 — Read-Only Global Goals, Daily Usage & Idle Inspection
+    // Row 0 — Read-Only Inspection & Goal Ledger Management (5 cols)
     #[tool(
         name = "inspect_global_goals",
-        label = "goals?",
+        label = "goal",
         group = Inspect,
         target = GoalLedger,
         row = 0,
@@ -902,7 +902,7 @@ pub enum GoalDirectorTool {
     InspectGlobalGoals,
     #[tool(
         name = "inspect_quota_and_daily_usage",
-        label = "quota+",
+        label = "q7d",
         group = Inspect,
         target = ClusterMesh,
         row = 0,
@@ -913,7 +913,7 @@ pub enum GoalDirectorTool {
     InspectQuotaAndDailyUsage,
     #[tool(
         name = "inspect_cluster_idle_state",
-        label = "idle?",
+        label = "idle",
         group = Inspect,
         target = ClusterMesh,
         row = 0,
@@ -922,72 +922,70 @@ pub enum GoalDirectorTool {
         desc = "Inspect cluster idle duration, active builders, node CPU/RAM/disk health, and per-project stack idle status + recent completed work."
     )]
     InspectClusterIdleState,
-
-    // Row 1 — Goal Management
     #[tool(
         name = "upsert_global_goal",
-        label = "+goal",
+        label = "+add",
         group = Goals,
         target = GoalLedger,
-        row = 1,
-        col = 0,
+        row = 0,
+        col = 3,
         mutates_stack = true,
         desc = "Create or update a cross-project Global Goal (milestone or evergreen, priority, target projects or *, preferred providers/harnesses, autonomy mode, cooldown)."
     )]
     UpsertGlobalGoal,
     #[tool(
         name = "update_global_goal_status",
-        label = "gStat",
+        label = "stat",
         group = Goals,
         target = GoalLedger,
-        row = 1,
-        col = 1,
+        row = 0,
+        col = 4,
         mutates_stack = true,
         desc = "Pause, resume, mark achieved, archive, or append a progress reflection note to an existing Global Goal."
     )]
     UpdateGlobalGoalStatus,
+
+    // Row 1 — Deletion, Dynamic Dispatch, Pre-Flight Veto & Policy Control (4 cols)
     #[tool(
         name = "delete_global_goal",
-        label = "delG",
+        label = "del",
         group = Goals,
         target = GoalLedger,
         row = 1,
-        col = 2,
+        col = 0,
         mutates_stack = true,
         desc = "Delete an existing Global Goal by ID."
     )]
     DeleteGlobalGoal,
-
-    // Row 2 — Dynamic Dispatch, Pre-Flight Veto & Policy Control
     #[tool(
         name = "stage_goal_dispatch",
-        label = "stage!",
+        label = "plan",
         group = Builder,
         target = TodoStack,
-        row = 2,
-        col = 0,
+        row = 1,
+        col = 1,
         mutates_stack = true,
         desc = "Stage a concrete work slice for an active Global Goal on an eligible project pinned to a specific expiring provider/harness, posting a pre-flight veto notice (5-minute default countdown) to chat so the user can stop it or let it run."
     )]
     StageGoalDispatch,
     #[tool(
         name = "manage_goal_dispatch",
-        label = "veto!",
+        label = "veto",
         group = Control,
         target = OutboundBus,
-        row = 2,
-        col = 1,
+        row = 1,
+        col = 2,
         mutates_stack = true,
         desc = "Veto/cancel a pending pre-flight Goal Director dispatch (e.g. when the user says stop/cancel) or execute it immediately without waiting for the countdown."
     )]
     ManageGoalDispatch,
     #[tool(
         name = "update_goal_director_policy",
-        label = "pol!",
+        label = "pol",
         group = Config,
         target = RuntimeConfig,
-        row = 2,
-        col = 2,
+        row = 1,
+        col = 3,
         mutates_stack = true,
         desc = "Update Goal Director autopilot settings (enabled, veto_window_secs, evaluation_interval_secs, idle_grace_secs, reserve_floor_percent, max_concurrent_goal_runs, allow_busy_projects) or defer the next evaluation dynamically."
     )]

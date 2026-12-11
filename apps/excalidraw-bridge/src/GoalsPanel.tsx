@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { bridgeApi } from "./client";
 import type {
   GlobalGoalDto,
@@ -75,6 +75,16 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const [policyDraft, setPolicyDraft] = useState<GoalDirectorConfigDto | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
+  // Keep callback refs stable so parent re-renders never trigger redundant GET /api/goals loops.
+  const onToastRef = useRef(onToast);
+  const onOverviewChangedRef = useRef(onOverviewChanged);
+  useEffect(() => {
+    onToastRef.current = onToast;
+  }, [onToast]);
+  useEffect(() => {
+    onOverviewChangedRef.current = onOverviewChanged;
+  }, [onOverviewChanged]);
+
   const loadOverview = useCallback(async () => {
     if (!connected) return;
     setLoading(true);
@@ -83,14 +93,14 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
       if (res?.overview) {
         setOverview(res.overview);
         setPolicyDraft(res.overview.config);
-        onOverviewChanged?.(res.overview);
+        onOverviewChangedRef.current?.(res.overview);
       }
     } catch (e) {
-      onToast(`Failed to load Global Goals: ${String(e)}`);
+      onToastRef.current(`Failed to load Global Goals: ${String(e)}`);
     } finally {
       setLoading(false);
     }
-  }, [connected, onOverviewChanged, onToast]);
+  }, [connected]);
 
   useEffect(() => {
     void loadOverview();
@@ -723,13 +733,24 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   fontSize: 11,
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "flex-start",
+                    gap: 8,
+                  }}
+                >
                   <strong>
                     {p.display_name} · {p.window_label}
                   </strong>
-                  <span>
-                    {Math.round(p.remaining_percent)}% left · resets in{" "}
-                    {fmtSecs(p.reset_after_secs)}
+                  <span style={{ textAlign: "right", whiteSpace: "nowrap", flexShrink: 0 }}>
+                    <strong>{Math.round(p.remaining_percent)}% left</strong>
+                    {typeof p.reset_after_secs === "number" && p.reset_after_secs > 0 && (
+                      <div style={{ fontSize: 10, color: "#64748b" }}>
+                        resets in {fmtSecs(p.reset_after_secs)}
+                      </div>
+                    )}
                   </span>
                 </div>
                 <div style={{ color: "#475569", marginTop: 2 }}>
@@ -771,8 +792,16 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   <span>
                     <code>{m.date}</code> · {m.harness} · <strong>{m.model}</strong>
                   </span>
-                  <span style={{ fontFamily: "monospace", color: "#475569" }}>
-                    {m.runs_count}r · {fmtTokens(m.input_tokens)}in/{fmtTokens(m.output_tokens)}out
+                  <span
+                    style={{
+                      fontFamily: "monospace",
+                      color: "#475569",
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {m.runs_count} {m.runs_count === 1 ? "run" : "runs"} · {fmtTokens(m.input_tokens)}{" "}
+                    in / {fmtTokens(m.output_tokens)} out
                   </span>
                 </div>
               ))}
