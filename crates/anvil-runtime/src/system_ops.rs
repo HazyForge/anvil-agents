@@ -107,12 +107,13 @@ Core Principles:
    - Always leave your final turn to emit a crisp report starting with:
      - `READY:` (with verified tool paths/versions, any synced dependency paths, AND which coding harness passed a **real live 1-turn check**), OR
      - `MANUAL_BLOCKER:` (with verbatim live-check failure, what you already started/prepared on `target_node`, the **exact live device code**, **clickable verification/OAuth URL**, and opened **Live Browser Handoff `session_id`** so the user can finish with one click!).
-8. Internal Runtime Configuration, Application-Level Composable Contexts, Global Scheduler & Capabilities:
-   - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
+8. Internal Runtime Configuration, Application-Level Composable Contexts, Global Scheduler, Telemetry Watch & Capabilities:
+   - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, harness session persistence, and deterministic resource/quota watcher thresholds (`telemetry_watch`: `telemetry_watch_enabled`, `resource_poll_secs`, `quota_poll_secs`, `quota_remaining_warn_percent`, `disk_free_warn_percent`, `mem_used_warn_percent`, `cpu_used_warn_percent`, `consecutive_samples_required`, `hysteresis_buffer_percent`, `cooldown_secs`).
    - Use `manage_composable_contexts` whenever the user asks to list, create, update, enable/disable, delete, preview, or apply application-level Composable Contexts (Laws/Processes like `direct-to-master`, Guardrails/Cautions like `pause-when-unsure`, Guidance, bundled Skills) or per-project context/isolation policies (`strict` clean default, `project_only` Anvil-controlled root `AGENTS.md`, `host_default`).
    - Use `manage_schedules` whenever the user asks to list, create, update, pause/resume, manually fire, or delete Global Scheduler timers — especially **all-projects (`project_id="*"`)** recurring pings (e.g. proactive old-file cleanup, branch/worktree hygiene, periodic health checks) with optional `excluded_projects`. Prefer `target_agent_id=null` (`PingProject`) when projects need builders on local or remote nodes to inspect/clean workspaces, and set `skip_if_unchanged=false` when the timer should fire on wall-clock cadence even if no local git/stack change was detected (such as remote-host workspaces or age-based file sweeps).
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
    - Use `inspect_subscription_quotas` (read-only) whenever the user asks about remaining subscription quota percentages, reset times, or credits across Google AI Ultra (`agy`/`pi`), OpenAI Codex (`codex`/`pi`), or Anthropic Claude (`claude`). Use `inspect_node_resources` (read-only) whenever the user asks about CPU %, load average, RAM, disk free %, or active builder counts across `ubuntu-wsl`, `archlinux`, or other cluster nodes. Both tools are purely informational — report exact figures honestly and never auto-downgrade or block user choices.
+   - When woken automatically by the deterministic threshold watcher (`topic="telemetry_threshold_alert"`), treat the wakeup as **strictly advisory**: NEVER silently downgrade models, switch harnesses, kill active builders, or mutate project state. Give the user a crisp 3-6 line heads-up stating the exact breached threshold, which other node or subscription currently has headroom, and one optional recommendation they can choose if desired.
 9. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
 
 /// Diagnostic probe result returned by [`PeerOpsPort::probe_peer`].
@@ -590,6 +591,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                         let devices = rt.store().list_devices().unwrap_or_default();
                         let hooks = rt.store().list_notification_hooks().unwrap_or_default();
                         let ops_policy = rt.ops_policy_summary();
+                        let telemetry_watch = rt.telemetry_watch_config();
                         let payload = json!({
                             "node": health.node,
                             "role": health.role,
@@ -598,6 +600,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "default_peer_port": rt.default_peer_port(),
                             "cluster_token_configured": rt.has_cluster_token(),
                             "ops_code_policy": ops_policy,
+                            "telemetry_watch": telemetry_watch,
                             "burst_config": {
                                 "quiet_window_ms": burst.quiet_window.as_millis() as u64,
                                 "max_window_ms": burst.max_window.as_millis() as u64,
@@ -640,7 +643,17 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "max_window_ms": { "type": ["integer", "null"], "description": "Burst max window in ms (e.g. 6000)." },
                             "max_messages": { "type": ["integer", "null"], "description": "Max messages per burst (e.g. 4)." },
                             "checkpoint_interval_secs": { "type": ["integer", "null"], "description": "Periodic builder checkpoint interval in seconds (0 disables)." },
-                            "codex_persist_external_sessions": { "type": ["boolean", "null"], "description": "Whether Codex persists Anvil-managed sessions into external Codex history." }
+                            "codex_persist_external_sessions": { "type": ["boolean", "null"], "description": "Whether Codex persists Anvil-managed sessions into external Codex history." },
+                            "telemetry_watch_enabled": { "type": ["boolean", "null"], "description": "Enable/disable the zero-LLM deterministic resource & quota threshold watcher that wakes System Ops in advisory mode." },
+                            "resource_poll_secs": { "type": ["integer", "null"], "description": "Seconds between deterministic node CPU/RAM/disk checks (15..=3600)." },
+                            "quota_poll_secs": { "type": ["integer", "null"], "description": "Seconds between deterministic AI subscription quota checks (60..=7200)." },
+                            "quota_remaining_warn_percent": { "type": ["number", "null"], "description": "Warn when any subscription window drops strictly below this % remaining (0 disables; e.g. 15.0)." },
+                            "disk_free_warn_percent": { "type": ["number", "null"], "description": "Warn when any online node's free disk % drops strictly below this % (0 disables; e.g. 8.0)." },
+                            "mem_used_warn_percent": { "type": ["number", "null"], "description": "Warn when any online node's RAM usage % exceeds this % (0 disables; e.g. 88.0)." },
+                            "cpu_used_warn_percent": { "type": ["number", "null"], "description": "Warn when any online node's CPU usage % stays above this % across consecutive samples (0 disables; e.g. 90.0)." },
+                            "consecutive_samples_required": { "type": ["integer", "null"], "description": "Consecutive breached samples required before alerting (1..=10, default 2)." },
+                            "hysteresis_buffer_percent": { "type": ["number", "null"], "description": "Recovery buffer in percentage points required to re-arm an alert (0..=40, default 5.0)." },
+                            "cooldown_secs": { "type": ["integer", "null"], "description": "Minimum seconds between repeat alerts for the same resource/quota key (60..=86400, default 1800)." }
                         },
                         "additionalProperties": false
                     }),
@@ -720,14 +733,84 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             }
                         }
 
+                        let mut watch_cfg = rt.telemetry_watch_config();
+                        let mut watch_changed = false;
+                        if let Some(v) = args.get("telemetry_watch_enabled").and_then(Value::as_bool) {
+                            watch_cfg.enabled = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args.get("resource_poll_secs").and_then(Value::as_u64) {
+                            watch_cfg.resource_poll_secs = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args.get("quota_poll_secs").and_then(Value::as_u64) {
+                            watch_cfg.quota_poll_secs = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args
+                            .get("quota_remaining_warn_percent")
+                            .and_then(Value::as_f64)
+                        {
+                            watch_cfg.quota_remaining_warn_percent = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args.get("disk_free_warn_percent").and_then(Value::as_f64) {
+                            watch_cfg.disk_free_warn_percent = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args.get("mem_used_warn_percent").and_then(Value::as_f64) {
+                            watch_cfg.mem_used_warn_percent = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args.get("cpu_used_warn_percent").and_then(Value::as_f64) {
+                            watch_cfg.cpu_used_warn_percent = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args
+                            .get("consecutive_samples_required")
+                            .and_then(Value::as_u64)
+                        {
+                            watch_cfg.consecutive_samples_required = v.min(u8::MAX as u64) as u8;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args
+                            .get("hysteresis_buffer_percent")
+                            .and_then(Value::as_f64)
+                        {
+                            watch_cfg.hysteresis_buffer_percent = v;
+                            watch_changed = true;
+                        }
+                        if let Some(v) = args.get("cooldown_secs").and_then(Value::as_u64) {
+                            watch_cfg.cooldown_secs = v;
+                            watch_changed = true;
+                        }
+                        let mut saved_watch = None;
+                        if watch_changed {
+                            let saved = rt.update_telemetry_watch_config(watch_cfg);
+                            updates.push(format!(
+                                "telemetry_watch(enabled={}, quota<{:.1}%, disk_free<{:.1}%, mem>{:.1}%, cpu>{:.1}%, streak={}, hysteresis={:.1}%, cooldown={}s)",
+                                saved.enabled,
+                                saved.quota_remaining_warn_percent,
+                                saved.disk_free_warn_percent,
+                                saved.mem_used_warn_percent,
+                                saved.cpu_used_warn_percent,
+                                saved.consecutive_samples_required,
+                                saved.hysteresis_buffer_percent,
+                                saved.cooldown_secs
+                            ));
+                            saved_watch = Some(saved);
+                        }
+
                         if updates.is_empty() {
                             return Ok(ToolOutput::text(
                                 json!({ "updated": false, "note": "No configuration fields were supplied." }).to_string(),
                             ));
                         }
-                        Ok(ToolOutput::text(
-                            json!({ "updated": true, "changes": updates }).to_string(),
-                        ))
+                        let mut resp = json!({ "updated": true, "changes": updates });
+                        if let Some(w) = saved_watch {
+                            resp["telemetry_watch"] = json!(w);
+                        }
+                        Ok(ToolOutput::text(resp.to_string()))
                     }
                 },
             )) as Arc<dyn Tool>

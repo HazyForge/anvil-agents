@@ -533,28 +533,6 @@ pub enum ProjectManagerTool {
         desc = "Copy or sync any path (git repository via incremental git bundle + dirty snapshot, or arbitrary directory/file via pure-Rust tar.gz) Just-In-Time from any cluster node to any other node over Anvil's authenticated wire."
     )]
     SyncPathBetweenNodes,
-    #[tool(
-        name = "inspect_subscription_quotas",
-        label = "quota",
-        group = Cluster,
-        target = ClusterMesh,
-        row = 4,
-        col = 4,
-        mutates_stack = false,
-        desc = "Read-only: inspect live remaining quota percentages, reset windows, and credits across all signed-in AI subscriptions (Google AI Ultra / Gemini, OpenAI Codex, Anthropic Claude). Purely informational — never automatically downgrades or blocks user preferences."
-    )]
-    InspectSubscriptionQuotas,
-    #[tool(
-        name = "inspect_node_resources",
-        label = "res",
-        group = Cluster,
-        target = ClusterMesh,
-        row = 4,
-        col = 5,
-        mutates_stack = false,
-        desc = "Read-only: inspect live CPU %, load average, RAM, disk free %, and active builder counts across cluster nodes (e.g. ubuntu-wsl, archlinux). Purely informational — helps make smart placement decisions without forced throttling."
-    )]
-    InspectNodeResources,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -751,7 +729,7 @@ pub enum SystemOpsTool {
         row = 1,
         col = 0,
         mutates_stack = false,
-        desc = "Inspect internal daemon configuration: burst window timings, checkpoint interval, LLM provider/model/auth status, failover policy, data dir, harness session persistence flags, and paired devices."
+        desc = "Inspect internal daemon configuration: burst window timings, checkpoint interval, deterministic telemetry watch thresholds, LLM provider/model/auth status, failover policy, data dir, harness session persistence flags, and paired devices."
     )]
     InspectRuntimeConfig,
     #[tool(
@@ -762,7 +740,7 @@ pub enum SystemOpsTool {
         row = 1,
         col = 1,
         mutates_stack = true,
-        desc = "Live-update internal runtime settings: burst window (quiet_window_ms, max_window_ms, max_messages), checkpoint_interval_secs, or harness external session persistence."
+        desc = "Live-update internal runtime settings: burst window (quiet_window_ms, max_window_ms, max_messages), checkpoint_interval_secs, harness external session persistence, or deterministic telemetry threshold watcher settings (quota/disk/RAM/CPU warn %, hysteresis, cooldown)."
     )]
     UpdateRuntimeConfig,
     #[tool(
@@ -917,7 +895,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 30);
+        assert_eq!(ProjectManagerTool::ALL.len(), 28);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

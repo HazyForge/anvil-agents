@@ -586,6 +586,116 @@ pub struct PeerTelemetryResponse {
     pub error: Option<String>,
 }
 
+/// Configurable thresholds for the zero-LLM deterministic resource & subscription quota watcher
+/// that wakes `System Ops` (`lane_ops`) in advisory-only mode on sustained threshold breaches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryWatchConfig {
+    /// Master switch for the background deterministic threshold watcher (default: true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Resource sampling cadence in seconds (default: 45s, clamped 15..=600).
+    #[serde(default = "default_resource_poll_secs")]
+    pub resource_poll_secs: u64,
+    /// Subscription quota sampling cadence in seconds (default: 300s, clamped 60..=3600).
+    #[serde(default = "default_quota_poll_secs")]
+    pub quota_poll_secs: u64,
+    /// Alert when any active subscription window drops strictly below this % remaining (0 disables; default 15%).
+    #[serde(default = "default_quota_remaining_warn_percent")]
+    pub quota_remaining_warn_percent: f64,
+    /// Alert when any online node's disk free % drops strictly below this % (0 disables; default 8%).
+    #[serde(default = "default_disk_free_warn_percent")]
+    pub disk_free_warn_percent: f64,
+    /// Alert when any online node's RAM usage % rises strictly above this % (0 disables; default 88%).
+    #[serde(default = "default_mem_used_warn_percent")]
+    pub mem_used_warn_percent: f64,
+    /// Alert when any online node's CPU usage % rises strictly above this % (0 disables; default 90%).
+    #[serde(default = "default_cpu_used_warn_percent")]
+    pub cpu_used_warn_percent: f64,
+    /// Number of consecutive breached samples required before waking System Ops (default: 2).
+    #[serde(default = "default_consecutive_samples_required")]
+    pub consecutive_samples_required: u8,
+    /// Recovery hysteresis buffer in percentage points required before re-arming a fired alert (default: 5%).
+    #[serde(default = "default_hysteresis_buffer_percent")]
+    pub hysteresis_buffer_percent: f64,
+    /// Minimum seconds between repeat alerts for the same `(metric, target)` key (default: 1800s / 30m).
+    #[serde(default = "default_watch_cooldown_secs")]
+    pub cooldown_secs: u64,
+}
+
+fn default_resource_poll_secs() -> u64 {
+    45
+}
+fn default_quota_poll_secs() -> u64 {
+    300
+}
+fn default_quota_remaining_warn_percent() -> f64 {
+    15.0
+}
+fn default_disk_free_warn_percent() -> f64 {
+    8.0
+}
+fn default_mem_used_warn_percent() -> f64 {
+    88.0
+}
+fn default_cpu_used_warn_percent() -> f64 {
+    90.0
+}
+fn default_consecutive_samples_required() -> u8 {
+    2
+}
+fn default_hysteresis_buffer_percent() -> f64 {
+    5.0
+}
+fn default_watch_cooldown_secs() -> u64 {
+    1800
+}
+
+impl Default for TelemetryWatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            resource_poll_secs: default_resource_poll_secs(),
+            quota_poll_secs: default_quota_poll_secs(),
+            quota_remaining_warn_percent: default_quota_remaining_warn_percent(),
+            disk_free_warn_percent: default_disk_free_warn_percent(),
+            mem_used_warn_percent: default_mem_used_warn_percent(),
+            cpu_used_warn_percent: default_cpu_used_warn_percent(),
+            consecutive_samples_required: default_consecutive_samples_required(),
+            hysteresis_buffer_percent: default_hysteresis_buffer_percent(),
+            cooldown_secs: default_watch_cooldown_secs(),
+        }
+    }
+}
+
+impl TelemetryWatchConfig {
+    pub fn clamped(mut self) -> Self {
+        self.resource_poll_secs = self.resource_poll_secs.clamp(15, 600);
+        self.quota_poll_secs = self.quota_poll_secs.clamp(60, 3600);
+        self.quota_remaining_warn_percent = self.quota_remaining_warn_percent.clamp(0.0, 90.0);
+        self.disk_free_warn_percent = self.disk_free_warn_percent.clamp(0.0, 50.0);
+        self.mem_used_warn_percent = self.mem_used_warn_percent.clamp(0.0, 99.0);
+        self.cpu_used_warn_percent = self.cpu_used_warn_percent.clamp(0.0, 100.0);
+        self.consecutive_samples_required = self.consecutive_samples_required.clamp(1, 10);
+        self.hysteresis_buffer_percent = self.hysteresis_buffer_percent.clamp(1.0, 25.0);
+        self.cooldown_secs = self.cooldown_secs.clamp(60, 86_400);
+        self
+    }
+}
+
+/// One concrete deterministic breach emitted when a monitored subscription quota or node resource
+/// sustains a crossing past [`TelemetryWatchConfig`] thresholds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryThresholdBreach {
+    pub alert_key: String,
+    /// `"quota_low"`, `"disk_low"`, `"memory_high"`, or `"cpu_high"`.
+    pub kind: String,
+    /// Target identifier (e.g. `"anthropic-claude/claude-seven_day"` or `"ubuntu-wsl"`).
+    pub subject: String,
+    pub measured_percent: f64,
+    pub threshold_percent: f64,
+    pub detail: String,
+}
+
 /// Transparent Follower -> Leader request forwarding envelope so mobile/TUI clients connected
 /// to any peer work seamlessly without knowing which peer currently holds leadership.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

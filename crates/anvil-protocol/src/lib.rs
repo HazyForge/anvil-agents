@@ -49,7 +49,8 @@ pub use peer::{
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerTelemetryRequest,
     PeerTelemetryResponse, PeerVoteRequest, PeerVoteResponse, PeerWorktreeInfo, QuotaWindowDto,
-    ReplicatedKbDoc, SubscriptionQuotaDto, SubscriptionQuotasSnapshot,
+    ReplicatedKbDoc, SubscriptionQuotaDto, SubscriptionQuotasSnapshot, TelemetryThresholdBreach,
+    TelemetryWatchConfig,
 };
 pub use profiles::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,

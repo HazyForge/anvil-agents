@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anvil_protocol::{NodeResourceSnapshot, QuotaWindowDto, SubscriptionQuotaDto};
+use anvil_protocol::{
+    ClusterResourcesSnapshot, NodeResourceSnapshot, QuotaWindowDto, SubscriptionQuotaDto,
+    SubscriptionQuotasSnapshot, TelemetryThresholdBreach, TelemetryWatchConfig,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -1079,6 +1082,232 @@ fn read_df_disk_usage(path: &Path) -> Option<(f64, f64, f64, f64)> {
     parse_df_kp_output(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[derive(Debug, Clone)]
+struct AlertTrackState {
+    consecutive_breaches: u8,
+    armed: bool,
+    last_fired_at: Option<std::time::Instant>,
+}
+
+impl Default for AlertTrackState {
+    fn default() -> Self {
+        Self {
+            consecutive_breaches: 0,
+            armed: true,
+            last_fired_at: None,
+        }
+    }
+}
+
+/// Pure, deterministic, zero-LLM threshold evaluator with consecutive-sample confirmation,
+/// recovery hysteresis, and per-alert cooldown so transient spikes never trigger noisy wakeups.
+#[derive(Debug, Default)]
+pub struct TelemetryThresholdWatcher {
+    alerts: HashMap<String, AlertTrackState>,
+}
+
+impl TelemetryThresholdWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluate one metric against an alert condition (`is_breached`) and a hysteresis recovery
+    /// condition (`is_recovered`). Returns `true` only on a confirmed `OK -> BREACHED` firing
+    /// outside cooldown.
+    fn step_alert(
+        &mut self,
+        alert_key: &str,
+        is_breached: bool,
+        is_recovered: bool,
+        required_samples: u8,
+        cooldown: Duration,
+        now: std::time::Instant,
+    ) -> bool {
+        let st = self.alerts.entry(alert_key.to_string()).or_default();
+        if is_breached {
+            st.consecutive_breaches = st.consecutive_breaches.saturating_add(1);
+            let enough_samples = st.consecutive_breaches >= required_samples.max(1);
+            let cooldown_elapsed = st
+                .last_fired_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown);
+            if st.armed && enough_samples && cooldown_elapsed {
+                st.armed = false;
+                st.last_fired_at = Some(now);
+                return true;
+            }
+            false
+        } else {
+            st.consecutive_breaches = 0;
+            if is_recovered {
+                st.armed = true;
+            }
+            false
+        }
+    }
+
+    /// Deterministically check all online nodes' disk free %, RAM used %, and CPU used % against
+    /// `cfg`. Returns only newly confirmed threshold breaches.
+    pub fn evaluate_resources(
+        &mut self,
+        cfg: &TelemetryWatchConfig,
+        snap: &ClusterResourcesSnapshot,
+        now: std::time::Instant,
+    ) -> Vec<TelemetryThresholdBreach> {
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        let cfg = cfg.clone().clamped();
+        let cooldown = Duration::from_secs(cfg.cooldown_secs);
+        let req = cfg.consecutive_samples_required;
+        let buf = cfg.hysteresis_buffer_percent;
+        let mut breaches = Vec::new();
+
+        for node in &snap.nodes {
+            if !node.online {
+                continue;
+            }
+
+            // 1. Low disk free %
+            if cfg.disk_free_warn_percent > 0.0 && node.disk_total_gib > 0.0 {
+                let free_pct = clamp_pct(100.0 - node.disk_used_percent);
+                let key = format!("disk_low:{}", node.node_id);
+                let breached = free_pct < cfg.disk_free_warn_percent;
+                let recovered = free_pct >= cfg.disk_free_warn_percent + buf;
+                if self.step_alert(&key, breached, recovered, req, cooldown, now) {
+                    breaches.push(TelemetryThresholdBreach {
+                        alert_key: key,
+                        kind: "disk_low".to_string(),
+                        subject: node.node_label.clone(),
+                        measured_percent: free_pct,
+                        threshold_percent: cfg.disk_free_warn_percent,
+                        detail: format!(
+                            "Node `{}` disk free dropped to {:.1}% ({:.1} GiB free / {:.1} GiB total on {}, threshold < {:.1}%)",
+                            node.node_label,
+                            free_pct,
+                            node.disk_available_gib,
+                            node.disk_total_gib,
+                            node.disk_path,
+                            cfg.disk_free_warn_percent
+                        ),
+                    });
+                }
+            }
+
+            // 2. High RAM usage %
+            if cfg.mem_used_warn_percent > 0.0 && node.mem_total_mib > 0 {
+                let key = format!("memory_high:{}", node.node_id);
+                let breached = node.mem_used_percent > cfg.mem_used_warn_percent;
+                let recovered = node.mem_used_percent <= (cfg.mem_used_warn_percent - buf).max(0.0);
+                if self.step_alert(&key, breached, recovered, req, cooldown, now) {
+                    breaches.push(TelemetryThresholdBreach {
+                        alert_key: key,
+                        kind: "memory_high".to_string(),
+                        subject: node.node_label.clone(),
+                        measured_percent: node.mem_used_percent,
+                        threshold_percent: cfg.mem_used_warn_percent,
+                        detail: format!(
+                            "Node `{}` RAM usage sustained at {:.1}% ({:.1}/{:.1} GiB used, {} active builders, threshold > {:.1}%)",
+                            node.node_label,
+                            node.mem_used_percent,
+                            node.mem_used_mib as f64 / 1024.0,
+                            node.mem_total_mib as f64 / 1024.0,
+                            node.active_builders,
+                            cfg.mem_used_warn_percent
+                        ),
+                    });
+                }
+            }
+
+            // 3. Sustained high CPU %
+            if cfg.cpu_used_warn_percent > 0.0
+                && let Some(cpu_pct) = node.cpu_usage_percent
+            {
+                let key = format!("cpu_high:{}", node.node_id);
+                let breached = cpu_pct > cfg.cpu_used_warn_percent;
+                let recovered = cpu_pct <= (cfg.cpu_used_warn_percent - buf).max(0.0);
+                if self.step_alert(&key, breached, recovered, req, cooldown, now) {
+                    let load_str = node
+                        .load_avg_1m
+                        .map(|l| format!("load1={l:.2}"))
+                        .unwrap_or_else(|| "load=n/a".to_string());
+                    breaches.push(TelemetryThresholdBreach {
+                        alert_key: key,
+                        kind: "cpu_high".to_string(),
+                        subject: node.node_label.clone(),
+                        measured_percent: cpu_pct,
+                        threshold_percent: cfg.cpu_used_warn_percent,
+                        detail: format!(
+                            "Node `{}` CPU sustained at {:.1}% ({}, {} vCPU, {} active builders, threshold > {:.1}%)",
+                            node.node_label,
+                            cpu_pct,
+                            load_str,
+                            node.logical_cpus,
+                            node.active_builders,
+                            cfg.cpu_used_warn_percent
+                        ),
+                    });
+                }
+            }
+        }
+
+        breaches
+    }
+
+    /// Deterministically check all `"ok"` subscription quota windows against
+    /// `cfg.quota_remaining_warn_percent`. Returns only newly confirmed threshold breaches.
+    pub fn evaluate_quotas(
+        &mut self,
+        cfg: &TelemetryWatchConfig,
+        snap: &SubscriptionQuotasSnapshot,
+        now: std::time::Instant,
+    ) -> Vec<TelemetryThresholdBreach> {
+        if !cfg.enabled || cfg.quota_remaining_warn_percent <= 0.0 {
+            return Vec::new();
+        }
+        let cfg = cfg.clone().clamped();
+        let cooldown = Duration::from_secs(cfg.cooldown_secs);
+        let req = cfg.consecutive_samples_required;
+        let buf = cfg.hysteresis_buffer_percent;
+        let mut breaches = Vec::new();
+
+        for sub in &snap.subscriptions {
+            if sub.status != "ok" {
+                continue;
+            }
+            for w in &sub.windows {
+                let key = format!("quota_low:{}:{}", sub.provider, w.id);
+                let breached = w.remaining_percent < cfg.quota_remaining_warn_percent;
+                let recovered = w.remaining_percent >= cfg.quota_remaining_warn_percent + buf;
+                if self.step_alert(&key, breached, recovered, req, cooldown, now) {
+                    let reset_part = w
+                        .resets_at
+                        .as_deref()
+                        .map(|r| format!(", resets {r}"))
+                        .unwrap_or_default();
+                    breaches.push(TelemetryThresholdBreach {
+                        alert_key: key,
+                        kind: "quota_low".to_string(),
+                        subject: format!("{}/{}", sub.provider, w.id),
+                        measured_percent: w.remaining_percent,
+                        threshold_percent: cfg.quota_remaining_warn_percent,
+                        detail: format!(
+                            "{} `{}` ({}) dropped to {:.1}% remaining (threshold < {:.1}%{})",
+                            sub.display_name,
+                            w.label,
+                            sub.harnesses.join("/"),
+                            w.remaining_percent,
+                            cfg.quota_remaining_warn_percent,
+                            reset_part
+                        ),
+                    });
+                }
+            }
+        }
+
+        breaches
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,5 +1436,147 @@ mod tests {
         )
         .unwrap();
         assert_eq!(df, (1000.0, 900.0, 100.0, 90.0));
+    }
+
+    #[test]
+    fn threshold_watcher_requires_sustained_samples_respects_hysteresis_and_cooldown() {
+        let mut watcher = TelemetryThresholdWatcher::new();
+        let cfg = TelemetryWatchConfig {
+            enabled: true,
+            quota_remaining_warn_percent: 15.0,
+            disk_free_warn_percent: 8.0,
+            mem_used_warn_percent: 88.0,
+            cpu_used_warn_percent: 90.0,
+            consecutive_samples_required: 2,
+            hysteresis_buffer_percent: 5.0,
+            cooldown_secs: 600,
+            ..TelemetryWatchConfig::default()
+        };
+        let t0 = std::time::Instant::now();
+        let mk_res = |cpu: f64, disk_used: f64| ClusterResourcesSnapshot {
+            sampled_at: Utc::now().to_rfc3339(),
+            nodes: vec![NodeResourceSnapshot {
+                node_id: "node-ubuntu".into(),
+                node_label: "ubuntu-wsl".into(),
+                role: "leader".into(),
+                online: true,
+                logical_cpus: 24,
+                cpu_usage_percent: Some(cpu),
+                load_avg_1m: Some(12.0),
+                load_avg_5m: Some(8.0),
+                load_avg_15m: Some(4.0),
+                mem_total_mib: 64000,
+                mem_used_mib: 16000,
+                mem_available_mib: 48000,
+                mem_used_percent: 25.0,
+                swap_total_mib: 16000,
+                swap_used_mib: 0,
+                disk_path: "/".into(),
+                disk_total_gib: 1000.0,
+                disk_used_gib: disk_used * 10.0,
+                disk_available_gib: (100.0 - disk_used) * 10.0,
+                disk_used_percent: disk_used,
+                active_builders: 1,
+                active_harnesses: vec!["codex".into()],
+                sampled_at: Utc::now().to_rfc3339(),
+                error: None,
+            }],
+        };
+
+        // 1st transient CPU spike (95%) must NOT fire yet (requires 2 consecutive samples).
+        assert!(watcher.evaluate_resources(&cfg, &mk_res(95.0, 90.0), t0).is_empty());
+        // Recovery sample resets streak -> still 0 breaches.
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(40.0, 90.0), t0 + Duration::from_secs(30))
+                .is_empty()
+        );
+        // 2 consecutive sustained CPU spikes (94%, 96%) fire EXACTLY ONCE.
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(94.0, 90.0), t0 + Duration::from_secs(60))
+                .is_empty()
+        );
+        let fired = watcher.evaluate_resources(&cfg, &mk_res(96.0, 90.0), t0 + Duration::from_secs(90));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, "cpu_high");
+        assert_eq!(fired[0].subject, "ubuntu-wsl");
+
+        // 3rd sustained spike stays suppressed (disarmed + within cooldown).
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(97.0, 90.0), t0 + Duration::from_secs(120))
+                .is_empty()
+        );
+
+        // Partial dip to 87% is inside the 5% hysteresis buffer (threshold 90 - 5 = 85), so still disarmed!
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(87.0, 90.0), t0 + Duration::from_secs(800))
+                .is_empty()
+        );
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(95.0, 90.0), t0 + Duration::from_secs(830))
+                .is_empty()
+        );
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(96.0, 90.0), t0 + Duration::from_secs(860))
+                .is_empty()
+        );
+
+        // Clean recovery to 80% (<= 85%) re-arms; once cooldown elapsed, 2 sustained spikes fire again.
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(80.0, 90.0), t0 + Duration::from_secs(900))
+                .is_empty()
+        );
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_res(95.0, 90.0), t0 + Duration::from_secs(930))
+                .is_empty()
+        );
+        let refired =
+            watcher.evaluate_resources(&cfg, &mk_res(96.0, 90.0), t0 + Duration::from_secs(960));
+        assert_eq!(refired.len(), 1);
+        assert_eq!(refired[0].kind, "cpu_high");
+
+        // Quota breach test: Claude drops to 12.0% (< 15%) across 2 consecutive checks.
+        let mk_quota = |rem: f64| SubscriptionQuotasSnapshot {
+            fetched_at: Utc::now().to_rfc3339(),
+            cached: false,
+            subscriptions: vec![SubscriptionQuotaDto {
+                provider: "anthropic-claude".into(),
+                display_name: "Anthropic Claude".into(),
+                harnesses: vec!["claude".into()],
+                plan: Some("pro".into()),
+                account: None,
+                source_node: "ubuntu-wsl".into(),
+                status: "ok".into(),
+                windows: vec![QuotaWindowDto {
+                    id: "claude-seven_day".into(),
+                    label: "7-Day All Models".into(),
+                    window: "weekly".into(),
+                    remaining_percent: rem,
+                    used_percent: 100.0 - rem,
+                    resets_at: Some("2026-12-12T20:00:00Z".into()),
+                    reset_after_secs: Some(36000),
+                    limit_dollars: None,
+                    used_dollars: None,
+                    remaining_dollars: None,
+                    note: None,
+                }],
+                credits_balance: None,
+                model_availability: BTreeMap::new(),
+                error: None,
+                fetched_at: Utc::now().to_rfc3339(),
+            }],
+        };
+        assert!(watcher.evaluate_quotas(&cfg, &mk_quota(12.0), t0).is_empty());
+        let qfired = watcher.evaluate_quotas(&cfg, &mk_quota(11.5), t0 + Duration::from_secs(300));
+        assert_eq!(qfired.len(), 1);
+        assert_eq!(qfired[0].kind, "quota_low");
+        assert_eq!(qfired[0].subject, "anthropic-claude/claude-seven_day");
     }
 }

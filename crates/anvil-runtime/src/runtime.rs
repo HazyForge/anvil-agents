@@ -54,8 +54,8 @@ use anvil_protocol::{
     PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerOpsWsServerFrame,
     PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse, PmInboxItemDto,
     ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto, ReplicatedKbDoc,
-    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionQuotasSnapshot, WireError, WireErrorCode,
-    WorkspaceHostStatus, WorkspaceReplicaDto,
+    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionQuotasSnapshot, TelemetryThresholdBreach,
+    TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
 };
 use anvil_workers::{
     CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
@@ -197,6 +197,7 @@ pub struct AnvilRuntime {
     in_flight_schedules: Arc<Mutex<HashSet<String>>>,
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
     quota_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, SubscriptionQuotasSnapshot)>>>,
+    telemetry_watch_config: Arc<std::sync::RwLock<TelemetryWatchConfig>>,
 }
 
 impl AnvilRuntime {
@@ -333,6 +334,13 @@ impl AnvilRuntime {
         ));
 
         let persisted_building_models = load_meta_string_map(&daemon_store, "building_models_json");
+        let persisted_telemetry_watch = daemon_store
+            .get_meta("runtime:telemetry_watch_json")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<TelemetryWatchConfig>(&raw).ok())
+            .map(TelemetryWatchConfig::clamped)
+            .unwrap_or_default();
 
         // Resolve live LLM components or injected test overrides once (reused across fast resets).
         let ai_components = resolve_ai_components(
@@ -420,6 +428,7 @@ impl AnvilRuntime {
             in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            telemetry_watch_config: Arc::new(std::sync::RwLock::new(persisted_telemetry_watch)),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -1992,6 +2001,361 @@ impl AnvilRuntime {
             sampled_at: Utc::now().to_rfc3339(),
             nodes,
         }
+    }
+
+    /// Return the current deterministic resource/quota threshold watcher config.
+    pub fn telemetry_watch_config(&self) -> TelemetryWatchConfig {
+        self.telemetry_watch_config
+            .read()
+            .expect("telemetry_watch_config lock")
+            .clone()
+    }
+
+    /// Clamp, apply in-memory, and persist an updated deterministic threshold watcher config.
+    pub fn update_telemetry_watch_config(
+        &self,
+        cfg: TelemetryWatchConfig,
+    ) -> TelemetryWatchConfig {
+        let clamped = cfg.clamped();
+        *self
+            .telemetry_watch_config
+            .write()
+            .expect("telemetry_watch_config lock") = clamped.clone();
+        if let Ok(raw) = serde_json::to_string(&clamped) {
+            let _ = self
+                .daemon_store
+                .set_meta("runtime:telemetry_watch_json", &raw);
+        }
+        clamped
+    }
+
+    /// Canonical `SystemOpsAgent` resolver shared by the chat pipeline, PM ops bridge,
+    /// and the deterministic telemetry threshold watcher.
+    fn resolve_system_ops_agent(&self) -> Option<Arc<dyn SystemOpsAgent>> {
+        self.ai_components.system_ops.clone().or_else(|| {
+            if self.enable_live_llm {
+                self.ai_components
+                    .shared_model
+                    .clone()
+                    .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
+                    .map(|model| {
+                        let mut agent = HarnessSystemOpsAgent::new(model, self.clone());
+                        if let Some(ref bm) = self.ai_components.building_models {
+                            agent = agent.with_building_models(bm.clone());
+                        }
+                        Arc::new(agent) as Arc<dyn SystemOpsAgent>
+                    })
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Wake `System Ops` (`lane_ops`) in **strictly advisory mode** after the zero-LLM
+    /// [`crate::telemetry::TelemetryThresholdWatcher`] confirms one or more sustained
+    /// resource or subscription quota threshold breaches.
+    ///
+    /// Guarantees:
+    /// - Zero silent model downgrading, harness switching, or process killing.
+    /// - Publishes one concise heads-up onto `OutboundChatBus` (Chat/Studio/Mobile).
+    /// - Optionally drops a lightweight advisory `OPS` packet onto a Project Manager's
+    ///   Docking Pad **only** for projects that currently have an actively `Busy` builder
+    ///   thread running on the constrained node or constrained subscription's harness.
+    pub async fn trigger_telemetry_threshold_ops(
+        &self,
+        breaches: Vec<TelemetryThresholdBreach>,
+        resources: Option<ClusterResourcesSnapshot>,
+        quotas: Option<SubscriptionQuotasSnapshot>,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<String> {
+        if breaches.is_empty() {
+            return Ok(String::new());
+        }
+
+        // Identify all currently Busy threads across projects so System Ops has live context
+        // AND we only notify PMs that are actively building on a constrained node/harness.
+        let projects = self.registry().list_projects().await.unwrap_or_default();
+        let mut busy_threads: Vec<(ProjectId, TrackedThread)> = Vec::new();
+        for proj in &projects {
+            if proj.properties.builder_paused {
+                continue;
+            }
+            if let Ok(threads) = self.registry().list_threads(&proj.id).await {
+                for t in threads {
+                    if t.status == ThreadStatus::Busy {
+                        busy_threads.push((proj.id.clone(), t));
+                    }
+                }
+            }
+        }
+
+        // Format compact deterministic telemetry summary & fallback advisory message.
+        let breach_lines: Vec<String> = breaches
+            .iter()
+            .map(|b| format!("- [{}] {}", b.kind, b.detail))
+            .collect();
+
+        let mut telemetry_lines: Vec<String> = Vec::new();
+        if let Some(ref res) = resources {
+            for n in &res.nodes {
+                if !n.online {
+                    telemetry_lines.push(format!("- Node `{}`: offline", n.node_label));
+                    continue;
+                }
+                let cpu_s = n
+                    .cpu_usage_percent
+                    .map(|c| format!("{c:.1}%"))
+                    .unwrap_or_else(|| "n/a".into());
+                let disk_free_pct = (100.0 - n.disk_used_percent).clamp(0.0, 100.0);
+                telemetry_lines.push(format!(
+                    "- Node `{}` ({}): CPU {cpu_s} ({} vCPU), RAM {:.1}% ({:.1}/{:.1} GiB), Disk {:.1}% free ({:.1} GiB free), active builders={}",
+                    n.node_label,
+                    n.role,
+                    n.logical_cpus,
+                    n.mem_used_percent,
+                    n.mem_used_mib as f64 / 1024.0,
+                    n.mem_total_mib as f64 / 1024.0,
+                    disk_free_pct,
+                    n.disk_available_gib,
+                    n.active_builders
+                ));
+            }
+        }
+        if let Some(ref qs) = quotas {
+            for s in &qs.subscriptions {
+                if s.status != "ok" {
+                    continue;
+                }
+                let wins: Vec<String> = s
+                    .windows
+                    .iter()
+                    .map(|w| format!("{}={:.1}% left", w.label, w.remaining_percent))
+                    .collect();
+                telemetry_lines.push(format!(
+                    "- Subscription `{}` ({}): {}",
+                    s.display_name,
+                    s.harnesses.join("/"),
+                    wins.join(", ")
+                ));
+            }
+        }
+
+        let busy_summary = if busy_threads.is_empty() {
+            "none".to_string()
+        } else {
+            busy_threads
+                .iter()
+                .map(|(pid, t)| {
+                    format!(
+                        "- `{pid}`: harness=`{}`, worker=`{}`, model=`{}`",
+                        t.harness_kind,
+                        t.worker_id.as_str(),
+                        t.model
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let fallback_advisory = format!(
+            "Heads up (advisory only — no models or builders were changed):\n{}\n\nCurrent cluster headroom:\n{}",
+            breach_lines.join("\n"),
+            if telemetry_lines.is_empty() {
+                "- (no additional telemetry snapshot attached)".to_string()
+            } else {
+                telemetry_lines.join("\n")
+            }
+        );
+
+        // Run System Ops (`lane_ops`) if available; gracefully fall back to deterministic text.
+        let advisory_text = if let Some(ops_agent) = self.resolve_system_ops_agent() {
+            let mut global_context = self
+                .registry()
+                .global_context()
+                .await
+                .unwrap_or_default();
+            global_context.nodes = self.cluster_node_summaries().await;
+            let history_tail = self.history().recent(6).await.unwrap_or_default();
+
+            let burst_id = anvil_messages::BurstId::generate();
+            let call_id = format!(
+                "ops-watch-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..10]
+            );
+            let directive = format!(
+                "[Deterministic Threshold Watcher -> System Ops | ADVISORY ONLY]\n\
+                 One or more sustained cluster resource or subscription quota thresholds crossed their warning limits (verified across consecutive samples with hysteresis):\n{}\n\n\
+                 Live Telemetry Snapshot:\n{}\n\n\
+                 Currently Busy Projects:\n{}\n\n\
+                 Instructions (STRICTLY ADVISORY):\n\
+                 - NEVER silently downgrade models, switch harnesses, kill builds, or mutate project state.\n\
+                 - Synthesize a brief, calm, actionable heads-up (3-6 lines max) for the operator stating: (1) exactly what crossed its threshold, (2) which other node or subscription currently has headroom, and (3) one optional next step the operator can choose if they want.",
+                breach_lines.join("\n"),
+                if telemetry_lines.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    telemetry_lines.join("\n")
+                },
+                busy_summary
+            );
+
+            let configured_model = ops_agent.resolved_model_name();
+            if let Some(ev_tx) = events {
+                let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
+                    call_id: call_id.clone(),
+                    burst_id: burst_id.clone(),
+                    lane: "system_ops".to_string(),
+                    project_id: None,
+                    model: configured_model.clone(),
+                    uses_global_context: true,
+                    input_preview: format!(
+                        "[Threshold Watcher -> OPS] {}",
+                        breaches
+                            .iter()
+                            .map(|b| format!("{}:{}", b.kind, b.subject))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    context_preview: global_context.render_for_prompt(),
+                });
+            }
+
+            let ops_req = SystemOpsRequest {
+                call_id: call_id.clone(),
+                burst_id: burst_id.clone(),
+                topic: "telemetry_threshold_alert".to_string(),
+                directive,
+                history_tail,
+                global_context,
+            };
+
+            match ops_agent.handle(ops_req, events).await {
+                Ok(out) => {
+                    let model = out.model.clone().or(configured_model);
+                    if let Some(ev_tx) = events {
+                        let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
+                            call_id,
+                            burst_id,
+                            lane: "system_ops".to_string(),
+                            project_id: None,
+                            model,
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.content.clone(),
+                        });
+                    }
+                    let trimmed = out.content.trim();
+                    if trimmed.is_empty() {
+                        fallback_advisory
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                Err(err) => {
+                    if let Some(ev_tx) = events {
+                        let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
+                            call_id,
+                            burst_id,
+                            lane: "system_ops".to_string(),
+                            project_id: None,
+                            model: configured_model,
+                            error: err.to_string(),
+                        });
+                    }
+                    fallback_advisory
+                }
+            }
+        } else {
+            fallback_advisory
+        };
+
+        // 1. Publish one calm, non-blocking advisory update to Chat/Studio/Mobile.
+        let mut outbound_facts = OutboundFacts::default()
+            .with_subject("System Ops Resource & Quota Advisory (advisory only)")
+            .with_facts(breaches.iter().map(|b| b.detail.clone()));
+        if let Some(first_line) = advisory_text.lines().find(|l| !l.trim().is_empty()) {
+            outbound_facts = outbound_facts.with_fact(first_line.trim().to_string());
+        }
+        let _ = self
+            .outbound_bus()
+            .publish(
+                OutboundItem::progress_report("system_ops:telemetry_watch", advisory_text.clone())
+                    .with_lane("system_ops")
+                    .with_title("System Ops Resource & Quota Advisory")
+                    .with_facts(outbound_facts)
+                    .with_requires_reply(false)
+                    .with_batchable(false),
+            )
+            .await;
+
+        // 2. Optionally dock a lightweight advisory packet ONLY onto projects with an actively
+        //    Busy builder running on a breached node or breached subscription's harness.
+        let mut affected_projects: HashSet<ProjectId> = HashSet::new();
+        for (pid, thread) in &busy_threads {
+            let tw = thread.worker_id.as_str();
+            let th = thread.harness_kind.to_string();
+            let hit = breaches.iter().any(|b| match b.kind.as_str() {
+                "disk_low" | "memory_high" | "cpu_high" => {
+                    let breach_node_id = b
+                        .alert_key
+                        .split_once(':')
+                        .map(|(_, nid)| nid)
+                        .unwrap_or("");
+                    let is_self_node = breach_node_id
+                        .eq_ignore_ascii_case(self.identity.node_id.as_str())
+                        || b.subject.eq_ignore_ascii_case(&self.identity.label);
+                    tw.eq_ignore_ascii_case(breach_node_id)
+                        || tw.eq_ignore_ascii_case(&b.subject)
+                        || (is_self_node && thread.worker_id.is_local())
+                }
+                "quota_low" => {
+                    let provider = b.subject.split('/').next().unwrap_or("");
+                    let matching_harnesses: Vec<&str> = quotas
+                        .as_ref()
+                        .and_then(|q| q.subscriptions.iter().find(|s| s.provider == provider))
+                        .map(|s| s.harnesses.iter().map(String::as_str).collect())
+                        .unwrap_or_else(|| match provider {
+                            "anthropic-claude" => vec!["claude"],
+                            "openai-codex" => vec!["codex", "pi"],
+                            "google-ai-ultra" => vec!["agy", "pi"],
+                            _ => vec![],
+                        });
+                    matching_harnesses
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&th))
+                }
+                _ => false,
+            });
+            if hit {
+                affected_projects.insert(pid.clone());
+            }
+        }
+
+        for pid in affected_projects {
+            let pkt_id = format!(
+                "ops-adv-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..10]
+            );
+            let signal = ProjectSignalPacket::new(
+                pkt_id.clone(),
+                pid.clone(),
+                ProjectSignalSourceKind::SystemOps,
+                pkt_id,
+                "System Ops (Telemetry Watch)".to_string(),
+                "telemetry_advisory".to_string(),
+                format!(
+                    "[ADVISORY ONLY — DO NOT ABORT, DOWNGRADE, OR SWITCH HARNESS WITHOUT USER APPROVAL]\n\
+                     System Ops detected a sustained resource/quota threshold crossing relevant to an active build on `{pid}`:\n{advisory_text}\n\n\
+                     Leave the running builder undisturbed unless it fails; keep this context in mind if the user asks to rebalance."
+                ),
+            );
+            let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                project_id: pid,
+                signal: Box::new(signal),
+            });
+        }
+
+        Ok(advisory_text)
     }
 
     async fn resolve_workspace_inspect_target(
@@ -6700,6 +7064,75 @@ impl AnvilRuntime {
             }));
         }
 
+        // 5c. Zero-LLM deterministic Telemetry Threshold Watcher (Leader-only):
+        //     Periodically checks cluster node resources & AI subscription quotas against
+        //     persisted `TelemetryWatchConfig` thresholds (with consecutive-sample confirmation,
+        //     recovery hysteresis, and per-alert cooldown). Only wakes `System Ops` (`lane_ops`)
+        //     in strictly advisory mode on a confirmed OK -> BREACHED transition.
+        if self.enable_live_llm {
+            let rt = self.clone();
+            let ev_tx = floor_events_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(15));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Let initial peer heartbeats & local workers finish settling before first sample.
+                ticker.tick().await;
+                let mut watcher = crate::telemetry::TelemetryThresholdWatcher::new();
+                let mut last_res_poll: Option<std::time::Instant> = None;
+                let mut last_quota_poll: Option<std::time::Instant> = None;
+
+                loop {
+                    ticker.tick().await;
+                    if !rt.leadership.is_leader() {
+                        continue;
+                    }
+                    let cfg = rt.telemetry_watch_config();
+                    if !cfg.enabled {
+                        continue;
+                    }
+                    let now = std::time::Instant::now();
+                    let mut breaches: Vec<TelemetryThresholdBreach> = Vec::new();
+                    let mut res_snap: Option<ClusterResourcesSnapshot> = None;
+                    let mut quota_snap: Option<SubscriptionQuotasSnapshot> = None;
+
+                    if last_res_poll.is_none_or(|t| {
+                        now.duration_since(t) >= Duration::from_secs(cfg.resource_poll_secs)
+                    }) {
+                        let snap = rt.inspect_node_resources(None).await;
+                        last_res_poll = Some(now);
+                        breaches.extend(watcher.evaluate_resources(&cfg, &snap, now));
+                        res_snap = Some(snap);
+                    }
+
+                    if last_quota_poll.is_none_or(|t| {
+                        now.duration_since(t) >= Duration::from_secs(cfg.quota_poll_secs)
+                    }) {
+                        let snap = rt.inspect_subscription_quotas(true).await;
+                        last_quota_poll = Some(now);
+                        breaches.extend(watcher.evaluate_quotas(&cfg, &snap, now));
+                        quota_snap = Some(snap);
+                    }
+
+                    if !breaches.is_empty() {
+                        if res_snap.is_none() {
+                            res_snap = Some(rt.inspect_node_resources(None).await);
+                        }
+                        if quota_snap.is_none() {
+                            quota_snap = Some(rt.inspect_subscription_quotas(false).await);
+                        }
+                        let _ = rt
+                            .trigger_telemetry_threshold_ops(
+                                breaches,
+                                res_snap,
+                                quota_snap,
+                                Some(&ev_tx),
+                            )
+                            .await;
+                    }
+                }
+            }));
+        }
+
         // 6. OutboundChatBus -> durable `OutboundDelivered` + notification hooks + VizTelemetry.
         {
             let mut out_rx = self.outbound_bus().subscribe();
@@ -7831,23 +8264,7 @@ fn build_pipeline_on_existing_bus(
     workers: WorkerRegistry,
     outbound_bus: OutboundChatBus,
 ) -> (Option<BurstPipeline>, Option<Arc<dyn ProjectStackOrganizer>>) {
-    let final_system_ops: Option<Arc<dyn SystemOpsAgent>> =
-        ai.system_ops.clone().or_else(|| {
-            if enable_live_llm {
-                ai.shared_model
-                    .clone()
-                    .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
-                    .map(|model| {
-                        let mut agent = HarnessSystemOpsAgent::new(model, runtime.clone());
-                        if let Some(ref bm) = ai.building_models {
-                            agent = agent.with_building_models(bm.clone());
-                        }
-                        Arc::new(agent) as Arc<dyn SystemOpsAgent>
-                    })
-            } else {
-                None
-            }
-        });
+    let final_system_ops: Option<Arc<dyn SystemOpsAgent>> = runtime.resolve_system_ops_agent();
 
     let pm_ops_bridge: Option<Arc<dyn ProjectSystemOpsPort>> = final_system_ops
         .as_ref()
@@ -8579,25 +8996,6 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
         });
 
         Ok(report)
-    }
-
-    async fn inspect_subscription_quotas(
-        &self,
-        refresh: bool,
-    ) -> std::result::Result<serde_json::Value, String> {
-        let snap = self.runtime.inspect_subscription_quotas(refresh).await;
-        serde_json::to_value(snap).map_err(|e| format!("serialize quotas failed: {e}"))
-    }
-
-    async fn inspect_node_resources(
-        &self,
-        target_node: Option<String>,
-    ) -> std::result::Result<serde_json::Value, String> {
-        let snap = self
-            .runtime
-            .inspect_node_resources(target_node.as_deref())
-            .await;
-        serde_json::to_value(snap).map_err(|e| format!("serialize resources failed: {e}"))
     }
 }
 

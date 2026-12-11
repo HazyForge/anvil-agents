@@ -1645,3 +1645,216 @@ async fn global_wildcard_scheduled_task_fans_out_across_active_projects_respecti
 
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn telemetry_watch_config_persists_and_wakes_system_ops_in_advisory_mode() {
+    use std::sync::{Arc, Mutex};
+
+    use anvil_categorizer::{
+        AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer, SystemOpsAgent, SystemOpsOutput,
+        SystemOpsRequest,
+    };
+    use anvil_projects::{
+        HarnessKind, Project, ProjectId, ProjectRegistry, ProjectSignalPacket,
+        ProjectSignalSourceKind, ThreadStatus, TrackedThread, WorkerId,
+    };
+    use anvil_protocol::{TelemetryThresholdBreach, TelemetryWatchConfig};
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use tokio::sync::broadcast;
+
+    // 1. Persistence across daemon restart + clamping
+    let dir = temp_dir("telemetry-watch");
+    {
+        let rt = AnvilRuntime::start(test_config(Some(dir.clone()), "node-watch-a"))
+            .await
+            .expect("start runtime 1");
+        let saved = rt.update_telemetry_watch_config(TelemetryWatchConfig {
+            enabled: true,
+            resource_poll_secs: 5, // clamped up to 15
+            quota_poll_secs: 420,
+            quota_remaining_warn_percent: 20.0,
+            disk_free_warn_percent: 10.0,
+            mem_used_warn_percent: 85.0,
+            cpu_used_warn_percent: 92.0,
+            consecutive_samples_required: 3,
+            hysteresis_buffer_percent: 6.0,
+            cooldown_secs: 900,
+        });
+        assert_eq!(saved.resource_poll_secs, 15);
+        assert_eq!(saved.quota_remaining_warn_percent, 20.0);
+        rt.shutdown().await;
+    }
+
+    struct RecordingOpsAgent {
+        topics: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl SystemOpsAgent for RecordingOpsAgent {
+        fn model_name(&self) -> Option<&str> {
+            Some("mock-ops")
+        }
+        async fn handle(
+            &self,
+            req: SystemOpsRequest,
+            _events: Option<&broadcast::Sender<CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<SystemOpsOutput> {
+            self.topics.lock().unwrap().push(req.topic);
+            Ok(SystemOpsOutput {
+                content: "Advisory: Claude weekly quota is at 11.0%; Codex has 100% headroom."
+                    .into(),
+                model: Some("mock-ops".into()),
+                input_tokens: 10,
+                output_tokens: 12,
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    struct RecordingSignalOrganizer {
+        signals: Arc<Mutex<Vec<(String, String, ProjectSignalSourceKind)>>>,
+    }
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for RecordingSignalOrganizer {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                self.signals.lock().unwrap().push((
+                    project_id.to_string(),
+                    signal.trigger_reason,
+                    signal.source_kind,
+                ));
+            }
+            Ok(None)
+        }
+        async fn wake_shared_agent(
+            &self,
+            _req: AgentWakeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+            Ok(None)
+        }
+    }
+
+    let ops_topics = Arc::new(Mutex::new(Vec::new()));
+    let pm_signals = Arc::new(Mutex::new(Vec::new()));
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir.clone()), "node-watch-a"),
+        AnvilRuntimeOverrides {
+            system_ops: Some(Arc::new(RecordingOpsAgent {
+                topics: Arc::clone(&ops_topics),
+            })),
+            organizer: Some(Arc::new(RecordingSignalOrganizer {
+                signals: Arc::clone(&pm_signals),
+            })),
+            ..AnvilRuntimeOverrides::default()
+        },
+    )
+    .await
+    .expect("restart runtime 2");
+
+    // Verify persisted config survived restart cleanly.
+    let loaded = rt.telemetry_watch_config();
+    assert_eq!(loaded.resource_poll_secs, 15);
+    assert_eq!(loaded.quota_poll_secs, 420);
+    assert_eq!(loaded.quota_remaining_warn_percent, 20.0);
+    assert_eq!(loaded.consecutive_samples_required, 3);
+
+    // Register 2 projects: one actively Busy on Claude, one Idle on Codex.
+    let p_busy = ProjectId::new("busy-claude-app");
+    let p_idle = ProjectId::new("idle-codex-app");
+    let mut proj_busy = Project::new(p_busy.clone(), "Busy Claude App");
+    proj_busy.properties.preferred_harness = HarnessKind::Claude;
+    rt.registry().register_project(proj_busy).await.unwrap();
+    rt.registry()
+        .register_project(Project::new(p_idle.clone(), "Idle Codex App"))
+        .await
+        .unwrap();
+
+    let mut busy_thr = TrackedThread::new_managed(
+        "claude-thr-1",
+        p_busy.clone(),
+        WorkerId::new("node-watch-a"),
+        HarnessKind::Claude,
+        "/tmp/busy",
+        "claude-opus-4-6",
+    );
+    busy_thr.status = ThreadStatus::Busy;
+    rt.registry().upsert_thread(busy_thr).await.unwrap();
+
+    let mut ev_rx = rt.subscribe();
+    let breaches = vec![TelemetryThresholdBreach {
+        alert_key: "quota_low:anthropic-claude:claude-seven_day".into(),
+        kind: "quota_low".into(),
+        subject: "anthropic-claude/claude-seven_day".into(),
+        measured_percent: 11.0,
+        threshold_percent: 20.0,
+        detail: "Anthropic Claude `7-Day All Models` (claude) dropped to 11.0% remaining".into(),
+    }];
+
+    let text = rt
+        .trigger_telemetry_threshold_ops(breaches, None, None, None)
+        .await
+        .expect("trigger advisory ops");
+    assert!(text.contains("Advisory: Claude weekly quota"));
+    assert_eq!(
+        ops_topics.lock().unwrap().as_slice(),
+        &["telemetry_threshold_alert".to_string()]
+    );
+
+    // Wait briefly for OutboundChatBus delivery & floor trigger dispatch.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Only the actively Busy project on Claude should get a lightweight advisory packet.
+    let sigs = pm_signals.lock().unwrap().clone();
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].0, "busy-claude-app");
+    assert_eq!(sigs[0].1, "telemetry_advisory");
+    assert_eq!(sigs[0].2, ProjectSignalSourceKind::SystemOps);
+
+    // Verify ZERO silent downgrading or pausing occurred.
+    let proj_after = rt.registry().get_project(&p_busy).await.unwrap().unwrap();
+    assert_eq!(proj_after.properties.preferred_harness, HarnessKind::Claude);
+    assert!(!proj_after.properties.builder_paused);
+
+    // Verify an advisory OutboundDelivered event was emitted with requires_reply=false.
+    let mut saw_outbound = false;
+    while let Ok(env) = ev_rx.try_recv() {
+        if let DaemonEvent::OutboundDelivered {
+            content,
+            requires_reply,
+            ..
+        } = env.event
+            && content.contains("Advisory: Claude weekly quota")
+        {
+            assert!(!requires_reply, "advisory must not require a reply");
+            saw_outbound = true;
+        }
+    }
+    assert!(saw_outbound, "expected advisory OutboundDelivered event");
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

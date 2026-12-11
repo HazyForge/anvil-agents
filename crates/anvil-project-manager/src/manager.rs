@@ -71,19 +71,6 @@ pub trait ProjectSystemOpsPort: Send + Sync {
         req: ProjectSystemOpsRequest,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> std::result::Result<ProjectSystemOpsReport, String>;
-
-    /// Read-only cluster subscription quota inspection (remaining % + reset windows).
-    async fn inspect_subscription_quotas(&self, _refresh: bool) -> std::result::Result<Value, String> {
-        Err("subscription quota inspection is unavailable in standalone mode".to_string())
-    }
-
-    /// Read-only cluster node resource inspection (CPU %, load, RAM, disk, active builders).
-    async fn inspect_node_resources(
-        &self,
-        _target_node: Option<String>,
-    ) -> std::result::Result<Value, String> {
-        Err("node resource inspection is unavailable in standalone mode".to_string())
-    }
 }
 
 pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
@@ -182,8 +169,6 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
       - `delivery_mode="sync"`: best for quick (<30s) probes/checks where System Ops returns its verified report straight back to you in this same turn.
     - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms `MANUAL_BLOCKER:` (for example: an already-started device-code login awaiting user entry, an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval). When publishing such a blocker, **preserve every exact device code, clickable verification/OAuth URL, harness name (`pi` vs `codex`), and Live Browser Handoff instruction verbatim** so the user can finish in one click!
     - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if `READY:` (and no builder is `Busy`), immediately call `feed_builder` (explicitly passing the live-verified `harness` noted by System Ops, e.g. `harness="codex"`, and switching the project default with `set_builder_harness` if helpful!) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
-11. Optional Read-Only Quota & Resource Awareness (`inspect_subscription_quotas`, `inspect_node_resources`):
-    - Both tools are purely informational and NEVER impose automatic downgrades or blocks. Call them when the user asks OR when you want live subscription % remaining or node CPU/RAM/disk/active-builder data to make a smarter choice for an unspecified harness or node—always honor any explicit harness/model/node the user requested.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -2018,93 +2003,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             )),
                             Err(err) => Ok(ToolOutput::error(format!(
                                 "consult_system_ops failed: {err}"
-                            ))),
-                        }
-                    }
-                },
-            );
-        }
-
-        // Read-only subscription quota & cluster node resource telemetry tools (purely informational)
-        {
-            let ops_port = self.system_ops.clone();
-            builder = builder.tool_fn(
-                spec_for(
-                    ProjectManagerTool::InspectSubscriptionQuotas,
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "refresh": {
-                                "type": ["boolean", "null"],
-                                "description": "Bypass the short 25-second cache and fetch live quota percentages right now (default false)."
-                            }
-                        },
-                        "additionalProperties": false
-                    }),
-                ),
-                move |args: Value, _ctx: RunContext| {
-                    let ops_port = ops_port.clone();
-                    async move {
-                        let Some(port) = ops_port else {
-                            return Ok(ToolOutput::error(
-                                "inspect_subscription_quotas is unavailable in standalone mode",
-                            ));
-                        };
-                        let refresh = args
-                            .get("refresh")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        match port.inspect_subscription_quotas(refresh).await {
-                            Ok(val) => Ok(ToolOutput::text(
-                                serde_json::to_string_pretty(&val)
-                                    .unwrap_or_else(|_| "{}".into()),
-                            )),
-                            Err(err) => Ok(ToolOutput::error(format!(
-                                "inspect_subscription_quotas failed: {err}"
-                            ))),
-                        }
-                    }
-                },
-            );
-        }
-
-        {
-            let ops_port = self.system_ops.clone();
-            builder = builder.tool_fn(
-                spec_for(
-                    ProjectManagerTool::InspectNodeResources,
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "target_node": {
-                                "type": ["string", "null"],
-                                "description": "Optional node label or ID to filter (e.g. 'ubuntu-wsl', 'archlinux'); omit or pass 'all' for every node."
-                            }
-                        },
-                        "additionalProperties": false
-                    }),
-                ),
-                move |args: Value, _ctx: RunContext| {
-                    let ops_port = ops_port.clone();
-                    async move {
-                        let Some(port) = ops_port else {
-                            return Ok(ToolOutput::error(
-                                "inspect_node_resources is unavailable in standalone mode",
-                            ));
-                        };
-                        let target_node = args
-                            .get("target_node")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        match port.inspect_node_resources(target_node).await {
-                            Ok(val) => Ok(ToolOutput::text(
-                                serde_json::to_string_pretty(&val)
-                                    .unwrap_or_else(|_| "{}".into()),
-                            )),
-                            Err(err) => Ok(ToolOutput::error(format!(
-                                "inspect_node_resources failed: {err}"
                             ))),
                         }
                     }
