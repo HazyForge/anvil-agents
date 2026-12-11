@@ -75,6 +75,7 @@ struct QueueReceiptCardView: View {
 
     private var statusDisplay: String {
         switch receipt.status {
+        case "completed": return "✓ Completed"
         case "in_progress": return "In progress"
         case "waiting_to_start": return "Waiting"
         case "updated": return "Updated"
@@ -84,6 +85,7 @@ struct QueueReceiptCardView: View {
 
     private var statusColor: Color {
         switch receipt.status {
+        case "completed": return .mint
         case "in_progress": return .green
         case "waiting_to_start": return .yellow
         case "updated": return .blue

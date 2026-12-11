@@ -795,14 +795,16 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
 
   function renderWidget(w) {
     if (!w || w.widget !== "queue_receipt") return "";
-    const items = Array.isArray(w.items) && w.items.length >= 2
-      ? `<ul class="receipt-items">${w.items.map((it) => `<li><span>${escapeHtml(it.title)}</span><span style="color:var(--muted)">${escapeHtml(it.status)}</span></li>`).join("")}</ul>`
+    const isDone = w.status === "completed";
+    const statusLabel = isDone ? "✓ Completed" : w.status.replace(/_/g, " ");
+    const items = Array.isArray(w.items) && (w.items.length >= 2 || (isDone && w.items.length >= 1))
+      ? `<ul class="receipt-items">${w.items.map((it) => `<li><span>${escapeHtml(it.title)}</span><span style="color:${it.status === "completed" ? "#34d399" : "var(--muted)"}">${escapeHtml(it.status.replace(/_/g, " "))}</span></li>`).join("")}</ul>`
       : "";
-    const next = w.next_step ? `<div class="receipt-next">Next: ${escapeHtml(w.next_step)}</div>` : "";
-    return `<div class="receipt">
+    const next = w.next_step ? `<div class="receipt-next">${isDone ? "Status" : "Next"}: ${escapeHtml(w.next_step)}</div>` : "";
+    return `<div class="receipt"${isDone ? ' style="border-color:rgba(52,211,153,0.45)"' : ""}>
       <div class="receipt-head">
         <span class="receipt-proj">${escapeHtml(w.project_name || w.project_id)}</span>
-        <span class="receipt-badge">${escapeHtml(w.status)}</span>
+        <span class="receipt-badge"${isDone ? ' style="background:rgba(52,211,153,0.18);color:#34d399"' : ""}>${escapeHtml(statusLabel)}</span>
       </div>
       <div class="receipt-goal">${escapeHtml(w.goal)}</div>
       <div class="receipt-understood">${escapeHtml(w.understood)}</div>

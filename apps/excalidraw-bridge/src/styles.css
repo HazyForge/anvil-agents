@@ -1666,6 +1666,15 @@ label.field-label {
   background: #d97706;
 }
 
+.queue-receipt-card.status-completed {
+  border-color: #86efac;
+  background: linear-gradient(180deg, #f0fdf4 0%, #ffffff 100%);
+}
+
+.queue-receipt-card.status-completed .queue-receipt-dot {
+  background: #059669;
+}
+
 .queue-receipt-badge {
   font-size: 9.5px;
   font-weight: 700;
@@ -1689,6 +1698,11 @@ label.field-label {
 .queue-receipt-badge.status-waiting_to_start {
   background: #fef3c7;
   color: #92400e;
+}
+
+.queue-receipt-badge.status-completed {
+  background: #d1fae5;
+  color: #065f46;
 }
 
 .queue-receipt-goal {
@@ -1743,6 +1757,10 @@ label.field-label {
 
 .queue-receipt-board-dot.status-waiting_to_start {
   background: #d97706;
+}
+
+.queue-receipt-board-dot.status-completed {
+  background: #059669;
 }
 
 .queue-receipt-board-title {

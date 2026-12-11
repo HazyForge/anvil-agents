@@ -348,7 +348,9 @@ async fn two_related_updates_preserve_per_source_attribution_and_selective_verif
     assert_eq!(deliveries[0].widgets.len(), 1, "receipt emitted ONLY for the verified queued item");
     assert_eq!(deliveries[0].telemetry.anchors_rejected, 1, "forged anchor dropped fail-closed");
 
-    let ChatWidget::ProjectQueueReceipt(ref r) = deliveries[0].widgets[0];
+    let ChatWidget::ProjectQueueReceipt(ref r) = deliveries[0].widgets[0] else {
+        panic!("expected ProjectQueueReceipt");
+    };
     assert_eq!(r.project_name, "Pulsecheck");
     assert_eq!(r.status, QueueReceiptStatus::Queued);
     assert_eq!(r.next_step, "Up next once current work finishes");
@@ -508,7 +510,9 @@ async fn verified_queue_receipt_dedups_repeats_handles_amendments_and_blocks_cro
     .unwrap();
     let d1 = bus.flush_now().await;
     assert_eq!(d1[0].widgets.len(), 1);
-    let ChatWidget::ProjectQueueReceipt(ref r1) = d1[0].widgets[0];
+    let ChatWidget::ProjectQueueReceipt(ref r1) = d1[0].widgets[0] else {
+        panic!("expected ProjectQueueReceipt");
+    };
 
     // Cross-project mismatch & ghost project fail closed.
     bus.publish(
@@ -573,7 +577,9 @@ async fn verified_queue_receipt_dedups_repeats_handles_amendments_and_blocks_cro
     .unwrap();
     let d_upd = bus.flush_now().await;
     assert_eq!(d_upd[0].widgets.len(), 1);
-    let ChatWidget::ProjectQueueReceipt(ref r2) = d_upd[0].widgets[0];
+    let ChatWidget::ProjectQueueReceipt(ref r2) = d_upd[0].widgets[0] else {
+        panic!("expected ProjectQueueReceipt");
+    };
     assert_eq!(r2.status, QueueReceiptStatus::Updated);
     assert_eq!(r2.supersedes_key.as_deref(), Some(r1.receipt_key.as_str()));
 
@@ -872,7 +878,9 @@ async fn parallel_active_work_items_populate_multi_item_receipt_board() {
     let deliveries = bus.flush_now().await;
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].widgets.len(), 1);
-    let ChatWidget::ProjectQueueReceipt(ref r) = deliveries[0].widgets[0];
+    let ChatWidget::ProjectQueueReceipt(ref r) = deliveries[0].widgets[0] else {
+        panic!("expected ProjectQueueReceipt");
+    };
     assert_eq!(r.status, QueueReceiptStatus::InProgress);
     assert_eq!(r.next_step, "Working on 2 tasks in parallel");
     assert_eq!(
@@ -885,6 +893,228 @@ async fn parallel_active_work_items_populate_multi_item_receipt_board() {
     assert_eq!(r.items[0].status, QueueReceiptStatus::InProgress);
     assert_eq!(r.items[1].title, "Display live flag stats in dashboard");
     assert_eq!(r.items[1].status, QueueReceiptStatus::InProgress);
+
+    bus.shutdown().await;
+}
+
+#[tokio::test]
+async fn completed_work_emits_completed_receipt_superseding_queued_receipt() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let reg = new_test_registry();
+    reg.register_project(
+        Project::new("hazy-trade", "HazyTrade").with_workspace(
+            WorkspaceBinding::local("/tmp/hazy-trade").with_git_verified(true),
+        ),
+    )
+    .await
+    .unwrap();
+    let pid = ProjectId::new("hazy-trade");
+    let w1 = reg
+        .enqueue(
+            &pid,
+            NewWorkItem::new(
+                "Add signal state summary helper",
+                "Implement describe_state_summary and unit tests",
+            ),
+        )
+        .await
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let composer: Arc<dyn OutboundComposer> =
+        Arc::new(StubComposer::ok("gpt-6.2-sol", Arc::clone(&calls)));
+    let bus = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        Some(composer),
+        Some(Arc::new(reg.clone())),
+        OutboundBatchConfig {
+            quiet_window_ms: 500,
+            max_window_ms: 2000,
+            max_items: 6,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .expect("spawn bus");
+
+    // 1. Initial queued receipt
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:hazy-trade",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default()
+                .with_subject("Signal state summary")
+                .with_fact("Queued signal state summary helper"),
+        )
+        .with_project("hazy-trade")
+        .with_burst("b-queue-1")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "hazy-trade".into(),
+            work_ids: vec![w1.id.to_string()],
+            action: ReceiptActionKind::Enqueued,
+        }),
+    )
+    .await
+    .unwrap();
+    let queued_deliveries = bus.flush_now().await;
+    assert_eq!(queued_deliveries.len(), 1);
+    assert_eq!(queued_deliveries[0].widgets.len(), 1);
+    let ChatWidget::ProjectQueueReceipt(ref queued_rcpt) = queued_deliveries[0].widgets[0] else {
+        panic!("expected ProjectQueueReceipt");
+    };
+    assert_eq!(queued_rcpt.status, QueueReceiptStatus::Queued);
+
+    // 2. Fail-closed: claiming completion BEFORE ProjectRegistry marks it Completed must emit NO receipt.
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:hazy-trade",
+            OutboundKind::Result,
+            OutboundFacts::default()
+                .with_fact("Premature claim")
+                .with_scope_completed(true),
+        )
+        .with_project("hazy-trade")
+        .with_burst("b-premature")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "hazy-trade".into(),
+            work_ids: vec![w1.id.to_string()],
+            action: ReceiptActionKind::Completed,
+        }),
+    )
+    .await
+    .unwrap();
+    let premature = bus.flush_now().await;
+    assert_eq!(premature.len(), 1);
+    assert!(
+        premature[0].widgets.is_empty(),
+        "unverified completion claim must not emit a receipt"
+    );
+
+    // 3. Mark genuinely Completed in ProjectRegistry and publish completion result
+    reg.sync_work_status(
+        &pid,
+        &w1.id,
+        WorkItemStatus::Completed,
+        Some("All unit tests passed".into()),
+    )
+    .await
+    .unwrap();
+
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:hazy-trade",
+            OutboundKind::Result,
+            OutboundFacts::default()
+                .with_fact("Added describe_state_summary and verified unit tests pass")
+                .with_scope_completed(true),
+        )
+        .with_project("hazy-trade")
+        .with_burst("b-done-1")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "hazy-trade".into(),
+            work_ids: vec![w1.id.to_string()],
+            action: ReceiptActionKind::Completed,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let done_deliveries = bus.flush_now().await;
+    assert_eq!(done_deliveries.len(), 1);
+    assert_eq!(done_deliveries[0].widgets.len(), 1);
+    let ChatWidget::ProjectQueueReceipt(ref done_rcpt) = done_deliveries[0].widgets[0] else {
+        panic!("expected ProjectQueueReceipt");
+    };
+    assert_eq!(done_rcpt.status, QueueReceiptStatus::Completed);
+    assert_eq!(
+        done_rcpt.supersedes_key.as_deref(),
+        Some(queued_rcpt.receipt_key.as_str()),
+        "completed receipt must supersede the earlier queued receipt"
+    );
+    assert_eq!(done_rcpt.items.len(), 1);
+    assert_eq!(done_rcpt.items[0].title, "Add signal state summary helper");
+    assert_eq!(done_rcpt.items[0].status, QueueReceiptStatus::Completed);
+    assert!(
+        done_rcpt.next_step.contains("All caught up"),
+        "expected clear stack next_step, got: {}",
+        done_rcpt.next_step
+    );
+
+    bus.shutdown().await;
+}
+
+#[tokio::test]
+async fn completed_receipt_auto_synthesizes_even_when_composer_omits_receipt_draft() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let reg = new_test_registry();
+    reg.register_project(
+        Project::new("anvil-agents", "Anvil Agents").with_workspace(
+            WorkspaceBinding::local("/tmp/anvil-agents").with_git_verified(true),
+        ),
+    )
+    .await
+    .unwrap();
+    let pid = ProjectId::new("anvil-agents");
+    let w1 = reg
+        .enqueue(
+            &pid,
+            NewWorkItem::new(
+                "Ship completion receipt cards",
+                "Emit completed receipt cards when tasks finish",
+            ),
+        )
+        .await
+        .unwrap();
+    reg.sync_work_status(&pid, &w1.id, WorkItemStatus::Completed, None)
+        .await
+        .unwrap();
+
+    // Composer returns plain text with empty receipts array
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stub = StubComposer::ok("gpt-6.2-sol", Arc::clone(&calls));
+    stub.emit_receipts = false;
+    let composer: Arc<dyn OutboundComposer> = Arc::new(stub);
+    let bus = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        Some(composer),
+        Some(Arc::new(reg.clone())),
+        OutboundBatchConfig {
+            quiet_window_ms: 500,
+            max_window_ms: 2000,
+            max_items: 6,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .expect("spawn bus");
+
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:anvil-agents",
+            OutboundKind::Result,
+            OutboundFacts::default()
+                .with_fact("Shipped completion receipt cards")
+                .with_scope_completed(true),
+        )
+        .with_project("anvil-agents")
+        .with_burst("b-auto-done")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "anvil-agents".into(),
+            work_ids: vec![w1.id.to_string()],
+            action: ReceiptActionKind::Completed,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let deliveries = bus.flush_now().await;
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].widgets.len(), 1);
+    let ChatWidget::ProjectQueueReceipt(ref r) = deliveries[0].widgets[0] else {
+        panic!("expected ProjectQueueReceipt");
+    };
+    assert_eq!(r.status, QueueReceiptStatus::Completed);
+    assert_eq!(r.goal, "Ship completion receipt cards");
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(r.items[0].status, QueueReceiptStatus::Completed);
 
     bus.shutdown().await;
 }

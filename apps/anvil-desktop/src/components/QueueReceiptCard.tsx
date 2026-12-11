@@ -21,14 +21,21 @@ function formatStatusLabel(raw: string): string {
 
 export const QueueReceiptCard: React.FC<{
   receipt: ChatReceiptDto;
+  supersededByStatus?: string | null;
   onSelectProject?: (projectId: string) => void;
-}> = React.memo(({ receipt, onSelectProject }) => {
+}> = React.memo(({ receipt, supersededByStatus, onSelectProject }) => {
   const items = receipt.items ?? [];
   const statusClass = receipt.status.toLowerCase();
+  const isCompleted = statusClass === "completed" || statusClass === "done";
+  const isSupersededCompleted =
+    !isCompleted &&
+    (supersededByStatus === "completed" || supersededByStatus === "done");
 
   return (
     <div
-      className={`queue-receipt-card status-${statusClass}`}
+      className={`queue-receipt-card status-${statusClass}${
+        isSupersededCompleted ? " is-superseded" : ""
+      }`}
       role="status"
       aria-label={`${receipt.project_name}: ${formatStatusLabel(receipt.status)} — ${receipt.goal}`}
     >
@@ -39,12 +46,23 @@ export const QueueReceiptCard: React.FC<{
           onClick={() => onSelectProject?.(receipt.project_id)}
           title={`Inspect ${receipt.project_name} in Projects drawer`}
         >
-          <span className={`status-dot-sm tone-${statusClass}`} />
+          {isCompleted ? (
+            <span className="status-check-sm" aria-hidden="true">
+              ✓
+            </span>
+          ) : (
+            <span className={`status-dot-sm tone-${statusClass}`} />
+          )}
           <span>{receipt.project_name}</span>
         </button>
-        <span className={`receipt-pill tone-${statusClass}`}>
-          {formatStatusLabel(receipt.status)}
-        </span>
+        <div className="queue-receipt-badges">
+          {isSupersededCompleted && (
+            <span className="receipt-pill tone-completed-muted">Completed ↓</span>
+          )}
+          <span className={`receipt-pill tone-${statusClass}`}>
+            {isCompleted ? "✓ Completed" : formatStatusLabel(receipt.status)}
+          </span>
+        </div>
       </div>
 
       {receipt.goal && <div className="queue-receipt-goal">{receipt.goal}</div>}
@@ -54,22 +72,40 @@ export const QueueReceiptCard: React.FC<{
 
       {items.length > 0 && (
         <ul className="queue-receipt-items">
-          {items.map((it, idx) => (
-            <li key={`${receipt.receipt_key}-${idx}`} className="queue-receipt-item">
-              <span className={`status-dot-sm tone-${it.status.toLowerCase()}`} />
-              <span className="queue-receipt-item-title">{it.title}</span>
-              <span className={`queue-receipt-item-status tone-${it.status.toLowerCase()}`}>
-                {formatStatusLabel(it.status)}
-              </span>
-            </li>
-          ))}
+          {items.map((it, idx) => {
+            const itStatus = it.status.toLowerCase();
+            const itDone = itStatus === "completed" || itStatus === "done";
+            return (
+              <li
+                key={`${receipt.receipt_key}-${idx}`}
+                className={`queue-receipt-item ${itDone ? "is-done" : ""}`}
+              >
+                {itDone ? (
+                  <span className="status-check-sm" aria-hidden="true">
+                    ✓
+                  </span>
+                ) : (
+                  <span className={`status-dot-sm tone-${itStatus}`} />
+                )}
+                <span className="queue-receipt-item-title">{it.title}</span>
+                <span className={`queue-receipt-item-status tone-${itStatus}`}>
+                  {formatStatusLabel(it.status)}
+                </span>
+              </li>
+            );
+          })}
         </ul>
       )}
 
       {receipt.next_step && (
         <div className="queue-receipt-foot">
-          <span className="mono-label">Next:</span>
+          <span className="mono-label">{isCompleted ? "Status:" : "Next:"}</span>
           <span className="queue-receipt-next">{receipt.next_step}</span>
+          {receipt.supersedes_key && (
+            <span className="queue-receipt-supersedes">
+              {isCompleted ? "Closes earlier queued task" : "Updates earlier goal"}
+            </span>
+          )}
         </div>
       )}
     </div>
