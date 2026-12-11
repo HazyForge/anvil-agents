@@ -161,6 +161,7 @@ pub enum ClientRequest {
     Ping,
     GetHealth,
     GetClusterStatus,
+    GetClusterDoctor,
     DiscoverMeshPeers,
     ConnectPeer {
         addr: String,
@@ -671,6 +672,7 @@ pub enum ClientResponsePayload {
     },
     Health(DaemonHealthDto),
     ClusterStatus(ClusterStatus),
+    ClusterDoctor(crate::ClusterDoctorReport),
     MeshPeers {
         peers: Vec<DiscoveredMeshPeer>,
     },

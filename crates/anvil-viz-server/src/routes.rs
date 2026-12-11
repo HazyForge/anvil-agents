@@ -149,6 +149,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/snapshots/restore", post(restore_snapshot))
         .route("/api/snapshots/update", post(update_snapshot))
         .route("/api/snapshots/delete", post(delete_snapshot))
+        .route("/api/doctor", get(get_cluster_doctor))
         .route("/api/quotas", get(inspect_quotas))
         .route("/api/resources", get(inspect_resources))
         .route("/api/reset", post(reset_all))
@@ -2093,6 +2094,16 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(bridge): State<LiveBridge>) -> i
 struct QuotasQuery {
     #[serde(default)]
     refresh: bool,
+}
+
+async fn get_cluster_doctor(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.get_cluster_doctor().await {
+        Ok(report) => (StatusCode::OK, Json(json!({ "ok": true, "doctor": report }))),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 async fn inspect_quotas(

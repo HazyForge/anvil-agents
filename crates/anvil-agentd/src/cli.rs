@@ -46,6 +46,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "goal" | "goals" => cmd_goals(rest).await,
         "sync" => cmd_sync(rest).await,
         "ops" => cmd_ops(rest).await,
+        "doctor" => cmd_doctor(rest).await,
         "quotas" | "quota" => cmd_quotas(rest).await,
         "resources" | "res" => cmd_resources(rest).await,
         "cluster" => cmd_cluster(rest).await,
@@ -70,6 +71,8 @@ DAEMON COMMANDS:
   start [options]           Spawn anvil-agentd in the background and wait until ready
   stop [--data-dir PATH]    Gracefully stop the background daemon via its PID file
   status [conn-opts]        Show daemon health, active leader, mesh status, and head cursor
+  doctor [--json] [conn-opts]
+                            Diagnose cluster health and see remediation hints
   quotas [--refresh]        Show live remaining quota percentages across all AI subscriptions
   resources [--node NAME]   Show live CPU, load, RAM, disk, and active builders per cluster node
   systemd-unit [options]    Print a ready-to-install systemd --user unit file
@@ -2427,6 +2430,40 @@ RestartSec=3
 WantedBy=default.target"#,
         mesh = cfg.mesh_provider
     );
+    Ok(())
+}
+
+async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let report = client.get_cluster_doctor().await?;
+    if rest.iter().any(|arg| arg == "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "Cluster {} ({} passed, {} warnings, {} failures)",
+        report.overall_status.as_str(),
+        report.passed,
+        report.warnings,
+        report.failures,
+    );
+    println!(
+        "Profile {} · epoch {} · {}",
+        report.active_profile_id, report.state_epoch, report.generated_at
+    );
+    for check in report.checks {
+        let node = check.node.map(|node| format!(" [{node}]")).unwrap_or_default();
+        println!(
+            "[{}] {}{} — {}",
+            check.severity.as_str(), check.title, node, check.summary
+        );
+        if let Some(hint) = check.remediation {
+            println!("  Remediation: {hint}");
+        }
+    }
     Ok(())
 }
 

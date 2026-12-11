@@ -7,6 +7,9 @@
 //! - `MeshNetworkAdapter` (NetBird / Tailscale / Static / Auto)
 //! - Host-aware workspace availability (`Online` vs `HostOffline`) so surviving peers keep running cleanly
 
+#[path = "cluster_doctor.rs"]
+mod cluster_doctor;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1868,6 +1871,8 @@ impl AnvilRuntime {
 
         PeerTelemetryResponse {
             ok: true,
+            active_profile_id: Some(self.active_profile_info().0),
+            state_epoch: Some(self.state_epoch()),
             resources,
             subscriptions,
             error: None,
@@ -2858,9 +2863,6 @@ impl AnvilRuntime {
     /// been stalled/blocked with no active builder on the target project (e.g. login/auth blocker
     /// rolled the lease back to `Queued`), so a blocked dispatch never deadlocks the autopilot.
     pub async fn reconcile_stale_or_blocked_goal_dispatches(&self) -> usize {
-        const STALLED_NO_BUILDER_GRACE_SECS: i64 = 300;
-        const HARD_MAX_DISPATCH_SECS: i64 = 7200;
-
         let Ok(in_flight) = self.daemon_store.active_or_pending_goal_dispatches() else {
             return 0;
         };
@@ -2872,95 +2874,7 @@ impl AnvilRuntime {
             if dispatch.status != GoalDispatchStatus::Dispatched {
                 continue;
             }
-            let started_at = dispatch.dispatched_at.unwrap_or(dispatch.created_at);
-            let elapsed_secs = now.signed_duration_since(started_at).num_seconds().max(0);
-            let pid = ProjectId::new(dispatch.project_id.clone());
-            let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
-
-            let match_item = |wi: &WorkItem| -> bool {
-                let tag = format!("[goal_dispatch:{}]", dispatch.id);
-                let alt_tag = format!("Dispatch: {}", dispatch.id);
-                wi.prompt.contains(&tag)
-                    || wi.prompt.contains(&alt_tag)
-                    || wi.prompt.contains(&dispatch.id)
-                    || wi.title.eq_ignore_ascii_case(&dispatch.title)
-                    || dispatch.work_item_id.as_deref() == Some(wi.id.as_str())
-            };
-
-            let mut terminal: Option<(GoalDispatchStatus, Option<String>, String)> = None;
-
-            if let Some(ref snap) = snap {
-                if let Some(done) = snap
-                    .stack
-                    .recent_terminal
-                    .iter()
-                    .find(|wi| match_item(wi) && wi.updated_at >= started_at)
-                {
-                    let is_ok = done.status == anvil_projects::WorkItemStatus::Completed;
-                    let summary = done
-                        .result_summary
-                        .clone()
-                        .unwrap_or_else(|| {
-                            if is_ok {
-                                format!("Completed `{}`", done.title)
-                            } else {
-                                format!("Ended ({}) `{}`", done.status.as_str(), done.title)
-                            }
-                        });
-                    terminal = Some((
-                        if is_ok {
-                            GoalDispatchStatus::Completed
-                        } else {
-                            GoalDispatchStatus::Failed
-                        },
-                        Some(done.id.to_string()),
-                        summary,
-                    ));
-                } else if snap.stack.active.is_none()
-                    && elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS
-                {
-                    let waiting_handoff = active_handoffs.iter().find(|h| {
-                        h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser
-                    });
-                    let reason = if let Some(h) = waiting_handoff {
-                        format!(
-                            "Blocked awaiting manual browser handoff (`{}`) with no active builder after {}m",
-                            h.title,
-                            elapsed_secs / 60
-                        )
-                    } else if snap.project.properties.builder_paused {
-                        "Target project builder is paused with no active run".to_string()
-                    } else if !snap.stack.queued.is_empty() {
-                        format!(
-                            "Blocked or rolled back to queued ({} queued, no active builder after {}m)",
-                            snap.stack.queued.len(),
-                            elapsed_secs / 60
-                        )
-                    } else {
-                        format!(
-                            "No active builder or work item after {}m; releasing Goal Director slot",
-                            elapsed_secs / 60
-                        )
-                    };
-                    terminal = Some((GoalDispatchStatus::Failed, dispatch.work_item_id.clone(), reason));
-                } else if elapsed_secs >= HARD_MAX_DISPATCH_SECS {
-                    terminal = Some((
-                        GoalDispatchStatus::Failed,
-                        dispatch.work_item_id.clone(),
-                        format!(
-                            "Timed out after {}m without completing",
-                            elapsed_secs / 60
-                        ),
-                    ));
-                }
-            } else if elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS {
-                terminal = Some((
-                    GoalDispatchStatus::Failed,
-                    dispatch.work_item_id.clone(),
-                    format!("Target project `{}` is no longer tracked", dispatch.project_id),
-                ));
-            }
-
+            let terminal = self.goal_dispatch_resolution(&dispatch, now, &active_handoffs).await;
             let Some((new_status, work_id, note)) = terminal else {
                 continue;
             };
@@ -3003,6 +2917,106 @@ impl AnvilRuntime {
             resolved += 1;
         }
         resolved
+    }
+
+    async fn goal_dispatch_resolution(
+        &self,
+        dispatch: &GoalDispatchDto,
+        now: chrono::DateTime<Utc>,
+        active_handoffs: &[anvil_protocol::BrowserHandoffSessionDto],
+    ) -> Option<(GoalDispatchStatus, Option<String>, String)> {
+        const STALLED_NO_BUILDER_GRACE_SECS: i64 = 300;
+        const HARD_MAX_DISPATCH_SECS: i64 = 7200;
+
+        let started_at = dispatch.dispatched_at.unwrap_or(dispatch.created_at);
+        let elapsed_secs = now.signed_duration_since(started_at).num_seconds().max(0);
+        let pid = ProjectId::new(dispatch.project_id.clone());
+        let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
+
+        let match_item = |wi: &WorkItem| -> bool {
+            let tag = format!("[goal_dispatch:{}]", dispatch.id);
+            let alt_tag = format!("Dispatch: {}", dispatch.id);
+            wi.prompt.contains(&tag)
+                || wi.prompt.contains(&alt_tag)
+                || wi.prompt.contains(&dispatch.id)
+                || wi.title.eq_ignore_ascii_case(&dispatch.title)
+                || dispatch.work_item_id.as_deref() == Some(wi.id.as_str())
+        };
+
+        let mut terminal: Option<(GoalDispatchStatus, Option<String>, String)> = None;
+
+        if let Some(ref snap) = snap {
+            if let Some(done) = snap
+                .stack
+                .recent_terminal
+                .iter()
+                .find(|wi| match_item(wi) && wi.updated_at >= started_at)
+            {
+                let is_ok = done.status == anvil_projects::WorkItemStatus::Completed;
+                let summary = done
+                    .result_summary
+                    .clone()
+                    .unwrap_or_else(|| {
+                        if is_ok {
+                            format!("Completed `{}`", done.title)
+                        } else {
+                            format!("Ended ({}) `{}`", done.status.as_str(), done.title)
+                        }
+                    });
+                terminal = Some((
+                    if is_ok {
+                        GoalDispatchStatus::Completed
+                    } else {
+                        GoalDispatchStatus::Failed
+                    },
+                    Some(done.id.to_string()),
+                    summary,
+                ));
+            } else if snap.stack.active.is_none()
+                && elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS
+            {
+                let waiting_handoff = active_handoffs.iter().find(|h| {
+                    h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser
+                });
+                let reason = if let Some(h) = waiting_handoff {
+                    format!(
+                        "Blocked awaiting manual browser handoff (`{}`) with no active builder after {}m",
+                        h.title,
+                        elapsed_secs / 60
+                    )
+                } else if snap.project.properties.builder_paused {
+                    "Target project builder is paused with no active run".to_string()
+                } else if !snap.stack.queued.is_empty() {
+                    format!(
+                        "Blocked or rolled back to queued ({} queued, no active builder after {}m)",
+                        snap.stack.queued.len(),
+                        elapsed_secs / 60
+                    )
+                } else {
+                    format!(
+                        "No active builder or work item after {}m; releasing Goal Director slot",
+                        elapsed_secs / 60
+                    )
+                };
+                terminal = Some((GoalDispatchStatus::Failed, dispatch.work_item_id.clone(), reason));
+            } else if elapsed_secs >= HARD_MAX_DISPATCH_SECS {
+                terminal = Some((
+                    GoalDispatchStatus::Failed,
+                    dispatch.work_item_id.clone(),
+                    format!(
+                        "Timed out after {}m without completing",
+                        elapsed_secs / 60
+                    ),
+                ));
+            }
+        } else if elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS {
+            terminal = Some((
+                GoalDispatchStatus::Failed,
+                dispatch.work_item_id.clone(),
+                format!("Target project `{}` is no longer tracked", dispatch.project_id),
+            ));
+        }
+        terminal
     }
 
     /// Run one Goal Director evaluation sweep (zero-LLM pre-gate unless `force=true`, then live Goal Director AI).
@@ -4956,8 +4970,7 @@ impl AnvilRuntime {
             return retag_cached_response(cached, req_id);
         }
 
-        let is_mutation = request_requires_leader(&frame.request);
-        if is_mutation && !self.leadership.is_leader() {
+        if request_requires_leader(&frame.request) && !self.leadership.is_leader() {
             return DaemonWireFrame::err(
                 req_id,
                 WireError::not_leader(
@@ -5011,6 +5024,10 @@ impl AnvilRuntime {
             ClientRequest::GetHealth => {
                 DaemonWireFrame::ok(req_id, ClientResponsePayload::Health(self.health().await))
             }
+            ClientRequest::GetClusterDoctor => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::ClusterDoctor(self.build_cluster_doctor_report().await),
+            ),
             ClientRequest::GetClusterStatus => DaemonWireFrame::ok(
                 req_id,
                 ClientResponsePayload::ClusterStatus(self.cluster_status().await),
@@ -10376,6 +10393,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
     matches!(
         req,
         ClientRequest::SendMessage { .. }
+            | ClientRequest::GetClusterDoctor
             | ClientRequest::FlushBurst
             | ClientRequest::UpdateBurstConfig { .. }
             | ClientRequest::ResetRuntime

@@ -7,6 +7,7 @@ pub mod auth;
 pub mod browser;
 pub mod chat;
 pub mod cursor;
+pub mod doctor;
 pub mod events;
 pub mod goals;
 pub mod node;
@@ -32,6 +33,7 @@ pub use chat::{
     QuestionPromptSource, QuestionPromptStatus, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
+pub use doctor::{ClusterDoctorReport, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity};
 pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};
 pub use goals::{
     DailyModelUsageDto, DailyProviderUsageDto, DailyUsageAnalyticsDto, GlobalGoalDto,

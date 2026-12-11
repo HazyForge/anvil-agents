@@ -273,6 +273,8 @@ pub trait PeerOpsPort: Send + Sync {
     ) -> PeerTelemetryResponse {
         PeerTelemetryResponse {
             ok: false,
+            active_profile_id: None,
+            state_epoch: None,
             resources: None,
             subscriptions: Vec::new(),
             error: Some(format!(

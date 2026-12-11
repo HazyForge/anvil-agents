@@ -1645,6 +1645,14 @@ impl LiveBridge {
         })
     }
 
+    pub async fn get_cluster_doctor(&self) -> Result<anvil_protocol::ClusterDoctorReport, String> {
+        self.daemon_client
+            .as_ref()
+            .ok_or_else(|| "Cluster Doctor requires an attached daemon".to_string())?
+            .get_cluster_doctor()
+            .await
+    }
+
     pub async fn inspect_node_resources(
         &self,
         target_node: Option<&str>,

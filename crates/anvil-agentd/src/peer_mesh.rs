@@ -232,7 +232,9 @@ impl PeerMeshManager {
                 Ok(forwarded) => {
                     // Immediately replicate fresh events from the leader so subsequent reads on
                     // this follower observe the mutation right away!
-                    let _ = self.replicate_once_from_leader(leader_addr).await;
+                    if !matches!(frame.request, ClientRequest::GetClusterDoctor) {
+                        let _ = self.replicate_once_from_leader(leader_addr).await;
+                    }
                     return forwarded;
                 }
                 Err(err) => {
@@ -272,6 +274,7 @@ impl PeerMeshManager {
                     .clamp(15, 620);
                 Some(Duration::from_secs(secs))
             }
+            ClientRequest::GetClusterDoctor => Some(Duration::from_secs(25)),
             ClientRequest::CaptureBrowserHandoffFrame { .. }
             | ClientRequest::DispatchBrowserHandoffInput { .. }
             | ClientRequest::RelayBrowserOAuthCallback { .. } => Some(Duration::from_secs(60)),
@@ -1535,6 +1538,8 @@ impl PeerOpsPort for PeerMeshManager {
         if peer_base.is_empty() {
             return PeerTelemetryResponse {
                 ok: false,
+                active_profile_id: None,
+                state_epoch: None,
                 resources: None,
                 subscriptions: Vec::new(),
                 error: Some(format!(
@@ -1558,6 +1563,8 @@ impl PeerOpsPort for PeerMeshManager {
                     Ok(parsed) => parsed,
                     Err(err) => PeerTelemetryResponse {
                         ok: false,
+                        active_profile_id: None,
+                        state_epoch: None,
                         resources: None,
                         subscriptions: Vec::new(),
                         error: Some(format!(
@@ -1568,6 +1575,8 @@ impl PeerOpsPort for PeerMeshManager {
             }
             Ok(resp) => PeerTelemetryResponse {
                 ok: false,
+                active_profile_id: None,
+                state_epoch: None,
                 resources: None,
                 subscriptions: Vec::new(),
                 error: Some(format!(
@@ -1577,6 +1586,8 @@ impl PeerOpsPort for PeerMeshManager {
             },
             Err(err) => PeerTelemetryResponse {
                 ok: false,
+                active_profile_id: None,
+                state_epoch: None,
                 resources: None,
                 subscriptions: Vec::new(),
                 error: Some(format!("POST {url} failed: {err}")),

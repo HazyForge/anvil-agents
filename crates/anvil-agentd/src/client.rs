@@ -129,6 +129,9 @@ impl DaemonClient {
                             .clamp(20, 620);
                         req = req.timeout(Duration::from_secs(secs));
                     }
+                    ClientRequest::GetClusterDoctor => {
+                        req = req.timeout(Duration::from_secs(35));
+                    }
                     ClientRequest::CaptureBrowserHandoffFrame { .. }
                     | ClientRequest::DispatchBrowserHandoffInput { .. }
                     | ClientRequest::RelayBrowserOAuthCallback { .. } => {
@@ -777,6 +780,20 @@ impl DaemonClient {
                 ..
             } => Err(format!("{:?}: {}", err.code, err.message)),
             other => Err(format!("unexpected quotas response: {other:?}")),
+        }
+    }
+
+    pub async fn get_cluster_doctor(&self) -> Result<anvil_protocol::ClusterDoctorReport, String> {
+        match self.call(ClientRequest::GetClusterDoctor, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ClusterDoctor(report)),
+                ..
+            } => Ok(report),
+            DaemonWireFrame::Response { error: Some(err), .. } => {
+                Err(format!("{:?}: {}", err.code, err.message))
+            }
+            other => Err(format!("unexpected cluster doctor response: {other:?}")),
         }
     }
 

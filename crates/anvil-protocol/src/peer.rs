@@ -586,6 +586,10 @@ pub struct PeerTelemetryRequest {
 pub struct PeerTelemetryResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<NodeResourceSnapshot>,
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionQuotaDto>,

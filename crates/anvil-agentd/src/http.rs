@@ -113,6 +113,7 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/chats/search", get(search_chat_archive))
         .route("/v1/projects", get(list_projects))
         .route("/v1/profiles", get(list_profiles))
+        .route("/v1/doctor", get(get_cluster_doctor))
         .route("/v1/quotas", get(inspect_quotas))
         .route("/v1/resources", get(inspect_resources))
         .route("/v1/goals", get(get_goals_overview).post(upsert_goal_http))
@@ -1700,6 +1701,44 @@ async fn peer_fs_diff(
         StatusCode::OK,
         Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
     )
+}
+
+async fn get_cluster_doctor(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TokenOnlyQuery>,
+) -> Result<Json<anvil_protocol::ClusterDoctorReport>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = authorize_client(&state, remote, &headers, q.token.as_deref())
+        .map_err(|code| (code, Json(json!({ "error": "unauthorized" }))))?;
+    let frame = ClientRequestFrame {
+        request_id: "http-cluster-doctor".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::GetClusterDoctor,
+    };
+    match state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClusterDoctor(report)),
+            ..
+        } => Ok(Json(report)),
+        DaemonWireFrame::Response { error: Some(err), .. } => {
+            let status = if err.code == WireErrorCode::NotLeader {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err((status, Json(json!({ "error": err.message }))))
+        }
+        _ => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected cluster doctor response" })),
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
