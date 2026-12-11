@@ -440,6 +440,152 @@ pub struct PeerFsDiffResponse {
     pub error: Option<String>,
 }
 
+/// One time-window quota bucket (e.g. 5-hour or 7-day rolling quota) for a subscription provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindowDto {
+    pub id: String,
+    pub label: String,
+    /// Short window identifier such as `"5h"`, `"weekly"`, `"7d"`, or `"custom"`.
+    pub window: String,
+    /// Remaining percentage in `0.0..=100.0`.
+    pub remaining_percent: f64,
+    /// Used percentage in `0.0..=100.0`.
+    pub used_percent: f64,
+    /// Optional ISO-8601 UTC timestamp when this window resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    /// Optional seconds until reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_dollars: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_dollars: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_dollars: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Live read-only quota snapshot for one signed-in AI subscription provider (strictly secret-safe).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionQuotaDto {
+    /// Canonical provider key: `"google-ai-ultra"`, `"openai-codex"`, `"anthropic-claude"`.
+    pub provider: String,
+    pub display_name: String,
+    /// Harnesses powered by this subscription (e.g. `["codex", "pi"]`, `["claude"]`, `["agy", "pi"]`).
+    #[serde(default)]
+    pub harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Non-secret display identifier (e.g. email or org name when returned by the provider).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Node label where the subscription credentials were read.
+    pub source_node: String,
+    /// `"ok"`, `"unconfigured"`, or `"error"`.
+    pub status: String,
+    #[serde(default)]
+    pub windows: Vec<QuotaWindowDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_availability: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub fetched_at: String,
+}
+
+/// Cluster-wide read-only snapshot of all configured subscription quotas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionQuotasSnapshot {
+    pub fetched_at: String,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionQuotaDto>,
+}
+
+/// Live read-only CPU, memory, disk, and active builder telemetry for one cluster node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeResourceSnapshot {
+    pub node_id: String,
+    pub node_label: String,
+    pub role: String,
+    pub online: bool,
+    #[serde(default)]
+    pub logical_cpus: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg_5m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg_15m: Option<f64>,
+    #[serde(default)]
+    pub mem_total_mib: u64,
+    #[serde(default)]
+    pub mem_used_mib: u64,
+    #[serde(default)]
+    pub mem_available_mib: u64,
+    #[serde(default)]
+    pub mem_used_percent: f64,
+    #[serde(default)]
+    pub swap_total_mib: u64,
+    #[serde(default)]
+    pub swap_used_mib: u64,
+    #[serde(default)]
+    pub disk_path: String,
+    #[serde(default)]
+    pub disk_total_gib: f64,
+    #[serde(default)]
+    pub disk_used_gib: f64,
+    #[serde(default)]
+    pub disk_available_gib: f64,
+    #[serde(default)]
+    pub disk_used_percent: f64,
+    #[serde(default)]
+    pub active_builders: usize,
+    #[serde(default)]
+    pub active_harnesses: Vec<String>,
+    pub sampled_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Cluster-wide read-only resource snapshot across local and online peer nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClusterResourcesSnapshot {
+    pub sampled_at: String,
+    #[serde(default)]
+    pub nodes: Vec<NodeResourceSnapshot>,
+}
+
+/// Read-only request sent to `POST /v1/peer/telemetry` to inspect a peer's local resources
+/// and/or signed-in subscription quotas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTelemetryRequest {
+    #[serde(default = "default_true")]
+    pub include_resources: bool,
+    #[serde(default)]
+    pub include_quotas: bool,
+    #[serde(default)]
+    pub refresh_quotas: bool,
+}
+
+/// Response from `POST /v1/peer/telemetry`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerTelemetryResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<NodeResourceSnapshot>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionQuotaDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Transparent Follower -> Leader request forwarding envelope so mobile/TUI clients connected
 /// to any peer work seamlessly without knowing which peer currently holds leadership.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

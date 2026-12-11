@@ -41,13 +41,15 @@ pub use ops::{
     OpsCodeNodeResult, OpsPolicySummary, OpsStreamKind, PeerOpsWsClientFrame, PeerOpsWsServerFrame,
 };
 pub use peer::{
-    PeerChatActivity, PeerEventsResponse, PeerFileVisualDiff, PeerForwardRequest,
-    PeerForwardResponse, PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest,
-    PeerFsDiffResponse, PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeEntry,
-    PeerFsTreeRequest, PeerFsTreeResponse, PeerHeartbeatRequest, PeerHeartbeatResponse,
-    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
-    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot,
-    PeerVoteRequest, PeerVoteResponse, PeerWorktreeInfo, ReplicatedKbDoc,
+    ClusterResourcesSnapshot, NodeResourceSnapshot, PeerChatActivity, PeerEventsResponse,
+    PeerFileVisualDiff, PeerForwardRequest, PeerForwardResponse, PeerFsApplyRequest,
+    PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsExportRequest,
+    PeerFsExportResponse, PeerFsTreeEntry, PeerFsTreeRequest, PeerFsTreeResponse,
+    PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRepoBundleApplyRequest,
+    PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
+    PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerTelemetryRequest,
+    PeerTelemetryResponse, PeerVoteRequest, PeerVoteResponse, PeerWorktreeInfo, QuotaWindowDto,
+    ReplicatedKbDoc, SubscriptionQuotaDto, SubscriptionQuotasSnapshot,
 };
 pub use profiles::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,

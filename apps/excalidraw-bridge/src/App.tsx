@@ -7,6 +7,7 @@ import type { ConveyorMotionMode } from "./conveyorRender";
 import { FileDiffModal } from "./FileDiffModal";
 import { AdoptRepoModal } from "./AdoptRepoModal";
 import { ProfilesModal } from "./ProfilesModal";
+import { QuotasResourcesModal, formatCompactQuotaPill } from "./QuotasResourcesModal";
 import { DeleteWorktreeModal } from "./DeleteWorktreeModal";
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
@@ -32,6 +33,7 @@ import type {
   ChatArchiveSearchHit,
   ChatMessageItem,
   ChatStackSummary,
+  ClusterResourcesSnapshot,
   ComposableContext,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
@@ -54,6 +56,7 @@ import type {
   SceneTelemetry,
   ServerWireMsg,
   SimulationStatus,
+  SubscriptionQuotasSnapshot,
   StackLeaseSnapshot,
   TrackedThreadSnapshot,
   VizEvent,
@@ -1564,6 +1567,33 @@ export default function App() {
   const [archiveSearchLoading, setArchiveSearchLoading] = useState(false);
   const [archiveSearchSubmitted, setArchiveSearchSubmitted] = useState<string | null>(null);
   const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
+  const [quotasModalOpen, setQuotasModalOpen] = useState(false);
+  const [quotasSnapshot, setQuotasSnapshot] = useState<SubscriptionQuotasSnapshot | null>(null);
+  const [resourcesSnapshot, setResourcesSnapshot] = useState<ClusterResourcesSnapshot | null>(null);
+  const [quotasLoading, setQuotasLoading] = useState(false);
+  const [quotasError, setQuotasError] = useState<string | null>(null);
+
+  const loadQuotasAndResources = useCallback(async (forceRefresh = false) => {
+    setQuotasLoading(true);
+    setQuotasError(null);
+    try {
+      const [qRes, rRes] = await Promise.all([
+        bridgeApi.getQuotas(forceRefresh),
+        bridgeApi.getResources(),
+      ]);
+      if (qRes?.quotas) setQuotasSnapshot(qRes.quotas);
+      if (rRes?.resources) setResourcesSnapshot(rRes.resources);
+    } catch (err) {
+      setQuotasError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQuotasLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!connectedToRustServer || showcaseMode) return;
+    void loadQuotasAndResources(false);
+  }, [connectedToRustServer, showcaseMode, loadQuotasAndResources]);
   const [opsRuns, setOpsRuns] = useState<OpsCodeRunDto[]>([]);
   const [browserHandoffs, setBrowserHandoffs] = useState<BrowserHandoffSessionDto[]>([]);
   const [activeHandoffId, setActiveHandoffId] = useState<string | null>(null);
@@ -3938,6 +3968,19 @@ export default function App() {
             >
               Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)} tok
             </button>
+            {!showcaseMode && (
+              <button
+                className={`token-metric-pill ${quotasModalOpen ? "active" : ""}`}
+                onClick={() => {
+                  const next = !quotasModalOpen;
+                  setQuotasModalOpen(next);
+                  if (next) void loadQuotasAndResources(false);
+                }}
+                title="Read-only subscription quotas (% left) & live cluster CPU/RAM/disk — Click to inspect"
+              >
+                {formatCompactQuotaPill(quotasSnapshot)}
+              </button>
+            )}
           </div>
           <div className="live-iso-hud-group">
             <button
@@ -4073,6 +4116,19 @@ export default function App() {
           >
             Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)} tok
           </button>
+          {!showcaseMode && (
+            <button
+              className={`token-metric-pill ${quotasModalOpen ? "active" : ""}`}
+              onClick={() => {
+                const next = !quotasModalOpen;
+                setQuotasModalOpen(next);
+                if (next) void loadQuotasAndResources(false);
+              }}
+              title="Read-only subscription quotas (% left) & live cluster CPU/RAM/disk — Click to inspect"
+            >
+              {formatCompactQuotaPill(quotasSnapshot)}
+            </button>
+          )}
         </div>
 
         <div className="top-bar-group">
@@ -8153,6 +8209,15 @@ export default function App() {
         onSessionUpdated={(updated) =>
           setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, updated))
         }
+      />
+      <QuotasResourcesModal
+        open={quotasModalOpen}
+        quotas={quotasSnapshot}
+        resources={resourcesSnapshot}
+        loading={quotasLoading}
+        error={quotasError}
+        onRefresh={() => void loadQuotasAndResources(true)}
+        onClose={() => setQuotasModalOpen(false)}
       />
       {tokenPopoverOpen && (() => {
         const rt = telemetry?.run_tokens;

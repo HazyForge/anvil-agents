@@ -138,6 +138,8 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/snapshots/restore", post(restore_snapshot))
         .route("/api/snapshots/update", post(update_snapshot))
         .route("/api/snapshots/delete", post(delete_snapshot))
+        .route("/api/quotas", get(inspect_quotas))
+        .route("/api/resources", get(inspect_resources))
         .route("/api/reset", post(reset_all))
         .route("/ws", get(ws_upgrade))
         .layer(cors)
@@ -2074,6 +2076,50 @@ async fn reset_all(State(bridge): State<LiveBridge>) -> impl IntoResponse {
 
 async fn ws_upgrade(ws: WebSocketUpgrade, State(bridge): State<LiveBridge>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, bridge))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct QuotasQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn inspect_quotas(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<QuotasQuery>,
+) -> impl IntoResponse {
+    match bridge.inspect_subscription_quotas(q.refresh).await {
+        Ok(snap) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "quotas": snap })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ResourcesQuery {
+    #[serde(default)]
+    node: Option<String>,
+}
+
+async fn inspect_resources(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ResourcesQuery>,
+) -> impl IntoResponse {
+    match bridge.inspect_node_resources(q.node.as_deref()).await {
+        Ok(snap) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "resources": snap })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {

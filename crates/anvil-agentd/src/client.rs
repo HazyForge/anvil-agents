@@ -8,11 +8,12 @@ use std::time::Duration;
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto, ChatArchiveSearchHitDto,
     ChatStackSummaryDto, ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest,
-    ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope,
-    DaemonHealthDto, DaemonWireFrame, EventCursor, OpsCodeBatchResult, OpsCodeExecRequest,
-    OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PeerFsDiffResponse,
-    PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto, ProfileSeedMode, ProjectOverviewDto,
-    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionTopic,
+    ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterResourcesSnapshot,
+    ClusterStatus, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame, EventCursor,
+    OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto,
+    PairingCodeDto, PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto,
+    ProfileSeedMode, ProjectOverviewDto, RuntimeProfileDto, RuntimeSnapshotDto,
+    SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -674,6 +675,50 @@ impl DaemonClient {
                 ..
             } => Err(format!("{:?}: {}", err.code, err.message)),
             other => Err(format!("unexpected fs diff response: {other:?}")),
+        }
+    }
+
+    pub async fn inspect_subscription_quotas(
+        &self,
+        refresh: bool,
+    ) -> Result<SubscriptionQuotasSnapshot, String> {
+        match self
+            .call(ClientRequest::InspectSubscriptionQuotas { refresh }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::SubscriptionQuotas(snap)),
+                ..
+            } => Ok(snap),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected quotas response: {other:?}")),
+        }
+    }
+
+    pub async fn inspect_node_resources(
+        &self,
+        target_node: Option<String>,
+    ) -> Result<ClusterResourcesSnapshot, String> {
+        match self
+            .call(ClientRequest::InspectNodeResources { target_node }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::NodeResources(snap)),
+                ..
+            } => Ok(snap),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected node resources response: {other:?}")),
         }
     }
 

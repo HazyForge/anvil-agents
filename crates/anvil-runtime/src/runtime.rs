@@ -45,15 +45,17 @@ use anvil_protocol::{
     BrowserHandoffStatus, BrowserStackInstallBatchResult, BrowserStackInstallRequest,
     BrowserStackNodeResult, BurstConfigSnapshot, ChatActivityState, ChatArchiveSearchHitDto,
     ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto, ChatWidgetDto,
-    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterStatus, DEFAULT_PROFILE_ID,
-    DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer,
-    EventCursor, FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity, NodePlatform,
-    OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult,
-    OpsPolicySummary, PROTOCOL_VERSION, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
-    PeerChatActivity, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse,
-    PeerOpsWsServerFrame, PeerRuntimeSnapshot, PmInboxItemDto, ProfileCatalogDto,
-    ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto, ReplicatedKbDoc, RuntimeProfileDto,
-    RuntimeSnapshotDto, WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
+    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterResourcesSnapshot,
+    ClusterStatus, DEFAULT_PROFILE_ID, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto,
+    DaemonWireFrame, DiscoveredMeshPeer, EventCursor, FailoverPolicy, MeshProviderKind, NodeId,
+    NodeIdentity, NodePlatform, NodeResourceSnapshot, OpsCallerPrincipal, OpsCodeBatchResult,
+    OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary, PROTOCOL_VERSION,
+    PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity, PeerFsDiffRequest,
+    PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerOpsWsServerFrame,
+    PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse, PmInboxItemDto,
+    ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto, ReplicatedKbDoc,
+    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionQuotasSnapshot, WireError, WireErrorCode,
+    WorkspaceHostStatus, WorkspaceReplicaDto,
 };
 use anvil_workers::{
     CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
@@ -194,6 +196,7 @@ pub struct AnvilRuntime {
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
     in_flight_schedules: Arc<Mutex<HashSet<String>>>,
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
+    quota_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, SubscriptionQuotasSnapshot)>>>,
 }
 
 impl AnvilRuntime {
@@ -416,6 +419,7 @@ impl AnvilRuntime {
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
             in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -1700,6 +1704,293 @@ impl AnvilRuntime {
                     "peer mesh bridge unavailable for remote node '{target_label}'"
                 )),
             })
+        }
+    }
+
+    async fn count_active_builders_for_node(&self, node_id: &str, node_label: &str) -> (usize, Vec<String>) {
+        let projects = self.registry().list_projects().await.unwrap_or_default();
+        let mut count = 0usize;
+        let mut harnesses = Vec::new();
+        let is_self = node_id.eq_ignore_ascii_case(self.identity.node_id.as_str())
+            || node_label.eq_ignore_ascii_case(&self.identity.label);
+        for p in projects {
+            if let Ok(threads) = self.registry().store().list_threads(&p.id).await {
+                for t in threads {
+                    if t.status != ThreadStatus::Busy {
+                        continue;
+                    }
+                    let tw = t.worker_id.as_str();
+                    let matches_node = tw.eq_ignore_ascii_case(node_id)
+                        || tw.eq_ignore_ascii_case(node_label)
+                        || (is_self && t.worker_id.is_local());
+                    if matches_node {
+                        count += 1;
+                        let h = t.harness_kind.to_string();
+                        if !harnesses.contains(&h) {
+                            harnesses.push(h);
+                        }
+                    }
+                }
+            }
+        }
+        (count, harnesses)
+    }
+
+    /// Handle a read-only `POST /v1/peer/telemetry` probe locally on this node.
+    pub async fn handle_peer_telemetry(&self, req: PeerTelemetryRequest) -> PeerTelemetryResponse {
+        let role_str = self.leadership.role().as_str().to_string();
+        let disk_root = self
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        let resources = if req.include_resources {
+            let (active_count, active_harnesses) = self
+                .count_active_builders_for_node(self.identity.node_id.as_str(), &self.identity.label)
+                .await;
+            Some(
+                crate::telemetry::sample_local_node_resources(
+                    self.identity.node_id.as_str(),
+                    &self.identity.label,
+                    &role_str,
+                    &disk_root,
+                    active_count,
+                    active_harnesses,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+
+        let subscriptions = if req.include_quotas {
+            crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await
+        } else {
+            Vec::new()
+        };
+
+        PeerTelemetryResponse {
+            ok: true,
+            resources,
+            subscriptions,
+            error: None,
+        }
+    }
+
+    /// Inspect live read-only remaining quota percentages across all configured AI subscriptions
+    /// on this node and all online cluster peers (short 25s TTL cache unless `refresh=true`).
+    pub async fn inspect_subscription_quotas(&self, refresh: bool) -> SubscriptionQuotasSnapshot {
+        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
+        if !refresh {
+            let guard = self.quota_cache.read().await;
+            if let Some((at, snap)) = guard.as_ref()
+                && at.elapsed() < QUOTA_CACHE_TTL
+            {
+                let mut cached = snap.clone();
+                cached.cached = true;
+                return cached;
+            }
+        }
+
+        let mut all_subs =
+            crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await;
+
+        if let Some(ops) = self.peer_ops() {
+            let cluster = self.cluster_status().await;
+            let mut peer_futs = Vec::new();
+            for peer in cluster.peers.into_iter().filter(|p| p.online) {
+                let ops_c = Arc::clone(&ops);
+                let nid = peer.node_id.to_string();
+                let label = peer.label.clone();
+                peer_futs.push(async move {
+                    ops_c
+                        .inspect_peer_telemetry(
+                            &nid,
+                            &label,
+                            PeerTelemetryRequest {
+                                include_resources: false,
+                                include_quotas: true,
+                                refresh_quotas: refresh,
+                            },
+                        )
+                        .await
+                });
+            }
+            for resp in futures_util::future::join_all(peer_futs).await {
+                if resp.ok {
+                    all_subs.extend(resp.subscriptions);
+                }
+            }
+        }
+
+        let merged = crate::telemetry::merge_cluster_subscription_quotas(all_subs);
+        let snap = SubscriptionQuotasSnapshot {
+            fetched_at: Utc::now().to_rfc3339(),
+            cached: false,
+            subscriptions: merged,
+        };
+        *self.quota_cache.write().await = Some((std::time::Instant::now(), snap.clone()));
+        snap
+    }
+
+    /// Inspect live read-only CPU, load average, RAM, disk, and active builder counts across the
+    /// local node and online cluster peers (optionally filtered to one `target_node`).
+    pub async fn inspect_node_resources(
+        &self,
+        target_node: Option<&str>,
+    ) -> ClusterResourcesSnapshot {
+        let filter = target_node
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let cluster = self.cluster_status().await;
+        let role_str = self.leadership.role().as_str().to_string();
+        let disk_root = self
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        let matches_self = filter.is_none_or(|f| {
+            f.eq_ignore_ascii_case("local")
+                || f.eq_ignore_ascii_case(self.identity.node_id.as_str())
+                || f.eq_ignore_ascii_case(&self.identity.label)
+        });
+
+        let mut nodes: Vec<NodeResourceSnapshot> = Vec::new();
+        let mut peer_futs = Vec::new();
+        let ops_opt = self.peer_ops();
+
+        for peer in cluster.peers {
+            let matches_peer = filter.is_none_or(|f| {
+                f.eq_ignore_ascii_case(peer.node_id.as_str())
+                    || f.eq_ignore_ascii_case(&peer.label)
+            });
+            if !matches_peer {
+                continue;
+            }
+            if !peer.online {
+                nodes.push(NodeResourceSnapshot {
+                    node_id: peer.node_id.to_string(),
+                    node_label: peer.label,
+                    role: peer.role,
+                    online: false,
+                    logical_cpus: 0,
+                    cpu_usage_percent: None,
+                    load_avg_1m: None,
+                    load_avg_5m: None,
+                    load_avg_15m: None,
+                    mem_total_mib: 0,
+                    mem_used_mib: 0,
+                    mem_available_mib: 0,
+                    mem_used_percent: 0.0,
+                    swap_total_mib: 0,
+                    swap_used_mib: 0,
+                    disk_path: String::new(),
+                    disk_total_gib: 0.0,
+                    disk_used_gib: 0.0,
+                    disk_available_gib: 0.0,
+                    disk_used_percent: 0.0,
+                    active_builders: 0,
+                    active_harnesses: Vec::new(),
+                    sampled_at: Utc::now().to_rfc3339(),
+                    error: Some("peer is currently offline".to_string()),
+                });
+                continue;
+            }
+            if let Some(ref ops) = ops_opt {
+                let ops_c = Arc::clone(ops);
+                let nid = peer.node_id.to_string();
+                let label = peer.label.clone();
+                let prole = peer.role.clone();
+                peer_futs.push(async move {
+                    let resp = ops_c
+                        .inspect_peer_telemetry(
+                            &nid,
+                            &label,
+                            PeerTelemetryRequest {
+                                include_resources: true,
+                                include_quotas: false,
+                                refresh_quotas: false,
+                            },
+                        )
+                        .await;
+                    if let Some(res) = resp.resources {
+                        res
+                    } else {
+                        NodeResourceSnapshot {
+                            node_id: nid,
+                            node_label: label,
+                            role: prole,
+                            online: true,
+                            logical_cpus: 0,
+                            cpu_usage_percent: None,
+                            load_avg_1m: None,
+                            load_avg_5m: None,
+                            load_avg_15m: None,
+                            mem_total_mib: 0,
+                            mem_used_mib: 0,
+                            mem_available_mib: 0,
+                            mem_used_percent: 0.0,
+                            swap_total_mib: 0,
+                            swap_used_mib: 0,
+                            disk_path: String::new(),
+                            disk_total_gib: 0.0,
+                            disk_used_gib: 0.0,
+                            disk_available_gib: 0.0,
+                            disk_used_percent: 0.0,
+                            active_builders: 0,
+                            active_harnesses: Vec::new(),
+                            sampled_at: Utc::now().to_rfc3339(),
+                            error: resp.error.or_else(|| {
+                                Some("peer returned no resource telemetry".to_string())
+                            }),
+                        }
+                    }
+                });
+            }
+        }
+
+        let local_fut = async {
+            if matches_self {
+                let (active_count, active_harnesses) = self
+                    .count_active_builders_for_node(
+                        self.identity.node_id.as_str(),
+                        &self.identity.label,
+                    )
+                    .await;
+                Some(
+                    crate::telemetry::sample_local_node_resources(
+                        self.identity.node_id.as_str(),
+                        &self.identity.label,
+                        &role_str,
+                        &disk_root,
+                        active_count,
+                        active_harnesses,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        };
+
+        let (local_res, peer_results) = tokio::join!(local_fut, futures_util::future::join_all(peer_futs));
+        if let Some(local_snap) = local_res {
+            nodes.insert(0, local_snap);
+        }
+        nodes.extend(peer_results);
+        // Stable deterministic ordering: local node first, then alphabetical by label.
+        let self_nid = self.identity.node_id.as_str();
+        nodes.sort_by(|a, b| {
+            let a_self = a.node_id.eq_ignore_ascii_case(self_nid);
+            let b_self = b.node_id.eq_ignore_ascii_case(self_nid);
+            b_self
+                .cmp(&a_self)
+                .then_with(|| a.node_label.cmp(&b.node_label))
+        });
+
+        ClusterResourcesSnapshot {
+            sampled_at: Utc::now().to_rfc3339(),
+            nodes,
         }
     }
 
@@ -4037,6 +4328,14 @@ impl AnvilRuntime {
                     }
                     Err(err) => DaemonWireFrame::err(req_id, err),
                 }
+            }
+            ClientRequest::InspectSubscriptionQuotas { refresh } => {
+                let snap = self.inspect_subscription_quotas(refresh).await;
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::SubscriptionQuotas(snap))
+            }
+            ClientRequest::InspectNodeResources { target_node } => {
+                let snap = self.inspect_node_resources(target_node.as_deref()).await;
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::NodeResources(snap))
             }
             ClientRequest::EnqueueWork {
                 project_id,
@@ -8185,6 +8484,25 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
         });
 
         Ok(report)
+    }
+
+    async fn inspect_subscription_quotas(
+        &self,
+        refresh: bool,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let snap = self.runtime.inspect_subscription_quotas(refresh).await;
+        serde_json::to_value(snap).map_err(|e| format!("serialize quotas failed: {e}"))
+    }
+
+    async fn inspect_node_resources(
+        &self,
+        target_node: Option<String>,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let snap = self
+            .runtime
+            .inspect_node_resources(target_node.as_deref())
+            .await;
+        serde_json::to_value(snap).map_err(|e| format!("serialize resources failed: {e}"))
     }
 }
 

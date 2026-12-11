@@ -19,8 +19,8 @@ use anvil_protocol::{
     PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse,
     PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
-    PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteResponse, WireError,
-    WireErrorCode,
+    PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerTelemetryRequest,
+    PeerTelemetryResponse, PeerVoteResponse, WireError, WireErrorCode,
 };
 use anvil_runtime::{
     AnvilRuntime, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
@@ -1503,6 +1503,82 @@ impl PeerOpsPort for PeerMeshManager {
             Err(err) => PeerFsDiffResponse {
                 ok: false,
                 diff: None,
+                error: Some(format!("POST {url} failed: {err}")),
+            },
+        }
+    }
+
+    async fn inspect_peer_telemetry(
+        &self,
+        target_node_id: &str,
+        target_node_label: &str,
+        request: PeerTelemetryRequest,
+    ) -> PeerTelemetryResponse {
+        let cluster = self.runtime.cluster_status().await;
+        let peer_info = cluster.peers.iter().find(|p| {
+            p.node_id.as_str().eq_ignore_ascii_case(target_node_id)
+                || p.label.eq_ignore_ascii_case(target_node_label)
+        });
+        let advertised = peer_info
+            .map(|p| p.advertise_addr.clone())
+            .unwrap_or_default();
+        let mut peer_base = self
+            .resolve_reachable_peer_addr(Some(target_node_id), &advertised)
+            .await;
+        if peer_base.is_empty()
+            && let Some(fallback) = self
+                .discover_fallback_peer_addr(Some(target_node_id), &advertised)
+                .await
+        {
+            peer_base = fallback;
+        }
+        if peer_base.is_empty() {
+            return PeerTelemetryResponse {
+                ok: false,
+                resources: None,
+                subscriptions: Vec::new(),
+                error: Some(format!(
+                    "no reachable HTTP endpoint resolved for peer '{target_node_label}' ({target_node_id})"
+                )),
+            };
+        }
+
+        let url = format!("{}/v1/peer/telemetry", peer_base.trim_end_matches('/'));
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(10))
+            .json(&request);
+        if let Some(tok) = &self.cluster_token {
+            req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<PeerTelemetryResponse>().await {
+                    Ok(parsed) => parsed,
+                    Err(err) => PeerTelemetryResponse {
+                        ok: false,
+                        resources: None,
+                        subscriptions: Vec::new(),
+                        error: Some(format!(
+                            "invalid JSON from peer '{target_node_label}' /v1/peer/telemetry: {err}"
+                        )),
+                    },
+                }
+            }
+            Ok(resp) => PeerTelemetryResponse {
+                ok: false,
+                resources: None,
+                subscriptions: Vec::new(),
+                error: Some(format!(
+                    "peer '{target_node_label}' returned HTTP {} for /v1/peer/telemetry",
+                    resp.status()
+                )),
+            },
+            Err(err) => PeerTelemetryResponse {
+                ok: false,
+                resources: None,
+                subscriptions: Vec::new(),
                 error: Some(format!("POST {url} failed: {err}")),
             },
         }

@@ -18,7 +18,9 @@ use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodeP
 use crate::ops::{
     OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
 };
-use crate::peer::{PeerFsDiffResponse, PeerFsTreeResponse};
+use crate::peer::{
+    ClusterResourcesSnapshot, PeerFsDiffResponse, PeerFsTreeResponse, SubscriptionQuotasSnapshot,
+};
 use crate::profiles::{ProfileCatalogDto, ProfileSeedMode, RuntimeProfileDto, RuntimeSnapshotDto};
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
@@ -178,6 +180,16 @@ pub enum ClientRequest {
     /// Cancel an active local or remote-peer Ops code execution by `exec_id`.
     CancelOpsCode {
         exec_id: String,
+    },
+    /// Inspect live read-only remaining quota percentages across all configured AI subscriptions.
+    InspectSubscriptionQuotas {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Inspect live read-only CPU, load average, RAM, disk, and active builder counts across nodes.
+    InspectNodeResources {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_node: Option<String>,
     },
     /// Inspect this node's active Ops code execution policy, mode, and detected script interpreters.
     GetOpsPolicy,
@@ -641,6 +653,8 @@ pub enum ClientResponsePayload {
     RuntimeSnapshot(RuntimeSnapshotDto),
     WorkspaceFsTree(PeerFsTreeResponse),
     WorkspaceFileDiff(PeerFsDiffResponse),
+    SubscriptionQuotas(SubscriptionQuotasSnapshot),
+    NodeResources(ClusterResourcesSnapshot),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

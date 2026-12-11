@@ -1590,6 +1590,49 @@ impl LiveBridge {
         })
     }
 
+    pub async fn inspect_subscription_quotas(
+        &self,
+        refresh: bool,
+    ) -> Result<anvil_protocol::SubscriptionQuotasSnapshot, String> {
+        if let Some(ref cli) = self.daemon_client {
+            return cli.inspect_subscription_quotas(refresh).await;
+        }
+        let subs = anvil_agentd::telemetry::probe_local_subscription_quotas("local").await;
+        Ok(anvil_protocol::SubscriptionQuotasSnapshot {
+            fetched_at: chrono::Utc::now().to_rfc3339(),
+            cached: false,
+            subscriptions: anvil_agentd::telemetry::merge_cluster_subscription_quotas(subs),
+        })
+    }
+
+    pub async fn inspect_node_resources(
+        &self,
+        target_node: Option<&str>,
+    ) -> Result<anvil_protocol::ClusterResourcesSnapshot, String> {
+        if let Some(ref cli) = self.daemon_client {
+            return cli
+                .inspect_node_resources(target_node.map(ToString::to_string))
+                .await;
+        }
+        let disk_path = self
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let snap = anvil_agentd::telemetry::sample_local_node_resources(
+            "local",
+            "local",
+            "leader",
+            &disk_path,
+            0,
+            Vec::new(),
+        )
+        .await;
+        Ok(anvil_protocol::ClusterResourcesSnapshot {
+            sampled_at: chrono::Utc::now().to_rfc3339(),
+            nodes: vec![snap],
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_profile(
         &self,

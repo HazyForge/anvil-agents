@@ -1,0 +1,388 @@
+import React from "react";
+import type {
+  ClusterResourcesSnapshot,
+  SubscriptionQuotaDto,
+  SubscriptionQuotasSnapshot,
+} from "./types";
+
+function formatResetCountdown(secs?: number | null, resetsAt?: string | null): string {
+  if (typeof secs === "number" && Number.isFinite(secs) && secs > 0) {
+    const d = Math.floor(secs / 86400);
+    const h = Math.floor((secs % 86400) / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    if (d > 0) return `resets in ${d}d ${h}h`;
+    if (h > 0) return `resets in ${h}h ${m}m`;
+    return `resets in ${Math.max(1, m)}m`;
+  }
+  if (resetsAt) {
+    const dt = new Date(resetsAt);
+    if (!Number.isNaN(dt.getTime())) {
+      const diffSec = Math.max(0, Math.floor((dt.getTime() - Date.now()) / 1000));
+      if (diffSec > 0) return formatResetCountdown(diffSec, null);
+    }
+  }
+  return "";
+}
+
+function quotaTone(remainingPct: number): string {
+  if (remainingPct <= 15) return "#dc2626";
+  if (remainingPct <= 35) return "#d97706";
+  return "#059669";
+}
+
+function usageTone(usedPct: number): string {
+  if (usedPct >= 90) return "#dc2626";
+  if (usedPct >= 75) return "#d97706";
+  return "#0284c7";
+}
+
+export function formatCompactQuotaPill(quotas: SubscriptionQuotasSnapshot | null): string {
+  if (!quotas || quotas.subscriptions.length === 0) return "Quotas";
+  const parts: string[] = [];
+  const labelFor = (sub: SubscriptionQuotaDto): string => {
+    if (sub.provider === "google-ai-ultra") return "G";
+    if (sub.provider === "openai-codex") return "O";
+    if (sub.provider === "anthropic-claude") return "C";
+    return sub.provider.slice(0, 1).toUpperCase();
+  };
+  for (const sub of quotas.subscriptions) {
+    if (sub.status !== "ok" || sub.windows.length === 0) continue;
+    const minRem = sub.windows.reduce(
+      (acc, w) => Math.min(acc, w.remaining_percent),
+      100
+    );
+    parts.push(`${labelFor(sub)} ${Math.round(minRem)}%`);
+  }
+  return parts.length > 0 ? `Quota: ${parts.join(" · ")}` : "Quotas";
+}
+
+export interface QuotasResourcesModalProps {
+  open: boolean;
+  quotas: SubscriptionQuotasSnapshot | null;
+  resources: ClusterResourcesSnapshot | null;
+  loading: boolean;
+  error: string | null;
+  onRefresh: () => void;
+  onClose: () => void;
+}
+
+export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
+  open,
+  quotas,
+  resources,
+  loading,
+  error,
+  onRefresh,
+  onClose,
+}) => {
+  if (!open) return null;
+
+  return (
+    <div className="token-popover-backdrop" onClick={onClose}>
+      <div
+        className="token-popover-card"
+        style={{ width: "min(620px, 94vw)", maxHeight: "86vh", overflowY: "auto" }}
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-label="Subscription Quotas and Cluster Node Resources"
+      >
+        <div className="token-popover-head">
+          <div>
+            <div className="token-popover-kicker">READ-ONLY TELEMETRY · ZERO AUTO-THROTTLING</div>
+            <div className="token-popover-total" style={{ fontSize: 18 }}>
+              Subscription Quotas &amp; Cluster Nodes
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button
+              type="button"
+              className="mini-btn"
+              disabled={loading}
+              onClick={onRefresh}
+            >
+              {loading ? "Refreshing…" : "↻ Refresh"}
+            </button>
+            <button type="button" className="mini-btn" onClick={onClose}>
+              ✕
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div
+            style={{
+              marginBottom: 10,
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "#fef2f2",
+              border: "1px solid #fecaca",
+              color: "#991b1b",
+              fontSize: 12,
+            }}
+          >
+            {error}
+          </div>
+        )}
+
+        <div style={{ marginBottom: 14 }}>
+          <div
+            style={{
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: "0.06em",
+              color: "#475569",
+              textTransform: "uppercase",
+              marginBottom: 8,
+            }}
+          >
+            AI Subscription Quotas (% Left)
+          </div>
+          {!quotas || quotas.subscriptions.length === 0 ? (
+            <div style={{ fontSize: 12, color: "#64748b", padding: "6px 0" }}>
+              {loading ? "Probing signed-in subscriptions…" : "No subscription quota data yet."}
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {quotas.subscriptions.map((sub) => (
+                <div
+                  key={`${sub.provider}:${sub.account ?? sub.source_node}`}
+                  style={{
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 10,
+                    padding: "9px 11px",
+                    background: "#f8fafc",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "baseline",
+                      gap: 8,
+                      marginBottom: 6,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, fontSize: 13, color: "#0f172a" }}>
+                      {sub.display_name}
+                      {sub.plan && (
+                        <span
+                          style={{
+                            marginLeft: 6,
+                            fontSize: 10,
+                            fontWeight: 600,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "#e0f2fe",
+                            color: "#0369a1",
+                          }}
+                        >
+                          {sub.plan}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11, color: "#64748b" }}>
+                      {sub.harnesses.join(" / ")} · via {sub.source_node}
+                    </div>
+                  </div>
+
+                  {sub.status !== "ok" ? (
+                    <div style={{ fontSize: 11.5, color: "#94a3b8" }}>
+                      {sub.status === "unconfigured" ? "Not signed in" : "Error"}
+                      {sub.error ? ` — ${sub.error}` : ""}
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {sub.windows.map((w) => {
+                        const tone = quotaTone(w.remaining_percent);
+                        const resetStr = formatResetCountdown(w.reset_after_secs, w.resets_at);
+                        return (
+                          <div key={w.id}>
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                fontSize: 11.5,
+                                marginBottom: 3,
+                              }}
+                            >
+                              <span style={{ color: "#334155", fontWeight: 600 }}>{w.label}</span>
+                              <span style={{ color: tone, fontWeight: 700 }}>
+                                {w.remaining_percent.toFixed(1)}% left
+                                {resetStr && (
+                                  <span style={{ color: "#64748b", fontWeight: 400, marginLeft: 6 }}>
+                                    ({resetStr})
+                                  </span>
+                                )}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                height: 6,
+                                borderRadius: 999,
+                                background: "#e2e8f0",
+                                overflow: "hidden",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${Math.max(0, Math.min(100, w.remaining_percent))}%`,
+                                  height: "100%",
+                                  background: tone,
+                                  borderRadius: 999,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {typeof sub.credits_balance === "number" && (
+                        <div style={{ fontSize: 11, color: "#475569", marginTop: 2 }}>
+                          Credits balance: <strong>{sub.credits_balance.toLocaleString()}</strong>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div>
+          <div
+            style={{
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: "0.06em",
+              color: "#475569",
+              textTransform: "uppercase",
+              marginBottom: 8,
+            }}
+          >
+            Cluster Node Resources
+          </div>
+          {!resources || resources.nodes.length === 0 ? (
+            <div style={{ fontSize: 12, color: "#64748b", padding: "6px 0" }}>
+              {loading ? "Sampling cluster nodes…" : "No node resource data yet."}
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {resources.nodes.map((n) => (
+                <div
+                  key={n.node_id}
+                  style={{
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 10,
+                    padding: "9px 11px",
+                    background: "#f8fafc",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginBottom: 6,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, fontSize: 13, color: "#0f172a" }}>
+                      {n.node_label}
+                      <span
+                        style={{
+                          marginLeft: 6,
+                          fontSize: 10,
+                          fontWeight: 600,
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: n.online ? "#dcfce7" : "#fee2e2",
+                          color: n.online ? "#166534" : "#991b1b",
+                        }}
+                      >
+                        {n.online ? n.role.toUpperCase() : "OFFLINE"}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "#475569" }}>
+                      {n.online
+                        ? `${n.logical_cpus} vCPU · ${n.active_builders} active builder${n.active_builders === 1 ? "" : "s"}${n.active_harnesses.length ? ` (${n.active_harnesses.join(", ")})` : ""}`
+                        : "Unreachable"}
+                    </div>
+                  </div>
+                  {n.online && (
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                        gap: 8,
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div>
+                        <div style={{ color: "#64748b" }}>
+                          CPU {n.cpu_usage_percent != null ? `${n.cpu_usage_percent.toFixed(1)}%` : "n/a"}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: "#64748b" }}>
+                          Load {n.load_avg_1m != null ? `${n.load_avg_1m.toFixed(2)}` : "n/a"}
+                        </div>
+                        <div style={{ height: 5, borderRadius: 999, background: "#e2e8f0", marginTop: 3 }}>
+                          <div
+                            style={{
+                              width: `${Math.max(0, Math.min(100, n.cpu_usage_percent ?? 0))}%`,
+                              height: "100%",
+                              background: usageTone(n.cpu_usage_percent ?? 0),
+                              borderRadius: 999,
+                            }}
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <div style={{ color: "#64748b" }}>
+                          RAM {n.mem_used_percent.toFixed(0)}%
+                        </div>
+                        <div style={{ fontSize: 10.5, color: "#64748b" }}>
+                          {(n.mem_used_mib / 1024).toFixed(1)}/{(n.mem_total_mib / 1024).toFixed(0)} GiB
+                        </div>
+                        <div style={{ height: 5, borderRadius: 999, background: "#e2e8f0", marginTop: 3 }}>
+                          <div
+                            style={{
+                              width: `${Math.max(0, Math.min(100, n.mem_used_percent))}%`,
+                              height: "100%",
+                              background: usageTone(n.mem_used_percent),
+                              borderRadius: 999,
+                            }}
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <div
+                          style={{
+                            color: n.disk_used_percent >= 90 ? "#dc2626" : "#64748b",
+                            fontWeight: n.disk_used_percent >= 90 ? 700 : 400,
+                          }}
+                        >
+                          Disk {n.disk_used_percent.toFixed(0)}%
+                        </div>
+                        <div style={{ fontSize: 10.5, color: "#64748b" }}>
+                          {n.disk_available_gib.toFixed(0)} GiB free
+                        </div>
+                        <div style={{ height: 5, borderRadius: 999, background: "#e2e8f0", marginTop: 3 }}>
+                          <div
+                            style={{
+                              width: `${Math.max(0, Math.min(100, n.disk_used_percent))}%`,
+                              height: "100%",
+                              background: usageTone(n.disk_used_percent),
+                              borderRadius: 999,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

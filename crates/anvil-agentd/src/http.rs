@@ -11,8 +11,8 @@ use anvil_protocol::{
     PeerFsDiffResponse, PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest,
     PeerFsTreeResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
-    PeerRepoStateRequest, PeerRepoStateResponse, PeerVoteRequest, SubscriptionTopic, WireError,
-    WireErrorCode,
+    PeerRepoStateRequest, PeerRepoStateResponse, PeerTelemetryRequest, PeerVoteRequest,
+    SubscriptionTopic, WireError, WireErrorCode,
 };
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -102,6 +102,8 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/chats/search", get(search_chat_archive))
         .route("/v1/projects", get(list_projects))
         .route("/v1/profiles", get(list_profiles))
+        .route("/v1/quotas", get(inspect_quotas))
+        .route("/v1/resources", get(inspect_resources))
         .route("/v1/browser/handoffs", get(list_browser_handoffs))
         .route("/v1/browser/handoffs/{id}/frame", get(browser_handoff_frame))
         .route("/v1/browser/handoffs/{id}/input", post(browser_handoff_input))
@@ -148,6 +150,8 @@ pub fn build_http_router(state: HttpState) -> Router {
         // Peer-to-peer read-only workspace FS tree, git worktrees, and visual diff inspection
         .route("/v1/peer/fs/tree", post(peer_fs_tree))
         .route("/v1/peer/fs/diff", post(peer_fs_diff))
+        // Peer-to-peer read-only node resources & subscription quota telemetry
+        .route("/v1/peer/telemetry", post(peer_telemetry))
         .layer(cors)
         .with_state(Arc::new(state))
 }
@@ -1533,6 +1537,77 @@ async fn peer_fs_diff(
             error: Some(format!("fs diff inspection panicked: {err}")),
         },
     };
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct QuotasQuery {
+    #[serde(default)]
+    refresh: bool,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn inspect_quotas(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<QuotasQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let snap = state
+        .mesh
+        .runtime()
+        .inspect_subscription_quotas(q.refresh)
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ResourcesQuery {
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn inspect_resources(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<ResourcesQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let snap = state
+        .mesh
+        .runtime()
+        .inspect_node_resources(q.node.as_deref())
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn peer_telemetry(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerTelemetryRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let body = state.mesh.runtime().handle_peer_telemetry(req).await;
     (
         StatusCode::OK,
         Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),

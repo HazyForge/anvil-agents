@@ -1390,3 +1390,70 @@ export interface SimulationStatus {
   event_count: number;
   error?: string | null;
 }
+
+export interface QuotaWindowDto {
+  id: string;
+  label: string;
+  window: string;
+  remaining_percent: number;
+  used_percent: number;
+  resets_at?: string | null;
+  reset_after_secs?: number | null;
+  limit_dollars?: number | null;
+  used_dollars?: number | null;
+  remaining_dollars?: number | null;
+  note?: string | null;
+}
+
+export interface SubscriptionQuotaDto {
+  provider: string;
+  display_name: string;
+  harnesses: string[];
+  plan?: string | null;
+  account?: string | null;
+  source_node: string;
+  status: "ok" | "unconfigured" | "error" | string;
+  windows: QuotaWindowDto[];
+  credits_balance?: number | null;
+  model_availability?: Record<string, boolean>;
+  error?: string | null;
+  fetched_at: string;
+}
+
+export interface SubscriptionQuotasSnapshot {
+  fetched_at: string;
+  cached: boolean;
+  subscriptions: SubscriptionQuotaDto[];
+}
+
+export interface NodeResourceSnapshot {
+  node_id: string;
+  node_label: string;
+  role: string;
+  online: boolean;
+  logical_cpus: number;
+  cpu_usage_percent?: number | null;
+  load_avg_1m?: number | null;
+  load_avg_5m?: number | null;
+  load_avg_15m?: number | null;
+  mem_total_mib: number;
+  mem_used_mib: number;
+  mem_available_mib: number;
+  mem_used_percent: number;
+  swap_total_mib: number;
+  swap_used_mib: number;
+  disk_path: string;
+  disk_total_gib: number;
+  disk_used_gib: number;
+  disk_available_gib: number;
+  disk_used_percent: number;
+  active_builders: number;
+  active_harnesses: string[];
+  sampled_at: string;
+  error?: string | null;
+}
+
+export interface ClusterResourcesSnapshot {
+  sampled_at: string;
+  nodes: NodeResourceSnapshot[];
+}

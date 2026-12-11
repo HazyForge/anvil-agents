@@ -44,6 +44,8 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "contexts" => cmd_contexts(rest).await,
         "sync" => cmd_sync(rest).await,
         "ops" => cmd_ops(rest).await,
+        "quotas" | "quota" => cmd_quotas(rest).await,
+        "resources" | "res" => cmd_resources(rest).await,
         "cluster" => cmd_cluster(rest).await,
         "pair" => cmd_pair(rest).await,
         "devices" => cmd_devices(rest).await,
@@ -66,6 +68,8 @@ DAEMON COMMANDS:
   start [options]           Spawn anvil-agentd in the background and wait until ready
   stop [--data-dir PATH]    Gracefully stop the background daemon via its PID file
   status [conn-opts]        Show daemon health, active leader, mesh status, and head cursor
+  quotas [--refresh]        Show live remaining quota percentages across all AI subscriptions
+  resources [--node NAME]   Show live CPU, load, RAM, disk, and active builders per cluster node
   systemd-unit [options]    Print a ready-to-install systemd --user unit file
 
 MESSAGE & CLIENT COMMANDS:
@@ -1961,6 +1965,131 @@ RestartSec=3
 WantedBy=default.target"#,
         mesh = cfg.mesh_provider
     );
+    Ok(())
+}
+
+async fn cmd_quotas(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let refresh = rest.iter().any(|a| a == "--refresh" || a == "-r");
+    let json_out = rest.iter().any(|a| a == "--json");
+    let snap = client.inspect_subscription_quotas(refresh).await?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+    println!(
+        "Subscription Quotas (fetched={} cached={}):",
+        snap.fetched_at, snap.cached
+    );
+    for sub in &snap.subscriptions {
+        let plan_part = sub
+            .plan
+            .as_deref()
+            .map(|p| format!(" [{p}]"))
+            .unwrap_or_default();
+        let acct_part = sub
+            .account
+            .as_deref()
+            .map(|a| format!(" ({a})"))
+            .unwrap_or_default();
+        println!(
+            "  {} ({}){} {} — status={} via {}",
+            sub.display_name,
+            sub.harnesses.join("/"),
+            plan_part,
+            acct_part,
+            sub.status,
+            sub.source_node
+        );
+        for w in &sub.windows {
+            let reset = w
+                .resets_at
+                .as_deref()
+                .map(|r| format!("  resets {r}"))
+                .unwrap_or_default();
+            println!(
+                "    - {:<28} {:>5.1}% left ({:.1}% used){}",
+                w.label, w.remaining_percent, w.used_percent, reset
+            );
+        }
+        if let Some(bal) = sub.credits_balance {
+            println!("    - Credits balance: {:.2}", bal);
+        }
+        if let Some(err) = &sub.error {
+            println!("    - note: {err}");
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let mut target_node = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--node" | "-n" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    target_node = Some(v.clone());
+                }
+            }
+            "--json" => json_out = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    let snap = client.inspect_node_resources(target_node).await?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+    println!("Cluster Node Resources (sampled={}):", snap.sampled_at);
+    for n in &snap.nodes {
+        if !n.online {
+            println!(
+                "  {} ({}) [{}] — OFFLINE",
+                n.node_label, n.node_id, n.role
+            );
+            continue;
+        }
+        let cpu = n
+            .cpu_usage_percent
+            .map(|c| format!("{c:.1}%"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let load = match (n.load_avg_1m, n.load_avg_5m, n.load_avg_15m) {
+            (Some(a), Some(b), Some(c)) => format!("{a:.2}/{b:.2}/{c:.2}"),
+            _ => "n/a".to_string(),
+        };
+        let builders = if n.active_harnesses.is_empty() {
+            format!("{}", n.active_builders)
+        } else {
+            format!("{} ({})", n.active_builders, n.active_harnesses.join(","))
+        };
+        println!(
+            "  {} [{}] ({} vCPU)  CPU={}  load={}  RAM={:.1}/{:.1} GiB ({:.1}%)  Disk={:.1}/{:.1} GiB ({:.1}% on {})  builders={}",
+            n.node_label,
+            n.role,
+            n.logical_cpus,
+            cpu,
+            load,
+            n.mem_used_mib as f64 / 1024.0,
+            n.mem_total_mib as f64 / 1024.0,
+            n.mem_used_percent,
+            n.disk_used_gib,
+            n.disk_total_gib,
+            n.disk_used_percent,
+            n.disk_path,
+            builders
+        );
+    }
     Ok(())
 }
 

@@ -24,7 +24,7 @@ use anvil_protocol::{
     BrowserStackInstallRequest, NodeId, NodePlatform, OpsCallerPrincipal, OpsCodeExecRequest,
     OpsCodeLanguage, OpsCodeNodeResult, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
     PeerFsDiffRequest, PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse,
-    PeerOpsWsServerFrame, RemoteMcpToolSpec,
+    PeerOpsWsServerFrame, PeerTelemetryRequest, PeerTelemetryResponse, RemoteMcpToolSpec,
 };
 use anvil_tools::{
     CapabilityKind, CompositionRole, ContextKind, ContextResponsibility, ContextScope,
@@ -110,6 +110,7 @@ Core Principles:
    - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
    - Use `manage_composable_contexts` whenever the user asks to list, create, update, enable/disable, delete, preview, or apply application-level Composable Contexts (Laws/Processes like `direct-to-master`, Guardrails/Cautions like `pause-when-unsure`, Guidance, bundled Skills) or per-project context/isolation policies (`strict` clean default, `project_only` Anvil-controlled root `AGENTS.md`, `host_default`).
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
+   - Use `inspect_subscription_quotas` (read-only) whenever the user asks about remaining subscription quota percentages, reset times, or credits across Google AI Ultra (`agy`/`pi`), OpenAI Codex (`codex`/`pi`), or Anthropic Claude (`claude`). Use `inspect_node_resources` (read-only) whenever the user asks about CPU %, load average, RAM, disk free %, or active builder counts across `ubuntu-wsl`, `archlinux`, or other cluster nodes. Both tools are purely informational — report exact figures honestly and never auto-downgrade or block user choices.
 9. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
 
 /// Diagnostic probe result returned by [`PeerOpsPort::probe_peer`].
@@ -255,6 +256,24 @@ pub trait PeerOpsPort: Send + Sync {
             diff: None,
             error: Some(format!(
                 "PeerOpsPort::inspect_peer_fs_diff is not attached on this standalone runtime (target '{target_node_label}')"
+            )),
+        }
+    }
+
+    /// Inspect read-only node resources (CPU, RAM, disk, active builders) and/or signed-in
+    /// subscription quotas on a remote cluster peer (`POST /v1/peer/telemetry`).
+    async fn inspect_peer_telemetry(
+        &self,
+        _target_node_id: &str,
+        target_node_label: &str,
+        _request: PeerTelemetryRequest,
+    ) -> PeerTelemetryResponse {
+        PeerTelemetryResponse {
+            ok: false,
+            resources: None,
+            subscriptions: Vec::new(),
+            error: Some(format!(
+                "PeerOpsPort::inspect_peer_telemetry is not attached on this standalone runtime (target '{target_node_label}')"
             )),
         }
     }
@@ -1942,6 +1961,73 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        let t_inspect_quotas = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::InspectSubscriptionQuotas.name(),
+                    SystemOpsTool::InspectSubscriptionQuotas.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "refresh": {
+                                "type": "boolean",
+                                "description": "Bypass the short 25-second cache and fetch live quota percentages right now (default false)"
+                            }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let rt = rt.clone();
+                    async move {
+                        let refresh = args
+                            .get("refresh")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let snap = rt.inspect_subscription_quotas(refresh).await;
+                        Ok(ToolOutput::text(
+                            serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        let t_inspect_resources = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::InspectNodeResources.name(),
+                    SystemOpsTool::InspectNodeResources.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Optional node label or ID to filter (e.g. 'ubuntu-wsl', 'archlinux'); omit or pass 'all' for every node"
+                            }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let rt = rt.clone();
+                    async move {
+                        let target_node = args
+                            .get("target_node")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let snap = rt.inspect_node_resources(target_node).await;
+                        Ok(ToolOutput::text(
+                            serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_nodes,
             t_discover_mesh,
@@ -1957,6 +2043,8 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             t_browser_handoff,
             t_sync_path,
             t_manage_contexts,
+            t_inspect_quotas,
+            t_inspect_resources,
         ]
     }
 }

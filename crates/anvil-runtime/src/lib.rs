@@ -17,6 +17,7 @@ pub mod ops_code;
 pub mod profiles;
 pub mod runtime;
 pub mod system_ops;
+pub mod telemetry;
 
 pub use browser::{
     BrowserOsSessionHook, BrowserRuntimeManager, ParsedInstallSummary,

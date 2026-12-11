@@ -7,6 +7,7 @@ import type {
   BurstConfigDto,
   ChatArchiveSearchHit,
   ChatStackSummary,
+  ClusterResourcesSnapshot,
   ComposableContext,
   ComposedContextsPreviewResponse,
   DaemonClusterSnapshot,
@@ -29,6 +30,7 @@ import type {
   SavedRecordingMeta,
   ServerWireMsg,
   SimulationStatus,
+  SubscriptionQuotasSnapshot,
   AgentProfileSnapshot,
   StackLeaseSnapshot,
   TrackedThreadSnapshot,
@@ -583,5 +585,13 @@ export const bridgeApi = {
   flushOutbound: () => postJson<{ ok: boolean; delivered_count: number }>("/api/outbound/flush"),
   runQueueReceiptsDemo: () =>
     postJson<{ ok: boolean; delivered_count: number }>("/api/demos/queue-receipts"),
+  getQuotas: (refresh = false) =>
+    getJson<{ ok: boolean; quotas: SubscriptionQuotasSnapshot }>(
+      `/api/quotas${refresh ? "?refresh=true" : ""}`
+    ),
+  getResources: (node?: string) => {
+    const qs = node ? `?node=${encodeURIComponent(node)}` : "";
+    return getJson<{ ok: boolean; resources: ClusterResourcesSnapshot }>(`/api/resources${qs}`);
+  },
   reset: () => postJson("/api/reset"),
 };

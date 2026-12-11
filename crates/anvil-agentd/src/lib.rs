@@ -17,6 +17,7 @@ pub mod remote_worker;
 pub mod server;
 pub mod uds;
 
+pub use anvil_runtime::telemetry;
 pub use client::{DaemonClient, DaemonClientTarget, EventStreamHandle};
 pub use config::{
     DEFAULT_HTTP_PORT, DaemonAuthMode, DaemonConfig, default_data_dir, default_socket_path,
