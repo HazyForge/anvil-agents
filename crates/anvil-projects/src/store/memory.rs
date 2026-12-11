@@ -266,7 +266,7 @@ impl ProjectStore for InMemoryProjectStore {
 
     async fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
         let mut guard = self.inner.write().await;
-        if !guard.projects.contains_key(&task.project_id) {
+        if !task.is_global() && !guard.projects.contains_key(&task.project_id) {
             return Err(ProjectError::ProjectNotFound(task.project_id.to_string()));
         }
         guard

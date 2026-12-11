@@ -24,7 +24,8 @@ pub use store::InMemoryProjectStore;
 pub use store::SqliteProjectStore;
 pub use types::{
     AgentProfile, AgentTrigger, ClusterNodeSummary, ContextPolicy, DEFAULT_BUILDER_MODEL,
-    DEFAULT_DESIRED_WORKTREE_LIMIT, GLOBAL_AGENT_SCOPE, GitCommitSummary, GitRepoSnapshot,
+    DEFAULT_DESIRED_WORKTREE_LIMIT, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, GitCommitSummary,
+    GitRepoSnapshot,
     GlobalProjectContext, HarnessEventRecord, HarnessKind, KbDoc, LOCAL_WORKER_ID, LeaseAccess,
     LeaseConflict, LeaseState, NewHarnessEvent, NewWorkItem, NodePlacementDecision, Project,
     ProjectEvent, ProjectId, ProjectPlinthContext, ProjectProperties, ProjectSignalPacket,

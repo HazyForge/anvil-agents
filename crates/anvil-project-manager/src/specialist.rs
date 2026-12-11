@@ -1017,6 +1017,11 @@ where
                             "calling schedule `{calling_task_id}` no longer exists (already cancelled or removed)"
                         )));
                     };
+                    if task.is_global() {
+                        return Ok(ToolOutput::error(
+                            "scope violation: global (*) fleet-wide schedules are managed globally and cannot be paused or retuned from a single project wake",
+                        ));
+                    }
                     if task.project_id != pid_check {
                         return Ok(ToolOutput::error(
                             "scope violation: cannot tune a schedule belonging to another project",

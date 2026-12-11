@@ -1542,3 +1542,106 @@ async fn profiles_and_snapshots_roundtrip_isolate_state_without_touching_repos()
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&external_repo);
 }
+
+#[tokio::test]
+async fn global_wildcard_scheduled_task_fans_out_across_active_projects_respecting_exclusions_and_paused()
+{
+    use anvil_projects::{GLOBAL_SCHEDULE_SCOPE, Project, ProjectId, ScheduleTarget, ScheduledTask};
+
+    let rt = AnvilRuntime::start(test_config(None, "node-global-sched"))
+        .await
+        .expect("start runtime");
+
+    let p_alpha = ProjectId::new("alpha-cleanup");
+    let p_beta = ProjectId::new("beta-cleanup");
+    let p_excluded = ProjectId::new("excluded-app");
+    let p_paused = ProjectId::new("paused-app");
+    for (id, name) in [
+        (&p_alpha, "Alpha"),
+        (&p_beta, "Beta"),
+        (&p_excluded, "Excluded"),
+        (&p_paused, "Paused"),
+    ] {
+        rt.registry()
+            .register_project(Project::new(id.clone(), name))
+            .await
+            .unwrap();
+    }
+    rt.registry()
+        .set_builder_paused(&p_paused, true)
+        .await
+        .unwrap();
+
+    let mut task = ScheduledTask::new_interval(
+        GLOBAL_SCHEDULE_SCOPE,
+        "Fleet-wide old file cleanup",
+        "Audit and clean up stale files when idle.",
+        3600,
+        ScheduleTarget::PingProject,
+    )
+    .with_excluded_projects(["excluded-app"]);
+    task.skip_if_unchanged = false;
+
+    let upsert = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "req-upsert-global-sched".into(),
+                idempotency_key: None,
+                request: ClientRequest::UpsertScheduledTask {
+                    task: serde_json::to_value(&task).unwrap(),
+                },
+            },
+            true,
+        )
+        .await;
+    let saved_id = match upsert {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Json(val)),
+            ..
+        } => {
+            assert_eq!(val["task"]["project_id"].as_str(), Some("*"));
+            val["task"]["id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected ok UpsertScheduledTask response, got {other:?}"),
+    };
+
+    let fire = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "req-fire-global-sched".into(),
+                idempotency_key: None,
+                request: ClientRequest::FireScheduledTask {
+                    task_id: saved_id.clone(),
+                },
+            },
+            true,
+        )
+        .await;
+    match fire {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Json(val)),
+            ..
+        } => {
+            assert_eq!(val["fired"].as_bool(), Some(true));
+            assert_eq!(val["project_id"].as_str(), Some("*"));
+            let mut dispatched: Vec<String> = val["dispatched_projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            dispatched.sort();
+            assert_eq!(
+                dispatched,
+                vec!["alpha-cleanup".to_string(), "beta-cleanup".to_string()],
+                "global (*) schedule must fan out to all active non-excluded projects"
+            );
+            assert_eq!(val["signal_ids"].as_array().unwrap().len(), 2);
+        }
+        other => panic!("expected ok FireScheduledTask response, got {other:?}"),
+    }
+
+    rt.shutdown().await;
+}

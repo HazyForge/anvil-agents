@@ -7,7 +7,8 @@ use tokio::sync::broadcast;
 use crate::error::{ProjectError, Result};
 use crate::ports::{GitLogReader, KnowledgeBase, ProjectStore};
 use crate::types::{
-    AgentProfile, GLOBAL_AGENT_SCOPE, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord,
+    AgentProfile, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, GitRepoSnapshot, GlobalProjectContext,
+    HarnessEventRecord,
     HarnessKind, KbDoc, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
     ProjectPlinthContext, ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState,
     ScheduledTask, StackLease, SteeringNote, TrackedThread, WorkItem, WorkItemId, WorkItemStatus,
@@ -544,9 +545,29 @@ impl ProjectRegistry {
     /// (e.g. `"upserted"`, `"fired"`, `"skipped_unchanged"`, `"skipped_in_flight"`).
     pub async fn upsert_scheduled_task_with_action(
         &self,
-        task: ScheduledTask,
+        mut task: ScheduledTask,
         action: &str,
     ) -> Result<ScheduledTask> {
+        task.id = task.id.trim().to_string();
+        if task.id.is_empty() {
+            task.id = format!("sched-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        }
+        task.title = task.title.trim().to_string();
+        task.prompt = task.prompt.trim().to_string();
+        if task.title.is_empty() || task.prompt.is_empty() {
+            return Err(ProjectError::InvalidInput(
+                "scheduled task requires non-empty `title` and `prompt`".to_string(),
+            ));
+        }
+        task.excluded_projects = task
+            .excluded_projects
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !task.is_global() {
+            task.excluded_projects.clear();
+        }
         self.store.upsert_scheduled_task(&task).await?;
         let _ = self.events.send(ProjectEvent::ScheduledTaskChanged {
             task: task.clone(),
@@ -560,12 +581,33 @@ impl ProjectRegistry {
         self.store.get_scheduled_task(task_id).await
     }
 
-    /// List durable [`ScheduledTask`]s globally (`None`) or for one project (`Some(&pid)`).
+    /// List durable [`ScheduledTask`]s globally (`None`), global-only (`Some("*")`), or all
+    /// tasks applicable to one project (`Some(&pid)`, including matching global `"*"` schedules).
     pub async fn list_scheduled_tasks(
         &self,
         project_id: Option<&ProjectId>,
     ) -> Result<Vec<ScheduledTask>> {
-        self.store.list_scheduled_tasks(project_id).await
+        let Some(pid) = project_id else {
+            return self.store.list_scheduled_tasks(None).await;
+        };
+        let global_scope = ProjectId::new(GLOBAL_SCHEDULE_SCOPE);
+        if pid == &global_scope {
+            return self.store.list_scheduled_tasks(Some(&global_scope)).await;
+        }
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for t in self.store.list_scheduled_tasks(Some(pid)).await? {
+            if seen.insert(t.id.clone()) {
+                out.push(t);
+            }
+        }
+        for t in self.store.list_scheduled_tasks(Some(&global_scope)).await? {
+            if t.applies_to_project(pid.as_str()) && seen.insert(t.id.clone()) {
+                out.push(t);
+            }
+        }
+        out.sort_by(|a, b| a.next_run_at().cmp(&b.next_run_at()).then_with(|| a.id.cmp(&b.id)));
+        Ok(out)
     }
 
     /// Delete a durable [`ScheduledTask`] by ID and broadcast `ScheduledTaskChanged`.

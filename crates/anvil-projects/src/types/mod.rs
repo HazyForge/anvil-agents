@@ -9,9 +9,9 @@ pub mod work_item;
 pub mod worker;
 
 pub use agent_profile::{
-    AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, ProjectSignalPacket, ProjectSignalSourceKind,
-    ProposedWorkItem, ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport,
-    SpecialistCommandOutcome, sanitize_profile_id,
+    AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, ProjectSignalPacket,
+    ProjectSignalSourceKind, ProposedWorkItem, ScheduleKind, ScheduleTarget, ScheduledTask,
+    SpecialistAgentReport, SpecialistCommandOutcome, sanitize_profile_id,
 };
 pub use context::{
     ClusterNodeSummary, GlobalProjectContext, NodePlacementDecision, ProjectSnapshot,

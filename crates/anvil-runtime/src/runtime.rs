@@ -4888,32 +4888,21 @@ impl AnvilRuntime {
                 }
             }
             ClientRequest::FireScheduledTask { task_id } => {
-                match self.registry().get_scheduled_task(&task_id).await {
-                    Ok(Some(mut task)) => {
-                        let now = Utc::now();
-                        task.advance_after_fire(now);
-                        let _ = self.registry().upsert_scheduled_task(task.clone()).await;
-                        let dispatch_id = self.dispatch_scheduled_task(&task, "manual_fire").await;
-                        DaemonWireFrame::ok(
-                            req_id,
-                            ClientResponsePayload::Json(json!({
-                                "fired": true,
-                                "task_id": task.id,
-                                "signal_id": dispatch_id,
-                                "project_id": task.project_id.as_str(),
-                            })),
-                        )
-                    }
-                    Ok(None) => DaemonWireFrame::err(
+                match self.fire_scheduled_task_now(&task_id, "manual_fire").await {
+                    Ok((task, dispatched_projects, signal_ids)) => DaemonWireFrame::ok(
                         req_id,
-                        WireError::new(
-                            WireErrorCode::InvalidRequest,
-                            format!("scheduled task `{task_id}` not found"),
-                        ),
+                        ClientResponsePayload::Json(json!({
+                            "fired": true,
+                            "task_id": task.id,
+                            "signal_id": signal_ids.first().cloned().unwrap_or_default(),
+                            "signal_ids": signal_ids,
+                            "project_id": task.project_id.as_str(),
+                            "dispatched_projects": dispatched_projects,
+                        })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
+                    Err(msg) => DaemonWireFrame::err(
                         req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                        WireError::new(WireErrorCode::InvalidRequest, msg),
                     ),
                 }
             }
@@ -5942,14 +5931,14 @@ impl AnvilRuntime {
                     let ev_tx = ev_tx.clone();
                     tokio::spawn(async move {
                         let pid = wake_req.project_id.clone();
-                        let sched_in_flight_id = if wake_req.source_kind == "scheduler" {
-                            Some(wake_req.source_id.clone())
+                        let sched_in_flight_key = if wake_req.source_kind == "scheduler" {
+                            Some(schedule_in_flight_key(&wake_req.source_id, &pid))
                         } else {
                             None
                         };
                         let outcome = org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await;
-                        if let Some(ref tid) = sched_in_flight_id {
-                            rt.in_flight_schedules.lock().await.remove(tid);
+                        if let Some(ref key) = sched_in_flight_key {
+                            rt.in_flight_schedules.lock().await.remove(key);
                         }
                         if let Ok(Some(agent_msg)) = outcome {
                             let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
@@ -6075,11 +6064,11 @@ impl AnvilRuntime {
                     let reg_clone = rt.registry();
                     let ev_tx_clone = ev_tx.clone();
                     let in_flight_clone = Arc::clone(&rt.in_flight_schedules);
-                    let sched_signal_id = match &trigger {
+                    let sched_signal_key = match &trigger {
                         ProjectFloorTrigger::InternalSignal { signal, .. }
                             if signal.source_kind == ProjectSignalSourceKind::Scheduler =>
                         {
-                            Some(signal.source_id.clone())
+                            Some(schedule_in_flight_key(&signal.source_id, &pid))
                         }
                         _ => None,
                     };
@@ -6087,8 +6076,8 @@ impl AnvilRuntime {
                         let _ = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
-                        if let Some(tid) = sched_signal_id {
-                            in_flight_clone.lock().await.remove(&tid);
+                        if let Some(key) = sched_signal_key {
+                            in_flight_clone.lock().await.remove(&key);
                         }
                     });
                 }
@@ -6558,44 +6547,64 @@ impl AnvilRuntime {
                             if !task.is_due(now_utc) {
                                 continue;
                             }
-                            if let Ok(Some(proj)) = rt.registry().get_project(&task.project_id).await
-                                && proj.properties.builder_paused
-                            {
-                                continue;
-                            }
                             let is_interval = matches!(task.schedule, ScheduleKind::Interval { .. });
-                            if is_interval {
-                                // Gate 1 (Single-Flight): never overlap a second tick of the same
-                                // recurring task while its previous run is still in flight!
-                                if rt.in_flight_schedules.lock().await.contains(&task.id) {
+                            let target_projects = rt.resolve_schedule_target_projects(&task).await;
+                            if target_projects.is_empty() {
+                                if is_interval && task.is_global() {
                                     task.advance_after_skip(now_utc);
                                     let _ = rt
                                         .registry()
-                                        .upsert_scheduled_task_with_action(task, "skipped_in_flight")
+                                        .upsert_scheduled_task_with_action(task, "skipped_unchanged")
                                         .await;
-                                    continue;
                                 }
-                                // Gate 2 (0-LLM State Change Fingerprint): skip redundant recurring
-                                // ticks cleanly when nothing on the target project changed since
-                                // the last actual fire (zero agent LLM wake, zero PM spam!).
-                                if task.skip_if_unchanged {
-                                    let fp = rt
-                                        .compute_project_schedule_fingerprint(&task.project_id)
-                                        .await;
-                                    if task.last_state_fingerprint.as_deref() == Some(fp.as_str()) {
-                                        task.advance_after_skip(now_utc);
-                                        let _ = rt
-                                            .registry()
-                                            .upsert_scheduled_task_with_action(
-                                                task,
-                                                "skipped_unchanged",
-                                            )
-                                            .await;
+                                continue;
+                            }
+
+                            let mut to_dispatch: Vec<ProjectId> = Vec::new();
+                            let mut any_in_flight = false;
+                            for target_pid in target_projects {
+                                if is_interval {
+                                    // Gate 1 (Single-Flight): never overlap a second tick of the same
+                                    // recurring task on the same target project while still in flight!
+                                    let key = schedule_in_flight_key(&task.id, &target_pid);
+                                    if rt.in_flight_schedules.lock().await.contains(&key) {
+                                        any_in_flight = true;
                                         continue;
                                     }
-                                    task.last_state_fingerprint = Some(fp);
+                                    // Gate 2 (0-LLM State Change Fingerprint): skip redundant recurring
+                                    // ticks cleanly when nothing on this target project changed since
+                                    // the last actual fire (zero agent LLM wake, zero PM spam!).
+                                    if task.skip_if_unchanged {
+                                        let fp = rt
+                                            .compute_project_schedule_fingerprint(&target_pid)
+                                            .await;
+                                        if task.fingerprint_for(target_pid.as_str())
+                                            == Some(fp.as_str())
+                                        {
+                                            continue;
+                                        }
+                                        task.set_fingerprint_for(target_pid.as_str(), fp);
+                                    }
                                 }
+                                to_dispatch.push(target_pid);
                             }
+
+                            if to_dispatch.is_empty() {
+                                if is_interval {
+                                    task.advance_after_skip(now_utc);
+                                    let skip_action = if any_in_flight {
+                                        "skipped_in_flight"
+                                    } else {
+                                        "skipped_unchanged"
+                                    };
+                                    let _ = rt
+                                        .registry()
+                                        .upsert_scheduled_task_with_action(task, skip_action)
+                                        .await;
+                                }
+                                continue;
+                            }
+
                             let reason = match task.schedule {
                                 ScheduleKind::OneShot { .. } => "scheduled_one_shot".to_string(),
                                 ScheduleKind::Interval { interval_secs, .. } => {
@@ -6604,7 +6613,15 @@ impl AnvilRuntime {
                             };
                             task.advance_after_fire(now_utc);
                             let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
-                            let _ = rt.dispatch_scheduled_task(&task, &reason).await;
+                            for target_pid in to_dispatch {
+                                let _ = rt
+                                    .dispatch_scheduled_task_for_project(
+                                        &task,
+                                        &target_pid,
+                                        &reason,
+                                    )
+                                    .await;
+                            }
                         }
                     }
 
@@ -7419,27 +7436,102 @@ impl AnvilRuntime {
         hex
     }
 
-    /// Dispatch a due [`ScheduledTask`] cleanly according to its target:
+    /// Resolve which concrete non-paused projects a [`ScheduledTask`] targets right now.
+    /// Single-project tasks yield `[task.project_id]` (if present and unpaused); global `"*"`
+    /// tasks fan out across all non-paused tracked projects matching `applies_to_project`.
+    pub(crate) async fn resolve_schedule_target_projects(
+        &self,
+        task: &ScheduledTask,
+    ) -> Vec<ProjectId> {
+        if task.is_global() {
+            return self
+                .registry()
+                .list_projects()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| !p.properties.builder_paused && task.applies_to_project(p.id.as_str()))
+                .map(|p| p.id)
+                .collect();
+        }
+        match self.registry().get_project(&task.project_id).await {
+            Ok(Some(proj)) if !proj.properties.builder_paused => vec![proj.id],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Manually fire a durable [`ScheduledTask`] immediately, fanning out across all matching
+    /// non-paused projects when `project_id == "*"`.
+    pub async fn fire_scheduled_task_now(
+        &self,
+        task_id: &str,
+        trigger_reason: &str,
+    ) -> std::result::Result<(ScheduledTask, Vec<String>, Vec<String>), String> {
+        let Some(mut task) = self
+            .registry()
+            .get_scheduled_task(task_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Err(format!("scheduled task `{task_id}` not found"));
+        };
+        let target_projects = self.resolve_schedule_target_projects(&task).await;
+        if target_projects.is_empty() {
+            return Err(if task.is_global() {
+                "no active non-paused tracked projects match this global (*) schedule".to_string()
+            } else {
+                format!("target project `{}` is paused or not found", task.project_id)
+            });
+        }
+        let now = Utc::now();
+        task.advance_after_fire(now);
+        let saved = self
+            .registry()
+            .upsert_scheduled_task(task.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut signal_ids = Vec::with_capacity(target_projects.len());
+        let mut dispatched_projects = Vec::with_capacity(target_projects.len());
+        for target_pid in target_projects {
+            let sid = self
+                .dispatch_scheduled_task_for_project(&saved, &target_pid, trigger_reason)
+                .await;
+            signal_ids.push(sid);
+            dispatched_projects.push(target_pid.to_string());
+        }
+        Ok((saved, dispatched_projects, signal_ids))
+    }
+
+    /// Dispatch a due [`ScheduledTask`] cleanly to one concrete `target_pid` according to its target:
     /// - [`ScheduleTarget::RunAgent`]: pings the reusable read-only Agent directly on the Shared
     ///   Agent Hall (`agent_wake_tx`) with the PM-configured context & references; the Agent runs
     ///   first and delivers its finished message to the Project Manager afterward.
     /// - [`ScheduleTarget::PingProject`]: pings the target Project Manager directly (`floor_tx`).
-    async fn dispatch_scheduled_task(&self, task: &ScheduledTask, trigger_reason: &str) -> String {
+    async fn dispatch_scheduled_task_for_project(
+        &self,
+        task: &ScheduledTask,
+        target_pid: &ProjectId,
+        trigger_reason: &str,
+    ) -> String {
         let completed_ids: Vec<String> = self
             .registry()
-            .completed_work_history(&task.project_id, 10)
+            .completed_work_history(target_pid, 10)
             .await
             .unwrap_or_default()
             .into_iter()
             .map(|w| w.id.to_string())
             .collect();
+        let in_flight_key = schedule_in_flight_key(&task.id, target_pid);
         match &task.target {
             ScheduleTarget::RunAgent { profile_id } => {
                 let wake_id = format!(
                     "wake-sch-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..8]
                 );
-                self.in_flight_schedules.lock().await.insert(task.id.clone());
+                self.in_flight_schedules
+                    .lock()
+                    .await
+                    .insert(in_flight_key.clone());
                 if self
                     .agent_wake_tx()
                     .send(AgentWakeRequest {
@@ -7447,7 +7539,7 @@ impl AnvilRuntime {
                         source_kind: "scheduler".to_string(),
                         source_id: task.id.clone(),
                         source_label: task.title.clone(),
-                        project_id: task.project_id.clone(),
+                        project_id: target_pid.clone(),
                         profile_id: profile_id.clone(),
                         trigger_reason: trigger_reason.to_string(),
                         context_prompt: task.prompt.clone(),
@@ -7458,7 +7550,7 @@ impl AnvilRuntime {
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules.lock().await.remove(&task.id);
+                    self.in_flight_schedules.lock().await.remove(&in_flight_key);
                 }
                 wake_id
             }
@@ -7487,7 +7579,7 @@ impl AnvilRuntime {
                 );
                 let packet = ProjectSignalPacket {
                     signal_id: signal_id.clone(),
-                    project_id: task.project_id.clone(),
+                    project_id: target_pid.clone(),
                     source_kind: ProjectSignalSourceKind::Scheduler,
                     source_id: task.id.clone(),
                     source_label: task.title.clone(),
@@ -7500,16 +7592,19 @@ impl AnvilRuntime {
                     proposed_work_items,
                     created_at: Utc::now(),
                 };
-                self.in_flight_schedules.lock().await.insert(task.id.clone());
+                self.in_flight_schedules
+                    .lock()
+                    .await
+                    .insert(in_flight_key.clone());
                 if self
                     .floor_tx()
                     .send(ProjectFloorTrigger::InternalSignal {
-                        project_id: task.project_id.clone(),
+                        project_id: target_pid.clone(),
                         signal: Box::new(packet),
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules.lock().await.remove(&task.id);
+                    self.in_flight_schedules.lock().await.remove(&in_flight_key);
                 }
                 signal_id
             }
@@ -8545,6 +8640,10 @@ impl BuilderErrorDeduper {
         self.recent.insert(key, (now, normalized));
         true
     }
+}
+
+fn schedule_in_flight_key(task_id: &str, project_id: &ProjectId) -> String {
+    format!("{task_id}::{}", project_id.as_str())
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -7,6 +9,10 @@ use super::worker::{ContextPolicy, LeaseAccess, lease_scope_paths_overlap};
 
 /// Canonical `project_id` sentinel for shared reusable Specialist Agents hosted on the Global Agent Hall.
 pub const GLOBAL_AGENT_SCOPE: &str = "*";
+
+/// Canonical `project_id` sentinel for fleet-wide [`ScheduledTask`]s that fan out across all
+/// tracked projects (except any listed in `excluded_projects`).
+pub const GLOBAL_SCHEDULE_SCOPE: &str = GLOBAL_AGENT_SCOPE;
 
 /// When a specialized Floor Agent profile can be invoked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,11 +97,16 @@ pub enum ScheduleTarget {
     RunAgent { profile_id: String },
 }
 
-/// Durable scheduled task managed by the Global Scheduler across all tracked projects.
+/// Durable scheduled task managed by the Global Scheduler across one or all (`"*"`) tracked projects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTask {
+    #[serde(default)]
     pub id: String,
+    /// Target project ID, or `"*"` ([`GLOBAL_SCHEDULE_SCOPE`]) to fan out to all tracked projects.
     pub project_id: ProjectId,
+    /// Optional project IDs excluded when `project_id == "*"` (ignored for single-project tasks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_projects: Vec<String>,
     pub title: String,
     pub prompt: String,
     pub schedule: ScheduleKind,
@@ -118,9 +129,14 @@ pub struct ScheduledTask {
     /// since the last actual fire.
     #[serde(default)]
     pub skip_if_unchanged: bool,
-    /// Deterministic 0-LLM target project state fingerprint recorded on the last actual fire.
+    /// Deterministic 0-LLM target project state fingerprint recorded on the last actual fire
+    /// (used for single-project tasks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_state_fingerprint: Option<String>,
+    /// Per-project deterministic 0-LLM state fingerprints recorded on the last actual fire when
+    /// `project_id == "*"` (wildcard all-projects schedule).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_state_fingerprints: BTreeMap<String, String>,
     /// Number of consecutive quiet `noop` wakes on this schedule (fed to the woken agent so it
     /// can recognize when its own calling interval is too aggressive and self-tune it).
     #[serde(default)]
@@ -151,6 +167,7 @@ impl ScheduledTask {
         Self {
             id: format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]),
             project_id: project_id.into(),
+            excluded_projects: Vec::new(),
             title: title.into(),
             prompt: prompt.into(),
             schedule: ScheduleKind::OneShot { run_at },
@@ -162,6 +179,7 @@ impl ScheduledTask {
             enabled: true,
             skip_if_unchanged: false,
             last_state_fingerprint: None,
+            project_state_fingerprints: BTreeMap::new(),
             consecutive_noops: 0,
             last_tuned_reason: None,
             last_fired_at: None,
@@ -184,6 +202,7 @@ impl ScheduledTask {
         Self {
             id: format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]),
             project_id: project_id.into(),
+            excluded_projects: Vec::new(),
             title: title.into(),
             prompt: prompt.into(),
             schedule: ScheduleKind::Interval {
@@ -198,12 +217,61 @@ impl ScheduledTask {
             enabled: true,
             skip_if_unchanged: true,
             last_state_fingerprint: None,
+            project_state_fingerprints: BTreeMap::new(),
             consecutive_noops: 0,
             last_tuned_reason: None,
             last_fired_at: None,
             fire_count: 0,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    /// Returns `true` if this schedule targets all tracked projects (`project_id == "*"`).
+    pub fn is_global(&self) -> bool {
+        self.project_id.as_str() == GLOBAL_SCHEDULE_SCOPE
+    }
+
+    /// Returns `true` if this schedule applies to `project_id`.
+    pub fn applies_to_project(&self, project_id: &str) -> bool {
+        if !self.is_global() {
+            return self.project_id.as_str().eq_ignore_ascii_case(project_id);
+        }
+        !self
+            .excluded_projects
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(project_id))
+    }
+
+    pub fn with_excluded_projects<I, S>(mut self, projects: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.excluded_projects = projects
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn fingerprint_for(&self, project_id: &str) -> Option<&str> {
+        if self.is_global() {
+            self.project_state_fingerprints
+                .get(project_id)
+                .map(String::as_str)
+        } else {
+            self.last_state_fingerprint.as_deref()
+        }
+    }
+
+    pub fn set_fingerprint_for(&mut self, project_id: &str, fp: String) {
+        if self.is_global() {
+            self.project_state_fingerprints
+                .insert(project_id.to_string(), fp);
+        } else {
+            self.last_state_fingerprint = Some(fp);
         }
     }
 

@@ -879,6 +879,18 @@ pub enum SystemOpsTool {
         desc = "Read-only: inspect live CPU %, 1m/5m/15m load averages, RAM, swap, disk usage, and active builder counts across the local node and all online cluster peers."
     )]
     InspectNodeResources,
+    // Row 4 — Global Scheduler Management
+    #[tool(
+        name = "manage_schedules",
+        label = "sched",
+        group = Config,
+        target = RuntimeConfig,
+        row = 4,
+        col = 0,
+        mutates_stack = true,
+        desc = "List, create/update, toggle, manually fire, or delete durable Global Scheduler tasks — including wildcard `*` (All Projects) recurring timers with optional project exclusions."
+    )]
+    ManageSchedules,
 }
 
 #[cfg(test)]
@@ -957,15 +969,15 @@ mod tests {
     }
 
     #[test]
-    fn system_ops_catalog_has_fourteen_real_tools_and_valid_slots() {
+    fn system_ops_catalog_has_seventeen_real_tools_and_valid_slots() {
         assert_eq!(SystemOpsTool::ALL.len(), SystemOpsTool::CATALOG.len());
-        assert_eq!(SystemOpsTool::ALL.len(), 16);
+        assert_eq!(SystemOpsTool::ALL.len(), 17);
         assert_catalog_well_formed(SystemOpsTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("system_ops"),
             Some(HarnessFactoryId::SystemOps)
         );
-        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 16);
+        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 17);
         for tool in SystemOpsTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(SystemOpsTool::from_name(tool.name()), Some(*tool));
@@ -977,6 +989,7 @@ mod tests {
         assert!(SystemOpsTool::BrowserHandoff.mutates_stack());
         assert!(SystemOpsTool::SyncPathBetweenNodes.mutates_stack());
         assert!(SystemOpsTool::ManageComposableContexts.mutates_stack());
+        assert!(SystemOpsTool::ManageSchedules.mutates_stack());
         assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
     }
 }

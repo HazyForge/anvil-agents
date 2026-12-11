@@ -42,6 +42,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "projects" => cmd_projects(rest).await,
         "profile" | "profiles" => cmd_profile(rest).await,
         "contexts" => cmd_contexts(rest).await,
+        "schedule" | "schedules" => cmd_schedules(rest).await,
         "sync" => cmd_sync(rest).await,
         "ops" => cmd_ops(rest).await,
         "quotas" | "quota" => cmd_quotas(rest).await,
@@ -82,6 +83,8 @@ MESSAGE & CLIENT COMMANDS:
                             Switch Anvil runtime profiles (`Main`, fixtures, debug) & revisit snapshots
   contexts <list|templates|add|delete|preview|skills> [options]
                             Manage application-level Composable Contexts (laws, guardrails, skills)
+  schedules <list|add|pause|resume|fire|delete> [options]
+                            Manage Global Scheduler timers (single project or `*` all projects)
   sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
   ops <run|watch|cancel|policy> [options]
                             Run & stream scripts across local/peer/all cluster nodes from one location
@@ -1692,6 +1695,368 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
         other => {
             return Err(format!(
                 "unknown contexts subcommand '{other}' (expected list|templates|add|delete|preview|skills)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_schedule_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("duration cannot be empty".into());
+    }
+    let (num_str, mult) = if let Some(v) = s.strip_suffix('d') {
+        (v, 86_400u64)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3_600u64)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, 1u64)
+    } else {
+        (s.as_str(), 1u64)
+    };
+    let n: u64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid duration '{raw}' (use e.g. 60, 15m, 6h, 1d)"))?;
+    n.checked_mul(mult)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("duration '{raw}' must be > 0"))
+}
+
+fn parse_cli_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(format!("invalid boolean '{other}' (expected true|false)")),
+    }
+}
+
+async fn cmd_schedules(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" | "ls" => {
+            let mut project_id: Option<String> = None;
+            let mut i = 1;
+            while i < rest.len() {
+                if rest[i] == "--project" {
+                    i += 1;
+                    project_id = Some(rest.get(i).ok_or("--project requires a value")?.clone());
+                }
+                i += 1;
+            }
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::ListScheduledTasks { project_id },
+                    None,
+                )
+                .await?;
+            let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            else {
+                return Err("unexpected daemon response for ListScheduledTasks".into());
+            };
+            let tasks = val["tasks"].as_array().cloned().unwrap_or_default();
+            if tasks.is_empty() {
+                println!("No scheduled tasks registered on the Global Scheduler.");
+                println!("Add one with: anvil-agentd schedules add --project '*' --every 24h --title \"Old-file hygiene\" --prompt \"...\"");
+            } else {
+                for t in &tasks {
+                    let enabled = if t["enabled"].as_bool().unwrap_or(true) {
+                        "ON "
+                    } else {
+                        "OFF"
+                    };
+                    let pid = t["project_id"].as_str().unwrap_or("");
+                    let scope = if pid == "*" { "ALL (*)" } else { pid };
+                    let cadence = match t["schedule"]["kind"].as_str() {
+                        Some("interval") => {
+                            let secs = t["schedule"]["interval_secs"].as_u64().unwrap_or(0);
+                            if secs >= 86_400 && secs % 86_400 == 0 {
+                                format!("every {}d", secs / 86_400)
+                            } else if secs >= 3_600 && secs % 3_600 == 0 {
+                                format!("every {}h", secs / 3_600)
+                            } else if secs >= 60 && secs % 60 == 0 {
+                                format!("every {}m", secs / 60)
+                            } else {
+                                format!("every {secs}s")
+                            }
+                        }
+                        _ => "one-shot".to_string(),
+                    };
+                    let target = match t["target"]["kind"].as_str() {
+                        Some("run_agent") => format!(
+                            "agent:{}",
+                            t["target"]["profile_id"].as_str().unwrap_or("?")
+                        ),
+                        _ => "ping_pm".to_string(),
+                    };
+                    let skip = if t["skip_if_unchanged"].as_bool().unwrap_or(false) {
+                        "skip-unchanged"
+                    } else {
+                        "always"
+                    };
+                    println!(
+                        "[{enabled}] {:<18} {:<16} {:<11} {:<14} {:<14} fires={:<3} {}",
+                        t["id"].as_str().unwrap_or(""),
+                        scope,
+                        cadence,
+                        target,
+                        skip,
+                        t["fire_count"].as_u64().unwrap_or(0),
+                        t["title"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        "add" | "create" | "upsert" => {
+            let mut id = String::new();
+            let mut project_id = "*".to_string();
+            let mut title = String::new();
+            let mut prompt = String::new();
+            let mut interval_secs: Option<u64> = None;
+            let mut after_secs: Option<u64> = None;
+            let mut agent_id: Option<String> = None;
+            let mut excluded: Vec<String> = Vec::new();
+            let mut skip_if_unchanged: Option<bool> = None;
+            let mut required_harness: Option<String> = None;
+            let mut required_model: Option<String> = None;
+            let mut enabled = true;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--id" => {
+                        i += 1;
+                        id = rest.get(i).ok_or("--id requires a value")?.clone();
+                    }
+                    "--project" => {
+                        i += 1;
+                        project_id = rest.get(i).ok_or("--project requires a value")?.clone();
+                    }
+                    "--title" => {
+                        i += 1;
+                        title = rest.get(i).ok_or("--title requires a value")?.clone();
+                    }
+                    "--prompt" => {
+                        i += 1;
+                        prompt = rest.get(i).ok_or("--prompt requires a value")?.clone();
+                    }
+                    "--every" | "--interval" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--every requires a duration")?;
+                        interval_secs = Some(parse_schedule_duration_secs(raw)?);
+                    }
+                    "--after" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--after requires a duration")?;
+                        after_secs = Some(parse_schedule_duration_secs(raw)?);
+                    }
+                    "--agent" => {
+                        i += 1;
+                        agent_id = Some(rest.get(i).ok_or("--agent requires a profile_id")?.clone());
+                    }
+                    "--exclude" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--exclude requires a comma-separated list")?;
+                        excluded = raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "--skip-if-unchanged" => {
+                        i += 1;
+                        let raw = rest
+                            .get(i)
+                            .ok_or("--skip-if-unchanged requires true|false")?;
+                        skip_if_unchanged = Some(parse_cli_bool(raw)?);
+                    }
+                    "--harness" => {
+                        i += 1;
+                        required_harness =
+                            Some(rest.get(i).ok_or("--harness requires a value")?.clone());
+                    }
+                    "--model" => {
+                        i += 1;
+                        required_model =
+                            Some(rest.get(i).ok_or("--model requires a value")?.clone());
+                    }
+                    "--enabled" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--enabled requires true|false")?;
+                        enabled = parse_cli_bool(raw)?;
+                    }
+                    other => {
+                        return Err(format!("unknown schedules add flag '{other}'"));
+                    }
+                }
+                i += 1;
+            }
+            if title.trim().is_empty() || prompt.trim().is_empty() {
+                return Err(
+                    "usage: anvil-agentd schedules add --title \"...\" --prompt \"...\" (--every 24h | --after 10m) [--project '*'|<slug>] [--exclude a,b] [--agent <profile_id>] [--skip-if-unchanged true|false]"
+                        .into(),
+                );
+            }
+            if interval_secs.is_some() == after_secs.is_some() {
+                return Err("provide exactly one of --every <duration> or --after <duration>".into());
+            }
+            let pid = if project_id.trim().eq_ignore_ascii_case("all") {
+                "*".to_string()
+            } else {
+                project_id.trim().to_string()
+            };
+            let target = match agent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                Some(profile_id) => anvil_projects::ScheduleTarget::RunAgent { profile_id },
+                None => anvil_projects::ScheduleTarget::PingProject,
+            };
+            let mut task = if let Some(secs) = interval_secs {
+                anvil_projects::ScheduledTask::new_interval(pid, title, prompt, secs, target)
+            } else {
+                anvil_projects::ScheduledTask::new_one_shot(
+                    pid,
+                    title,
+                    prompt,
+                    after_secs.unwrap_or(60),
+                    target,
+                )
+            };
+            if !id.trim().is_empty() {
+                task.id = id.trim().to_string();
+            }
+            task.excluded_projects = excluded;
+            if let Some(skip) = skip_if_unchanged {
+                task.skip_if_unchanged = skip;
+            }
+            task.required_harness = required_harness;
+            task.required_model = required_model;
+            task.enabled = enabled;
+
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::UpsertScheduledTask {
+                        task: serde_json::to_value(&task).map_err(|e| e.to_string())?,
+                    },
+                    None,
+                )
+                .await?;
+            if let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let saved = &val["task"];
+                println!(
+                    "Saved schedule `{}` for `{}` ({}).",
+                    saved["id"].as_str().unwrap_or(""),
+                    saved["project_id"].as_str().unwrap_or(""),
+                    saved["title"].as_str().unwrap_or(""),
+                );
+            }
+        }
+        "pause" | "resume" => {
+            let tid = rest
+                .get(1)
+                .ok_or_else(|| format!("usage: anvil-agentd schedules {sub} <task-id>"))?;
+            let list_frame = client
+                .call(
+                    anvil_protocol::ClientRequest::ListScheduledTasks { project_id: None },
+                    None,
+                )
+                .await?;
+            let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = list_frame
+            else {
+                return Err("unexpected daemon response for ListScheduledTasks".into());
+            };
+            let mut found = val["tasks"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|t| t["id"].as_str() == Some(tid.as_str())))
+                .cloned()
+                .ok_or_else(|| format!("scheduled task `{tid}` not found"))?;
+            let want_enabled = sub == "resume";
+            if let Some(obj) = found.as_object_mut() {
+                obj.insert("enabled".to_string(), serde_json::Value::Bool(want_enabled));
+                obj.insert(
+                    "updated_at".to_string(),
+                    serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+                );
+            }
+            let _ = client
+                .call(
+                    anvil_protocol::ClientRequest::UpsertScheduledTask { task: found },
+                    None,
+                )
+                .await?;
+            println!(
+                "{} schedule `{tid}`.",
+                if want_enabled { "Resumed" } else { "Paused" }
+            );
+        }
+        "fire" => {
+            let tid = rest
+                .get(1)
+                .ok_or("usage: anvil-agentd schedules fire <task-id>")?;
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::FireScheduledTask {
+                        task_id: tid.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            if let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                let projects = val["dispatched_projects"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| val["project_id"].as_str().unwrap_or("").to_string());
+                println!("Fired schedule `{tid}` -> [{projects}].");
+            }
+        }
+        "delete" | "rm" => {
+            let tid = rest
+                .get(1)
+                .ok_or("usage: anvil-agentd schedules delete <task-id>")?;
+            let frame = client
+                .call(
+                    anvil_protocol::ClientRequest::DeleteScheduledTask {
+                        task_id: tid.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            if let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            {
+                if val["deleted"].as_bool().unwrap_or(false) {
+                    println!("Deleted schedule `{tid}`.");
+                } else {
+                    println!("Schedule `{tid}` not found.");
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown schedules subcommand '{other}' (expected list|add|pause|resume|fire|delete)"
             ));
         }
     }

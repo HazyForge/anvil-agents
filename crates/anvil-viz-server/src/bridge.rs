@@ -309,6 +309,8 @@ pub enum ServerWireMsg {
         #[serde(default)]
         composable_contexts: Vec<ComposableContext>,
         #[serde(default)]
+        scheduled_tasks: Vec<anvil_projects::ScheduledTask>,
+        #[serde(default)]
         building_models: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profiles_catalog: Option<anvil_protocol::ProfileCatalogDto>,
@@ -1178,6 +1180,25 @@ impl LiveBridge {
                             .unwrap_or_default(),
                             _ => Vec::new(),
                         };
+                        let scheduled_tasks = match cli
+                            .call(
+                                anvil_protocol::ClientRequest::ListScheduledTasks {
+                                    project_id: None,
+                                },
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(anvil_protocol::DaemonWireFrame::Response {
+                                ok: true,
+                                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                                ..
+                            }) => serde_json::from_value::<Vec<anvil_projects::ScheduledTask>>(
+                                val["tasks"].clone(),
+                            )
+                            .unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
                         let building_models = match cli
                             .call(anvil_protocol::ClientRequest::GetBuildingModels, None)
                             .await
@@ -1207,6 +1228,7 @@ impl LiveBridge {
                             ops_runs: restored_ops_runs,
                             browser_handoffs: fresh_handoffs,
                             composable_contexts,
+                            scheduled_tasks,
                             building_models,
                             profiles_catalog,
                         });
@@ -1536,6 +1558,7 @@ impl LiveBridge {
             .ok()
             .and_then(|v| serde_json::from_value::<Vec<ComposableContext>>(v["contexts"].clone()).ok())
             .unwrap_or_default();
+        let scheduled_tasks = self.list_scheduled_tasks(None).await.unwrap_or_default();
         let building_models = self
             .get_building_models()
             .await
@@ -1551,6 +1574,7 @@ impl LiveBridge {
             ops_runs,
             browser_handoffs,
             composable_contexts,
+            scheduled_tasks,
             building_models,
             profiles_catalog,
         }
@@ -6124,42 +6148,71 @@ impl LiveBridge {
         else {
             return Err(format!("scheduled task `{task_id}` not found"));
         };
-        let completed_ids: Vec<String> = reg
-            .completed_work_history(&task.project_id, 10)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|w| w.id.to_string())
-            .collect();
-        let signal_id = format!("sig-sch-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let mut packet = anvil_projects::ProjectSignalPacket::new(
-            signal_id.clone(),
-            task.project_id.clone(),
-            anvil_projects::ProjectSignalSourceKind::Scheduler,
-            task.id.clone(),
-            task.title.clone(),
-            "manual_fire",
-            task.prompt.clone(),
-        );
-        packet.completed_work_ids = completed_ids;
-        packet.profile_id = match &task.target {
-            anvil_projects::ScheduleTarget::PingProject => None,
-            anvil_projects::ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
+        let target_projects: Vec<ProjectId> = if task.is_global() {
+            reg.list_projects()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| !p.properties.builder_paused && task.applies_to_project(p.id.as_str()))
+                .map(|p| p.id)
+                .collect()
+        } else {
+            match reg.get_project(&task.project_id).await {
+                Ok(Some(proj)) if !proj.properties.builder_paused => vec![proj.id],
+                _ => Vec::new(),
+            }
         };
-        packet.required_harness = task.required_harness.clone();
-        packet.required_model = task.required_model.clone();
+        if target_projects.is_empty() {
+            return Err(if task.is_global() {
+                "no active non-paused tracked projects match this global (*) schedule".into()
+            } else {
+                format!("target project `{}` is paused or not found", task.project_id)
+            });
+        }
         task.advance_after_fire(chrono::Utc::now());
         let _ = reg.upsert_scheduled_task(task.clone()).await;
         let tx = { self.inner.read().await.floor_tx.clone() };
-        let _ = tx.send(ProjectFloorTrigger::InternalSignal {
-            project_id: task.project_id.clone(),
-            signal: Box::new(packet),
-        });
+        let mut signal_ids = Vec::with_capacity(target_projects.len());
+        let mut dispatched_projects = Vec::with_capacity(target_projects.len());
+        for target_pid in target_projects {
+            let completed_ids: Vec<String> = reg
+                .completed_work_history(&target_pid, 10)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| w.id.to_string())
+                .collect();
+            let signal_id = format!("sig-sch-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let mut packet = anvil_projects::ProjectSignalPacket::new(
+                signal_id.clone(),
+                target_pid.clone(),
+                anvil_projects::ProjectSignalSourceKind::Scheduler,
+                task.id.clone(),
+                task.title.clone(),
+                "manual_fire",
+                task.prompt.clone(),
+            );
+            packet.completed_work_ids = completed_ids;
+            packet.profile_id = match &task.target {
+                anvil_projects::ScheduleTarget::PingProject => None,
+                anvil_projects::ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
+            };
+            packet.required_harness = task.required_harness.clone();
+            packet.required_model = task.required_model.clone();
+            let _ = tx.send(ProjectFloorTrigger::InternalSignal {
+                project_id: target_pid.clone(),
+                signal: Box::new(packet),
+            });
+            signal_ids.push(signal_id);
+            dispatched_projects.push(target_pid.to_string());
+        }
         Ok(serde_json::json!({
             "fired": true,
             "task_id": task.id,
-            "signal_id": signal_id,
+            "signal_id": signal_ids.first().cloned().unwrap_or_default(),
+            "signal_ids": signal_ids,
             "project_id": task.project_id.as_str(),
+            "dispatched_projects": dispatched_projects,
         }))
     }
 

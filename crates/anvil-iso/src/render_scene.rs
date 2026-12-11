@@ -8952,9 +8952,14 @@ impl IsoSceneEngine {
                         (None, Some(m)) => format!(" [{m}]"),
                         (None, None) => String::new(),
                     };
+                    let proj_label = if t.project_id == "*" {
+                        "ALL PROJECTS (*)".to_string()
+                    } else {
+                        t.project_id.clone()
+                    };
                     (
                         t.task_id.clone(),
-                        format!("{} · {} → {}{}", kind, t.title, t.project_id, obligation),
+                        format!("{} · {} → {}{}", kind, t.title, proj_label, obligation),
                     )
                 })
                 .collect()
@@ -9201,7 +9206,16 @@ impl IsoSceneEngine {
                 } else {
                     "1×".to_string()
                 };
-                let face = format!("{} {}", kind_tag, shorten_wt_label(&task.project_id, 7));
+                let is_global_scope = task.project_id == "*";
+                let face = format!(
+                    "{} {}",
+                    kind_tag,
+                    if is_global_scope {
+                        "ALL *".to_string()
+                    } else {
+                        shorten_wt_label(&task.project_id, 7)
+                    }
+                );
                 let tpal = if just_fired {
                     IsoPalette::Orange
                 } else if just_tuned {
@@ -9217,7 +9231,14 @@ impl IsoSceneEngine {
                 };
                 let mut tfields = vec![
                     ("Task ID".into(), task.task_id.clone()),
-                    ("Project".into(), task.project_id.clone()),
+                    (
+                        "Scope".into(),
+                        if is_global_scope {
+                            "ALL PROJECTS (*)".into()
+                        } else {
+                            task.project_id.clone()
+                        },
+                    ),
                     ("Schedule".into(), if is_interval {
                         format!("Interval every {}s", task.interval_secs.unwrap_or(0))
                     } else {
@@ -9288,7 +9309,11 @@ impl IsoSceneEngine {
                             "#1d4ed8"
                         }
                         .into(),
-                        subtitle: Some(format!("→ project `{}`", task.project_id)),
+                        subtitle: Some(if is_global_scope {
+                            "→ ALL PROJECTS (*)".into()
+                        } else {
+                            format!("→ project `{}`", task.project_id)
+                        }),
                         body: Some(task.prompt.clone()),
                         fields: tfields,
                     }),
@@ -9304,8 +9329,22 @@ impl IsoSceneEngine {
                 let wake_fresh = latest_wake
                     .is_some_and(|w| self.event_count.saturating_sub(w.tick) <= 8);
 
-                // 1. PM -> Global Scheduler registration wire (shows PM set this instance on the Scheduler!)
-                if let Some((pidx, _)) = self
+                // 1. PM -> Global Scheduler registration wire (or fleet fan-out wire for global `*` schedules)
+                if is_global_scope {
+                    if just_armed || just_fired {
+                        for (pidx, _) in self.projects.iter().enumerate() {
+                            let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
+                            primitives.push(RenderPrimitive::Connector {
+                                id: format!("conn_global_sched_{}_{}", task.task_id, pidx),
+                                from: IsoCoord::new(tx + 2.75, ty + 1.95, 1.05),
+                                to: project_tool_center(pcell, "schedule_task"),
+                                color: if just_fired { "#ea580c" } else { "#0284c7" }.into(),
+                                dashed: !just_fired,
+                                animated: just_fired || just_armed,
+                            });
+                        }
+                    }
+                } else if let Some((pidx, _)) = self
                     .projects
                     .iter()
                     .enumerate()

@@ -283,6 +283,7 @@ interface IsoViewportProps {
   conveyorMotion?: ConveyorMotionMode;
   onSelectRoute?: (routeId: string | null) => void;
   onSelectContext?: (contextId: string | null) => void;
+  onOpenScheduler?: () => void;
   onIsoAction?: (action: {
     action: string;
     projectId: string;
@@ -360,6 +361,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       conveyorMotion = "on",
       onSelectRoute,
       onSelectContext,
+      onOpenScheduler,
       onIsoAction,
       onUpdateBuildingModel,
       canEditBuildingModels = false,
@@ -2759,6 +2761,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             if (hit.inspect) {
               pinHitInspect(hit);
             }
+          } else if (hit?.nodeId === "scheduler") {
+            onOpenScheduler?.();
+            if (hit.inspect) {
+              pinHitInspect(hit);
+            }
           } else if (hit?.inspect) {
             pinHitInspect(hit);
           }
@@ -2786,6 +2793,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               highlightedContextIdRef.current === hit.contextId ? null : hit.contextId
             );
           }
+          if (hit.inspect) {
+            pinHitInspect(hit);
+          }
+        } else if (hit?.nodeId === "scheduler") {
+          onOpenScheduler?.();
           if (hit.inspect) {
             pinHitInspect(hit);
           }

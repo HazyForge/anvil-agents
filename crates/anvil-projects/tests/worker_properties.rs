@@ -556,3 +556,68 @@ async fn composable_contexts_and_project_context_overrides_persist_in_memory_and
         assert_eq!(reg.list_composable_contexts().await.unwrap().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn wildcard_global_scheduled_task_persists_and_filters_exclusions() {
+    let mem: Arc<dyn anvil_projects::ProjectStore> = Arc::new(InMemoryProjectStore::new());
+    let sql: Arc<dyn anvil_projects::ProjectStore> =
+        Arc::new(SqliteProjectStore::in_memory().unwrap());
+
+    for store in [mem, sql] {
+        let reg = ProjectRegistry::new(
+            store,
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let alpha = ProjectId::new("alpha-app");
+        let beta = ProjectId::new("beta-app");
+        reg.register_project(Project::new(alpha.clone(), "Alpha App"))
+            .await
+            .unwrap();
+        reg.register_project(Project::new(beta.clone(), "Beta App"))
+            .await
+            .unwrap();
+
+        let global_task = anvil_projects::ScheduledTask::new_interval(
+            anvil_projects::GLOBAL_SCHEDULE_SCOPE,
+            "Proactive old-file cleanup",
+            "Clean up stale scratch files when idle.",
+            86_400,
+            anvil_projects::ScheduleTarget::PingProject,
+        )
+        .with_excluded_projects(["beta-app"]);
+        let saved_global = reg.upsert_scheduled_task(global_task).await.unwrap();
+        assert!(saved_global.is_global());
+        assert!(saved_global.applies_to_project("alpha-app"));
+        assert!(!saved_global.applies_to_project("beta-app"));
+
+        let local_task = anvil_projects::ScheduledTask::new_interval(
+            beta.clone(),
+            "Beta-only check",
+            "Check beta build.",
+            3_600,
+            anvil_projects::ScheduleTarget::PingProject,
+        );
+        let saved_local = reg.upsert_scheduled_task(local_task).await.unwrap();
+
+        let all = reg.list_scheduled_tasks(None).await.unwrap();
+        assert_eq!(all.len(), 2);
+
+        let global_only = reg
+            .list_scheduled_tasks(Some(&ProjectId::new(anvil_projects::GLOBAL_SCHEDULE_SCOPE)))
+            .await
+            .unwrap();
+        assert_eq!(global_only.len(), 1);
+        assert_eq!(global_only[0].id, saved_global.id);
+
+        // Alpha inherits the global `*` schedule.
+        let alpha_tasks = reg.list_scheduled_tasks(Some(&alpha)).await.unwrap();
+        assert_eq!(alpha_tasks.len(), 1);
+        assert_eq!(alpha_tasks[0].id, saved_global.id);
+
+        // Beta is excluded from the global `*` schedule and only sees its own local schedule.
+        let beta_tasks = reg.list_scheduled_tasks(Some(&beta)).await.unwrap();
+        assert_eq!(beta_tasks.len(), 1);
+        assert_eq!(beta_tasks[0].id, saved_local.id);
+    }
+}

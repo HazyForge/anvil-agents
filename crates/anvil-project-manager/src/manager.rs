@@ -1779,8 +1779,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                     format!("agent:{profile_id}")
                                                 }
                                             };
+                                            let scope_tag = if t.is_global() {
+                                                " [GLOBAL *]"
+                                            } else {
+                                                ""
+                                            };
                                             format!(
-                                                "- {} [{}] \"{}\" ({cadence} | target={tgt} | harness={} | model={} | fires={})",
+                                                "- {} [{}{scope_tag}] \"{}\" ({cadence} | target={tgt} | harness={} | model={} | fires={})",
                                                 t.id,
                                                 if t.enabled { "enabled" } else { "done/disabled" },
                                                 t.title,
@@ -1804,6 +1809,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     return Ok(ToolOutput::error(
                                         "schedule_task(action='cancel') requires `task_id`",
                                     ));
+                                }
+                                if let Ok(Some(existing)) = reg.get_scheduled_task(&tid).await
+                                    && existing.is_global()
+                                {
+                                    return Ok(ToolOutput::error(format!(
+                                        "scheduled task `{tid}` is a global (*) fleet-wide schedule and cannot be cancelled from a single project (`{pid}`); manage it via System Ops or the Studio Global Scheduler panel."
+                                    )));
                                 }
                                 match reg.delete_scheduled_task(&tid).await {
                                     Ok(true) => Ok(ToolOutput::text(format!(
@@ -3966,8 +3978,13 @@ pub(crate) async fn render_builder_context_snapshot(
                     ScheduleTarget::PingProject => "ping_project".to_string(),
                     ScheduleTarget::RunAgent { profile_id } => format!("agent:{profile_id}"),
                 };
+                let scope_note = if t.is_global() {
+                    " | scope=GLOBAL * (fleet-wide; do not cancel from a single project)"
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "- `{}` \"{}\" ({cadence} | target={tgt} | fires={} | harness={} | model={})\n",
+                    "- `{}` \"{}\" ({cadence} | target={tgt} | fires={} | harness={} | model={}{scope_note})\n",
                     t.id,
                     t.title,
                     t.fire_count,

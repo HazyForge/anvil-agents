@@ -28,6 +28,7 @@ import type {
   RuntimeProfileDto,
   RuntimeSnapshotDto,
   SavedRecordingMeta,
+  ScheduledTaskSnapshot,
   ServerWireMsg,
   SimulationStatus,
   SubscriptionQuotasSnapshot,
@@ -571,6 +572,26 @@ export const bridgeApi = {
     profile_id?: string;
   }) =>
     postJson<{ ok: boolean; signal: Record<string, unknown> }>("/api/projects/signals/fire", req),
+  listSchedules: (project_id?: string | null) => {
+    const qs = project_id ? `?project_id=${encodeURIComponent(project_id)}` : "";
+    return getJson<{ ok: boolean; tasks: ScheduledTaskSnapshot[] }>(`/api/schedules${qs}`);
+  },
+  upsertSchedule: (task: ScheduledTaskSnapshot) =>
+    postJson<{ ok: boolean; task: ScheduledTaskSnapshot }>("/api/schedules/upsert", task),
+  deleteSchedule: (task_id: string) =>
+    postJson<{ ok: boolean; deleted: boolean }>("/api/schedules/delete", { task_id }),
+  fireSchedule: (task_id: string) =>
+    postJson<{
+      ok: boolean;
+      result: {
+        fired: boolean;
+        task_id: string;
+        project_id: string;
+        signal_id?: string;
+        signal_ids?: string[];
+        dispatched_projects?: string[];
+      };
+    }>("/api/schedules/fire", { task_id }),
   publishOutbound: (req: {
     source_component: string;
     kind: "progress_report" | "blocker" | "question" | "result";

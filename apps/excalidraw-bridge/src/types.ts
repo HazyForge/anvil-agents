@@ -1263,6 +1263,38 @@ export interface ProfileCatalogDto {
   snapshots: RuntimeSnapshotDto[];
 }
 
+export type ScheduleKindSnapshot =
+  | { kind: "one_shot"; run_at: string }
+  | { kind: "interval"; interval_secs: number; next_run_at: string };
+
+export type ScheduleTargetSnapshot =
+  | { kind: "ping_project" }
+  | { kind: "run_agent"; profile_id: string };
+
+export interface ScheduledTaskSnapshot {
+  id: string;
+  project_id: string;
+  excluded_projects?: string[];
+  title: string;
+  prompt: string;
+  schedule: ScheduleKindSnapshot;
+  target: ScheduleTargetSnapshot;
+  required_harness?: string | null;
+  required_model?: string | null;
+  skills?: string[];
+  access?: "read_only" | "read_write" | null;
+  enabled: boolean;
+  skip_if_unchanged: boolean;
+  last_state_fingerprint?: string | null;
+  project_state_fingerprints?: Record<string, string>;
+  consecutive_noops?: number;
+  last_tuned_reason?: string | null;
+  last_fired_at?: string | null;
+  fire_count: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export type ServerWireMsg =
   | {
       kind: "snapshot";
@@ -1274,6 +1306,7 @@ export type ServerWireMsg =
       ops_runs?: OpsCodeRunDto[];
       browser_handoffs?: BrowserHandoffSessionDto[];
       composable_contexts?: ComposableContext[];
+      scheduled_tasks?: ScheduledTaskSnapshot[];
       building_models?: Record<string, string>;
       profiles_catalog?: ProfileCatalogDto | null;
     }

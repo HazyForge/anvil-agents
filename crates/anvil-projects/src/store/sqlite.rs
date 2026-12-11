@@ -711,16 +711,18 @@ impl ProjectStore for SqliteProjectStore {
     async fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
         let task = task.clone();
         self.with_conn(move |conn| {
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM projects WHERE id = ?1",
-                    params![task.project_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            if exists.is_none() {
-                return Err(ProjectError::ProjectNotFound(task.project_id.to_string()));
+            if !task.is_global() {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE id = ?1",
+                        params![task.project_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if exists.is_none() {
+                    return Err(ProjectError::ProjectNotFound(task.project_id.to_string()));
+                }
             }
             let task_json = serde_json::to_string(&task)?;
             conn.execute(

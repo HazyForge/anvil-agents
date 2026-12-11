@@ -17,6 +17,7 @@ import {
 } from "./BrowserHandoffPanel";
 import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
 import { ContextsPanel } from "./ContextsPanel";
+import { SchedulerPanel } from "./SchedulerPanel";
 import {
   OpsCodeInlineChatStream,
   OpsCodeTabView,
@@ -54,6 +55,7 @@ import type {
   RouteDecisionViz,
   SavedRecordingMeta,
   SceneTelemetry,
+  ScheduledTaskSnapshot,
   ServerWireMsg,
   SimulationStatus,
   SubscriptionQuotasSnapshot,
@@ -70,6 +72,7 @@ type StudioTab =
   | "stacks"
   | "builder"
   | "contexts"
+  | "schedules"
   | "behaviors"
   | "events"
   | "recordings";
@@ -1510,9 +1513,15 @@ export default function App() {
   const [builderRefreshNonce, setBuilderRefreshNonce] = useState<number>(0);
   const [contextsRefreshNonce, setContextsRefreshNonce] = useState<number>(0);
   const [composableContexts, setComposableContexts] = useState<ComposableContext[]>([]);
+  const [schedulesRefreshNonce, setSchedulesRefreshNonce] = useState<number>(0);
+  const [scheduledTasks, setScheduledTasks] = useState<ScheduledTaskSnapshot[]>([]);
   const [highlightedContextId, setHighlightedContextId] = useState<string | null>(null);
   const [buildingModels, setBuildingModels] = useState<Record<string, string>>({});
   const composableContextsCount = composableContexts.length;
+  const armedSchedulesCount = useMemo(
+    () => scheduledTasks.filter((t) => t.enabled).length,
+    [scheduledTasks]
+  );
 
   const timelineRef = useRef<VizEvent[]>([]);
   const cursorRef = useRef<number>(0);
@@ -2493,6 +2502,9 @@ export default function App() {
             if (Array.isArray(msg.composable_contexts)) {
               setComposableContexts(msg.composable_contexts);
             }
+            if (Array.isArray(msg.scheduled_tasks)) {
+              setScheduledTasks(msg.scheduled_tasks);
+            }
             if (msg.building_models && typeof msg.building_models === "object") {
               setBuildingModels(msg.building_models);
             }
@@ -2510,6 +2522,7 @@ export default function App() {
                 setUnreadReplies(0);
                 setActiveHandoffId(null);
                 setContextsRefreshNonce((n) => n + 1);
+                setSchedulesRefreshNonce((n) => n + 1);
               }
             }
             void bridgeApi
@@ -2530,6 +2543,15 @@ export default function App() {
             renderAtCursor(filtered, filtered.length, true);
           } else if (msg.kind === "event") {
             handleIncomingEvent(msg.event, msg.global_context_prompt, msg.global_context);
+            if (msg.event.type === "scheduled_task_changed") {
+              setSchedulesRefreshNonce((n) => n + 1);
+              void bridgeApi
+                .listSchedules()
+                .then((res) => {
+                  if (Array.isArray(res?.tasks)) setScheduledTasks(res.tasks);
+                })
+                .catch(() => {});
+            }
           } else if (msg.kind === "ops_code_event") {
             setOpsRuns((prev) => applyOpsCodeStreamEvent(prev, msg.event));
           } else if (msg.kind === "browser_handoff_updated") {
@@ -2629,6 +2651,9 @@ export default function App() {
             }
             if (Array.isArray(snap.composable_contexts)) {
               setComposableContexts(snap.composable_contexts);
+            }
+            if (Array.isArray(snap.scheduled_tasks)) {
+              setScheduledTasks(snap.scheduled_tasks);
             }
             if (snap.building_models && typeof snap.building_models === "object") {
               setBuildingModels(snap.building_models);
@@ -4233,6 +4258,11 @@ export default function App() {
               conveyorMotion={conveyorMotion}
               onSelectRoute={handleSelectRoute}
               onSelectContext={setHighlightedContextId}
+              onOpenScheduler={() => {
+                setStudioOpen(true);
+                setTab("schedules");
+                setSchedulesRefreshNonce((n) => n + 1);
+              }}
               onIsoAction={handleIsoAction}
               onUpdateBuildingModel={handleUpdateBuildingModel}
               canEditBuildingModels={connectedToRustServer && !activeRecording && !showcaseMode}
@@ -4868,6 +4898,15 @@ export default function App() {
                 }}
               >
                 Contexts{composableContextsCount > 0 ? ` (${composableContextsCount})` : ""}
+              </button>
+              <button
+                className={tab === "schedules" ? "active" : ""}
+                onClick={() => {
+                  setTab("schedules");
+                  setSchedulesRefreshNonce((n) => n + 1);
+                }}
+              >
+                Schedules{armedSchedulesCount > 0 ? ` (${armedSchedulesCount})` : ""}
               </button>
               <button
                 className={tab === "behaviors" ? "active" : ""}
@@ -6463,6 +6502,22 @@ export default function App() {
                           if (Array.isArray(res?.contexts)) setComposableContexts(res.contexts);
                         })
                         .catch(() => {});
+                    }}
+                  />
+                )}
+
+                {tab === "schedules" && (
+                  <SchedulerPanel
+                    connected={connectedToRustServer}
+                    projects={globalContext.projects}
+                    initialTasks={scheduledTasks}
+                    refreshVersion={schedulesRefreshNonce}
+                    onFocusSchedulerOnMap={() => {
+                      viewportRef.current?.focusNode("scheduler");
+                    }}
+                    onToast={showToast}
+                    onTasksChanged={(nextTasks) => {
+                      setScheduledTasks(nextTasks);
                     }}
                   />
                 )}

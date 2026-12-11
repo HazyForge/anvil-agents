@@ -16,8 +16,9 @@ use anvil_categorizer::{
 use anvil_messages::BurstConfig;
 use anvil_project_manager::{compose_project_contexts, sync_all_projects_stack_contracts};
 use anvil_projects::{
-    ClusterNodeSummary, ComposableContext, ContextPolicy, HarnessKind, NodePlacementDecision,
-    ProjectId, WorkerId, resolve_node_placement,
+    ClusterNodeSummary, ComposableContext, ContextPolicy, GLOBAL_SCHEDULE_SCOPE, HarnessKind,
+    LeaseAccess, NodePlacementDecision, ProjectId, ScheduleKind, ScheduleTarget, ScheduledTask,
+    WorkerId, resolve_node_placement,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, BrowserHandoffSessionDto,
@@ -106,9 +107,10 @@ Core Principles:
    - Always leave your final turn to emit a crisp report starting with:
      - `READY:` (with verified tool paths/versions, any synced dependency paths, AND which coding harness passed a **real live 1-turn check**), OR
      - `MANUAL_BLOCKER:` (with verbatim live-check failure, what you already started/prepared on `target_node`, the **exact live device code**, **clickable verification/OAuth URL**, and opened **Live Browser Handoff `session_id`** so the user can finish with one click!).
-8. Internal Runtime Configuration, Application-Level Composable Contexts & Capabilities:
+8. Internal Runtime Configuration, Application-Level Composable Contexts, Global Scheduler & Capabilities:
    - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, and harness session persistence.
    - Use `manage_composable_contexts` whenever the user asks to list, create, update, enable/disable, delete, preview, or apply application-level Composable Contexts (Laws/Processes like `direct-to-master`, Guardrails/Cautions like `pause-when-unsure`, Guidance, bundled Skills) or per-project context/isolation policies (`strict` clean default, `project_only` Anvil-controlled root `AGENTS.md`, `host_default`).
+   - Use `manage_schedules` whenever the user asks to list, create, update, pause/resume, manually fire, or delete Global Scheduler timers — especially **all-projects (`project_id="*"`)** recurring pings (e.g. proactive old-file cleanup, branch/worktree hygiene, periodic health checks) with optional `excluded_projects`. Prefer `target_agent_id=null` (`PingProject`) when projects need builders on local or remote nodes to inspect/clean workspaces, and set `skip_if_unchanged=false` when the timer should fire on wall-clock cadence even if no local git/stack change was detected (such as remote-host workspaces or age-based file sweeps).
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
    - Use `inspect_subscription_quotas` (read-only) whenever the user asks about remaining subscription quota percentages, reset times, or credits across Google AI Ultra (`agy`/`pi`), OpenAI Codex (`codex`/`pi`), or Anthropic Claude (`claude`). Use `inspect_node_resources` (read-only) whenever the user asks about CPU %, load average, RAM, disk free %, or active builder counts across `ubuntu-wsl`, `archlinux`, or other cluster nodes. Both tools are purely informational — report exact figures honestly and never auto-downgrade or block user choices.
 9. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
@@ -2028,6 +2030,356 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        let t_manage_schedules = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::ManageSchedules.name(),
+                    SystemOpsTool::ManageSchedules.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "upsert", "create", "toggle", "fire", "delete"],
+                                "description": "Action to perform on the Global Scheduler."
+                            },
+                            "task_id": { "type": ["string", "null"], "description": "Task ID (optional for create/upsert; required for toggle, fire, delete)." },
+                            "project_id": { "type": ["string", "null"], "description": "Target project slug, or '*' (default for create) to fan out across ALL tracked non-paused projects." },
+                            "excluded_projects": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional project slugs to opt out when project_id='*'." },
+                            "title": { "type": ["string", "null"], "description": "Short human-readable schedule title (required for create)." },
+                            "prompt": { "type": ["string", "null"], "description": "Self-contained prompt delivered to each target Project Manager (or Shared Agent) when due (required for create)." },
+                            "interval_secs": { "type": ["integer", "null"], "description": "Recurring cadence in seconds (>= 5, e.g. 3600 = 1h, 86400 = 24h). Provide either interval_secs or after_secs." },
+                            "after_secs": { "type": ["integer", "null"], "description": "One-shot delay in seconds (>= 1). Provide either interval_secs or after_secs." },
+                            "target_agent_id": { "type": ["string", "null"], "description": "Optional Shared Agent Hall profile_id to wake instead of pinging Project Managers directly (null = PingProject)." },
+                            "skip_if_unchanged": { "type": ["boolean", "null"], "description": "When true on interval tasks, skip ticks with 0 LLM calls if the target project's local git/stack fingerprint hasn't changed. Set false for wall-clock sweeps or remote-only projects." },
+                            "enabled": { "type": ["boolean", "null"], "description": "Whether the schedule is armed/enabled (required for toggle, optional for upsert)." },
+                            "required_harness": { "type": ["string", "null"], "description": "Optional hard builder harness obligation (e.g. 'codex', 'claude', 'pi', 'agy')." },
+                            "required_model": { "type": ["string", "null"], "description": "Optional hard builder model obligation." },
+                            "skills": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional skill names carried with the scheduled wake." },
+                            "access": { "type": ["string", "null"], "enum": ["read_only", "read_write", null], "description": "Optional lease access hint." }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let rt = rt.clone();
+                    async move {
+                        let action = args
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("list")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let read_str_list = |key: &str| -> Option<Vec<String>> {
+                            args.get(key).and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                        };
+                        match action.as_str() {
+                            "list" => {
+                                let pid = args
+                                    .get("project_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|raw| {
+                                        if raw.eq_ignore_ascii_case("all") {
+                                            ProjectId::new(GLOBAL_SCHEDULE_SCOPE)
+                                        } else {
+                                            ProjectId::new(raw)
+                                        }
+                                    });
+                                let tasks = rt
+                                    .registry()
+                                    .list_scheduled_tasks(pid.as_ref())
+                                    .await
+                                    .unwrap_or_default();
+                                let projects: Vec<Value> = rt
+                                    .registry()
+                                    .list_projects()
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|p| {
+                                        json!({
+                                            "id": p.id.as_str(),
+                                            "name": p.name,
+                                            "builder_paused": p.properties.builder_paused,
+                                        })
+                                    })
+                                    .collect();
+                                let agent_profiles: Vec<Value> = rt
+                                    .registry()
+                                    .list_global_agent_profiles()
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|a| {
+                                        json!({
+                                            "id": a.id,
+                                            "name": a.name,
+                                            "enabled": a.enabled,
+                                        })
+                                    })
+                                    .collect();
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&json!({
+                                        "tasks": tasks,
+                                        "projects": projects,
+                                        "agent_profiles": agent_profiles,
+                                    }))
+                                    .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            "upsert" | "create" => {
+                                let task_id = args
+                                    .get("task_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                let existing = match task_id.as_deref() {
+                                    Some(tid) => rt
+                                        .registry()
+                                        .get_scheduled_task(tid)
+                                        .await
+                                        .ok()
+                                        .flatten(),
+                                    None => None,
+                                };
+                                let raw_pid = args
+                                    .get("project_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let project_id = match raw_pid {
+                                    Some(p) if p == "*" || p.eq_ignore_ascii_case("all") => {
+                                        ProjectId::new(GLOBAL_SCHEDULE_SCOPE)
+                                    }
+                                    Some(p) => ProjectId::new(p),
+                                    None => existing
+                                        .as_ref()
+                                        .map(|e| e.project_id.clone())
+                                        .unwrap_or_else(|| ProjectId::new(GLOBAL_SCHEDULE_SCOPE)),
+                                };
+                                let title = args
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| existing.as_ref().map(|e| e.title.clone()))
+                                    .unwrap_or_default();
+                                let prompt = args
+                                    .get("prompt")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| existing.as_ref().map(|e| e.prompt.clone()))
+                                    .unwrap_or_default();
+                                if title.is_empty() || prompt.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "manage_schedules(upsert) requires non-empty `title` and `prompt`",
+                                    ));
+                                }
+                                let interval_secs = args.get("interval_secs").and_then(Value::as_u64);
+                                let after_secs = args.get("after_secs").and_then(Value::as_u64);
+                                if interval_secs.is_some() && after_secs.is_some() {
+                                    return Ok(ToolOutput::error(
+                                        "provide at most one of `interval_secs` or `after_secs`",
+                                    ));
+                                }
+                                let target = match args.get("target_agent_id") {
+                                    Some(Value::String(aid)) if !aid.trim().is_empty() => {
+                                        ScheduleTarget::RunAgent {
+                                            profile_id: aid.trim().to_string(),
+                                        }
+                                    }
+                                    Some(Value::Null) => ScheduleTarget::PingProject,
+                                    _ => existing
+                                        .as_ref()
+                                        .map(|e| e.target.clone())
+                                        .unwrap_or(ScheduleTarget::PingProject),
+                                };
+                                let mut task = if let Some(mut prev) = existing {
+                                    prev.project_id = project_id;
+                                    prev.title = title;
+                                    prev.prompt = prompt;
+                                    prev.target = target;
+                                    let now = chrono::Utc::now();
+                                    if let Some(secs) = interval_secs {
+                                        let clamped = secs.max(5);
+                                        prev.schedule = ScheduleKind::Interval {
+                                            interval_secs: clamped,
+                                            next_run_at: now
+                                                + chrono::Duration::seconds(clamped as i64),
+                                        };
+                                    } else if let Some(secs) = after_secs {
+                                        prev.schedule = ScheduleKind::OneShot {
+                                            run_at: now
+                                                + chrono::Duration::seconds(secs.max(1) as i64),
+                                        };
+                                    }
+                                    prev.updated_at = now;
+                                    prev
+                                } else if let Some(secs) = after_secs {
+                                    ScheduledTask::new_one_shot(
+                                        project_id, title, prompt, secs, target,
+                                    )
+                                } else if let Some(secs) = interval_secs {
+                                    ScheduledTask::new_interval(
+                                        project_id, title, prompt, secs, target,
+                                    )
+                                } else {
+                                    return Ok(ToolOutput::error(
+                                        "manage_schedules(create) requires either `interval_secs` (recurring) or `after_secs` (one-shot)",
+                                    ));
+                                };
+                                if let Some(tid) = task_id {
+                                    task.id = tid;
+                                }
+                                if let Some(excl) = read_str_list("excluded_projects") {
+                                    task.excluded_projects = excl;
+                                }
+                                if let Some(skip) =
+                                    args.get("skip_if_unchanged").and_then(Value::as_bool)
+                                {
+                                    task.skip_if_unchanged = skip;
+                                }
+                                if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
+                                    task.enabled = en;
+                                }
+                                if let Some(h) = args.get("required_harness") {
+                                    task.required_harness = h
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_ascii_lowercase());
+                                }
+                                if let Some(m) = args.get("required_model") {
+                                    task.required_model = m
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                }
+                                if let Some(sk) = read_str_list("skills") {
+                                    task.skills = sk;
+                                }
+                                if let Some(acc) = args.get("access") {
+                                    task.access = acc.as_str().and_then(LeaseAccess::parse_loose);
+                                }
+                                match rt.registry().upsert_scheduled_task(task).await {
+                                    Ok(saved) => Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&saved)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    )),
+                                    Err(err) => Ok(ToolOutput::error(format!(
+                                        "upsert_scheduled_task failed: {err}"
+                                    ))),
+                                }
+                            }
+                            "toggle" => {
+                                let tid = args
+                                    .get("task_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if tid.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "manage_schedules(toggle) requires `task_id`",
+                                    ));
+                                }
+                                let Some(mut task) = rt
+                                    .registry()
+                                    .get_scheduled_task(tid)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                else {
+                                    return Ok(ToolOutput::error(format!(
+                                        "scheduled task `{tid}` not found"
+                                    )));
+                                };
+                                let enabled = args
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(!task.enabled);
+                                task.enabled = enabled;
+                                task.updated_at = chrono::Utc::now();
+                                match rt.registry().upsert_scheduled_task(task).await {
+                                    Ok(saved) => Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&saved)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    )),
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
+                                }
+                            }
+                            "fire" => {
+                                let tid = args
+                                    .get("task_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if tid.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "manage_schedules(fire) requires `task_id`",
+                                    ));
+                                }
+                                match rt.fire_scheduled_task_now(tid, "manual_fire").await {
+                                    Ok((task, dispatched_projects, signal_ids)) => {
+                                        Ok(ToolOutput::text(
+                                            serde_json::to_string_pretty(&json!({
+                                                "fired": true,
+                                                "task_id": task.id,
+                                                "project_id": task.project_id.as_str(),
+                                                "dispatched_projects": dispatched_projects,
+                                                "signal_ids": signal_ids,
+                                            }))
+                                            .unwrap_or_else(|_| "{}".into()),
+                                        ))
+                                    }
+                                    Err(err) => Ok(ToolOutput::error(err)),
+                                }
+                            }
+                            "delete" => {
+                                let tid = args
+                                    .get("task_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if tid.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "manage_schedules(delete) requires `task_id`",
+                                    ));
+                                }
+                                match rt.registry().delete_scheduled_task(tid).await {
+                                    Ok(deleted) => Ok(ToolOutput::text(
+                                        serde_json::to_string_pretty(&json!({
+                                            "deleted": deleted,
+                                            "task_id": tid,
+                                        }))
+                                        .unwrap_or_else(|_| "{}".into()),
+                                    )),
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
+                                }
+                            }
+                            other => Ok(ToolOutput::error(format!(
+                                "unsupported manage_schedules action `{other}`"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_nodes,
             t_discover_mesh,
@@ -2045,6 +2397,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             t_manage_contexts,
             t_inspect_quotas,
             t_inspect_resources,
+            t_manage_schedules,
         ]
     }
 }
