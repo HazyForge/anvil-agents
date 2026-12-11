@@ -169,10 +169,12 @@ export function BrowserHandoffModal({
   session,
   onCloseModal,
   onSessionUpdated,
+  onSessionExpired,
 }: {
   session: BrowserHandoffSessionDto | null;
   onCloseModal: () => void;
   onSessionUpdated: (session: BrowserHandoffSessionDto) => void;
+  onSessionExpired?: (sessionId: string) => void;
 }) {
   const [frame, setFrame] = useState<BrowserHandoffFrameDto | null>(null);
   const [loadingFrame, setLoadingFrame] = useState(false);
@@ -187,6 +189,25 @@ export function BrowserHandoffModal({
 
   const sessionId = session?.session_id ?? null;
 
+  const handlePossibleExpiry = useCallback(
+    (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("unknown browser handoff session")) {
+        setAutoRefresh(false);
+        setErrorMsg(
+          "This browser handoff session expired (for example after a daemon restart). Start a fresh handoff to continue."
+        );
+        if (sessionId && onSessionExpired) {
+          onSessionExpired(sessionId);
+        }
+        return true;
+      }
+      setErrorMsg(msg);
+      return false;
+    },
+    [sessionId, onSessionExpired]
+  );
+
   const refreshFrame = useCallback(async () => {
     if (!sessionId) return;
     setLoadingFrame(true);
@@ -198,11 +219,11 @@ export function BrowserHandoffModal({
       }
       setErrorMsg(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      handlePossibleExpiry(err);
     } finally {
       setLoadingFrame(false);
     }
-  }, [sessionId]);
+  }, [sessionId, handlePossibleExpiry]);
 
   useEffect(() => {
     setFrame(null);
@@ -237,7 +258,7 @@ export function BrowserHandoffModal({
         setUrlInput(res.frame.current_url);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      handlePossibleExpiry(err);
     } finally {
       setBusyAction(false);
     }
@@ -312,7 +333,7 @@ export function BrowserHandoffModal({
       setOauthStatus(res.message);
       setOauthCallbackInput("");
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      handlePossibleExpiry(err);
     } finally {
       setBusyAction(false);
     }
@@ -328,7 +349,9 @@ export function BrowserHandoffModal({
       onSessionUpdated(res.session);
       onCloseModal();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (handlePossibleExpiry(err)) {
+        onCloseModal();
+      }
     } finally {
       setBusyAction(false);
     }
@@ -341,7 +364,9 @@ export function BrowserHandoffModal({
       onSessionUpdated(res.session);
       onCloseModal();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (handlePossibleExpiry(err)) {
+        onCloseModal();
+      }
     } finally {
       setBusyAction(false);
     }
@@ -492,7 +517,7 @@ export function BrowserHandoffModal({
               className="brw-text-input"
               value={oauthCallbackInput}
               onChange={(e) => setOauthCallbackInput(e.target.value)}
-              placeholder={`Paste http://localhost:${session.callback_port ?? 1455}/auth/callback?code=…`}
+              placeholder={`Paste http://localhost:${session.callback_port ?? 1455}/auth/callback?code=… or code#state`}
             />
             <button
               type="submit"

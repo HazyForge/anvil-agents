@@ -327,6 +327,9 @@ pub enum ServerWireMsg {
     BrowserHandoffUpdated {
         session: anvil_protocol::BrowserHandoffSessionDto,
     },
+    BrowserHandoffsSynced {
+        sessions: Vec<anvil_protocol::BrowserHandoffSessionDto>,
+    },
     ConfigUpdated {
         burst_config: BurstConfigDto,
     },
@@ -1045,6 +1048,14 @@ impl LiveBridge {
                             list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                         }
                         let _ = tx.send(ServerWireMsg::BrowserHandoffUpdated { session });
+                    }
+                    crate::daemon_attach::DaemonPumpUpdate::BrowserHandoffsResync => {
+                        if let Ok(fresh_handoffs) = cli.list_browser_handoffs().await {
+                            *browser_handoffs_live.write().await = fresh_handoffs.clone();
+                            let _ = tx.send(ServerWireMsg::BrowserHandoffsSynced {
+                                sessions: fresh_handoffs,
+                            });
+                        }
                     }
                     crate::daemon_attach::DaemonPumpUpdate::RuntimeReset => {
                         log.write().await.clear();

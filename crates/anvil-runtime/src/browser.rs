@@ -552,6 +552,10 @@ impl BrowserRuntimeManager {
         sessions
     }
 
+    pub async fn clear_handoffs(&self) {
+        self.handoffs.lock().await.clear();
+    }
+
     /// Probe installed browser, `cua-driver`, `Xvfb`, BrowserOS neo, and live managed CDP state on this host.
     pub async fn inspect_local_status(&self) -> BrowserNodeStatusDto {
         let browser_path = detect_local_browser_binary();
@@ -1698,6 +1702,64 @@ pub fn validate_loopback_oauth_callback(
     Ok(rewritten.to_string())
 }
 
+/// Normalize user-pasted OAuth callback input for a handoff session:
+/// accepts either a loopback redirect URL (`http://localhost:<port>/...`) or a pasted
+/// `<code>#<state>` authorization pair (used by headless Claude Code / Anthropic OAuth flows)
+/// whenever a loopback `redirect_uri` in `oauth_url` or an explicit `expected_port` is known.
+/// Always validates the resulting URL with [`validate_loopback_oauth_callback`].
+pub fn resolve_oauth_callback_input(
+    raw: &str,
+    oauth_url: Option<&str>,
+    expected_port: Option<u16>,
+) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("OAuth callback input cannot be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return validate_loopback_oauth_callback(trimmed, expected_port);
+    }
+    if let Some((code, state)) = trimmed.split_once('#') {
+        let code = code.trim();
+        let state = state.trim();
+        if !code.is_empty()
+            && !state.is_empty()
+            && !code.chars().any(char::is_whitespace)
+            && !state.chars().any(char::is_whitespace)
+        {
+            let mut base_url: Option<reqwest::Url> = None;
+            if let Some(auth_raw) = oauth_url.map(str::trim).filter(|s| !s.is_empty())
+                && let Ok(auth_parsed) = reqwest::Url::parse(auth_raw)
+                && let Some((_, redirect)) = auth_parsed
+                    .query_pairs()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("redirect_uri"))
+                && let Ok(valid_base) = validate_loopback_oauth_callback(&redirect, expected_port)
+                && let Ok(parsed_base) = reqwest::Url::parse(&valid_base)
+            {
+                base_url = Some(parsed_base);
+            }
+            let mut target = match base_url {
+                Some(u) => u,
+                None => {
+                    let port = expected_port.ok_or_else(|| {
+                        "pasted code#state requires a loopback callback port on this handoff session"
+                            .to_string()
+                    })?;
+                    reqwest::Url::parse(&format!("http://127.0.0.1:{port}/callback"))
+                        .map_err(|e| format!("failed constructing loopback callback URL: {e}"))?
+                }
+            };
+            target
+                .query_pairs_mut()
+                .append_pair("code", code)
+                .append_pair("state", state);
+            return validate_loopback_oauth_callback(target.as_str(), expected_port);
+        }
+    }
+    validate_loopback_oauth_callback(trimmed, expected_port)
+}
+
 fn normalize_nav_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2152,5 +2214,35 @@ mod tests {
         assert_eq!(ctrl_a.modifiers, 2);
         assert_eq!(ctrl_a.code, "KeyA");
         assert!(ctrl_a.text.is_none());
+    }
+
+    #[test]
+    fn resolves_code_hash_state_oauth_input_to_strict_loopback_url() {
+        let url = resolve_oauth_callback_input(
+            "abcCODE123#stateXYZ_9",
+            Some("https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A44532%2Fauth%2Fcallback&state=stateXYZ_9"),
+            Some(44532),
+        )
+        .expect("code#state with loopback redirect_uri");
+        assert_eq!(
+            url,
+            "http://127.0.0.1:44532/auth/callback?code=abcCODE123&state=stateXYZ_9"
+        );
+
+        let fallback = resolve_oauth_callback_input(
+            "abcCODE123#stateXYZ_9",
+            Some("https://claude.ai/oauth/authorize?redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"),
+            Some(44532),
+        )
+        .expect("code#state with expected_port fallback");
+        assert_eq!(
+            fallback,
+            "http://127.0.0.1:44532/callback?code=abcCODE123&state=stateXYZ_9"
+        );
+
+        assert!(
+            resolve_oauth_callback_input("abcCODE123#stateXYZ_9", None, None).is_err(),
+            "code#state without loopback port must be rejected"
+        );
     }
 }

@@ -1605,7 +1605,16 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         $("hm-status").textContent = `${frame.page_title || ""} ${frame.current_url || ""}`.trim();
       }
     } catch (err) {
-      $("hm-status").textContent = String(err.message || err);
+      const msg = String(err.message || err);
+      if (msg.includes("unknown browser handoff session")) {
+        clearInterval(state.handoffTimer);
+        state.handoffTimer = null;
+        if (state.activeHandoffId) state.handoffs.delete(state.activeHandoffId);
+        renderHandoffs();
+        $("hm-status").textContent = "This browser handoff session expired (for example after a daemon restart). Start a fresh handoff to continue.";
+      } else {
+        $("hm-status").textContent = msg;
+      }
     }
   }
 
@@ -1669,7 +1678,14 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       renderHandoffs();
       if (state.activeHandoffId === sessionId) closeHandoffModal();
     } catch (err) {
-      $("hm-status").textContent = String(err.message || err);
+      const msg = String(err.message || err);
+      if (msg.includes("unknown browser handoff session")) {
+        state.handoffs.delete(sessionId);
+        renderHandoffs();
+        if (state.activeHandoffId === sessionId) closeHandoffModal();
+      } else {
+        $("hm-status").textContent = msg;
+      }
     }
   }
 
@@ -1809,7 +1825,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     } else if (ev.event === "goal_dispatch_updated" && ev.dispatch && ev.dispatch.id) {
       state.goalDispatches.set(ev.dispatch.id, ev.dispatch);
       renderTimeline(false);
-    } else if (ev.event === "profile_loaded") {
+    } else if (ev.event === "runtime_state_loaded") {
       state.entries.clear();
       state.opsRuns.clear();
       state.handoffs.clear();
@@ -1900,6 +1916,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       state.entries.clear();
       state.opsRuns.clear();
       state.handoffs.clear();
+      state.goalDispatches.clear();
       closeHandoffModal();
       state.pendingReplies = [];
       state.headCursor = { term: 0, seq: 0 };
@@ -1997,7 +2014,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         ws.send(JSON.stringify({
           request_id: "sub-1",
           op: "subscribe",
-          topics: ["chat", "cluster"],
+          topics: ["chat", "cluster", "projects"],
           since: state.headCursor,
           destination: DEST,
         }));
@@ -2202,7 +2219,16 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       $("hm-status").textContent = res.message || "OAuth callback relayed";
       el.value = "";
     } catch (err) {
-      $("hm-status").textContent = String(err.message || err);
+      const msg = String(err.message || err);
+      if (msg.includes("unknown browser handoff session")) {
+        clearInterval(state.handoffTimer);
+        state.handoffTimer = null;
+        if (state.activeHandoffId) state.handoffs.delete(state.activeHandoffId);
+        renderHandoffs();
+        $("hm-status").textContent = "This browser handoff session expired (for example after a daemon restart). Start a fresh handoff to continue.";
+      } else {
+        $("hm-status").textContent = msg;
+      }
     }
   };
   $("hm-done").onclick = () => { if (state.activeHandoffId) completeMobileHandoff(state.activeHandoffId); };

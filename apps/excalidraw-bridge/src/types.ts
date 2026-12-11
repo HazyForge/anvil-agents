@@ -1411,6 +1411,10 @@ export type ServerWireMsg =
       session: BrowserHandoffSessionDto;
     }
   | {
+      kind: "browser_handoffs_synced";
+      sessions: BrowserHandoffSessionDto[];
+    }
+  | {
       kind: "config_updated";
       burst_config: BurstConfigDto;
     }

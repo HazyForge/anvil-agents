@@ -778,6 +778,7 @@ impl AnvilRuntime {
             }
         }
         self.host_status_cache.lock().await.clear();
+        self.browser.clear_handoffs().await;
         if let Ok(mut cache) = self.chat_activity_cache.write() {
             cache.clear();
         }
@@ -935,6 +936,7 @@ impl AnvilRuntime {
             }
         }
         self.host_status_cache.lock().await.clear();
+        self.browser.clear_handoffs().await;
         if let Ok(mut cache) = self.chat_activity_cache.write() {
             cache.clear();
         }
@@ -3825,10 +3827,15 @@ impl AnvilRuntime {
             .get_handoff(session_id)
             .await
             .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        let normalized_url = crate::browser::resolve_oauth_callback_input(
+            callback_url,
+            session.oauth_url.as_deref(),
+            session.callback_port,
+        )?;
         let msg = self
             .relay_direct_oauth_callback(
                 Some(session.node_id.as_str()),
-                callback_url,
+                &normalized_url,
                 session.callback_port,
             )
             .await?;

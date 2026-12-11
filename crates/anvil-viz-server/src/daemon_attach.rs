@@ -902,6 +902,9 @@ pub enum DaemonPumpUpdate {
     Viz(VizEvent),
     OpsCode(OpsCodeStreamEventDto),
     BrowserHandoff(BrowserHandoffSessionDto),
+    /// Emitted once initial/reconnect event replay finishes so `LiveBridge` reconciles live
+    /// in-memory browser handoffs from the daemon instead of resurrecting stale log records.
+    BrowserHandoffsResync,
     RuntimeReset,
     StateReloaded {
         events: Vec<VizEvent>,
@@ -948,15 +951,19 @@ where
                 )
                 .await
             {
+                let mut replay_complete = false;
                 while let Some(frame) = stream.recv().await {
                     match frame {
                         DaemonWireFrame::ReplayComplete { .. } => {
+                            replay_complete = true;
                             if state_reload_pending {
                                 state_reload_pending = false;
                                 let events = std::mem::take(&mut reload_events);
                                 let ops_events = std::mem::take(&mut reload_ops_events);
                                 on_update(DaemonPumpUpdate::StateReloaded { events, ops_events })
                                     .await;
+                            } else {
+                                on_update(DaemonPumpUpdate::BrowserHandoffsResync).await;
                             }
                         }
                         DaemonWireFrame::Event { envelope } => {
@@ -1166,8 +1173,14 @@ where
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
                                     }
-                                    on_update(DaemonPumpUpdate::BrowserHandoff(session.clone()))
-                                        .await;
+                                    // Live browser handoffs live strictly in daemon memory and do
+                                    // not survive daemon restarts. Ignore historical replay items
+                                    // and hydrate authoritatively via `ListBrowserHandoffs` on
+                                    // `ReplayComplete` / `StateReloaded`.
+                                    if replay_complete {
+                                        on_update(DaemonPumpUpdate::BrowserHandoff(session.clone()))
+                                            .await;
+                                    }
                                 }
                                 DaemonEvent::WorkspaceReplicated { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {

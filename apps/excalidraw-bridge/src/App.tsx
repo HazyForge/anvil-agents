@@ -2669,10 +2669,14 @@ export default function App() {
                 setFloatingReply(null);
                 setUnreadReplies(0);
                 setActiveHandoffId(null);
+                setActiveGoalsCount(0);
+                setPendingGoalVetosCount(0);
+                setLiveGoalDispatchStatuses({});
                 setContextsRefreshNonce((n) => n + 1);
                 setSchedulesRefreshNonce((n) => n + 1);
               }
             }
+            setGoalsRefreshNonce((n) => n + 1);
             void bridgeApi
               .listChats(50)
               .then((res) => {
@@ -2707,6 +2711,12 @@ export default function App() {
             if (msg.session.status === "waiting_for_user") {
               setActiveHandoffId((cur) => cur ?? msg.session.session_id);
             }
+          } else if (msg.kind === "browser_handoffs_synced") {
+            const nextSessions = Array.isArray(msg.sessions) ? msg.sessions : [];
+            setBrowserHandoffs(nextSessions);
+            setActiveHandoffId((cur) =>
+              cur && nextSessions.some((s) => s.session_id === cur) ? cur : null
+            );
           } else if (msg.kind === "config_updated") {
             setBurstConfig(msg.burst_config);
           } else if (msg.kind === "cluster_updated") {
@@ -2730,7 +2740,6 @@ export default function App() {
             setGoalsRefreshNonce((n) => n + 1);
           } else if (msg.kind === "profiles_updated") {
             if (msg.catalog) {
-              lastStateEpochRef.current = msg.catalog.state_epoch;
               setProfilesCatalog(msg.catalog);
             }
           } else if (msg.kind === "building_models_updated") {
@@ -2756,6 +2765,10 @@ export default function App() {
             setOpsRuns([]);
             setBrowserHandoffs([]);
             setActiveHandoffId(null);
+            setActiveGoalsCount(0);
+            setPendingGoalVetosCount(0);
+            setLiveGoalDispatchStatuses({});
+            setGoalsRefreshNonce((n) => n + 1);
             setUnreadReplies(0);
             setFloatingReply(null);
             setGlobalPrompt("(no tracked projects yet)\n");
@@ -5856,7 +5869,11 @@ export default function App() {
                         .then((r) =>
                           setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
                         )
-                        .catch(() => {});
+                        .catch((err) => {
+                          if (String(err).includes("unknown browser handoff session")) {
+                            setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== sid));
+                          }
+                        });
                     }}
                   />
 
@@ -8161,7 +8178,11 @@ export default function App() {
                         .then((r) =>
                           setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
                         )
-                        .catch(() => {});
+                        .catch((err) => {
+                          if (String(err).includes("unknown browser handoff session")) {
+                            setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== sid));
+                          }
+                        });
                     }}
                     onCloseHandoff={(sid) => {
                       void bridgeApi
@@ -8169,7 +8190,11 @@ export default function App() {
                         .then((r) =>
                           setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
                         )
-                        .catch(() => {});
+                        .catch((err) => {
+                          if (String(err).includes("unknown browser handoff session")) {
+                            setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== sid));
+                          }
+                        });
                     }}
                   />
                 )}
@@ -8509,6 +8534,9 @@ export default function App() {
         onSessionUpdated={(updated) =>
           setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, updated))
         }
+        onSessionExpired={(expiredId) => {
+          setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== expiredId));
+        }}
       />
       <QuotasResourcesModal
         open={quotasModalOpen}
