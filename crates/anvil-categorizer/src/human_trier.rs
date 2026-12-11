@@ -39,6 +39,9 @@ pub struct HumanTrierRequest {
     pub focus_areas: Vec<String>,
     /// Optional specific question the PM wants answered by trying the software.
     pub question: Option<String>,
+    /// Optional linked stack `WorkItemId`s (e.g. `["wi-4"]`) when executing a stack-queued
+    /// Human Trier QA review checkpoint so the runtime marks them Completed upon packet deploy.
+    pub work_ids: Vec<String>,
     /// Whether the Human Trier should automatically deploy its Feedback Packet to the target
     /// project's PM Docking Pad (`DOCK`) upon finishing (defaults to `true`).
     pub auto_deploy_feedback_packet: bool,

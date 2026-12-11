@@ -3997,3 +3997,200 @@ async fn project_manager_dispatches_human_trier_receives_feedback_packet_and_sch
     assert!(stack.queued[0].title.contains("clipped Send button"));
     assert!(stack.queued[0].is_internal());
 }
+
+#[tokio::test]
+async fn project_manager_queues_batched_human_trier_review_among_stack_tasks_guards_builder_and_dispatches_by_work_id() {
+    use anvil_project_manager::{
+        ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
+        build_stack_contract_markdown_for_harness,
+    };
+    use anvil_projects::HUMAN_TRIER_AGENT_NAME;
+    use async_trait::async_trait;
+
+    struct CaptureTrierPort {
+        captured: Arc<std::sync::Mutex<Vec<ProjectHumanTrierRequest>>>,
+    }
+    #[async_trait]
+    impl ProjectHumanTrierPort for CaptureTrierPort {
+        async fn dispatch_human_trier(
+            &self,
+            req: ProjectHumanTrierRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectHumanTrierReport, String> {
+            self.captured.lock().unwrap().push(req);
+            Ok(ProjectHumanTrierReport {
+                packet_id: "trier-pkt-batch1".into(),
+                dispatched_async: true,
+                verdict: "running".into(),
+                summary: "Running batched Human Trier QA checkpoint.".into(),
+                model: Some("stub-trier".into()),
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("anvil-pm-trier-stack-{}", uuid::Uuid::new_v4()));
+    let workers = WorkerRegistry::with_local_pi(tmp.clone()).await;
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("hazy-chat");
+    registry
+        .register_project(Project::new(pid.clone(), "Hazy Chat").with_summary("Private chat app"))
+        .await
+        .unwrap();
+    let scratch_path = workers.scratch_workspace_path(&pid);
+    let binding = workers
+        .init_git_workspace(&WorkerId::local(), HarnessKind::Pi, &scratch_path)
+        .await
+        .unwrap();
+    registry.bind_workspace(&pid, binding).await.unwrap();
+
+    // 1. Queue 2 related coding items + ONE batched Human Trier review right after them + 1 later coding item!
+    let wi1 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Build mobile drawer", "Implement responsive mobile drawer").with_priority(10),
+        )
+        .await
+        .unwrap();
+    let wi2 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Add attachment toolbar", "Add file attachment buttons to composer").with_priority(9),
+        )
+        .await
+        .unwrap();
+    let wi3_qa = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::human_trier_review(
+                "Human Trier QA: mobile drawer + attachment toolbar batch",
+                "Try mobile drawer and composer attachments together in a real browser at desktop & 390px viewports.",
+            )
+            .with_priority(8),
+        )
+        .await
+        .unwrap();
+    let wi4 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Add export CSV command", "CLI export helper").with_priority(5),
+        )
+        .await
+        .unwrap();
+
+    assert!(wi3_qa.is_human_trier_review());
+    assert_eq!(wi3_qa.agent_name, HUMAN_TRIER_AGENT_NAME);
+    assert!(!wi1.is_human_trier_review());
+
+    // Compact snapshot and builder stack-contract clearly distinguish the queued Human Trier checkpoint!
+    let snap = registry.project_plinth(&pid, 2400, 3).await.unwrap().snapshot;
+    let compact = snap.render_compact();
+    assert!(compact.contains("agent=human_trier [HUMAN TRIER QA]"));
+    let contract_md =
+        build_stack_contract_markdown_for_harness(&registry, &pid, HarnessKind::Pi).await;
+    assert!(contract_md.contains("[HUMAN TRIER QA CHECKPOINT — DO NOT CLAIM AS CODING BUILDER]"));
+
+    // 2. Hard Rust role guard: if PM mistakenly tries to feed `wi-3` (`human_trier`) to a coding
+    //    builder (`feed_builder`), Rust MUST reject it and keep `wi-3` queued!
+    let bad_feed_mock = MockModel::new()
+        .with_tool_call(
+            "tc_bad_feed",
+            "feed_builder",
+            json!({
+                "work_ids": [wi3_qa.id.as_str()],
+                "prompt": "Try running QA via coding builder"
+            }),
+        )
+        .with_text("Understood — wi-3 is for Human Trier.");
+    let org_guard = HarnessProjectOrganizer::new(bad_feed_mock.clone()).with_workers(workers.clone());
+    let (ev_tx, _) = broadcast::channel(32);
+    let _ = org_guard
+        .handle_trigger(
+            ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: "test_guard".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    // Verify tool output returned the hard role guard error and wi3 stayed Queued.
+    let guard_msgs = &bad_feed_mock.recorded_requests()[1].messages;
+    assert!(
+        guard_msgs
+            .iter()
+            .any(|m| m.content.contains("WORK ITEM ROLE GUARD") && m.content.contains("dispatch_human_trier")),
+        "expected WORK ITEM ROLE GUARD tool error when feeding human_trier item to coding builder: {guard_msgs:?}"
+    );
+    let stack_after_guard = registry.project_stack(&pid).await.unwrap();
+    assert!(
+        stack_after_guard.queued.iter().any(|w| w.id == wi3_qa.id),
+        "wi3_qa must remain Queued after rejected feed_builder"
+    );
+
+    // 3. Complete prerequisite coding batch (`wi-1`, `wi-2`) so `wi-3` rises to top of stack
+    //    (ahead of `wi-4`) -> PM dispatches `dispatch_human_trier(work_id="wi-3")` WITHOUT even
+    //    retyping `goal`, and Rust auto-hydrates the goal & transitions `wi-3` to `Active`!
+    registry
+        .sync_work_status(&pid, &wi1.id, WorkItemStatus::Completed, Some("done".into()))
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid, &wi2.id, WorkItemStatus::Completed, Some("done".into()))
+        .await
+        .unwrap();
+
+    let stack_ready = registry.project_stack(&pid).await.unwrap();
+    assert_eq!(stack_ready.queued[0].id, wi3_qa.id);
+    assert_eq!(stack_ready.queued[1].id, wi4.id);
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pm_dispatch_mock = MockModel::new()
+        .with_tool_call(
+            "tc_trier_wi3",
+            "dispatch_human_trier",
+            json!({
+                "work_id": wi3_qa.id.as_str(),
+                "target_url": "http://127.0.0.1:5173"
+            }),
+        )
+        .with_text("Dispatched batched Human Trier QA checkpoint wi-3.");
+
+    let org_dispatch = HarnessProjectOrganizer::new(pm_dispatch_mock.clone())
+        .with_workers(workers)
+        .with_human_trier(Arc::new(CaptureTrierPort {
+            captured: Arc::clone(&captured),
+        }));
+    let _ = org_dispatch
+        .handle_trigger(
+            ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: "batch_ready_for_trier".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    let dispatches = captured.lock().unwrap().clone();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].work_ids, vec![wi3_qa.id.to_string()]);
+    assert!(dispatches[0].goal.contains("mobile drawer + attachment toolbar batch"));
+
+    let stack_active = registry.project_stack(&pid).await.unwrap();
+    assert!(
+        stack_active.all_active().iter().any(|w| w.id == wi3_qa.id),
+        "dispatch_human_trier(work_id) must immediately mark linked stack item Active"
+    );
+    assert_eq!(stack_active.queued.len(), 1);
+    assert_eq!(stack_active.queued[0].id, wi4.id);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

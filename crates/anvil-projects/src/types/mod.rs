@@ -22,7 +22,10 @@ pub use id::{ProjectId, WorkItemId};
 pub use plinth::{GitCommitSummary, GitRepoSnapshot, KbDoc, ProjectPlinthContext};
 pub use project::{Project, default_agent_name};
 pub use stack::ProjectStack;
-pub use work_item::{NewWorkItem, SteeringNote, WorkItem, WorkItemStatus};
+pub use work_item::{
+    HUMAN_TRIER_AGENT_NAME, NewWorkItem, SteeringNote, WorkItem, WorkItemStatus,
+    is_human_trier_agent,
+};
 pub use worker::{
     ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, HarnessEventRecord,
     HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict, LeaseState, NewHarnessEvent,

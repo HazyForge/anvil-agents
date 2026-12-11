@@ -11,11 +11,11 @@ use anvil_categorizer::{
 };
 use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
-    AgentTrigger, ContextPolicy, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
-    NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry, ProjectSignalPacket,
-    ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask, StackLease,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
-    WorkspaceBinding, WorkspaceReplica, resolve_node_placement,
+    AgentTrigger, ContextPolicy, HUMAN_TRIER_AGENT_NAME, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
+    LeaseState, NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry,
+    ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask,
+    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
+    WorkspaceBinding, WorkspaceReplica, is_human_trier_agent, resolve_node_placement,
 };
 use anvil_tools::{CompositionRole, ProjectManagerTool};
 use anvil_workers::{
@@ -51,6 +51,9 @@ pub struct ProjectHumanTrierRequest {
     pub target_node: Option<String>,
     pub focus_areas: Vec<String>,
     pub question: Option<String>,
+    /// Optional linked stack `WorkItemId`s (e.g. `["wi-4"]`) when executing a stack-queued
+    /// Human Trier QA review checkpoint (`agent_name="human_trier"`).
+    pub work_ids: Vec<String>,
     /// `"async_packet"` (default & recommended — runs in background and docks its Feedback Packet
     /// back into this project's PM Inbox Queue as `ProjectSignalSourceKind::HumanTrier`) or `"sync"`.
     pub delivery_mode: String,
@@ -211,14 +214,21 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
     - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms `MANUAL_BLOCKER:` (for example: an already-started device-code login awaiting user entry, an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval). When publishing such a blocker, **preserve every exact device code, clickable verification/OAuth URL, harness name (`pi` vs `codex`), and Live Browser Handoff instruction verbatim** so the user can finish in one click!
     - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if `READY:` (and no builder is `Busy`), immediately call `feed_builder` (explicitly passing the live-verified `harness` noted by System Ops, e.g. `harness="codex"`, and switching the project default with `set_builder_harness` if helpful!) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
 
-11. Human Trier QA Harness (`dispatch_human_trier`), Feedback Packets & Scheduled Asking Questions (`schedule_task`):
+11. Human Trier QA Harness (`dispatch_human_trier`), Stack-Queued Discretionary Reviews & Scheduled Asking Questions (`schedule_task`):
     - You have a dedicated **Human Trier** QA harness (`human_trier`) that acts like a real human software tester using strictly human-facing tools (browser, visual screenshots, desktop/GUI CUA, console/network inspection, running the built app/CLI/HTTP flows — NEVER editing source code).
-    - Use `dispatch_human_trier(goal, target_url?, launch_hint?, target_node?, focus_areas?, question?, delivery_mode="async_packet")` whenever a feature/UI/CLI is ready to be tried like a real human user (or the user asks to test it as a human). Prefer `delivery_mode="async_packet"` so your turn finishes immediately; when the Trier finishes, it deploys a full **Feedback Packet** (`source_kind="human_trier"`) containing every step it took, all observations/bugs/UX friction, and open questions straight back to your Docking Pad (`DOCK`)!
+    - **When to Call In Human Trier (Post-Completion Verification Gap):** Human Trier usually runs **after work is done when the coding builder harness was not able to fully verify what it made** (for example: live browser rendering, responsive layout, desktop GUI/CUA interactions, end-to-end UX journeys, or real user flows that unit tests and compilation alone cannot prove). Skip Human Trier when automated tests/checks already verified pure backend, refactor, or type-level work.
+    - **Queue Reviews Among Your Stack Tasks By Discretion — NEVER Mechanically After Every Single Stack Item:**
+      - Do **NOT** trigger or queue a Human Trier pass after every single stack item!
+      - Instead, use **PM discretion** to place Human Trier review checkpoints directly inside your project's **Outside Stack** via `add_todo(..., agent_name="human_trier", priority=..., origin="internal:pm_qa_review")`:
+        - **Batched review after a couple of related items (recommended):** When you queue or hold 2–4 closely related UI/feature items (e.g. `wi-1` at `p=10`, `wi-2` at `p=9`, `wi-3` at `p=8`), place **ONE** Human Trier review task (`agent_name="human_trier"`, `p=7`) **after the batch** so the Trier verifies the cohesive result once the group completes!
+        - **Single-item review when standalone & unverified:** If a single standalone UI/interactive item completes and the builder couldn't verify it (with no closely related items queued right behind it), dispatch `dispatch_human_trier` now or queue one review item right behind it.
+        - **Executing a queued `human_trier` stack item:** When the top queued item on your Outside Stack has `agent=human_trier` (and prerequisite coding items have completed & settled), **NEVER** pass it to `feed_builder`! Dispatch it via **`dispatch_human_trier(work_id="wi-N", goal=...)`** (Rust enforces this boundary and automatically transitions `wi-N` `Queued` -> `Active` -> `Completed` once the Trier's Feedback Packet docks).
+    - Use `dispatch_human_trier(work_id?, goal?, target_url?, launch_hint?, target_node?, focus_areas?, question?, delivery_mode="async_packet")` whenever running a queued `human_trier` checkpoint or an ad-hoc QA pass. Prefer `delivery_mode="async_packet"` so your turn finishes immediately; when the Trier finishes, it deploys a full **Feedback Packet** (`source_kind="human_trier"`) containing every step it took, all observations/bugs/UX friction, and open questions straight back to your Docking Pad (`DOCK`)!
     - When a Human Trier Feedback Packet docks at your Docking Pad, YOU have the complete context of what the Trier just did and YOU decide whether changes are needed:
-      (a) Enqueue & dispatch targeted builder fixes (`add_todo(..., origin="internal:human_trier")` + `feed_builder`) referencing the Trier's exact repro steps & evidence,
-      (b) Schedule a follow-up Human Trier pass (`schedule_task(action="schedule_trier", ...)`) after fixes land,
+      (a) Enqueue & dispatch targeted builder fixes (`add_todo(..., origin="internal:human_trier")` + `feed_builder`) referencing the Trier's exact repro steps & evidence — and optionally queue ONE follow-up `add_todo(..., agent_name="human_trier")` checkpoint *after* the fix batch if visual/UX re-verification is warranted (or skip if trivial),
+      (b) Schedule a delayed/periodic Human Trier pass (`schedule_task(action="schedule_trier", ...)`) when time-based cadence makes more sense than stack order,
       (c) Ask the human user a clarifying product/design question if something observed by the Trier needs human judgment, OR
-      (d) Accept clean results (`keep_stack_unchanged` + optional concise `publish_update(kind="result")`).
+      (d) Accept clean results (`keep_stack_unchanged`, optionally feed any remaining queued stack items below the completed review, and optionally share a concise `publish_update(kind="result")`).
     - **Scheduled Asking Questions With Deterministic PM Re-Routing (`schedule_task(action="ask_question", ...)`):**
       - Whenever you want to schedule an asking question to the human user (now via `after_secs=1` or deferred after `after_secs=N`), call `schedule_task(action="ask_question", title=..., question=..., context_summary=..., choices?, after_secs?)`!
       - When it fires, Chat receives the question stamped with deterministic `asking_project_id` provenance for YOUR project, so the user's reply automatically re-routes straight back to YOU with the original question & context attached!
@@ -706,8 +716,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "title": { "type": "string", "description": "Concise task title" },
                             "prompt": { "type": "string", "description": "Clear actionable directive for the coding builder" },
                             "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" },
-                            "agent_name": { "type": ["string", "null"], "description": "Optional target builder harness/role (e.g. 'codex', 'claude', 'agy', 'pi')" },
-                            "origin": { "type": ["string", "null"], "description": "Optional origin tag: omit/'user' for user requests, or 'internal:<source_id>' when queueing from a Docking Pad / Scheduler / Specialist signal" },
+                            "agent_name": { "type": ["string", "null"], "description": "Optional target harness/role: a coding builder ('codex', 'claude', 'agy', 'pi') OR 'human_trier' to queue a black-box Human Trier QA review checkpoint at this exact priority position in the stack (e.g. grouped after 2–3 related coding items, or after a single unverified UI item — by PM discretion, never mechanically after every item)." },
+                            "origin": { "type": ["string", "null"], "description": "Optional origin tag: omit/'user' for user requests, 'internal:pm_qa_review' for discretionary stack-queued Human Trier review checkpoints, or 'internal:<source_id>' when queueing from a Docking Pad / Scheduler / Specialist signal" },
                             "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "ONLY set when the user, scheduler, or specialist EXPLICITLY demanded a specific harness — leave null for normal requests so PM can choose any working live-authenticated harness on the target node!" },
                             "required_model": { "type": ["string", "null"], "description": "ONLY set when the user, scheduler, or specialist EXPLICITLY demanded a specific model — leave null for normal requests!" }
                         },
@@ -732,13 +742,21 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            new_item = new_item.with_required_harness(req_h).with_agent(req_h);
+                            if is_human_trier_agent(req_h) {
+                                new_item = new_item.with_agent(HUMAN_TRIER_AGENT_NAME);
+                            } else {
+                                new_item = new_item.with_required_harness(req_h).with_agent(req_h);
+                            }
                         } else if let Some(agent) = args["agent_name"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            new_item = new_item.with_agent(agent);
+                            if is_human_trier_agent(agent) {
+                                new_item = new_item.with_agent(HUMAN_TRIER_AGENT_NAME);
+                            } else {
+                                new_item = new_item.with_agent(agent);
+                            }
                         }
                         if let Some(req_m) = args["required_model"]
                             .as_str()
@@ -2217,6 +2235,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         }
 
         {
+            let reg = registry.clone();
             let pid = project_id.clone();
             let trier_port = self.human_trier.clone();
             let ev_tx = events.clone();
@@ -2227,9 +2246,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     json!({
                         "type": "object",
                         "properties": {
+                            "work_id": {
+                                "type": ["string", "null"],
+                                "description": "Optional queued Human Trier stack item ID (e.g. 'wi-4', with agent='human_trier') being executed now. Anvil automatically marks it Active while the Trier tests and Completed once the Feedback Packet docks."
+                            },
+                            "work_ids": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional list of queued Human Trier stack item IDs to link to this QA pass."
+                            },
                             "goal": {
-                                "type": "string",
-                                "description": "What you want the Human Trier to try/test as a real human user (user journeys, flows, visual checks, CLI usage, or recent changes to verify)."
+                                "type": ["string", "null"],
+                                "description": "What you want the Human Trier to try/test as a real human user (user journeys, flows, visual checks, CLI usage, or unverified changes to test). Optional if `work_id` is supplied (defaults to that stack item's title & prompt)."
                             },
                             "target_url": {
                                 "type": ["string", "null"],
@@ -2258,20 +2286,58 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "description": "'async_packet' (DEFAULT & RECOMMENDED) runs the Human Trier in the background and automatically deploys its full Feedback Packet back to this project's Docking Pad (`DOCK`) / PM Inbox Queue; 'sync' waits for the report in this turn."
                             }
                         },
-                        "required": ["goal"],
                         "additionalProperties": false
                     }),
                 ),
                 move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
                     let pid = pid.clone();
                     let trier_port = trier_port.clone();
                     let ev_tx = ev_tx.clone();
                     let trier_count = Arc::clone(&trier_count);
                     async move {
-                        let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
+                        let mut linked_work_ids: Vec<String> = Vec::new();
+                        if let Some(wid) = args["work_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            linked_work_ids.push(wid.to_string());
+                        }
+                        if let Some(arr) = args["work_ids"].as_array() {
+                            for v in arr {
+                                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                    && !linked_work_ids.iter().any(|existing| existing == s)
+                                {
+                                    linked_work_ids.push(s.to_string());
+                                }
+                            }
+                        }
+
+                        let mut goal = args["goal"].as_str().unwrap_or("").trim().to_string();
+                        let current_stack = reg.project_stack(&pid).await.ok();
+                        if goal.is_empty()
+                            && !linked_work_ids.is_empty()
+                            && let Some(ref stack) = current_stack
+                        {
+                            let derived: Vec<String> = linked_work_ids
+                                .iter()
+                                .filter_map(|wid| {
+                                    stack
+                                        .queued
+                                        .iter()
+                                        .chain(stack.all_active().into_iter())
+                                        .find(|w| w.id.as_str() == wid.as_str())
+                                        .map(|w| format!("{}: {}", w.title, w.prompt))
+                                })
+                                .collect();
+                            if !derived.is_empty() {
+                                goal = derived.join("\n");
+                            }
+                        }
                         if goal.is_empty() {
                             return Ok(ToolOutput::error(
-                                "missing required non-empty argument 'goal'",
+                                "missing required non-empty argument 'goal' (or a valid queued 'work_id' to derive it from)",
                             ));
                         }
                         let prior = trier_count.fetch_add(1, Ordering::SeqCst);
@@ -2326,6 +2392,29 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "async_packet".to_string()
                         };
 
+                        // Transition any linked queued Human Trier stack item(s) to Active before dispatch!
+                        let mut newly_activated: Vec<WorkItemId> = Vec::new();
+                        for wid in &linked_work_ids {
+                            let item_id = WorkItemId::new(wid.clone());
+                            let was_queued = current_stack
+                                .as_ref()
+                                .map(|s| s.queued.iter().any(|w| w.id == item_id))
+                                .unwrap_or(false);
+                            if was_queued
+                                && reg
+                                    .sync_work_status(
+                                        &pid,
+                                        &item_id,
+                                        WorkItemStatus::Active,
+                                        Some("dispatched to human_trier".to_string()),
+                                    )
+                                    .await
+                                    .is_ok()
+                            {
+                                newly_activated.push(item_id);
+                            }
+                        }
+
                         let req = ProjectHumanTrierRequest {
                             project_id: pid.clone(),
                             goal,
@@ -2334,6 +2423,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             target_node: target_node.clone(),
                             focus_areas,
                             question,
+                            work_ids: linked_work_ids.clone(),
                             delivery_mode,
                         };
                         match port.dispatch_human_trier(req, &ev_tx).await {
@@ -2343,6 +2433,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "packet_id": report.packet_id,
                                     "dispatched_async": report.dispatched_async,
                                     "verdict": report.verdict,
+                                    "work_ids": linked_work_ids,
                                     "target_node": target_node,
                                     "model": report.model,
                                     "tool_calls_executed": report.tool_calls_executed,
@@ -2350,9 +2441,21 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 }))
                                 .unwrap_or(report.summary),
                             )),
-                            Err(err) => Ok(ToolOutput::error(format!(
-                                "dispatch_human_trier failed: {err}"
-                            ))),
+                            Err(err) => {
+                                for wid in &newly_activated {
+                                    let _ = reg
+                                        .sync_work_status(
+                                            &pid,
+                                            wid,
+                                            WorkItemStatus::Queued,
+                                            Some(format!("returned to queue (human_trier dispatch failed: {err})")),
+                                        )
+                                        .await;
+                                }
+                                Ok(ToolOutput::error(format!(
+                                    "dispatch_human_trier failed: {err}"
+                                )))
+                            }
                         }
                     }
                 },
@@ -4683,9 +4786,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          2) Stage 2 (ONLY if claiming completion, or if Stage 1 shows ambiguity/conflict/negotiation reply): call `inspect_workspace_diff` for real git status/files changed, or `read_thread_entries` for full stdout/messages.\n\
                          3) Reconcile the Outside Stack via `sync_work_status` (`active`, `completed`, or `failed`) and update the `StackLease` via `broker_lease` (`settled` once completed, `active` with updated claims if builder proposed bundling steps, or `waiting_for_user` if user intent is unclear).\n\
                          4) **Self-Healing Recovery Loop (Before Escalating!):** If the builder reported a fixable cross-node blocker — such as a missing sibling repository, local path dependency, fixture, or file that lives on another cluster node (like `ubuntu-wsl`) — **DO NOT give up and ask the user!** Call `sync_path_between_nodes` (or `consult_system_ops` to locate & sync it over the wire), verify it landed on the target node, and immediately re-dispatch the builder via `feed_builder` to re-run and pass!\n\
-                         5) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains, feed the next 1..N cohesive items via `feed_builder`.\n\
-                         6) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
-                         7) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
+                         5) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains:\n\
+                            - **Check for a queued Human Trier QA checkpoint (`agent=human_trier`):** If the next top queued stack item has `agent=human_trier` (and prerequisite coding items have completed & settled), dispatch it via `dispatch_human_trier(work_id=..., goal=...)` — NEVER feed `agent=human_trier` items to `feed_builder`!\n\
+                            - Otherwise, feed the next 1..N cohesive coding items ahead of any queued `human_trier` checkpoint via `feed_builder`.\n\
+                         6) **Post-Completion Human Trier Verification Discretion (NOT After Every Single Item!):** If the builder just completed work that it could **NOT** fully verify itself (e.g. visual rendering, browser/desktop UX, interactive flows) and no `human_trier` review covers it yet:\n\
+                            - Do **NOT** trigger Human Trier after every single stack item! If closely related coding items are still queued next, queue **ONE** batched `add_todo(..., agent_name=\"human_trier\", priority=..., origin=\"internal:pm_qa_review\")` right *after* that group so the Trier verifies the cohesive batch once they finish.\n\
+                            - If this finished a standalone slice (no closely related coding items queued right behind it) and needs real-human verification, call `dispatch_human_trier(...)` now.\n\
+                            - If automated tests/checks already verified pure backend/refactor work, skip Human Trier altogether.\n\
+                         7) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
+                         8) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
                          {specialist_section}\
                          ## New Thread Delta Since Last Check\n{delta_body}\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
@@ -4745,7 +4854,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 if stack.is_idle() {
                     return Ok(None);
                 }
-                if !proj.properties.git_repo.is_acquired() {
+                let top_is_human_trier = stack
+                    .queued
+                    .first()
+                    .is_some_and(|w| w.is_human_trier_review());
+                if !proj.properties.git_repo.is_acquired() && !top_is_human_trier {
                     return Ok(None);
                 }
                 let active_leases = registry.list_active_leases(&project_id).await.unwrap_or_default();
@@ -4768,9 +4881,13 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     return Ok(None);
                 };
                 let stack = registry.project_stack(&project_id).await?;
+                let top_is_human_trier = stack
+                    .queued
+                    .first()
+                    .is_some_and(|w| w.is_human_trier_review());
                 if proj.properties.builder_paused
                     || stack.is_idle()
-                    || !proj.properties.git_repo.is_acquired()
+                    || (!proj.properties.git_repo.is_acquired() && !top_is_human_trier)
                 {
                     return Ok(None);
                 }
@@ -4801,7 +4918,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let prompt = format!(
                     "## Trigger: Outside Stack / Workspace Ready ({reason})\n\
                      Inspect `{project_id}`'s Outside Stack and managed builder state.\n\
-                     - If the builder is IDLE and queued/active work is waiting, call `feed_builder` with the next 1..N cohesive top stack items.\n\
+                     - If the top queued stack item is a **Human Trier QA checkpoint** (`agent=human_trier`) and no active coding builder is modifying the workspace, call `dispatch_human_trier(work_id=..., goal=...)` (NEVER pass `agent=human_trier` items to `feed_builder`!).\n\
+                     - Otherwise, if the builder is IDLE and queued/active coding work is waiting, call `feed_builder` with the next 1..N cohesive coding items **ahead of** any queued `human_trier` review checkpoint so QA runs cleanly after that batch finishes.\n\
                      - If the builder is already BUSY on non-conflicting work, call `leave_undisturbed` (or `queue_follow_up`).\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                      ## GlobalProjectContext\n{}\n",
@@ -5018,18 +5136,24 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         live_global.render_for_prompt()
                     )
                 } else if is_human_trier_return {
+                    let completed_trier_ids = if signal.completed_work_ids.is_empty() {
+                        "(ad-hoc dispatch)".to_string()
+                    } else {
+                        signal.completed_work_ids.join(", ")
+                    };
                     format!(
                         "## Trigger: Human Trier QA Feedback Packet (`human_trier` -> `{project_id}` DOCK · {} · source=`{}`)\n\
                          The **Human Trier** just finished testing `{project_id}` from a real human user's perspective and deployed this Feedback Packet directly to your Docking Pad! You now have the complete context of what the Trier just did, what it saw, and any bugs/UX friction/questions it noticed.\n\
                          - Packet label: {}\n\
+                         - Linked stack review item(s) already marked Completed: `{completed_trier_ids}`\n\
                          - Required `origin` tag if you enqueue follow-up changes from this packet: `\"{internal_origin}\"`\n\n\
                          ## Full Human Trier Session Context & Feedback\n{}\n\n\
                          ## Instructions For Project Manager (YOU Decide Whether Changes Are Needed)\n\
                          1. FIRST call `inspect_working_thread` to verify open/queued work items and active builder leases so you do not duplicate ongoing work or clash with an active builder.\n\
                          2. Evaluate the Human Trier's exact steps, screenshots/visual observations, console/terminal errors, and findings carefully:\n\
-                            - **If real bugs, crashes, broken flows, or clear visual/UX regressions need fixing:** enqueue concrete work item(s) via `add_todo(..., origin=\"{internal_origin}\")` referencing the Trier's exact repro steps and evidence, and dispatch a builder (`feed_builder`) when safe (or queue for after any conflicting active lease). Optionally schedule a follow-up Human Trier verification (`schedule_task(action=\"schedule_trier\", ...)`).\n\
+                            - **If real bugs, crashes, broken flows, or clear visual/UX regressions need fixing:** enqueue concrete work item(s) via `add_todo(..., origin=\"{internal_origin}\")` referencing the Trier's exact repro steps and evidence, and dispatch a builder (`feed_builder`) when safe (or queue for after any conflicting active lease). By discretion, you may optionally queue ONE follow-up `add_todo(..., agent_name=\"human_trier\", origin=\"internal:pm_qa_review\")` review item *after* the fix batch if visual re-verification is needed (not after every single trivial tweak).\n\
                             - **If the Trier surfaced genuine product/design ambiguity or an open question needing the human user's decision:** call `schedule_task(action=\"ask_question\", title=..., question=..., context_summary=..., choices?, after_secs=1)` (or `publish_update(kind=\"question\", requires_reply=true)`) — the user's answer will deterministically re-route straight back to YOU with the question context!\n\
-                            - **If everything tested cleanly (`looks_good`) and no changes are needed:** call `keep_stack_unchanged` and optionally share a crisp plain-English summary via `publish_update(kind=\"result\")`.\n\
+                            - **If everything tested cleanly (`looks_good`) and no changes are needed:** if further unblocked coding items sit below the completed review on your Outside Stack and no builder is busy, feed them via `feed_builder`; otherwise call `keep_stack_unchanged` and optionally share a crisp plain-English summary via `publish_update(kind=\"result\")`.\n\
                          3. Do NOT immediately re-dispatch the exact same Human Trier test in a loop unless code changes actually landed first.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                          ## GlobalProjectContext\n{}\n",
@@ -5625,6 +5749,12 @@ async fn dispatch_to_builder(
             .collect();
         for wid in &work_ids {
             if let Some(item) = open_items.iter().find(|w| w.id.as_str() == wid.as_str()) {
+                if item.is_human_trier_review() {
+                    return Ok(ToolOutput::error(format!(
+                        "WORK ITEM ROLE GUARD: work item {} (`{}`) is a queued Human Trier QA review checkpoint (`agent=human_trier`) and MUST NOT be fed to a coding builder! Wait until prerequisite coding items settle, then dispatch it via `dispatch_human_trier(work_id=\"{}\", goal=...)`.",
+                        item.id, item.title, item.id
+                    )));
+                }
                 if work_item_harness.is_none() {
                     work_item_harness = HarnessKind::parse_loose(&item.agent_name);
                 }
@@ -6359,8 +6489,13 @@ pub async fn build_stack_contract_markdown_for_harness(
         let is_peer = peer_claimed_ids.iter().any(|c| c == item.id.as_str());
         if !is_mine && !is_peer {
             any_other = true;
+            let qa_guard = if item.is_human_trier_review() {
+                " [HUMAN TRIER QA CHECKPOINT — DO NOT CLAIM AS CODING BUILDER]"
+            } else {
+                ""
+            };
             md.push_str(&format!(
-                "- `{}` [queued | p={} | agent={}] **{}**: {}\n",
+                "- `{}` [queued | p={} | agent={}]{qa_guard} **{}**: {}\n",
                 item.id,
                 item.priority,
                 item.agent_name,

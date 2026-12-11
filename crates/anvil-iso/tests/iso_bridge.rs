@@ -5103,6 +5103,16 @@ fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parce
     );
     iso_emit!(
         engine,
+        WorkQueued {
+            project_id: "hazy-chat".into(),
+            work_id: "wi-3".into(),
+            title: "Human Trier QA batch review".into(),
+            priority: 8,
+            agent_name: "human_trier".into(),
+        }
+    );
+    iso_emit!(
+        engine,
         ProjectToolCallStarted {
             call_id: "pm-call-trier".into(),
             tool_call_id: "tc-trier-1".into(),
@@ -5180,6 +5190,16 @@ fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parce
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
             if id == "pdock_pkt_hazy-chat" && lbl == "TRIER"
+    )));
+    // 4. Queued Human Trier stack review item renders in distinct Orange palette with `wi-3 QA` label!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box {
+            id,
+            palette: anvil_iso::IsoPalette::Orange,
+            face_label: Some(lbl),
+            ..
+        } if id == "pwork_hazy-chat_wi-3" && lbl == "wi-3 QA"
     )));
 }
 

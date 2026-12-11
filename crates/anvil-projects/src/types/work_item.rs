@@ -60,6 +60,17 @@ fn default_user_origin() -> String {
     "user".to_string()
 }
 
+/// Canonical `WorkItem::agent_name` for a stack-queued black-box Human Trier QA review checkpoint.
+pub const HUMAN_TRIER_AGENT_NAME: &str = "human_trier";
+
+/// Returns `true` when an agent/harness label refers to the Human Trier QA harness (`human_trier`).
+pub fn is_human_trier_agent(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case(HUMAN_TRIER_AGENT_NAME)
+        || trimmed.eq_ignore_ascii_case("human-trier")
+        || trimmed.eq_ignore_ascii_case("trier")
+}
+
 /// Input specification for queueing a new work item onto a project's job stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewWorkItem {
@@ -94,6 +105,16 @@ impl NewWorkItem {
             required_harness: None,
             required_model: None,
         }
+    }
+
+    /// Construct a stack-queued Human Trier QA review checkpoint (`agent_name = "human_trier"`).
+    ///
+    /// Placed by the Project Manager among coding tasks at whatever priority/grouping makes sense
+    /// (after a single unverified item, after a batch of related items, or omitted by discretion).
+    pub fn human_trier_review(title: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self::new(title, prompt)
+            .with_agent(HUMAN_TRIER_AGENT_NAME)
+            .with_origin("internal:pm_qa_review")
     }
 
     pub fn with_priority(mut self, priority: i32) -> Self {
@@ -171,5 +192,15 @@ pub struct WorkItem {
 impl WorkItem {
     pub fn is_internal(&self) -> bool {
         self.origin.trim().starts_with("internal:")
+    }
+
+    /// Returns `true` when this stack item is a queued/active Human Trier QA review checkpoint
+    /// (`agent_name = "human_trier"`) rather than a coding-builder implementation item.
+    pub fn is_human_trier_review(&self) -> bool {
+        is_human_trier_agent(&self.agent_name)
+            || self
+                .required_harness
+                .as_deref()
+                .is_some_and(is_human_trier_agent)
     }
 }

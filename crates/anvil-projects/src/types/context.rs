@@ -49,8 +49,13 @@ impl ProjectSnapshot {
         let active_list = self.stack.all_active();
         if !active_list.is_empty() {
             for active in active_list {
+                let qa_tag = if active.is_human_trier_review() {
+                    " [HUMAN TRIER QA]"
+                } else {
+                    ""
+                };
                 s.push_str(&format!(
-                    "  ACTIVE {}: \"{}\" (agent={})",
+                    "  ACTIVE {}: \"{}\" (agent={}){qa_tag}",
                     active.id, active.title, active.agent_name
                 ));
                 if let Some(prog) = &active.progress_note {
@@ -71,7 +76,9 @@ impl ProjectSnapshot {
                 .queued
                 .iter()
                 .map(|w| {
-                    let agent_tag = if !w.agent_name.is_empty()
+                    let agent_tag = if w.is_human_trier_review() {
+                        format!(" agent={} [HUMAN TRIER QA]", w.agent_name)
+                    } else if !w.agent_name.is_empty()
                         && w.agent_name != "default"
                         && w.agent_name != self.project.default_agent
                     {

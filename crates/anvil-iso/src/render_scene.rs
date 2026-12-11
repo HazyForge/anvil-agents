@@ -3660,7 +3660,11 @@ impl IsoSceneEngine {
                 let wpal = palette_for_part(wrule.part, IsoPalette::Grey);
                 for (widx, item) in proj.queued.iter().take(6).enumerate() {
                     let wz = 1.8 + (widx as f64) * 1.1;
-                    let pal = if item.priority > 0 {
+                    let is_trier_qa = item.agent_name.eq_ignore_ascii_case("human_trier")
+                        || item.agent_name.eq_ignore_ascii_case("human-trier");
+                    let pal = if is_trier_qa {
+                        IsoPalette::Orange
+                    } else if item.priority > 0 {
                         IsoPalette::Yellow
                     } else {
                         wpal
@@ -3678,13 +3682,25 @@ impl IsoSceneEngine {
                         opacity: 1.0,
                         dashed: false,
                         struck: false,
-                        face_label: Some(item.id.clone()),
+                        face_label: Some(if is_trier_qa {
+                            format!("{} QA", item.id)
+                        } else {
+                            item.id.clone()
+                        }),
                         anim: AnimHint::DropIn,
                         inspect: Some(InspectInfo {
                             title: format!("Queued {}: {}", item.id, item.title),
-                            badge: format!("p={}", item.priority),
+                            badge: if is_trier_qa {
+                                format!("TRIER QA · p={}", item.priority)
+                            } else {
+                                format!("p={}", item.priority)
+                            },
                             accent: pal.colors().stroke.into(),
-                            subtitle: Some(format!("Stack rank #{} on {}", widx + 1, proj.id)),
+                            subtitle: Some(if is_trier_qa {
+                                format!("Discretionary Human Trier QA checkpoint #{} on {}", widx + 1, proj.id)
+                            } else {
+                                format!("Stack rank #{} on {}", widx + 1, proj.id)
+                            }),
                             body: None,
                             fields: vec![
                                 ("Status".into(), item.status.clone()),

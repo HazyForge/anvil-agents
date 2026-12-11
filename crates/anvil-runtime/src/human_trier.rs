@@ -30,6 +30,7 @@ use anvil_project_manager::{
 };
 use anvil_projects::{
     ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, ScheduleTarget, ScheduledTask,
+    WorkItemId, WorkItemStatus,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, OpsCallerPrincipal, OpsCodeExecRequest,
@@ -208,6 +209,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         workspace_root: Option<PathBuf>,
         default_node: Option<String>,
         browser_profile: String,
+        linked_work_ids: Vec<String>,
         observations: Arc<StdMutex<Vec<HumanTrierObservation>>>,
         steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>>,
         deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>>,
@@ -1142,6 +1144,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 move |args, _ctx| {
                     let rt = rt.clone();
                     let pid_opt = pid_opt.clone();
+                    let linked_work_ids = linked_work_ids.clone();
                     let obs_ref = Arc::clone(&obs_ref);
                     let steps_ref = Arc::clone(&steps_ref);
                     let deployed_ref = Arc::clone(&deployed_ref);
@@ -1210,7 +1213,15 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         }
 
                         if let Some(pid) = target_pid {
-                            let signal = ProjectSignalPacket::new(
+                            finalize_linked_trier_work_items(
+                                &rt,
+                                &pid,
+                                &linked_work_ids,
+                                WorkItemStatus::Completed,
+                                &format!("[{verdict}] {}", truncate_chars(&summary, 320)),
+                            )
+                            .await;
+                            let mut signal = ProjectSignalPacket::new(
                                 packet_id.clone(),
                                 pid.clone(),
                                 ProjectSignalSourceKind::HumanTrier,
@@ -1219,6 +1230,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 format!("human_trier:{verdict}"),
                                 body,
                             );
+                            signal.completed_work_ids = linked_work_ids;
                             let delivered = rt
                                 .floor_tx()
                                 .send(ProjectFloorTrigger::InternalSignal {
@@ -1461,6 +1473,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             workspace_root.clone(),
             default_node.clone(),
             browser_profile,
+            req.work_ids.clone(),
             Arc::clone(&observations),
             Arc::clone(&steps_taken),
             Arc::clone(&deployed_slot),
@@ -1497,6 +1510,12 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         }
         if let Some(ref q) = req.question {
             prompt.push_str(&format!("- Specific Question To Test & Answer: {q}\n"));
+        }
+        if !req.work_ids.is_empty() {
+            prompt.push_str(&format!(
+                "- Linked Stack Review Checkpoint Work ID(s): [{}]\n",
+                req.work_ids.join(", ")
+            ));
         }
         prompt.push_str(&format!(
             "\n### Testing Directive (topic=`{}`)\n{}\n",
@@ -1585,7 +1604,15 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 &[],
                 None,
             );
-            let signal = ProjectSignalPacket::new(
+            finalize_linked_trier_work_items(
+                &self.runtime,
+                pid,
+                &req.work_ids,
+                WorkItemStatus::Completed,
+                &format!("[{verdict}] {}", truncate_chars(&fallback_summary, 320)),
+            )
+            .await;
+            let mut signal = ProjectSignalPacket::new(
                 auto_id.clone(),
                 pid.clone(),
                 ProjectSignalSourceKind::HumanTrier,
@@ -1594,12 +1621,31 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 format!("human_trier:{verdict}"),
                 body,
             );
+            signal.completed_work_ids = req.work_ids.clone();
             let _ = self.runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
                 project_id: pid.clone(),
                 signal: Box::new(signal),
             });
             packet_id = Some(auto_id);
             packet_deployed = true;
+        } else if !packet_deployed
+            && !req.work_ids.is_empty()
+            && let Some(ref pid) = target_project
+        {
+            // Sync mode (`auto_deploy_feedback_packet = false`): still mark linked stack review
+            // checkpoint item(s) Completed cleanly before returning inline to the Project Manager.
+            let sync_note = format!(
+                "[{verdict}] {}",
+                truncate_chars(out.final_message.content.trim(), 320)
+            );
+            finalize_linked_trier_work_items(
+                &self.runtime,
+                pid,
+                &req.work_ids,
+                WorkItemStatus::Completed,
+                &sync_note,
+            )
+            .await;
         }
 
         if verdict.trim().is_empty() {
@@ -1718,6 +1764,7 @@ impl RuntimeProjectHumanTrierBridge {
             target_node: req.target_node,
             focus_areas: req.focus_areas,
             question: req.question,
+            work_ids: req.work_ids,
             auto_deploy_feedback_packet,
             history_tail,
             global_context,
@@ -1771,6 +1818,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
             let pid = req.project_id.clone();
             let pid_display = pid.to_string();
             let pkt_id = packet_id.clone();
+            let linked_work_ids = req.work_ids.clone();
 
             tokio::spawn(async move {
                 let outcome = Self::run_trier_once(
@@ -1783,7 +1831,15 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                 )
                 .await;
                 if let Err(err) = outcome {
-                    let signal = ProjectSignalPacket::new(
+                    finalize_linked_trier_work_items(
+                        &runtime,
+                        &pid,
+                        &linked_work_ids,
+                        WorkItemStatus::Failed,
+                        &format!("Human Trier error: {}", truncate_chars(&err, 280)),
+                    )
+                    .await;
+                    let mut signal = ProjectSignalPacket::new(
                         pkt_id.clone(),
                         pid.clone(),
                         ProjectSignalSourceKind::HumanTrier,
@@ -1792,6 +1848,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                         "human_trier:error",
                         format!("Human Trier failed during testing session: {err}"),
                     );
+                    signal.completed_work_ids = linked_work_ids;
                     let _ = runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
                         project_id: pid,
                         signal: Box::new(signal),
@@ -1814,7 +1871,8 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
         // Synchronous delegation: wait for Human Trier and return the full feedback inline while
         // emitting a visual Docking Pad receipt for Iso Studio (without waking a duplicate PM turn).
         let pid = req.project_id.clone();
-        let out = Self::run_trier_once(
+        let linked_work_ids = req.work_ids.clone();
+        let out = match Self::run_trier_once(
             self.runtime.clone(),
             Arc::clone(&self.trier_agent),
             req,
@@ -1822,7 +1880,21 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
             false,
             events.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                finalize_linked_trier_work_items(
+                    &self.runtime,
+                    &pid,
+                    &linked_work_ids,
+                    WorkItemStatus::Failed,
+                    &format!("Human Trier error: {}", truncate_chars(&err, 280)),
+                )
+                .await;
+                return Err(err);
+            }
+        };
 
         let final_pkt_id = out.packet_id.clone().unwrap_or(packet_id);
         let full_report = render_feedback_packet_markdown(
@@ -1842,7 +1914,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
             source_label: format!("Human Trier ({})", out.verdict),
             trigger_reason: format!("human_trier_sync:{}", out.verdict),
             summary: full_report.clone(),
-            completed_work_ids: Vec::new(),
+            completed_work_ids: linked_work_ids,
             proposed_work_titles: Vec::new(),
         });
 
@@ -1854,6 +1926,31 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
             model: out.model,
             tool_calls_executed: out.tool_calls_executed,
         })
+    }
+}
+
+/// Transition any linked stack-queued Human Trier QA review work items to their terminal status
+/// (`Completed` / `Failed`) BEFORE waking the Project Manager with the returned Feedback Packet.
+async fn finalize_linked_trier_work_items(
+    runtime: &AnvilRuntime,
+    project_id: &ProjectId,
+    work_ids: &[String],
+    status: WorkItemStatus,
+    note: &str,
+) {
+    if work_ids.is_empty() {
+        return;
+    }
+    let reg = runtime.registry();
+    for wid in work_ids {
+        let trimmed = wid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item_id = WorkItemId::new(trimmed.to_string());
+        let _ = reg
+            .sync_work_status(project_id, &item_id, status, Some(note.to_string()))
+            .await;
     }
 }
 

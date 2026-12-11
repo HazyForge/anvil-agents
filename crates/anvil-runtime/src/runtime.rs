@@ -9336,6 +9336,7 @@ impl AnvilRuntime {
                             target_node: node,
                             focus_areas: Vec::new(),
                             question: None,
+                            work_ids: Vec::new(),
                             auto_deploy_feedback_packet: true,
                             history_tail,
                             global_context,
