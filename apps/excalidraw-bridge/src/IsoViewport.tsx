@@ -284,6 +284,7 @@ interface IsoViewportProps {
   onSelectRoute?: (routeId: string | null) => void;
   onSelectContext?: (contextId: string | null) => void;
   onOpenScheduler?: () => void;
+  onOpenGoals?: () => void;
   onIsoAction?: (action: {
     action: string;
     projectId: string;
@@ -362,6 +363,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onSelectRoute,
       onSelectContext,
       onOpenScheduler,
+      onOpenGoals,
       onIsoAction,
       onUpdateBuildingModel,
       canEditBuildingModels = false,
@@ -2766,6 +2768,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             if (hit.inspect) {
               pinHitInspect(hit);
             }
+          } else if (hit?.nodeId === "goal_director") {
+            onOpenGoals?.();
+            if (hit.inspect) {
+              pinHitInspect(hit);
+            }
           } else if (hit?.inspect) {
             pinHitInspect(hit);
           }
@@ -2798,6 +2805,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           }
         } else if (hit?.nodeId === "scheduler") {
           onOpenScheduler?.();
+          if (hit.inspect) {
+            pinHitInspect(hit);
+          }
+        } else if (hit?.nodeId === "goal_director") {
+          onOpenGoals?.();
           if (hit.inspect) {
             pinHitInspect(hit);
           }

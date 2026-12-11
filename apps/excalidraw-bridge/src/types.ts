@@ -941,7 +941,12 @@ export interface VizEvent {
   [key: string]: unknown;
 }
 
-export type QueueReceiptStatus = "queued" | "in_progress" | "updated" | "waiting_to_start";
+export type QueueReceiptStatus =
+  | "queued"
+  | "in_progress"
+  | "updated"
+  | "waiting_to_start"
+  | "completed";
 
 export interface QueueReceiptItem {
   title: string;
@@ -963,7 +968,24 @@ export interface ProjectQueueReceiptWidget {
   items?: QueueReceiptItem[];
 }
 
-export type ChatWidget = ProjectQueueReceiptWidget;
+export interface GoalDispatchNoticeWidget {
+  kind: "goal_dispatch_notice";
+  dispatch_id: string;
+  goal_id: string;
+  goal_title: string;
+  project_id: string;
+  title: string;
+  provider: string;
+  required_harness: string;
+  required_model?: string | null;
+  rationale: string;
+  status: GoalDispatchStatus;
+  execute_at?: string | null;
+  remaining_percent_label?: string | null;
+  reset_countdown_label?: string | null;
+}
+
+export type ChatWidget = ProjectQueueReceiptWidget | GoalDispatchNoticeWidget;
 
 export interface OutboundDeliveryTelemetry {
   queue_wait_ms: number;
@@ -1336,6 +1358,9 @@ export type ServerWireMsg =
       kind: "contexts_updated";
     }
   | {
+      kind: "goals_updated";
+    }
+  | {
       kind: "profiles_updated";
       catalog: ProfileCatalogDto;
     }
@@ -1489,4 +1514,148 @@ export interface NodeResourceSnapshot {
 export interface ClusterResourcesSnapshot {
   sampled_at: string;
   nodes: NodeResourceSnapshot[];
+}
+
+export type GlobalGoalKind = "milestone" | "evergreen";
+export type GlobalGoalStatus = "active" | "paused" | "achieved" | "archived";
+export type GoalAutonomyMode = "pre_flight_veto" | "propose_only" | "immediate";
+export type GoalDispatchStatus =
+  | "pending_veto"
+  | "awaiting_approval"
+  | "dispatched"
+  | "completed"
+  | "failed"
+  | "vetoed"
+  | "skipped";
+
+export interface GoalProgressNoteDto {
+  id: string;
+  timestamp: string;
+  kind: string;
+  project_id?: string | null;
+  provider?: string | null;
+  harness?: string | null;
+  model?: string | null;
+  summary: string;
+}
+
+export interface GlobalGoalDto {
+  id: string;
+  title: string;
+  description: string;
+  kind: GlobalGoalKind;
+  status: GlobalGoalStatus;
+  priority: number;
+  target_projects: string[];
+  excluded_projects?: string[];
+  preferred_providers?: string[];
+  preferred_harnesses?: string[];
+  autonomy: GoalAutonomyMode;
+  cooldown_secs: number;
+  last_dispatched_at?: string | null;
+  dispatch_count: number;
+  completed_count: number;
+  vetoed_count: number;
+  progress_notes?: GoalProgressNoteDto[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GoalDispatchDto {
+  id: string;
+  goal_id: string;
+  goal_title: string;
+  project_id: string;
+  title: string;
+  prompt: string;
+  provider: string;
+  window_id?: string | null;
+  required_harness: string;
+  required_model?: string | null;
+  rationale: string;
+  status: GoalDispatchStatus;
+  created_at: string;
+  execute_at?: string | null;
+  dispatched_at?: string | null;
+  resolved_at?: string | null;
+  resolution_note?: string | null;
+  signal_id?: string | null;
+  work_item_id?: string | null;
+  remaining_percent_at_plan?: number | null;
+  reset_after_secs_at_plan?: number | null;
+}
+
+export interface GoalDirectorConfigDto {
+  enabled: boolean;
+  veto_window_secs: number;
+  evaluation_interval_secs: number;
+  idle_grace_secs: number;
+  reserve_floor_percent: number;
+  max_concurrent_goal_runs: number;
+  allow_busy_projects: boolean;
+  daily_usage_retention_days: number;
+  next_evaluation_at?: string | null;
+  last_evaluation_at?: string | null;
+  last_decision_summary?: string | null;
+}
+
+export interface DailyProviderUsageDto {
+  date: string;
+  provider: string;
+  window_id: string;
+  window_kind: string;
+  samples_count: number;
+  min_remaining_percent: number;
+  max_remaining_percent: number;
+  latest_remaining_percent: number;
+  estimated_used_delta_percent: number;
+  resets_detected: number;
+  latest_resets_at?: string | null;
+  latest_reset_after_secs?: number | null;
+}
+
+export interface DailyModelUsageDto {
+  date: string;
+  provider: string;
+  harness: string;
+  model: string;
+  runs_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+}
+
+export interface ProviderPaceInsightDto {
+  provider: string;
+  display_name: string;
+  harnesses: string[];
+  window_id: string;
+  window_label: string;
+  window_kind: string;
+  remaining_percent: number;
+  used_percent: number;
+  resets_at?: string | null;
+  reset_after_secs?: number | null;
+  today_burn_percent: number;
+  avg_daily_burn_percent_7d: number;
+  projected_unspent_at_reset_percent?: number | null;
+  above_reserve_floor: boolean;
+}
+
+export interface DailyUsageAnalyticsDto {
+  generated_at: string;
+  days: number;
+  pace_insights: ProviderPaceInsightDto[];
+  provider_daily: DailyProviderUsageDto[];
+  model_daily: DailyModelUsageDto[];
+}
+
+export interface GoalDirectorOverviewDto {
+  config: GoalDirectorConfigDto;
+  goals: GlobalGoalDto[];
+  dispatches: GoalDispatchDto[];
+  analytics: DailyUsageAnalyticsDto;
+  cluster_idle: boolean;
+  idle_secs: number;
+  active_builders_count: number;
 }

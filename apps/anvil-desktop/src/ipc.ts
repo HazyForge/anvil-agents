@@ -10,6 +10,9 @@ import type {
   DesktopPreferences,
   DesktopSnapshot,
   DiscoveredMeshPeer,
+  GlobalGoalDto,
+  GoalDirectorConfigDto,
+  GoalDispatchDto,
   PeerFsDiffResponse,
   PeerFsTreeResponse,
 } from "./types";
@@ -118,6 +121,33 @@ export const desktopApi = {
 
   refreshTelemetry: (refreshQuotas: boolean) =>
     invoke<DesktopSnapshot>("refresh_telemetry", { refreshQuotas }),
+
+  refreshGoalsOverview: (days = 7) =>
+    invoke<DesktopSnapshot>("refresh_goals_overview", { days }),
+
+  upsertGlobalGoal: (goal: GlobalGoalDto) =>
+    invoke<DesktopSnapshot>("upsert_global_goal", { goal }),
+
+  deleteGlobalGoal: (goalId: string) =>
+    invoke<DesktopSnapshot>("delete_global_goal", { goalId }),
+
+  updateGoalDirectorConfig: (config: GoalDirectorConfigDto) =>
+    invoke<DesktopSnapshot>("update_goal_director_config", { config }),
+
+  triggerGoalDirectorSweep: (reason?: string | null, force = false) =>
+    invoke<Record<string, unknown>>("trigger_goal_director_sweep", {
+      reason: reason ?? null,
+      force,
+    }),
+
+  vetoGoalDispatch: (dispatchId: string, reason?: string | null) =>
+    invoke<GoalDispatchDto>("veto_goal_dispatch", {
+      dispatchId,
+      reason: reason ?? null,
+    }),
+
+  executeGoalDispatchNow: (dispatchId: string) =>
+    invoke<GoalDispatchDto>("execute_goal_dispatch_now", { dispatchId }),
 
   discoverMeshPeers: () => invoke<DiscoveredMeshPeer[]>("discover_mesh_peers"),
 

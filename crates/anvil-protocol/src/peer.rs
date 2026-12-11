@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::chat::{ChatActivityState, PendingReplyItem};
 use crate::cursor::EventCursor;
 use crate::events::DaemonEventEnvelope;
+use crate::goals::GoalDirectorConfigDto;
 use crate::node::{MeshProviderKind, NodeId, NodePlatform, PeerInfo};
 use crate::profiles::BurstConfigSnapshot;
 use crate::wire::{ClientRequestFrame, DaemonWireFrame};
@@ -153,6 +154,12 @@ pub struct PeerRuntimeSnapshot {
     pub building_models: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_config: Option<BurstConfigSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_goals_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_dispatches_json: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_director_config: Option<GoalDirectorConfigDto>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and

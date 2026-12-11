@@ -15,7 +15,7 @@ use anvil_categorizer::{
     normalize_building_model_slot,
 };
 use anvil_iso::{
-    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz,
+    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz,
     OutboundDeliveryTelemetryViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
     QueueReceiptItemViz, VizEvent, WorktreeViz,
 };
@@ -333,6 +333,7 @@ pub enum ServerWireMsg {
         cluster: Option<serde_json::Value>,
     },
     ContextsUpdated,
+    GoalsUpdated,
     ProfilesUpdated {
         catalog: anvil_protocol::ProfileCatalogDto,
     },
@@ -1322,6 +1323,9 @@ impl LiveBridge {
                     crate::daemon_attach::DaemonPumpUpdate::ContextsChanged => {
                         let _ = tx.send(ServerWireMsg::ContextsUpdated);
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::GoalsChanged => {
+                        let _ = tx.send(ServerWireMsg::GoalsUpdated);
+                    }
                     crate::daemon_attach::DaemonPumpUpdate::BuildingModelsChanged { models } => {
                         *building_models_live.write().await = models.clone();
                         let _ = tx.send(ServerWireMsg::BuildingModelsUpdated {
@@ -1655,6 +1659,130 @@ impl LiveBridge {
             sampled_at: chrono::Utc::now().to_rfc3339(),
             nodes: vec![snap],
         })
+    }
+
+    pub async fn goal_director_overview(
+        &self,
+        days: u32,
+    ) -> Result<anvil_protocol::GoalDirectorOverviewDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Global Goals & Goal Director require an attached anvil-agentd daemon".to_string());
+        };
+        let ov = cli.goal_director_overview(days).await?;
+        let active_goals = ov
+            .goals
+            .iter()
+            .filter(|g| g.status == anvil_protocol::GlobalGoalStatus::Active)
+            .count();
+        let pending_vetos = ov
+            .dispatches
+            .iter()
+            .filter(|d| d.status.is_pending())
+            .count();
+        let viz = VizEvent::GoalDirectorStatus {
+            enabled: ov.config.enabled,
+            active_goals,
+            pending_vetos,
+            status: "synced".to_string(),
+            summary: ov
+                .config
+                .last_decision_summary
+                .clone()
+                .unwrap_or_default(),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        self.event_log.write().await.push(viz.clone());
+        let reg = self.registry().await;
+        let (global_context, global_context_prompt) = read_global(&reg).await;
+        let _ = self.wire_tx.send(ServerWireMsg::Event {
+            event: viz,
+            global_context_prompt,
+            global_context,
+        });
+        Ok(ov)
+    }
+
+    pub async fn upsert_global_goal(
+        &self,
+        goal: anvil_protocol::GlobalGoalDto,
+    ) -> Result<anvil_protocol::GlobalGoalDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Global Goals require an attached anvil-agentd daemon".to_string());
+        };
+        let saved = cli.upsert_global_goal(goal).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(saved)
+    }
+
+    pub async fn delete_global_goal(&self, goal_id: String) -> Result<String, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Global Goals require an attached anvil-agentd daemon".to_string());
+        };
+        let msg = cli.delete_global_goal(goal_id).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(msg)
+    }
+
+    pub async fn update_goal_director_config(
+        &self,
+        config: anvil_protocol::GoalDirectorConfigDto,
+    ) -> Result<anvil_protocol::GoalDirectorConfigDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Goal Director config requires an attached anvil-agentd daemon".to_string());
+        };
+        let saved = cli.update_goal_director_config(config).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(saved)
+    }
+
+    pub async fn trigger_goal_director_sweep(
+        &self,
+        reason: Option<String>,
+        force: bool,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Goal Director sweep requires an attached anvil-agentd daemon".to_string());
+        };
+        let val = cli.trigger_goal_director_sweep(reason, force).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(val)
+    }
+
+    pub async fn veto_goal_dispatch(
+        &self,
+        dispatch_id: String,
+        reason: Option<String>,
+    ) -> Result<anvil_protocol::GoalDispatchDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Goal Director veto requires an attached anvil-agentd daemon".to_string());
+        };
+        let updated = cli.veto_goal_dispatch(dispatch_id, reason).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(updated)
+    }
+
+    pub async fn execute_goal_dispatch_now(
+        &self,
+        dispatch_id: String,
+    ) -> Result<anvil_protocol::GoalDispatchDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Goal Director execution requires an attached anvil-agentd daemon".to_string());
+        };
+        let updated = cli.execute_goal_dispatch_now(dispatch_id).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(updated)
+    }
+
+    pub async fn daily_usage_analytics(
+        &self,
+        days: u32,
+    ) -> Result<anvil_protocol::DailyUsageAnalyticsDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Daily usage analytics require an attached anvil-agentd daemon".to_string());
+        };
+        cli.daily_usage_analytics(days).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5999,6 +6127,7 @@ impl LiveBridge {
             "scheduler" => anvil_projects::ProjectSignalSourceKind::Scheduler,
             "agent" => anvil_projects::ProjectSignalSourceKind::Agent,
             "system_ops" => anvil_projects::ProjectSignalSourceKind::SystemOps,
+            "goal_director" => anvil_projects::ProjectSignalSourceKind::GoalDirector,
             _ => anvil_projects::ProjectSignalSourceKind::Listener,
         };
         let resolved_profile = profile_id
@@ -8527,6 +8656,13 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
                     0,
                     format!("Routed internal ops ({topic}) to System Ops gate"),
                 ),
+                RouteAction::HandledGoalDirector { topic, .. } => (
+                    "goal_director".to_string(),
+                    None,
+                    None,
+                    0,
+                    format!("Routed Global Goals request ({topic}) to Goal Director"),
+                ),
                 RouteAction::RoutedGeneral { .. } => (
                     "general".to_string(),
                     None,
@@ -9177,6 +9313,23 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
                                     status: it.status.as_str().to_string(),
                                 })
                                 .collect(),
+                        })
+                    }
+                    ChatWidget::GoalDispatchNotice(n) => {
+                        ChatWidgetViz::GoalDispatchNotice(GoalDispatchNoticeViz {
+                            dispatch_id: n.dispatch_id,
+                            goal_id: n.goal_id,
+                            goal_title: n.goal_title,
+                            project_id: n.project_id,
+                            title: n.title,
+                            provider: n.provider,
+                            required_harness: n.required_harness,
+                            required_model: n.required_model,
+                            rationale: n.rationale,
+                            status: n.status,
+                            execute_at: n.execute_at.map(|t| t.to_rfc3339()),
+                            remaining_percent_label: n.remaining_percent_label,
+                            reset_countdown_label: n.reset_countdown_label,
                         })
                     }
                 })

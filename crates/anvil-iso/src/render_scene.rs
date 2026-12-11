@@ -37,6 +37,7 @@ fn palette_for_tool_group(group: ToolGroup) -> IsoPalette {
         }
         ToolGroup::Control | ToolGroup::Terminal => IsoPalette::Green,
         ToolGroup::Browser => IsoPalette::Purple,
+        ToolGroup::Goals => IsoPalette::Orange,
     }
 }
 
@@ -405,6 +406,7 @@ impl IsoSceneEngine {
         let outbound_bus_cell = self.anchor("outbound_bus", IsoCoord::new(18.0, -24.0, 0.0));
         let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
         let scheduler_cell = self.anchor("scheduler", IsoCoord::new(68.0, -17.0, 0.0));
+        let goal_director_cell = self.anchor("goal_director", IsoCoord::new(85.0, -38.0, 0.0));
         let agent_hall_cell = self.anchor("agent_hall", IsoCoord::new(85.0, -19.0, 0.0));
         let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
         let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 23.0, 0.0));
@@ -2676,6 +2678,7 @@ impl IsoSceneEngine {
                     "agent" => "PROP".to_string(),
                     "listener" => "DRAIN".to_string(),
                     "system_ops" => "OPS".to_string(),
+                    "goal_director" => "GOAL".to_string(),
                     _ => "MSG".to_string(),
                 };
                 let pkt_pal = if sig_is_fresh {
@@ -2825,6 +2828,16 @@ impl IsoSceneEngine {
                         from: lane_ops_cell.add(12.0, 4.3, 1.9),
                         to: dock_target,
                         color: if sig_is_fresh { "#ea580c" } else { "#0284c7" }.into(),
+                        dashed: !sig_is_fresh,
+                        animated: sig_is_fresh,
+                    });
+                } else if sig.source_kind == "goal_director" {
+                    // Quota-aware dispatch arc from Goal Director (`goal_director`) -> Project Docking Pad (`DOCK`)
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_goal_director_to_dock_{}", proj.id),
+                        from: goal_director_cell.add(6.9, 8.0, 1.9),
+                        to: dock_target,
+                        color: if sig_is_fresh { "#d97706" } else { "#b45309" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
                     });
@@ -5844,6 +5857,139 @@ impl IsoSceneEngine {
         }
 
         // -------------------------------------------------------------------
+        // NODE 7b: GOAL DIRECTOR STATION (Cross-Project Global Goals & Quota Autopilot)
+        // -------------------------------------------------------------------
+        let gd_thinking = self.goal_director_call.is_calling();
+        let (gd_call_eff, gd_is_override) =
+            self.effective_llm_call_state("goal_director", &self.goal_director_call);
+        nodes.push(DraggableNodeInfo {
+            node_id: "goal_director".into(),
+            label: "GOAL DIRECTOR (GLOBAL GOALS)".into(),
+            anchor: goal_director_cell,
+            width: 13.8,
+            depth: 13.8,
+            bounds: IsoBounds::from_box(
+                goal_director_cell.x,
+                goal_director_cell.y,
+                goal_director_cell.z,
+                13.8,
+                13.8,
+                0.5,
+            ),
+            accent: "#d97706".into(),
+        });
+        let gd_badge = if gd_thinking {
+            "EVALUATING…".to_string()
+        } else if self.goal_director_pending_vetos > 0 {
+            format!("{} VETO COUNTDOWN", self.goal_director_pending_vetos)
+        } else if !self.goal_director_enabled {
+            "PAUSED".to_string()
+        } else {
+            format!("{} GOALS ACTIVE", self.goal_director_active_goals)
+        };
+        primitives.push(RenderPrimitive::Box {
+            id: "goal_director_floor".into(),
+            node_id: "goal_director".into(),
+            x: goal_director_cell.x,
+            y: goal_director_cell.y,
+            z: 0.0,
+            w: 13.8,
+            d: 8.0,
+            h: 0.55,
+            palette: if self.goal_director_pending_vetos > 0 || gd_thinking {
+                IsoPalette::Orange
+            } else {
+                IsoPalette::Purple
+            },
+            opacity: if self.goal_director_enabled || gd_thinking { 0.96 } else { 0.78 },
+            dashed: !self.goal_director_enabled,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Goal Director · Global Goals".into(),
+                badge: gd_badge.clone(),
+                accent: "#d97706".into(),
+                subtitle: Some(
+                    "Cross-project Global Goals & dynamic daily-quota utilization autopilot".into(),
+                ),
+                body: Some(
+                    self.goal_director_summary.clone().unwrap_or_else(|| {
+                        "Monitors daily quota usage per provider/model and approaching reset windows, staging idle-time Global Goal slices with a 5-minute pre-flight veto countdown.".into()
+                    }),
+                ),
+                fields: vec![
+                    ("Model".into(), gd_call_eff.model_label().to_string()),
+                    (
+                        "Autopilot".into(),
+                        if self.goal_director_enabled {
+                            "Enabled".into()
+                        } else {
+                            "Paused".into()
+                        },
+                    ),
+                    (
+                        "Active Goals".into(),
+                        self.goal_director_active_goals.to_string(),
+                    ),
+                    (
+                        "Pending Veto".into(),
+                        self.goal_director_pending_vetos.to_string(),
+                    ),
+                ],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_goal_director".into(),
+            node_id: "goal_director".into(),
+            at: goal_director_cell.add(1.6, 13.9, 0.0),
+            title: "GOAL DIRECTOR".into(),
+            metric: Some(gd_badge.clone()),
+            color: "#b45309".into(),
+        });
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "goal_director_ai",
+                node_id: "goal_director",
+                origin: goal_director_cell.add(4.5, 1.5, 0.6),
+                w: 4.8,
+                d: 4.8,
+                housing_h: 1.65,
+                building_title: "Goal Director AI",
+                building_subtitle:
+                    "Dynamic cross-project Global Goals & daily-quota burn strategist",
+                accent: "#d97706",
+                state: &gd_call_eff,
+                detail_override: None,
+                context_fallback: "Global Goals, 7d daily provider/model burn & idle projects",
+            },
+        );
+        building_models.push(BuildingModelTarget {
+            id: "goal_director".into(),
+            kind: "llm_building".into(),
+            label: "Goal Director AI".into(),
+            target_id: "goal_director".into(),
+            harness: None,
+            current_model: gd_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: gd_is_override,
+            linked_prim_ids: llm_building_prim_ids("goal_director_ai"),
+        });
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::GoalDirector,
+                node_id: "goal_director",
+                deck_origin: goal_director_cell.add(1.9, 8.4, 0.0),
+                llm_anchor: goal_director_cell.add(6.9, 3.9, 4.1),
+                accent: "#d97706",
+                llm_state: &self.goal_director_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+
+        // -------------------------------------------------------------------
         // NODE 8: CATEGORIZER OUTPUT CONVEYOR, DETERMINISTIC SPLITTER & BRANCH BELTS
         // Depicts the deterministic routing decision already resolved by Categorizer + route_clause.
         // Always visible from frame 0; never hosts an LLM box.
@@ -6992,7 +7138,8 @@ impl IsoSceneEngine {
                 | ToolTarget::ChatOutput
                 | ToolTarget::RuntimeConfig
                 | ToolTarget::HostTerminal
-                | ToolTarget::BrowserHost => (
+                | ToolTarget::BrowserHost
+                | ToolTarget::GoalLedger => (
                     pcell.add(9.8, 3.8, 2.0),
                     format!("{} Stack (kept unchanged)", proj.id),
                 ),

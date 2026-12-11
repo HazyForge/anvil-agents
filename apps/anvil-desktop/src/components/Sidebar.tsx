@@ -19,6 +19,7 @@ interface SidebarProps {
   onOpenConnections: (tab?: "connections" | "pair" | "preferences") => void;
   onOpenInbox: () => void;
   onOpenQuotas: () => void;
+  onOpenGoals: () => void;
   onSelectProject: (projectId: string) => void;
   onSwitchRuntimeProfile: (profileId: string) => void;
 }
@@ -62,6 +63,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenConnections,
   onOpenInbox,
   onOpenQuotas,
+  onOpenGoals,
   onSelectProject,
   onSwitchRuntimeProfile,
 }) => {
@@ -257,7 +259,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      <div className="sidebar-footer">
+      <div className="sidebar-footer" style={{ flexWrap: "wrap", gap: 6 }}>
+        <button
+          type="button"
+          className="footer-telemetry-btn"
+          style={{ flexBasis: "100%" }}
+          onClick={onOpenGoals}
+          title="Manage cross-project Global Goals, daily quota usage, and pre-flight veto runs"
+        >
+          {(() => {
+            const ov = snapshot.goals_overview;
+            const active = (ov?.goals ?? []).filter((g) => g.status === "active").length;
+            const pending = (ov?.dispatches ?? []).filter(
+              (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
+            ).length;
+            return (
+              <div className="footer-profile-row" style={{ justifyContent: "space-between", width: "100%" }}>
+                <span className="footer-profile-name">Global Goals</span>
+                <span className="footer-quota-line">
+                  {pending > 0
+                    ? `⏱ ${pending} pending veto`
+                    : active > 0
+                    ? `${active} active`
+                    : "Goal Director"}
+                </span>
+              </div>
+            );
+          })()}
+        </button>
+
         <button
           type="button"
           className="footer-telemetry-btn"

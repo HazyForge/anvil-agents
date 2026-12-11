@@ -86,6 +86,12 @@ pub enum RouteAction {
         topic: String,
         directive: String,
     },
+    /// Routed a Global Goals, quota utilization, or pre-flight dispatch veto request to the
+    /// dedicated Goal Director primitive agent gate (`goal_director`).
+    HandledGoalDirector {
+        topic: String,
+        directive: String,
+    },
     /// Routed a decoupled general question to the `Q` lane.
     RoutedGeneral { question: String },
     /// Routed an ambiguous or unresolved clause to the `?` Deep Lookback / Clarify lane.

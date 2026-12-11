@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use anvil_categorizer::{
     AdoptedRepoReport, AgentWakeRequest, BuildingModelRegistry, BurstCategorizer, BurstPipeline,
-    CategorizerEvent, ChatWidget, ClusterContextProvider, HarnessCategorizer,
-    HarnessOutboundComposer, HarnessProjectDiscoverer, HarnessResponder, InitializedScratchReport,
-    LlmProviderStatus, LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent,
-    OutboundChatBus, OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts,
-    OutboundItem, OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
+    CategorizerEvent, ChatWidget, ClusterContextProvider, GoalDirectorAgent,
+    GoalDispatchNoticeWidget, HarnessCategorizer, HarnessOutboundComposer,
+    HarnessProjectDiscoverer, HarnessResponder, InitializedScratchReport, LlmProviderStatus,
+    LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
+    OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts, OutboundItem,
+    OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
     ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, StackReceiptVerifier,
     SystemOpsAgent, SystemOpsRequest, WorkspaceAdopter, build_live_openai_model,
     build_outbound_instant_model, normalize_building_model_slot,
@@ -47,9 +48,12 @@ use anvil_protocol::{
     ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto, ChatWidgetDto,
     ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterResourcesSnapshot,
     ClusterStatus, DEFAULT_PROFILE_ID, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto,
-    DaemonWireFrame, DiscoveredMeshPeer, EventCursor, FailoverPolicy, MeshProviderKind, NodeId,
-    NodeIdentity, NodePlatform, NodeResourceSnapshot, OpsCallerPrincipal, OpsCodeBatchResult,
-    OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary, PROTOCOL_VERSION,
+    DaemonWireFrame, DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, FailoverPolicy,
+    GlobalGoalDto, GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto,
+    GoalDirectorOverviewDto, GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus,
+    GoalProgressNoteDto, MeshProviderKind, NodeId, NodeIdentity, NodePlatform,
+    NodeResourceSnapshot, OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest,
+    OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary, PROTOCOL_VERSION,
     PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity, PeerFsDiffRequest,
     PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerOpsWsServerFrame,
     PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse, PmInboxItemDto,
@@ -76,6 +80,7 @@ use crate::browser::{
 use crate::capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
 use crate::error::{Result, RuntimeError};
 use crate::event_log::DaemonStore;
+use crate::goal_director::HarnessGoalDirectorAgent;
 use crate::identity::load_or_create_node_identity;
 use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
@@ -152,6 +157,7 @@ pub struct AnvilRuntimeOverrides {
     pub composer: Option<Arc<dyn OutboundComposer>>,
     pub discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     pub system_ops: Option<Arc<dyn SystemOpsAgent>>,
+    pub goal_director: Option<Arc<dyn GoalDirectorAgent>>,
     pub mesh_adapter: Option<Arc<dyn MeshNetworkAdapter>>,
     pub ops_authorizer: Option<Arc<dyn OpsCodeAuthorizer>>,
 }
@@ -198,6 +204,9 @@ pub struct AnvilRuntime {
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
     quota_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, SubscriptionQuotasSnapshot)>>>,
     telemetry_watch_config: Arc<std::sync::RwLock<TelemetryWatchConfig>>,
+    goal_director_config: Arc<std::sync::RwLock<GoalDirectorConfigDto>>,
+    last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
+    goal_sweep_lock: Arc<Mutex<()>>,
 }
 
 impl AnvilRuntime {
@@ -341,6 +350,13 @@ impl AnvilRuntime {
             .and_then(|raw| serde_json::from_str::<TelemetryWatchConfig>(&raw).ok())
             .map(TelemetryWatchConfig::clamped)
             .unwrap_or_default();
+        let persisted_goal_director = daemon_store
+            .get_meta("runtime:goal_director_config_json")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<GoalDirectorConfigDto>(&raw).ok())
+            .map(GoalDirectorConfigDto::clamped)
+            .unwrap_or_default();
 
         // Resolve live LLM components or injected test overrides once (reused across fast resets).
         let ai_components = resolve_ai_components(
@@ -351,6 +367,7 @@ impl AnvilRuntime {
             overrides.composer,
             overrides.discoverer,
             overrides.system_ops,
+            overrides.goal_director,
             Arc::clone(&history),
             workers.clone(),
             persisted_building_models.clone(),
@@ -429,6 +446,9 @@ impl AnvilRuntime {
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
             telemetry_watch_config: Arc::new(std::sync::RwLock::new(persisted_telemetry_watch)),
+            goal_director_config: Arc::new(std::sync::RwLock::new(persisted_goal_director)),
+            last_user_activity_at: Arc::new(std::sync::RwLock::new(Utc::now())),
+            goal_sweep_lock: Arc::new(Mutex::new(())),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -1018,6 +1038,21 @@ impl AnvilRuntime {
         let _ = self.daemon_store.insert_replicated_events_batch(&snapshot.events)?;
         for pending in snapshot.pending_replies {
             let _ = self.daemon_store.upsert_pending_reply(&pending);
+        }
+        let restored_goals: Vec<GlobalGoalDto> = snapshot
+            .global_goals_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<GlobalGoalDto>(v).ok())
+            .collect();
+        let _ = self.daemon_store.replace_global_goals(&restored_goals);
+        let restored_dispatches: Vec<GoalDispatchDto> = snapshot
+            .goal_dispatches_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<GoalDispatchDto>(v).ok())
+            .collect();
+        let _ = self.daemon_store.replace_goal_dispatches(&restored_dispatches);
+        if let Some(gd_cfg) = snapshot.goal_director_config {
+            let _ = self.update_goal_director_config(gd_cfg);
         }
 
         // 6. Restore building models & burst config.
@@ -1838,6 +1873,8 @@ impl AnvilRuntime {
             cached: false,
             subscriptions: merged,
         };
+        let retention = self.goal_director_config().daily_usage_retention_days;
+        let _ = self.daemon_store.record_quota_snapshot(&snap, retention);
         *self.quota_cache.write().await = Some((std::time::Instant::now(), snap.clone()));
         snap
     }
@@ -2049,6 +2086,861 @@ impl AnvilRuntime {
                 None
             }
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Goals, Daily Usage Analytics & Goal Director Autopilot
+    // -------------------------------------------------------------------------
+
+    pub fn goal_director_config(&self) -> GoalDirectorConfigDto {
+        self.goal_director_config
+            .read()
+            .expect("goal_director_config lock")
+            .clone()
+    }
+
+    pub fn update_goal_director_config(
+        &self,
+        cfg: GoalDirectorConfigDto,
+    ) -> GoalDirectorConfigDto {
+        let clamped = cfg.clamped();
+        *self
+            .goal_director_config
+            .write()
+            .expect("goal_director_config lock") = clamped.clone();
+        if let Ok(raw) = serde_json::to_string(&clamped) {
+            let _ = self
+                .daemon_store
+                .set_meta("runtime:goal_director_config_json", &raw);
+        }
+        let _ = self.emit_event(DaemonEvent::GoalDirectorConfigUpdated {
+            config: clamped.clone(),
+        });
+        clamped
+    }
+
+    pub fn mark_user_activity(&self) {
+        if let Ok(mut guard) = self.last_user_activity_at.write() {
+            *guard = Utc::now();
+        }
+    }
+
+    pub fn list_global_goals(&self) -> Result<Vec<GlobalGoalDto>> {
+        self.daemon_store.list_global_goals()
+    }
+
+    pub fn get_global_goal(&self, goal_id: &str) -> Result<Option<GlobalGoalDto>> {
+        self.daemon_store.get_global_goal(goal_id)
+    }
+
+    pub fn upsert_global_goal(&self, mut goal: GlobalGoalDto) -> Result<GlobalGoalDto> {
+        if goal.title.trim().is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "Global Goal title cannot be empty".to_string(),
+            ));
+        }
+        goal.title = goal.title.trim().to_string();
+        goal.description = goal.description.trim().to_string();
+        let saved = self.daemon_store.upsert_global_goal(goal)?;
+        let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated {
+            goal: saved.clone(),
+        });
+        Ok(saved)
+    }
+
+    pub fn delete_global_goal(&self, goal_id: &str) -> Result<bool> {
+        let removed = self.daemon_store.delete_global_goal(goal_id)?;
+        if removed {
+            let _ = self.emit_event(DaemonEvent::GlobalGoalDeleted {
+                goal_id: goal_id.to_string(),
+            });
+        }
+        Ok(removed)
+    }
+
+    pub fn list_goal_dispatches(&self, limit: usize) -> Result<Vec<GoalDispatchDto>> {
+        self.daemon_store.list_goal_dispatches(limit)
+    }
+
+    /// Snapshot of whether the cluster is currently idle (`cluster_idle`, `idle_secs`, `active_builders_count`).
+    pub async fn cluster_idle_snapshot(&self) -> (bool, u64, usize) {
+        let projects = self.list_project_overviews().await.unwrap_or_default();
+        let active_work = projects
+            .iter()
+            .filter(|p| p.active_work_title.is_some())
+            .count();
+        let (local_builders, _) = self
+            .count_active_builders_for_node(self.identity.node_id.as_str(), &self.identity.label)
+            .await;
+        let active_builders = local_builders.max(active_work);
+        let last_user = self
+            .last_user_activity_at
+            .read()
+            .map(|g| *g)
+            .unwrap_or_else(|_| Utc::now());
+        let idle_secs = Utc::now()
+            .signed_duration_since(last_user)
+            .num_seconds()
+            .max(0) as u64;
+        let cfg = self.goal_director_config();
+        let cluster_idle = active_builders == 0 && idle_secs >= cfg.idle_grace_secs;
+        (cluster_idle, idle_secs, active_builders)
+    }
+
+    pub async fn daily_usage_analytics(
+        &self,
+        days: u32,
+        live_quotas: Option<&SubscriptionQuotasSnapshot>,
+    ) -> DailyUsageAnalyticsDto {
+        let owned;
+        let quotas = match live_quotas {
+            Some(q) => q,
+            None => {
+                owned = self.inspect_subscription_quotas(false).await;
+                &owned
+            }
+        };
+        let floor = self.goal_director_config().reserve_floor_percent;
+        self.daemon_store
+            .build_daily_usage_analytics(quotas, floor, days)
+            .unwrap_or_else(|_| DailyUsageAnalyticsDto {
+                generated_at: Utc::now(),
+                days: days.clamp(1, 90),
+                pace_insights: Vec::new(),
+                provider_daily: Vec::new(),
+                model_daily: Vec::new(),
+            })
+    }
+
+    pub async fn goal_director_overview(&self, days: u32) -> GoalDirectorOverviewDto {
+        let config = self.goal_director_config();
+        let goals = self.daemon_store.list_global_goals().unwrap_or_default();
+        let dispatches = self.daemon_store.list_goal_dispatches(50).unwrap_or_default();
+        let analytics = self.daily_usage_analytics(days, None).await;
+        let (cluster_idle, idle_secs, active_builders_count) = self.cluster_idle_snapshot().await;
+        GoalDirectorOverviewDto {
+            config,
+            goals,
+            dispatches,
+            analytics,
+            cluster_idle,
+            idle_secs,
+            active_builders_count,
+        }
+    }
+
+    /// Canonical `GoalDirectorAgent` resolver shared by the chat pipeline and autonomous sweep loop.
+    fn resolve_goal_director_agent(&self) -> Option<Arc<dyn GoalDirectorAgent>> {
+        self.ai_components.goal_director.clone().or_else(|| {
+            self.resolve_live_goal_director_harness()
+                .map(|a| a as Arc<dyn GoalDirectorAgent>)
+        })
+    }
+
+    fn resolve_live_goal_director_harness(
+        &self,
+    ) -> Option<Arc<HarnessGoalDirectorAgent<harness::prelude::FallbackModel>>> {
+        if !self.enable_live_llm {
+            return None;
+        }
+        self.ai_components
+            .shared_model
+            .clone()
+            .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
+            .map(|model| {
+                let mut agent = HarnessGoalDirectorAgent::new(model, self.clone());
+                if let Some(ref bm) = self.ai_components.building_models {
+                    agent = agent.with_building_models(bm.clone());
+                }
+                Arc::new(agent)
+            })
+    }
+
+    /// Stage a concrete Global Goal dispatch (with pre-flight veto countdown, proposal wait, or immediate run).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_goal_dispatch(
+        &self,
+        goal_id: String,
+        project_id: String,
+        title: String,
+        prompt: String,
+        provider: String,
+        window_id: Option<String>,
+        required_harness: String,
+        required_model: Option<String>,
+        rationale: String,
+        veto_window_secs_override: Option<u64>,
+    ) -> Result<GoalDispatchDto> {
+        let mut goal = self
+            .daemon_store
+            .get_global_goal(&goal_id)?
+            .ok_or_else(|| RuntimeError::NotFound(format!("Global Goal `{goal_id}` not found")))?;
+        if goal.status != GlobalGoalStatus::Active {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "Global Goal `{}` is `{}` (must be active)",
+                goal.title,
+                goal.status.as_str()
+            )));
+        }
+        let pid = ProjectId::new(project_id.trim());
+        let proj = self
+            .registry()
+            .store()
+            .get_project(&pid)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("project `{pid}` not found")))?;
+
+        let cfg = self.goal_director_config();
+        let quotas = self.inspect_subscription_quotas(false).await;
+        let matching_window = quotas
+            .subscriptions
+            .iter()
+            .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&provider))
+            .and_then(|s| {
+                if let Some(ref wid) = window_id {
+                    s.windows.iter().find(|w| w.id == *wid).or_else(|| s.windows.first())
+                } else {
+                    s.windows
+                        .iter()
+                        .find(|w| w.window == "weekly" || w.window == "7d")
+                        .or_else(|| s.windows.first())
+                }
+            });
+
+        if let Some(w) = matching_window
+            && w.remaining_percent < cfg.reserve_floor_percent
+        {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "provider `{provider}` window `{}` is at {:.1}% remaining (below reserve floor {:.1}%)",
+                w.id, w.remaining_percent, cfg.reserve_floor_percent
+            )));
+        }
+
+        let now = Utc::now();
+        let veto_secs = veto_window_secs_override
+            .unwrap_or(cfg.veto_window_secs)
+            .clamp(15, 3600);
+        let (status, execute_at) = match goal.autonomy {
+            GoalAutonomyMode::PreFlightVeto => (
+                GoalDispatchStatus::PendingVeto,
+                Some(now + chrono::Duration::seconds(veto_secs as i64)),
+            ),
+            GoalAutonomyMode::ProposeOnly => (GoalDispatchStatus::AwaitingApproval, None),
+            GoalAutonomyMode::Immediate => (GoalDispatchStatus::PendingVeto, Some(now)),
+        };
+
+        let dispatch = GoalDispatchDto {
+            id: format!("gd-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            goal_id: goal.id.clone(),
+            goal_title: goal.title.clone(),
+            project_id: proj.id.to_string(),
+            title: title.trim().to_string(),
+            prompt: prompt.trim().to_string(),
+            provider: provider.trim().to_string(),
+            window_id: window_id.or_else(|| matching_window.map(|w| w.id.clone())),
+            required_harness: required_harness.trim().to_ascii_lowercase(),
+            required_model: required_model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
+            rationale: rationale.trim().to_string(),
+            status,
+            created_at: now,
+            execute_at,
+            dispatched_at: None,
+            resolved_at: None,
+            resolution_note: None,
+            signal_id: None,
+            work_item_id: None,
+            remaining_percent_at_plan: matching_window.map(|w| w.remaining_percent),
+            reset_after_secs_at_plan: matching_window.and_then(|w| w.reset_after_secs),
+        };
+
+        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        goal.push_note(GoalProgressNoteDto {
+            id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            timestamp: now,
+            kind: "planned".to_string(),
+            project_id: Some(dispatch.project_id.clone()),
+            provider: Some(dispatch.provider.clone()),
+            harness: Some(dispatch.required_harness.clone()),
+            model: dispatch.required_model.clone(),
+            summary: format!("Staged `{}` on `{}` ({})", dispatch.title, dispatch.project_id, dispatch.rationale),
+        });
+        let saved_goal = self.daemon_store.upsert_global_goal(goal)?;
+        let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved_goal });
+        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+            dispatch: dispatch.clone(),
+        });
+
+        if matches!(
+            status,
+            GoalDispatchStatus::PendingVeto | GoalDispatchStatus::AwaitingApproval
+        ) && dispatch.execute_at.is_none_or(|t| t > now)
+        {
+            self.publish_goal_dispatch_notice(&dispatch, veto_secs).await;
+            return Ok(dispatch);
+        }
+
+        // Immediate autonomy mode: dispatch straight away.
+        self.dispatch_goal_to_project(dispatch, true).await
+    }
+
+    async fn publish_goal_dispatch_notice(&self, dispatch: &GoalDispatchDto, veto_secs: u64) {
+        let rem_label = dispatch
+            .remaining_percent_at_plan
+            .map(|r| format!("{:.0}% left", r));
+        let reset_label = dispatch
+            .reset_after_secs_at_plan
+            .map(format_short_duration_secs);
+        let quota_clause = match (&rem_label, &reset_label) {
+            (Some(r), Some(t)) => format!("{} ({r}, resets in {t})", dispatch.provider),
+            (Some(r), None) => format!("{} ({r})", dispatch.provider),
+            _ => dispatch.provider.clone(),
+        };
+        let countdown_str = format_short_duration_secs(veto_secs);
+        let headline = match dispatch.status {
+            GoalDispatchStatus::PendingVeto => format!(
+                "Goal Director is about to run **{}** on `{}` in **{}** using `{}` ({}) for Global Goal **{}**. Reason: {} — Reply \"stop\" or click Stop to cancel, or Run Now to start immediately.",
+                dispatch.title,
+                dispatch.project_id,
+                countdown_str,
+                dispatch.required_harness,
+                quota_clause,
+                dispatch.goal_title,
+                dispatch.rationale,
+            ),
+            _ => format!(
+                "Goal Director proposes running **{}** on `{}` using `{}` ({}) for Global Goal **{}**. Reason: {} — Click Run Now or reply \"run it\" to approve, or \"stop\" to dismiss.",
+                dispatch.title,
+                dispatch.project_id,
+                dispatch.required_harness,
+                quota_clause,
+                dispatch.goal_title,
+                dispatch.rationale,
+            ),
+        };
+
+        let widget = ChatWidget::GoalDispatchNotice(GoalDispatchNoticeWidget {
+            dispatch_id: dispatch.id.clone(),
+            goal_id: dispatch.goal_id.clone(),
+            goal_title: dispatch.goal_title.clone(),
+            project_id: dispatch.project_id.clone(),
+            title: dispatch.title.clone(),
+            provider: dispatch.provider.clone(),
+            required_harness: dispatch.required_harness.clone(),
+            required_model: dispatch.required_model.clone(),
+            rationale: dispatch.rationale.clone(),
+            status: dispatch.status.as_str().to_string(),
+            execute_at: dispatch.execute_at,
+            remaining_percent_label: rem_label,
+            reset_countdown_label: reset_label,
+        });
+
+        let facts = OutboundFacts::default()
+            .with_subject(format!("Goal Director Pre-Flight: {}", dispatch.title))
+            .with_fact(headline.clone());
+        let item = OutboundItem::progress_report("goal_director:pre_flight", headline)
+            .with_lane("goal_director")
+            .with_project(dispatch.project_id.clone())
+            .with_title(format!("Goal Director: {}", dispatch.title))
+            .with_facts(facts)
+            .with_widget(widget)
+            .with_batchable(false);
+        let _ = self.outbound_bus().publish(item).await;
+    }
+
+    /// Veto / cancel a staged pre-flight or awaiting-approval Goal Director dispatch.
+    pub async fn veto_goal_dispatch(
+        &self,
+        dispatch_id: &str,
+        reason: Option<String>,
+    ) -> Result<GoalDispatchDto> {
+        let mut dispatch = self
+            .daemon_store
+            .get_goal_dispatch(dispatch_id)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("Goal dispatch `{dispatch_id}` not found"))
+            })?;
+        if !dispatch.status.is_pending() {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "Goal dispatch `{dispatch_id}` is already `{}` and cannot be vetoed",
+                dispatch.status.as_str()
+            )));
+        }
+        let now = Utc::now();
+        let note = reason
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Stopped by user before dispatch".to_string());
+        dispatch.status = GoalDispatchStatus::Vetoed;
+        dispatch.execute_at = None;
+        dispatch.resolved_at = Some(now);
+        dispatch.resolution_note = Some(note.clone());
+        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+            dispatch: dispatch.clone(),
+        });
+
+        if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+            goal.vetoed_count = goal.vetoed_count.saturating_add(1);
+            goal.push_note(GoalProgressNoteDto {
+                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                timestamp: now,
+                kind: "vetoed".to_string(),
+                project_id: Some(dispatch.project_id.clone()),
+                provider: Some(dispatch.provider.clone()),
+                harness: Some(dispatch.required_harness.clone()),
+                model: dispatch.required_model.clone(),
+                summary: format!("Vetoed `{}` on `{}`: {note}", dispatch.title, dispatch.project_id),
+            });
+            if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+            }
+        }
+        Ok(dispatch)
+    }
+
+    /// Execute a staged pre-flight or awaiting-approval Goal Director dispatch immediately.
+    pub async fn execute_goal_dispatch_now(&self, dispatch_id: &str) -> Result<GoalDispatchDto> {
+        let dispatch = self
+            .daemon_store
+            .get_goal_dispatch(dispatch_id)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("Goal dispatch `{dispatch_id}` not found"))
+            })?;
+        if !dispatch.status.is_pending() {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "Goal dispatch `{dispatch_id}` is already `{}`",
+                dispatch.status.as_str()
+            )));
+        }
+        self.dispatch_goal_to_project(dispatch, true).await
+    }
+
+    /// Final pre-execution safety check + delivery of a Goal Director packet to the project's Docking Pad.
+    pub async fn dispatch_goal_to_project(
+        &self,
+        mut dispatch: GoalDispatchDto,
+        manual_override: bool,
+    ) -> Result<GoalDispatchDto> {
+        let cfg = self.goal_director_config();
+        let pid = ProjectId::new(dispatch.project_id.clone());
+
+        if !manual_override {
+            // Re-verify project is still idle unless allow_busy_projects is enabled.
+            if let Ok(Some(snap)) = self.registry().project_snapshot(&pid).await {
+                if snap.project.properties.builder_paused {
+                    return self
+                        .mark_goal_dispatch_skipped(
+                            dispatch,
+                            "Target project builder is paused".to_string(),
+                        )
+                        .await;
+                }
+                if !cfg.allow_busy_projects && snap.stack.active.is_some() {
+                    return self
+                        .mark_goal_dispatch_skipped(
+                            dispatch,
+                            "Target project became busy with active work before dispatch"
+                                .to_string(),
+                        )
+                        .await;
+                }
+            }
+            // Re-verify quota is still above reserve floor.
+            let quotas = self.inspect_subscription_quotas(false).await;
+            if let Some(sub) = quotas
+                .subscriptions
+                .iter()
+                .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&dispatch.provider))
+                && let Some(w) = dispatch
+                    .window_id
+                    .as_deref()
+                    .and_then(|wid| sub.windows.iter().find(|w| w.id == wid))
+                    .or_else(|| sub.windows.first())
+                && w.remaining_percent < cfg.reserve_floor_percent
+            {
+                let skip_msg = format!(
+                    "Provider `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor)",
+                    dispatch.provider, w.remaining_percent, cfg.reserve_floor_percent
+                );
+                return self.mark_goal_dispatch_skipped(dispatch, skip_msg).await;
+            }
+        }
+
+        let now = Utc::now();
+        let signal_id = format!("sig-gd-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let packet_summary = format!(
+            "[Global Goal: {} ({}) | Dispatch: {}]\n\
+             Task: {}\n\
+             Quota context: {} -> harness `{}`{}\n\
+             Rationale: {}\n\n\
+             Directive:\n{}\n\n\
+             Include `[goal_dispatch:{}]` in the work item prompt so completion automatically updates the Global Goal ledger.",
+            dispatch.goal_title,
+            dispatch.goal_id,
+            dispatch.id,
+            dispatch.title,
+            dispatch.provider,
+            dispatch.required_harness,
+            dispatch
+                .required_model
+                .as_deref()
+                .map(|m| format!(" (model `{m}`)"))
+                .unwrap_or_default(),
+            dispatch.rationale,
+            dispatch.prompt,
+            dispatch.id,
+        );
+        let mut packet = ProjectSignalPacket::new(
+            signal_id.clone(),
+            pid.clone(),
+            ProjectSignalSourceKind::GoalDirector,
+            dispatch.goal_id.clone(),
+            format!("Goal Director: {}", dispatch.goal_title),
+            "goal_director_quota_dispatch",
+            packet_summary,
+        );
+        packet.required_harness = Some(dispatch.required_harness.clone());
+        packet.required_model = dispatch.required_model.clone();
+
+        let _ = self.emit_event(DaemonEvent::ProjectSignalEmitted {
+            signal_id: signal_id.clone(),
+            project_id: dispatch.project_id.clone(),
+            source_kind: ProjectSignalSourceKind::GoalDirector.as_str().to_string(),
+            source_id: dispatch.goal_id.clone(),
+            source_label: format!("Goal Director: {}", dispatch.goal_title),
+            trigger_reason: "goal_director_quota_dispatch".to_string(),
+            summary: format!("{} ({})", dispatch.title, dispatch.required_harness),
+            completed_work_ids: Vec::new(),
+            proposed_work_titles: vec![dispatch.title.clone()],
+        });
+        let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+            project_id: pid,
+            signal: Box::new(packet),
+        });
+
+        dispatch.status = GoalDispatchStatus::Dispatched;
+        dispatch.dispatched_at = Some(now);
+        dispatch.execute_at = None;
+        dispatch.signal_id = Some(signal_id);
+        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+            dispatch: dispatch.clone(),
+        });
+
+        if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+            goal.dispatch_count = goal.dispatch_count.saturating_add(1);
+            goal.last_dispatched_at = Some(now);
+            goal.push_note(GoalProgressNoteDto {
+                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                timestamp: now,
+                kind: "dispatched".to_string(),
+                project_id: Some(dispatch.project_id.clone()),
+                provider: Some(dispatch.provider.clone()),
+                harness: Some(dispatch.required_harness.clone()),
+                model: dispatch.required_model.clone(),
+                summary: format!(
+                    "Dispatched `{}` to `{}` via `{}`",
+                    dispatch.title, dispatch.project_id, dispatch.required_harness
+                ),
+            });
+            if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+            }
+        }
+
+        Ok(dispatch)
+    }
+
+    async fn mark_goal_dispatch_skipped(
+        &self,
+        mut dispatch: GoalDispatchDto,
+        reason: String,
+    ) -> Result<GoalDispatchDto> {
+        let now = Utc::now();
+        dispatch.status = GoalDispatchStatus::Skipped;
+        dispatch.execute_at = None;
+        dispatch.resolved_at = Some(now);
+        dispatch.resolution_note = Some(reason.clone());
+        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+            dispatch: dispatch.clone(),
+        });
+        if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+            goal.push_note(GoalProgressNoteDto {
+                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                timestamp: now,
+                kind: "skipped".to_string(),
+                project_id: Some(dispatch.project_id.clone()),
+                provider: Some(dispatch.provider.clone()),
+                harness: Some(dispatch.required_harness.clone()),
+                model: dispatch.required_model.clone(),
+                summary: format!("Skipped `{}`: {reason}", dispatch.title),
+            });
+            if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+            }
+        }
+        Ok(dispatch)
+    }
+
+    /// Reconcile a terminal project work item back into any matching `Dispatched` GoalDispatch + GlobalGoal progress log.
+    async fn reconcile_goal_dispatch_from_work_event(
+        &self,
+        project_id: &ProjectId,
+        work_item_id: &str,
+        title: &str,
+        prompt: &str,
+        succeeded: bool,
+        summary: &str,
+    ) {
+        let Ok(dispatches) = self.daemon_store.list_goal_dispatches(100) else {
+            return;
+        };
+        let pid_str = project_id.as_str();
+        let matched = dispatches.into_iter().find(|d| {
+            if d.status != GoalDispatchStatus::Dispatched || d.project_id != pid_str {
+                return false;
+            }
+            let tag = format!("[goal_dispatch:{}]", d.id);
+            let alt_tag = format!("Dispatch: {}", d.id);
+            prompt.contains(&tag)
+                || prompt.contains(&alt_tag)
+                || title.eq_ignore_ascii_case(&d.title)
+                || d.work_item_id.as_deref() == Some(work_item_id)
+        });
+        let Some(mut dispatch) = matched else {
+            return;
+        };
+        let now = Utc::now();
+        dispatch.work_item_id = Some(work_item_id.to_string());
+        dispatch.status = if succeeded {
+            GoalDispatchStatus::Completed
+        } else {
+            GoalDispatchStatus::Failed
+        };
+        dispatch.resolved_at = Some(now);
+        let clipped_summary: String = summary.trim().chars().take(280).collect();
+        dispatch.resolution_note = Some(if clipped_summary.is_empty() {
+            if succeeded {
+                format!("Completed `{title}`")
+            } else {
+                format!("Ended without completion (`{title}`)")
+            }
+        } else {
+            clipped_summary.clone()
+        });
+        let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+            dispatch: dispatch.clone(),
+        });
+
+        if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+            if succeeded {
+                goal.completed_count = goal.completed_count.saturating_add(1);
+            }
+            goal.push_note(GoalProgressNoteDto {
+                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                timestamp: now,
+                kind: if succeeded { "completed" } else { "failed" }.to_string(),
+                project_id: Some(dispatch.project_id.clone()),
+                provider: Some(dispatch.provider.clone()),
+                harness: Some(dispatch.required_harness.clone()),
+                model: dispatch.required_model.clone(),
+                summary: format!(
+                    "{} `{}` on `{}`{}",
+                    if succeeded { "Completed" } else { "Failed" },
+                    dispatch.title,
+                    dispatch.project_id,
+                    if clipped_summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {clipped_summary}")
+                    }
+                ),
+            });
+            if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+            }
+        }
+    }
+
+    /// Run one Goal Director evaluation sweep (zero-LLM pre-gate unless `force=true`, then live Goal Director AI).
+    pub async fn trigger_goal_director_sweep(
+        &self,
+        reason: &str,
+        force: bool,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<serde_json::Value> {
+        let Ok(_guard) = self.goal_sweep_lock.try_lock() else {
+            return Ok(json!({
+                "ran": false,
+                "reason": "Goal Director sweep already in progress",
+            }));
+        };
+
+        let cfg = self.goal_director_config();
+        let goals = self.daemon_store.list_global_goals()?;
+        let active_goals: Vec<&GlobalGoalDto> = goals
+            .iter()
+            .filter(|g| g.status == GlobalGoalStatus::Active)
+            .collect();
+        if active_goals.is_empty() {
+            return Ok(json!({
+                "ran": false,
+                "reason": "No active Global Goals configured yet",
+            }));
+        }
+
+        let in_flight = self.daemon_store.active_or_pending_goal_dispatches()?;
+        if !force && in_flight.len() >= cfg.max_concurrent_goal_runs as usize {
+            return Ok(json!({
+                "ran": false,
+                "reason": format!(
+                    "Already at max_concurrent_goal_runs ({}/{})",
+                    in_flight.len(),
+                    cfg.max_concurrent_goal_runs
+                ),
+            }));
+        }
+
+        let (cluster_idle, idle_secs, active_builders) = self.cluster_idle_snapshot().await;
+        if !force && !cluster_idle && !cfg.allow_busy_projects {
+            return Ok(json!({
+                "ran": false,
+                "reason": format!(
+                    "Cluster is not idle yet (active_builders={active_builders}, idle_secs={idle_secs}s < {}s)",
+                    cfg.idle_grace_secs
+                ),
+            }));
+        }
+
+        // Refresh quotas so daily usage history & live reset countdowns are fresh.
+        let quotas = self.inspect_subscription_quotas(true).await;
+        let analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
+        let has_headroom = analytics
+            .pace_insights
+            .iter()
+            .any(|p| p.above_reserve_floor);
+        if !force && !has_headroom {
+            let mut next_cfg = self.goal_director_config();
+            next_cfg.last_evaluation_at = Some(Utc::now());
+            next_cfg.next_evaluation_at = Some(
+                Utc::now() + chrono::Duration::seconds(next_cfg.evaluation_interval_secs as i64),
+            );
+            next_cfg.last_decision_summary = Some(format!(
+                "No subscription provider currently above {:.0}% reserve floor",
+                cfg.reserve_floor_percent
+            ));
+            let _ = self.update_goal_director_config(next_cfg);
+            return Ok(json!({
+                "ran": false,
+                "reason": "No provider window currently above reserve floor",
+            }));
+        }
+
+        let Some(gd_harness) = self.resolve_live_goal_director_harness() else {
+            return Err(RuntimeError::Internal(
+                "Goal Director live LLM is not configured on this runtime".to_string(),
+            ));
+        };
+
+        let run_id = format!("gd-sweep-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let _ = self.emit_event(DaemonEvent::GoalDirectorRunStatus {
+            run_id: run_id.clone(),
+            status: "started".to_string(),
+            summary: format!("Evaluating daily quota pace & Global Goals ({reason})"),
+            provider: None,
+            model: gd_harness.resolved_model_name(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+
+        let started_before = self.daemon_store.list_goal_dispatches(5)?.first().map(|d| d.id.clone());
+        let res = gd_harness
+            .run_autonomous_sweep(run_id.clone(), reason, force, events)
+            .await;
+
+        let now = Utc::now();
+        match res {
+            Ok(out) => {
+                if out.input_tokens > 0 || out.output_tokens > 0 {
+                    let _ = self.emit_event(DaemonEvent::LlmUsageRecorded {
+                        call_id: run_id.clone(),
+                        lane: "goal_director".to_string(),
+                        project_id: None,
+                        source_label: "Goal Director".to_string(),
+                        model: out.model.clone(),
+                        input_tokens: out.input_tokens,
+                        output_tokens: out.output_tokens,
+                        cached_input_tokens: 0,
+                    });
+                }
+                let mut updated_cfg = self.goal_director_config();
+                updated_cfg.last_evaluation_at = Some(now);
+                if updated_cfg.next_evaluation_at.is_none_or(|t| t <= now) {
+                    updated_cfg.next_evaluation_at = Some(
+                        now + chrono::Duration::seconds(updated_cfg.evaluation_interval_secs as i64),
+                    );
+                }
+                if !out.content.trim().is_empty() {
+                    updated_cfg.last_decision_summary =
+                        Some(out.content.trim().chars().take(280).collect());
+                }
+                let _ = self.update_goal_director_config(updated_cfg);
+
+                let staged_dispatch = self
+                    .daemon_store
+                    .list_goal_dispatches(5)
+                    .ok()
+                    .and_then(|list| list.into_iter().next())
+                    .filter(|d| Some(&d.id) != started_before.as_ref());
+
+                let _ = self.emit_event(DaemonEvent::GoalDirectorRunStatus {
+                    run_id: run_id.clone(),
+                    status: "completed".to_string(),
+                    summary: out.content.clone(),
+                    provider: staged_dispatch.as_ref().map(|d| d.provider.clone()),
+                    model: out.model.clone(),
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                });
+
+                Ok(json!({
+                    "ran": true,
+                    "run_id": run_id,
+                    "summary": out.content,
+                    "staged_dispatch": staged_dispatch,
+                    "model": out.model,
+                    "input_tokens": out.input_tokens,
+                    "output_tokens": out.output_tokens,
+                    "tool_calls_executed": out.tool_calls_executed,
+                }))
+            }
+            Err(err) => {
+                let mut updated_cfg = self.goal_director_config();
+                updated_cfg.last_evaluation_at = Some(now);
+                updated_cfg.next_evaluation_at = Some(
+                    now + chrono::Duration::seconds(updated_cfg.evaluation_interval_secs as i64),
+                );
+                updated_cfg.last_decision_summary = Some(format!("Sweep failed: {err}"));
+                let _ = self.update_goal_director_config(updated_cfg);
+                let _ = self.emit_event(DaemonEvent::GoalDirectorRunStatus {
+                    run_id: run_id.clone(),
+                    status: "failed".to_string(),
+                    summary: err.to_string(),
+                    provider: None,
+                    model: gd_harness.resolved_model_name(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+                Err(RuntimeError::Internal(format!(
+                    "Goal Director sweep failed: {err}"
+                )))
+            }
+        }
     }
 
     /// Wake `System Ops` (`lane_ops`) in **strictly advisory mode** after the zero-LLM
@@ -4060,6 +4952,7 @@ impl AnvilRuntime {
                     .unwrap_or("local_chat")
                     .to_string();
 
+                let is_user_msg = sender_enum == Sender::User;
                 let mut inbound = InboundMessage::new(sender_enum, trimmed)
                     .with_metadata("destination", json!(&dest_key))
                     .with_metadata("origin_node", json!(self.identity.node_id.as_str()));
@@ -4075,6 +4968,10 @@ impl AnvilRuntime {
                     .filter(|s| !s.is_empty())
                 {
                     inbound = inbound.with_metadata("target_worker", json!(host));
+                }
+
+                if is_user_msg {
+                    self.mark_user_activity();
                 }
 
                 match self.ingress().ingest(inbound).await {
@@ -4701,6 +5598,70 @@ impl AnvilRuntime {
                 let snap = self.inspect_node_resources(target_node.as_deref()).await;
                 DaemonWireFrame::ok(req_id, ClientResponsePayload::NodeResources(snap))
             }
+            ClientRequest::GetGoalDirectorOverview { days } => {
+                let overview = self.goal_director_overview(days).await;
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::GoalDirectorOverview(overview),
+                )
+            }
+            ClientRequest::UpsertGlobalGoal { goal } => match self.upsert_global_goal(goal) {
+                Ok(saved) => DaemonWireFrame::ok(req_id, ClientResponsePayload::GlobalGoal(saved)),
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::DeleteGlobalGoal { goal_id } => {
+                match self.delete_global_goal(&goal_id) {
+                    Ok(true) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Ack {
+                            message: format!("deleted Global Goal `{goal_id}`"),
+                        },
+                    ),
+                    Ok(false) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("Global Goal `{goal_id}` not found"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::UpdateGoalDirectorConfig { config } => {
+                let saved = self.update_goal_director_config(config);
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::GoalDirectorConfig(saved))
+            }
+            ClientRequest::TriggerGoalDirectorSweep { reason, force } => {
+                let why = reason.as_deref().unwrap_or("manual_trigger");
+                match self.trigger_goal_director_sweep(why, force, None).await {
+                    Ok(val) => DaemonWireFrame::ok(req_id, ClientResponsePayload::Json(val)),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::VetoGoalDispatch {
+                dispatch_id,
+                reason,
+            } => match self.veto_goal_dispatch(&dispatch_id, reason).await {
+                Ok(updated) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::GoalDispatch(updated))
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::ExecuteGoalDispatchNow { dispatch_id } => {
+                match self.execute_goal_dispatch_now(&dispatch_id).await {
+                    Ok(updated) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::GoalDispatch(updated))
+                    }
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::GetDailyUsageAnalytics { days } => {
+                let analytics = self.daily_usage_analytics(days, None).await;
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::DailyUsageAnalytics(analytics),
+                )
+            }
             ClientRequest::EnqueueWork {
                 project_id,
                 title,
@@ -5139,6 +6100,7 @@ impl AnvilRuntime {
                     "scheduler" => ProjectSignalSourceKind::Scheduler,
                     "agent" => ProjectSignalSourceKind::Agent,
                     "system_ops" => ProjectSignalSourceKind::SystemOps,
+                    "goal_director" => ProjectSignalSourceKind::GoalDirector,
                     _ => ProjectSignalSourceKind::Listener,
                 };
                 let resolved_profile_id = profile_id
@@ -5887,6 +6849,21 @@ impl AnvilRuntime {
             composable_contexts_json,
             building_models: self.building_models_snapshot(),
             burst_config: Some(self.current_burst_snapshot()),
+            global_goals_json: self
+                .daemon_store
+                .list_global_goals()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|g| serde_json::to_value(g).ok())
+                .collect(),
+            goal_dispatches_json: self
+                .daemon_store
+                .list_goal_dispatches(100)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|d| serde_json::to_value(d).ok())
+                .collect(),
+            goal_director_config: Some(self.goal_director_config()),
         })
     }
 
@@ -6018,6 +6995,22 @@ impl AnvilRuntime {
         }
         for pending in snapshot.pending_replies {
             let _ = self.daemon_store.upsert_pending_reply(&pending);
+        }
+        for raw_goal in snapshot.global_goals_json {
+            if let Ok(goal) = serde_json::from_value::<GlobalGoalDto>(raw_goal) {
+                let _ = self.daemon_store.upsert_global_goal(goal);
+            }
+        }
+        for raw_dispatch in snapshot.goal_dispatches_json {
+            if let Ok(dispatch) = serde_json::from_value::<GoalDispatchDto>(raw_dispatch) {
+                let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+            }
+        }
+        if let Some(gd_cfg) = snapshot.goal_director_config {
+            *self
+                .goal_director_config
+                .write()
+                .expect("goal_director_config lock") = gd_cfg.clamped();
         }
         if !snapshot.building_models.is_empty() {
             let restored = self.apply_building_models_state(snapshot.building_models);
@@ -6248,6 +7241,27 @@ impl AnvilRuntime {
             }
             DaemonEvent::BrowserHandoffUpdated { session } => {
                 self.browser.upsert_handoff(session.clone()).await;
+            }
+            DaemonEvent::GlobalGoalUpdated { goal } => {
+                let _ = self.daemon_store.upsert_global_goal(goal.clone());
+            }
+            DaemonEvent::GlobalGoalDeleted { goal_id } => {
+                let _ = self.daemon_store.delete_global_goal(goal_id);
+            }
+            DaemonEvent::GoalDirectorConfigUpdated { config } => {
+                let clamped = config.clone().clamped();
+                *self
+                    .goal_director_config
+                    .write()
+                    .expect("goal_director_config lock") = clamped.clone();
+                if let Ok(raw) = serde_json::to_string(&clamped) {
+                    let _ = self
+                        .daemon_store
+                        .set_meta("runtime:goal_director_config_json", &raw);
+                }
+            }
+            DaemonEvent::GoalDispatchUpdated { dispatch } => {
+                let _ = self.daemon_store.upsert_goal_dispatch(dispatch);
             }
             _ => {}
         }
@@ -7133,6 +8147,97 @@ impl AnvilRuntime {
             }));
         }
 
+        // 5d. Zero-LLM Pre-Flight Veto Countdown Executor (Leader-only):
+        //     Executes staged `PendingVeto` Goal Director dispatches once their countdown expires,
+        //     re-checking project idle state & provider reserve floor immediately before dispatching.
+        {
+            let rt = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if !rt.leadership.is_leader() {
+                        continue;
+                    }
+                    let due = rt
+                        .daemon_store
+                        .due_pending_veto_dispatches(Utc::now())
+                        .unwrap_or_default();
+                    for dispatch in due {
+                        let _ = rt.dispatch_goal_to_project(dispatch, false).await;
+                    }
+                }
+            }));
+        }
+
+        // 5e. Dynamic Quota-Aware Goal Director Evaluation Loop (Leader-only):
+        //     Runs a lightweight 0-LLM pre-gate (enabled, active Global Goals, idle cluster,
+        //     headroom above reserve floor, evaluation cadence / dynamic next_evaluation_at)
+        //     before waking `HarnessGoalDirectorAgent` to analyze daily usage & reset windows.
+        if self.enable_live_llm {
+            let rt = self.clone();
+            let ev_tx = floor_events_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if !rt.leadership.is_leader() {
+                        continue;
+                    }
+                    let cfg = rt.goal_director_config();
+                    if !cfg.enabled {
+                        continue;
+                    }
+                    let now = Utc::now();
+                    let due = match cfg.next_evaluation_at {
+                        Some(next_at) => now >= next_at,
+                        None => match cfg.last_evaluation_at {
+                            Some(last_at) => {
+                                now.signed_duration_since(last_at).num_seconds()
+                                    >= cfg.evaluation_interval_secs as i64
+                            }
+                            None => true,
+                        },
+                    };
+                    if !due {
+                        continue;
+                    }
+                    let has_active_goals = rt
+                        .daemon_store
+                        .list_global_goals()
+                        .ok()
+                        .is_some_and(|gs| gs.iter().any(|g| g.status == GlobalGoalStatus::Active));
+                    if !has_active_goals {
+                        continue;
+                    }
+                    let in_flight = rt
+                        .daemon_store
+                        .active_or_pending_goal_dispatches()
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    if in_flight >= cfg.max_concurrent_goal_runs as usize {
+                        continue;
+                    }
+                    let (cluster_idle, _idle_secs, _active_builders) =
+                        rt.cluster_idle_snapshot().await;
+                    if !cluster_idle && !cfg.allow_busy_projects {
+                        continue;
+                    }
+                    let _ = rt
+                        .trigger_goal_director_sweep(
+                            "scheduled_idle_quota_check",
+                            false,
+                            Some(&ev_tx),
+                        )
+                        .await;
+                }
+            }));
+        }
+
         // 6. OutboundChatBus -> durable `OutboundDelivered` + notification hooks + VizTelemetry.
         {
             let mut out_rx = self.outbound_bus().subscribe();
@@ -7309,6 +8414,19 @@ impl AnvilRuntime {
                     },
                 });
             }
+            CategorizerEvent::FactoryCapabilityStarted {
+                factory_id,
+                capability_name,
+                ..
+            } if factory_id == "goal_director" => {
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: "local_chat".to_string(),
+                    project_id: None,
+                    activity: ChatActivityState::Thinking {
+                        summary: format!("Goal Director ({capability_name})"),
+                    },
+                });
+            }
             CategorizerEvent::ProjectToolCallStarted {
                 project_id,
                 tool_name,
@@ -7355,6 +8473,7 @@ impl AnvilRuntime {
                         "general" => "General Q".to_string(),
                         "unsure" => "Lookback ?".to_string(),
                         "system_ops" => "System Ops".to_string(),
+                        "goal_director" => "Goal Director".to_string(),
                         "discovery" => "Project Discovery".to_string(),
                         other => other.to_string(),
                     };
@@ -7569,23 +8688,37 @@ impl AnvilRuntime {
                 work_item,
             } => {
                 let is_completed = work_item.status == anvil_projects::WorkItemStatus::Completed;
+                let wi_id_str = work_item.id.to_string();
+                let wi_title = work_item.title.clone();
+                let wi_prompt = work_item.prompt.clone();
+                let wi_summary = work_item
+                    .result_summary
+                    .clone()
+                    .or_else(|| work_item.progress_note.clone())
+                    .unwrap_or_default();
                 let rev = self.project_revision(&project_id).await;
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
-                    work_item_id: work_item.id.to_string(),
+                    work_item_id: wi_id_str.clone(),
                     title: work_item.title,
                     status: work_item.status.as_str().to_string(),
                     priority: work_item.priority,
-                    summary: work_item
-                        .result_summary
-                        .or(work_item.progress_note)
-                        .unwrap_or_default(),
+                    summary: wi_summary.clone(),
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
                     agent_name: work_item.agent_name,
                     origin: work_item.origin,
                 });
                 if is_completed {
+                    self.reconcile_goal_dispatch_from_work_event(
+                        &project_id,
+                        &wi_id_str,
+                        &wi_title,
+                        &wi_prompt,
+                        true,
+                        &wi_summary,
+                    )
+                    .await;
                     self.check_stack_drained_listeners(&project_id).await;
                 }
             }
@@ -7594,38 +8727,62 @@ impl AnvilRuntime {
                 work_item,
                 reason,
             } => {
+                let wi_id_str = work_item.id.to_string();
+                let wi_title = work_item.title.clone();
+                let wi_prompt = work_item.prompt.clone();
                 let rev = self.project_revision(&project_id).await;
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
-                    work_item_id: work_item.id.to_string(),
+                    work_item_id: wi_id_str.clone(),
                     title: work_item.title,
                     status: work_item.status.as_str().to_string(),
                     priority: work_item.priority,
-                    summary: reason,
+                    summary: reason.clone(),
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
                     agent_name: work_item.agent_name,
                     origin: work_item.origin,
                 });
+                self.reconcile_goal_dispatch_from_work_event(
+                    &project_id,
+                    &wi_id_str,
+                    &wi_title,
+                    &wi_prompt,
+                    false,
+                    &reason,
+                )
+                .await;
             }
             ProjectEvent::WorkFailed {
                 project_id,
                 work_item,
                 error,
             } => {
+                let wi_id_str = work_item.id.to_string();
+                let wi_title = work_item.title.clone();
+                let wi_prompt = work_item.prompt.clone();
                 let rev = self.project_revision(&project_id).await;
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
-                    work_item_id: work_item.id.to_string(),
+                    work_item_id: wi_id_str.clone(),
                     title: work_item.title,
                     status: work_item.status.as_str().to_string(),
                     priority: work_item.priority,
-                    summary: error,
+                    summary: error.clone(),
                     stack_revision: rev,
                     prompt: Some(work_item.prompt),
                     agent_name: work_item.agent_name,
                     origin: work_item.origin,
                 });
+                self.reconcile_goal_dispatch_from_work_event(
+                    &project_id,
+                    &wi_id_str,
+                    &wi_title,
+                    &wi_prompt,
+                    false,
+                    &error,
+                )
+                .await;
             }
             ProjectEvent::WorkProgressUpdated {
                 project_id,
@@ -8248,6 +9405,7 @@ struct ResolvedAiComponents {
     composer: Option<Arc<dyn OutboundComposer>>,
     discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops: Option<Arc<dyn SystemOpsAgent>>,
+    goal_director: Option<Arc<dyn GoalDirectorAgent>>,
     shared_model: Option<harness::prelude::FallbackModel>,
     building_models: Option<BuildingModelRegistry>,
     llm_status: LlmProviderStatus,
@@ -8265,6 +9423,8 @@ fn build_pipeline_on_existing_bus(
     outbound_bus: OutboundChatBus,
 ) -> (Option<BurstPipeline>, Option<Arc<dyn ProjectStackOrganizer>>) {
     let final_system_ops: Option<Arc<dyn SystemOpsAgent>> = runtime.resolve_system_ops_agent();
+    let final_goal_director: Option<Arc<dyn GoalDirectorAgent>> =
+        runtime.resolve_goal_director_agent();
 
     let pm_ops_bridge: Option<Arc<dyn ProjectSystemOpsPort>> = final_system_ops
         .as_ref()
@@ -8320,6 +9480,9 @@ fn build_pipeline_on_existing_bus(
         }
         if let Some(ops) = final_system_ops.clone() {
             pipe = pipe.with_system_ops_agent(ops);
+        }
+        if let Some(gd) = final_goal_director.clone() {
+            pipe = pipe.with_goal_director_agent(gd);
         }
         pipe
     });
@@ -8379,6 +9542,7 @@ fn resolve_ai_components(
     comp_ov: Option<Arc<dyn OutboundComposer>>,
     disc_ov: Option<Arc<dyn ProjectDiscoverer>>,
     ops_ov: Option<Arc<dyn SystemOpsAgent>>,
+    gd_ov: Option<Arc<dyn GoalDirectorAgent>>,
     history: Arc<dyn HistoryStore>,
     _workers: WorkerRegistry,
     initial_building_models: BTreeMap<String, String>,
@@ -8391,6 +9555,7 @@ fn resolve_ai_components(
             composer: comp_ov,
             discoverer: disc_ov,
             system_ops: ops_ov,
+            goal_director: gd_ov,
             shared_model: None,
             building_models: None,
             llm_status: LlmProviderStatus {
@@ -8439,6 +9604,7 @@ fn resolve_ai_components(
                 composer: Some(comp),
                 discoverer: disc,
                 system_ops: ops_ov,
+                goal_director: gd_ov,
                 shared_model: Some(model),
                 building_models: Some(bm),
                 llm_status: status,
@@ -8451,6 +9617,7 @@ fn resolve_ai_components(
             composer: comp_ov,
             discoverer: disc_ov,
             system_ops: ops_ov,
+            goal_director: gd_ov,
             shared_model: None,
             building_models: None,
             llm_status: LlmProviderStatus {
@@ -8495,6 +9662,32 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
                     })
                     .collect(),
             }),
+            ChatWidget::GoalDispatchNotice(n) => {
+                let status = match n.status.as_str() {
+                    "awaiting_approval" => GoalDispatchStatus::AwaitingApproval,
+                    "dispatched" => GoalDispatchStatus::Dispatched,
+                    "completed" => GoalDispatchStatus::Completed,
+                    "failed" => GoalDispatchStatus::Failed,
+                    "vetoed" => GoalDispatchStatus::Vetoed,
+                    "skipped" => GoalDispatchStatus::Skipped,
+                    _ => GoalDispatchStatus::PendingVeto,
+                };
+                ChatWidgetDto::GoalDispatchNotice(GoalDispatchNoticeDto {
+                    dispatch_id: n.dispatch_id,
+                    goal_id: n.goal_id,
+                    goal_title: n.goal_title,
+                    project_id: n.project_id,
+                    title: n.title,
+                    provider: n.provider,
+                    required_harness: n.required_harness,
+                    required_model: n.required_model,
+                    rationale: n.rationale,
+                    status,
+                    execute_at: n.execute_at,
+                    remaining_percent_label: n.remaining_percent_label,
+                    reset_countdown_label: n.reset_countdown_label,
+                })
+            }
         })
         .collect();
     let requires_reply = delivery.items.iter().any(|i| i.requires_reply);
@@ -8595,7 +9788,31 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::UpsertComposableContext { .. }
             | ClientRequest::DeleteComposableContext { .. }
             | ClientRequest::UpdateProjectContextConfig { .. }
+            | ClientRequest::UpsertGlobalGoal { .. }
+            | ClientRequest::DeleteGlobalGoal { .. }
+            | ClientRequest::UpdateGoalDirectorConfig { .. }
+            | ClientRequest::TriggerGoalDirectorSweep { .. }
+            | ClientRequest::VetoGoalDispatch { .. }
+            | ClientRequest::ExecuteGoalDispatchNow { .. }
     )
+}
+
+fn format_short_duration_secs(secs: u64) -> String {
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 && s == 0 {
+        format!("{m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
 }
 
 fn retag_cached_response(mut cached: DaemonWireFrame, new_req_id: String) -> DaemonWireFrame {

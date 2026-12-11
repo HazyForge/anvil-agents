@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::cursor::{ClientSurface, EventCursor};
+use crate::goals::GoalDispatchNoticeDto;
 use crate::node::NodeId;
 
 /// One app-verified task row rendered inside a multi-item inline queue receipt.
@@ -39,6 +40,7 @@ pub struct ChatReceiptDto {
 #[serde(tag = "widget", rename_all = "snake_case")]
 pub enum ChatWidgetDto {
     QueueReceipt(ChatReceiptDto),
+    GoalDispatchNotice(GoalDispatchNoticeDto),
 }
 
 /// Compact metadata describing one upstream agent item folded into an outbound delivery.

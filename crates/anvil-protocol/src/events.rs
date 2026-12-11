@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::browser::BrowserHandoffSessionDto;
 use crate::chat::{ChatActivityState, ChatDeliveryItemDto, ChatWidgetDto};
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
+use crate::goals::{GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto};
 use crate::node::{NodeId, NodeRole, PeerInfo};
 use crate::ops::{OpsCodeLanguage, OpsStreamKind};
 
@@ -505,6 +506,33 @@ pub enum DaemonEvent {
     BuildingModelsUpdated {
         models: BTreeMap<String, String>,
     },
+
+    // --- Global Goals & Goal Director ---
+    GlobalGoalUpdated {
+        goal: GlobalGoalDto,
+    },
+    GlobalGoalDeleted {
+        goal_id: String,
+    },
+    GoalDirectorConfigUpdated {
+        config: GoalDirectorConfigDto,
+    },
+    GoalDispatchUpdated {
+        dispatch: GoalDispatchDto,
+    },
+    GoalDirectorRunStatus {
+        run_id: String,
+        status: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+    },
 }
 
 impl DaemonEvent {
@@ -531,7 +559,12 @@ impl DaemonEvent {
             | Self::ReadOnlyPmConsultUpdated { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::WorkspaceReplicated { .. }
-            | Self::KbDocWritten { .. } => SubscriptionTopic::Projects,
+            | Self::KbDocWritten { .. }
+            | Self::GlobalGoalUpdated { .. }
+            | Self::GlobalGoalDeleted { .. }
+            | Self::GoalDirectorConfigUpdated { .. }
+            | Self::GoalDispatchUpdated { .. }
+            | Self::GoalDirectorRunStatus { .. } => SubscriptionTopic::Projects,
 
             Self::BuilderThreadChanged { .. }
             | Self::BuilderToolActivity { .. }

@@ -104,6 +104,15 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/profiles", get(list_profiles))
         .route("/v1/quotas", get(inspect_quotas))
         .route("/v1/resources", get(inspect_resources))
+        .route("/v1/goals", get(get_goals_overview).post(upsert_goal_http))
+        .route("/v1/goals/config", post(update_goal_config_http))
+        .route("/v1/goals/sweep", post(trigger_goal_sweep_http))
+        .route("/v1/goals/dispatches/{id}/veto", post(veto_goal_dispatch_http))
+        .route(
+            "/v1/goals/dispatches/{id}/run-now",
+            post(execute_goal_dispatch_http),
+        )
+        .route("/v1/usage/daily", get(get_daily_usage_http))
         .route("/v1/browser/handoffs", get(list_browser_handoffs))
         .route("/v1/browser/handoffs/{id}/frame", get(browser_handoff_frame))
         .route("/v1/browser/handoffs/{id}/input", post(browser_handoff_input))
@@ -1611,5 +1620,179 @@ async fn peer_telemetry(
     (
         StatusCode::OK,
         Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DaysQuery {
+    #[serde(default)]
+    days: Option<u32>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn get_goals_overview(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let ov = state
+        .mesh
+        .runtime()
+        .goal_director_overview(q.days.unwrap_or(7))
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(ov).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn upsert_goal_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+    Json(goal): Json<anvil_protocol::GlobalGoalDto>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    match state.mesh.runtime().upsert_global_goal(goal) {
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn update_goal_config_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+    Json(cfg): Json<anvil_protocol::GoalDirectorConfigDto>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let saved = state.mesh.runtime().update_goal_director_config(cfg);
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SweepBody {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn trigger_goal_sweep_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+    Json(body): Json<SweepBody>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    match state
+        .mesh
+        .runtime()
+        .trigger_goal_director_sweep(
+            body.reason.as_deref().unwrap_or("http_trigger"),
+            body.force,
+            None,
+        )
+        .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct VetoBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn veto_goal_dispatch_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<VetoBody>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    match state.mesh.runtime().veto_goal_dispatch(&id, body.reason).await {
+        Ok(d) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(d).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn execute_goal_dispatch_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    match state.mesh.runtime().execute_goal_dispatch_now(&id).await {
+        Ok(d) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(d).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn get_daily_usage_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    let analytics = state
+        .mesh
+        .runtime()
+        .daily_usage_analytics(q.days.unwrap_or(7), None)
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(analytics).unwrap_or_else(|_| json!({}))),
     )
 }

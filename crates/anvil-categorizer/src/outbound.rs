@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anvil_messages::{HistoryStore, InboundMessage, Sender, StoredMessage};
-use anvil_projects::{LeaseState, ProjectId, ProjectRegistry};
+use anvil_projects::{LeaseState, ProjectId, ProjectRegistry, WorkItemId, WorkItemStatus};
 use anvil_tools::{HarnessFactoryId, OutboundComposerCapability};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -39,9 +39,10 @@ Strict rules:
 6. Inline `receipts` decision:
    - You may ONLY emit a receipt referencing an `anchor_id` explicitly listed under `App-Verified Receipt Anchors` below.
    - If NO anchors are provided (e.g., independent worker progress/blockers, Q&A, or clarifications), ALWAYS return `"receipts": []`.
-   - When an anchor confirms a newly queued / active / waiting goal, emit ONE crisp receipt for that `anchor_id` (short `goal` <= 72 chars + 1-sentence `understood` <= 160 chars) and keep `text` concise so it complements rather than repeats the card.
-   - When an anchor lists multiple parallel or queued `tasks`, make sure `goal` and `understood` reflect ALL of those tasks together (not just one of them).
-   - For minor steering/amendment updates (`is_update=true`) where a card would add noise, prefer concise plain text with `"receipts": []` unless scope materially changed.
+   - When an anchor confirms a newly queued / active / waiting goal OR a `verified_status="completed"` goal, emit ONE crisp receipt for that `anchor_id` (short `goal` <= 72 chars + 1-sentence `understood` <= 160 chars) and keep `text` concise so it complements rather than repeats the card.
+   - For `verified_status="completed"` anchors, ALWAYS emit the completion receipt closing out the task (even when `is_update=true` supersedes the earlier queued receipt).
+   - When an anchor lists multiple parallel, queued, or completed `tasks`, make sure `goal` and `understood` reflect ALL of those tasks together (not just one of them).
+   - For minor steering/amendment updates (`verified_status="updated"`, `is_update=true`) where a card would add noise, prefer concise plain text with `"receipts": []` unless scope materially changed.
    - Never contradict an anchor's verified status or next step."#;
 
 /// Typed classification for an outbound update published onto the shared [`OutboundChatBus`].
@@ -248,6 +249,7 @@ impl OutboundFacts {
 pub enum ReceiptActionKind {
     Enqueued,
     Updated,
+    Completed,
 }
 
 /// Internal producer claim hint attached ONLY after a committed `ProjectRegistry` mutation.
@@ -273,6 +275,8 @@ pub enum QueueReceiptStatus {
     /// Accepted onto `ProjectStack.queued`, waiting on a verified prerequisite
     /// (missing `git_repo`, paused builder, or `LeaseState::WaitingForUser`).
     WaitingToStart,
+    /// Verified completed on `ProjectRegistry` (closes out earlier queued/active receipt).
+    Completed,
 }
 
 impl QueueReceiptStatus {
@@ -282,6 +286,7 @@ impl QueueReceiptStatus {
             Self::InProgress => "in_progress",
             Self::Updated => "updated",
             Self::WaitingToStart => "waiting_to_start",
+            Self::Completed => "completed",
         }
     }
 
@@ -291,6 +296,7 @@ impl QueueReceiptStatus {
             Self::InProgress => "In progress",
             Self::Updated => "Updated",
             Self::WaitingToStart => "Queued · waiting",
+            Self::Completed => "Completed",
         }
     }
 }
@@ -324,11 +330,36 @@ pub struct ProjectQueueReceiptWidget {
     pub items: Vec<QueueReceiptItem>,
 }
 
+/// Inline interactive pre-flight notice widget emitted when the Goal Director stages a
+/// quota-driven work slice with a veto countdown (or approval prompt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalDispatchNoticeWidget {
+    pub dispatch_id: String,
+    pub goal_id: String,
+    pub goal_title: String,
+    pub project_id: String,
+    pub title: String,
+    pub provider: String,
+    pub required_harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
+    pub rationale: String,
+    /// `"pending_veto"`, `"awaiting_approval"`, `"dispatched"`, `"vetoed"`, etc.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_countdown_label: Option<String>,
+}
+
 /// Strictly typed outbound Chat widget union (pure inert data—zero executable UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatWidget {
     ProjectQueueReceipt(ProjectQueueReceiptWidget),
+    GoalDispatchNotice(GoalDispatchNoticeWidget),
 }
 
 /// Server-only dedup & goal-memory record persisted in `StoredMessage.metadata["receipt_ledger"]`.
@@ -340,6 +371,8 @@ pub struct ReceiptLedgerEntry {
     pub goal: String,
     pub work_ids: Vec<String>,
     pub stack_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<QueueReceiptStatus>,
 }
 
 /// OpenAI `strict: true` receipt draft emitted by the Output Bus AI Composer.
@@ -437,6 +470,164 @@ impl StackReceiptVerifier for ProjectRegistry {
         let leases = self.list_active_leases(&pid).await.unwrap_or_default();
 
         let active_items = snap.stack.all_active();
+
+        if hint.action == ReceiptActionKind::Completed {
+            let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+            let mut completed_items = Vec::new();
+            for raw_id in &hint.work_ids {
+                let id_str = raw_id.trim();
+                if id_str.is_empty() || !seen_ids.insert(id_str.to_string()) {
+                    continue;
+                }
+                let wid = WorkItemId::new(id_str);
+                if let Ok(Some(item)) = self.store().get_work_item(&pid, &wid).await
+                    && item.status == WorkItemStatus::Completed
+                {
+                    completed_items.push(item);
+                }
+            }
+
+            // Fail closed: never mint a completion receipt unless at least one hinted work item
+            // is genuinely verified `Completed` in `ProjectRegistry`.
+            if completed_items.is_empty() {
+                return None;
+            }
+
+            let mut verified_ids: Vec<String> = completed_items
+                .iter()
+                .map(|w| w.id.to_string())
+                .collect();
+            verified_ids.sort();
+            verified_ids.dedup();
+
+            let mut waiting_work_ids: BTreeSet<String> = BTreeSet::new();
+            for lease in &leases {
+                if lease.state == LeaseState::WaitingForUser {
+                    for wid in &lease.claimed_work_ids {
+                        waiting_work_ids.insert(wid.to_string());
+                    }
+                }
+            }
+            let lease_waiting = leases
+                .iter()
+                .any(|l| l.state == LeaseState::WaitingForUser);
+            let git_missing = snap.project.properties.git_repo.is_missing();
+            let paused = snap.project.properties.builder_paused;
+            let total_active = active_items.len();
+            let total_queued = snap.stack.queued.len();
+
+            let mut verified_items: Vec<QueueReceiptItem> =
+                Vec::with_capacity(completed_items.len() + total_active + total_queued);
+            for done in &completed_items {
+                let title = sanitize_plain_text(&done.title, 84);
+                if !title.is_empty() {
+                    verified_items.push(QueueReceiptItem {
+                        title,
+                        status: QueueReceiptStatus::Completed,
+                    });
+                }
+            }
+            for active in &active_items {
+                let title = sanitize_plain_text(&active.title, 84);
+                if title.is_empty() {
+                    continue;
+                }
+                let item_status = if waiting_work_ids.contains(active.id.as_str())
+                    || (lease_waiting && waiting_work_ids.is_empty())
+                {
+                    QueueReceiptStatus::WaitingToStart
+                } else {
+                    QueueReceiptStatus::InProgress
+                };
+                verified_items.push(QueueReceiptItem {
+                    title,
+                    status: item_status,
+                });
+            }
+            for queued in &snap.stack.queued {
+                let title = sanitize_plain_text(&queued.title, 84);
+                if title.is_empty() {
+                    continue;
+                }
+                let item_status = if git_missing || paused {
+                    QueueReceiptStatus::WaitingToStart
+                } else {
+                    QueueReceiptStatus::Queued
+                };
+                verified_items.push(QueueReceiptItem {
+                    title,
+                    status: item_status,
+                });
+            }
+
+            let next_step = if total_active >= 2 {
+                if total_queued > 0 {
+                    format!(
+                        "Continuing with {total_active} active tasks ({total_queued} more queued)"
+                    )
+                } else {
+                    format!("Continuing with {total_active} active tasks")
+                }
+            } else if total_active == 1 {
+                let active_title = active_items
+                    .first()
+                    .map(|w| sanitize_plain_text(&w.title, 64))
+                    .unwrap_or_default();
+                if !active_title.is_empty() {
+                    if total_queued > 0 {
+                        format!("Continuing: {active_title} ({total_queued} more queued)")
+                    } else {
+                        format!("Continuing: {active_title}")
+                    }
+                } else if total_queued > 0 {
+                    format!("Continuing with active work ({total_queued} more queued)")
+                } else {
+                    "Continuing with active work".to_string()
+                }
+            } else if total_queued > 0 {
+                let next_title = snap
+                    .stack
+                    .queued
+                    .first()
+                    .map(|w| sanitize_plain_text(&w.title, 64))
+                    .unwrap_or_default();
+                if paused {
+                    format!("Project paused ({total_queued} queued)")
+                } else if !next_title.is_empty() {
+                    if total_queued > 1 {
+                        format!("Up next: {next_title} (+{} more)", total_queued - 1)
+                    } else {
+                        format!("Up next: {next_title}")
+                    }
+                } else {
+                    format!("{total_queued} queued task(s) up next")
+                }
+            } else {
+                "All caught up — no remaining queued tasks".to_string()
+            };
+
+            let active_goal_hint = Some(
+                completed_items
+                    .iter()
+                    .map(|w| sanitize_plain_text(&w.title, 64))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+            )
+            .filter(|s| !s.is_empty());
+
+            return Some(VerifiedProjectStackInfo {
+                project_id: snap.project.id.to_string(),
+                project_name: snap.project.name,
+                stack_revision: snap.project.stack_revision,
+                verified_open_work_ids: verified_ids,
+                verified_items,
+                status: QueueReceiptStatus::Completed,
+                next_step,
+                active_goal_hint,
+            });
+        }
+
         let mut open_set: BTreeSet<String> = BTreeSet::new();
         for active in &active_items {
             open_set.insert(active.id.to_string());
@@ -686,6 +877,10 @@ pub struct OutboundItem {
     /// Internal stack-acceptance hint verified against `ProjectRegistry` at flush time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_hint: Option<StackReceiptHint>,
+    /// Optional app-verified structured widgets attached directly by trusted runtime components
+    /// (e.g. Goal Director pre-flight veto countdown cards).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_widgets: Vec<ChatWidget>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -713,6 +908,7 @@ impl OutboundItem {
             destination: OutboundDestination::LocalChat,
             batchable: true,
             receipt_hint: None,
+            attached_widgets: Vec::new(),
             created_at: Utc::now(),
         }
     }
@@ -781,6 +977,11 @@ impl OutboundItem {
         self
     }
 
+    pub fn with_widget(mut self, widget: ChatWidget) -> Self {
+        self.attached_widgets.push(widget);
+        self
+    }
+
     pub fn with_requires_reply(mut self, requires_reply: bool) -> Self {
         self.requires_reply = requires_reply;
         self
@@ -814,6 +1015,8 @@ fn default_lane_for_source(src: &str) -> String {
         "general".to_string()
     } else if src == "lookback_ai" {
         "unsure".to_string()
+    } else if src.starts_with("goal_director") {
+        "goal_director".to_string()
     } else if src.starts_with("project:") {
         "project".to_string()
     } else {
@@ -1823,8 +2026,13 @@ async fn run_composer_and_deliver(
         Ok(composed) => {
             let actual_model = composed.model.or(configured_model);
             let content = composed.content.trim().to_string();
-            let (widgets, ledger_entries, anchors_rejected) =
+            let (mut widgets, ledger_entries, anchors_rejected) =
                 validate_and_assemble_widgets(&verified_anchors, &composed.receipt_drafts);
+            for item in &group {
+                for w in &item.attached_widgets {
+                    widgets.push(w.clone());
+                }
+            }
 
             let _ = events.send(OutboundBusEvent::ComposeCompleted {
                 batch_id: batch_id.clone(),
@@ -1902,8 +2110,20 @@ async fn run_composer_and_deliver(
                 &verified_anchors,
                 &scoped_project_goals,
             );
+            let (mut fallback_widgets, fallback_ledger) =
+                synthesize_completion_widgets(&verified_anchors);
+            for item in &group {
+                for w in &item.attached_widgets {
+                    fallback_widgets.push(w.clone());
+                }
+            }
             let stored = sink
-                .deliver_assistant_message(&destination, fallback_content, &[], &[])
+                .deliver_assistant_message(
+                    &destination,
+                    fallback_content,
+                    &fallback_widgets,
+                    &fallback_ledger,
+                )
                 .await
                 .ok()?;
 
@@ -1918,7 +2138,7 @@ async fn run_composer_and_deliver(
                 downgrade_reason: None,
                 anchors_offered,
                 anchors_rejected: 0,
-                widgets_emitted: 0,
+                widgets_emitted: fallback_widgets.len(),
                 requires_reply_preserved,
             };
 
@@ -1939,7 +2159,7 @@ async fn run_composer_and_deliver(
                 burst_id,
                 destination,
                 content: stored.content,
-                widgets: Vec::new(),
+                widgets: fallback_widgets,
                 telemetry,
             };
             let _ = events.send(OutboundBusEvent::BatchDelivered(delivery.clone()));
@@ -2092,9 +2312,9 @@ async fn build_verified_anchors(
         return Vec::new();
     };
 
-    // Fold all StackReceiptHints in this batch by project_id so multi-clause / multi-work-item
-    // bursts for the same project ALWAYS produce at most ONE verified receipt anchor.
-    let mut folded: BTreeMap<String, (Vec<String>, ReceiptActionKind, Option<String>)> =
+    // Fold all StackReceiptHints in this batch by `(project_id, is_completed)` so multi-clause /
+    // multi-work-item bursts produce at most ONE open-queue anchor and ONE completion anchor per project.
+    let mut folded: BTreeMap<(String, bool), (Vec<String>, ReceiptActionKind, Option<String>)> =
         BTreeMap::new();
     for item in group {
         let Some(hint) = &item.receipt_hint else {
@@ -2104,11 +2324,12 @@ async fn build_verified_anchors(
         if pid.is_empty() || hint.work_ids.is_empty() {
             continue;
         }
+        let is_completed = hint.action == ReceiptActionKind::Completed;
         let entry = folded
-            .entry(pid.to_string())
+            .entry((pid.to_string(), is_completed))
             .or_insert_with(|| (Vec::new(), hint.action, item.burst_id.clone()));
         entry.0.extend(hint.work_ids.iter().cloned());
-        if hint.action == ReceiptActionKind::Enqueued {
+        if !is_completed && hint.action == ReceiptActionKind::Enqueued {
             entry.1 = ReceiptActionKind::Enqueued;
         }
         if entry.2.is_none() {
@@ -2117,7 +2338,9 @@ async fn build_verified_anchors(
     }
 
     let mut anchors = Vec::new();
-    for (idx, (project_id, (work_ids, action, burst_id))) in folded.into_iter().enumerate() {
+    for (idx, ((project_id, is_completed), (work_ids, action, burst_id))) in
+        folded.into_iter().enumerate()
+    {
         let hint = StackReceiptHint {
             project_id: project_id.clone(),
             work_ids,
@@ -2132,6 +2355,7 @@ async fn build_verified_anchors(
             prev.project_id == verified.project_id
                 && prev.stack_revision == verified.stack_revision
                 && prev.work_ids == verified.verified_open_work_ids
+                && prev.status.is_none_or(|st| st == verified.status)
         });
         if exact_dup {
             continue;
@@ -2147,7 +2371,11 @@ async fn build_verified_anchors(
 
         let (status, supersedes_key, prior_goal) = match overlapping_prior {
             Some(prev) => (
-                QueueReceiptStatus::Updated,
+                if verified.status == QueueReceiptStatus::Completed {
+                    QueueReceiptStatus::Completed
+                } else {
+                    QueueReceiptStatus::Updated
+                },
                 Some(prev.receipt_key.clone()),
                 Some(prev.goal.clone()),
             ),
@@ -2157,12 +2385,14 @@ async fn build_verified_anchors(
         let key_basis = burst_id
             .filter(|b| !b.trim().is_empty())
             .unwrap_or_else(|| verified.verified_open_work_ids.join("+"));
+        let status_suffix = if is_completed { ":done" } else { "" };
         let receipt_key = format!(
-            "{}:{}:{}:r{}",
+            "{}:{}:{}:r{}{}",
             destination.key(),
             verified.project_id,
             key_basis,
-            verified.stack_revision
+            verified.stack_revision,
+            status_suffix
         );
 
         anchors.push(VerifiedReceiptAnchor {
@@ -2269,6 +2499,7 @@ fn validate_and_assemble_widgets(
             goal: goal.clone(),
             work_ids: anchor.verified_work_ids.clone(),
             stack_revision: anchor.stack_revision,
+            status: Some(anchor.status),
         });
 
         widgets.push(ChatWidget::ProjectQueueReceipt(ProjectQueueReceiptWidget {
@@ -2286,23 +2517,112 @@ fn validate_and_assemble_widgets(
         }));
     }
 
-    // Even if the model deliberately chose plain text (omitted an anchor), record the verified
-    // anchor's work_ids in `receipt_ledger` if it had a prior goal so future repeats stay deduped.
+    // For verified `Completed` anchors, always ensure a closed-out completion receipt is emitted
+    // (using app-verified goal/titles if the composer omitted the draft) so queued cards always
+    // come back completed. For non-completion anchors that the model deliberately omitted, still
+    // record `prior_goal` in `receipt_ledger` so future repeats stay deduped.
     for anchor in anchors {
-        if !seen_anchors.contains(&anchor.anchor_id)
-            && let Some(prev_goal) = &anchor.prior_goal
-        {
+        if seen_anchors.contains(&anchor.anchor_id) {
+            continue;
+        }
+        if anchor.status == QueueReceiptStatus::Completed {
+            let (widget, entry) = build_verified_completion_widget(anchor);
+            ledger.push(entry);
+            widgets.push(widget);
+        } else if let Some(prev_goal) = &anchor.prior_goal {
             ledger.push(ReceiptLedgerEntry {
                 receipt_key: anchor.receipt_key.clone(),
                 project_id: anchor.project_id.clone(),
                 goal: prev_goal.clone(),
                 work_ids: anchor.verified_work_ids.clone(),
                 stack_revision: anchor.stack_revision,
+                status: Some(anchor.status),
             });
         }
     }
 
     (widgets, ledger, rejected)
+}
+
+fn build_verified_completion_widget(
+    anchor: &VerifiedReceiptAnchor,
+) -> (ChatWidget, ReceiptLedgerEntry) {
+    let completed_titles: Vec<&str> = anchor
+        .verified_items
+        .iter()
+        .filter(|it| it.status == QueueReceiptStatus::Completed)
+        .map(|it| it.title.as_str())
+        .collect();
+    let raw_goal = anchor
+        .prior_goal
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            if completed_titles.len() == 1 {
+                Some(completed_titles[0].to_string())
+            } else if !completed_titles.is_empty() {
+                Some(format!(
+                    "Completed {} tasks on {}",
+                    completed_titles.len(),
+                    anchor.project_name
+                ))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| format!("Completed work on {}", anchor.project_name));
+    let goal = sanitize_plain_text(&raw_goal, 84);
+    let raw_understood = if completed_titles.len() == 1 {
+        format!("Finished {}.", completed_titles[0])
+    } else if completed_titles.len() > 1 {
+        format!(
+            "Finished {} verified tasks on {}.",
+            completed_titles.len(),
+            anchor.project_name
+        )
+    } else {
+        format!("Finished requested work on {}.", anchor.project_name)
+    };
+    let understood = sanitize_plain_text(&raw_understood, 180);
+
+    let entry = ReceiptLedgerEntry {
+        receipt_key: anchor.receipt_key.clone(),
+        project_id: anchor.project_id.clone(),
+        goal: goal.clone(),
+        work_ids: anchor.verified_work_ids.clone(),
+        stack_revision: anchor.stack_revision,
+        status: Some(anchor.status),
+    };
+    let widget = ChatWidget::ProjectQueueReceipt(ProjectQueueReceiptWidget {
+        version: 1,
+        receipt_key: anchor.receipt_key.clone(),
+        supersedes_key: anchor.supersedes_key.clone(),
+        project_id: anchor.project_id.clone(),
+        project_name: anchor.project_name.clone(),
+        status: QueueReceiptStatus::Completed,
+        goal,
+        understood,
+        next_step: anchor.next_step.clone(),
+        stack_revision: anchor.stack_revision,
+        items: anchor.verified_items.clone(),
+    });
+    (widget, entry)
+}
+
+fn synthesize_completion_widgets(
+    anchors: &[VerifiedReceiptAnchor],
+) -> (Vec<ChatWidget>, Vec<ReceiptLedgerEntry>) {
+    let mut widgets = Vec::new();
+    let mut ledger = Vec::new();
+    for anchor in anchors {
+        if anchor.status == QueueReceiptStatus::Completed {
+            let (w, e) = build_verified_completion_widget(anchor);
+            widgets.push(w);
+            ledger.push(e);
+        }
+    }
+    (widgets, ledger)
 }
 
 fn extract_receipt_ledger(history: &[StoredMessage]) -> Vec<ReceiptLedgerEntry> {

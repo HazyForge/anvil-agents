@@ -1858,3 +1858,303 @@ async fn telemetry_watch_config_persists_and_wakes_system_ops_in_advisory_mode()
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn daily_quota_usage_rollup_tracks_burn_deltas_resets_and_model_tokens() {
+    use anvil_protocol::{QuotaWindowDto, SubscriptionQuotaDto, SubscriptionQuotasSnapshot};
+    use anvil_runtime::DaemonStore;
+    use std::collections::BTreeMap;
+
+    let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+    let mk_snap = |rem: f64| SubscriptionQuotasSnapshot {
+        fetched_at: chrono::Utc::now().to_rfc3339(),
+        cached: false,
+        subscriptions: vec![SubscriptionQuotaDto {
+            provider: "anthropic-claude".into(),
+            display_name: "Anthropic Claude".into(),
+            harnesses: vec!["claude".into()],
+            plan: Some("max".into()),
+            account: None,
+            source_node: "ubuntu-wsl".into(),
+            status: "ok".into(),
+            windows: vec![QuotaWindowDto {
+                id: "claude-seven_day".into(),
+                label: "7-Day All Models".into(),
+                window: "weekly".into(),
+                remaining_percent: rem,
+                used_percent: 100.0 - rem,
+                resets_at: Some((chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339()),
+                reset_after_secs: Some(86_400),
+                limit_dollars: None,
+                used_dollars: None,
+                remaining_dollars: None,
+                note: None,
+            }],
+            credits_balance: None,
+            model_availability: BTreeMap::new(),
+            error: None,
+            fetched_at: chrono::Utc::now().to_rfc3339(),
+        }],
+    };
+
+    // Sample 1: 80% remaining -> baseline (0 delta)
+    store.record_quota_snapshot(&mk_snap(80.0), 30).unwrap();
+    // Sample 2: 72% remaining -> +8% burn
+    store.record_quota_snapshot(&mk_snap(72.0), 30).unwrap();
+    // Sample 3: 100% remaining -> reset jump (+28% upward -> resets_detected=1, burn stays 8%)
+    store.record_quota_snapshot(&mk_snap(100.0), 30).unwrap();
+    // Sample 4: 95% remaining -> +5% burn -> total 13% burned today
+    let latest = mk_snap(95.0);
+    store.record_quota_snapshot(&latest, 30).unwrap();
+
+    // Also append a durable BuilderTokenUsage event so model_daily_usage populates automatically.
+    store
+        .append_event(
+            1,
+            &anvil_protocol::NodeId::new("node-test"),
+            DaemonEvent::BuilderTokenUsage {
+                project_id: "anvil-agents".into(),
+                thread_id: "thr-1".into(),
+                worker_id: "local".into(),
+                harness: "claude".into(),
+                model: "claude-opus-4-6".into(),
+                input_tokens: 12_000,
+                output_tokens: 3_500,
+                cached_input_tokens: 4_000,
+            },
+        )
+        .unwrap();
+
+    let analytics = store
+        .build_daily_usage_analytics(&latest, 20.0, 7)
+        .expect("analytics");
+    assert_eq!(analytics.provider_daily.len(), 1);
+    let day = &analytics.provider_daily[0];
+    assert_eq!(day.samples_count, 4);
+    assert_eq!(day.resets_detected, 1);
+    assert!((day.estimated_used_delta_percent - 13.0).abs() < 0.2);
+
+    assert_eq!(analytics.pace_insights.len(), 1);
+    let pace = &analytics.pace_insights[0];
+    assert!(pace.above_reserve_floor);
+    assert!((pace.today_burn_percent - 13.0).abs() < 0.2);
+    // 95% left with 1 day to reset at 13%/day -> ~82% projected unused at reset!
+    let proj = pace.projected_unspent_at_reset_percent.unwrap();
+    assert!((proj - 82.0).abs() < 0.5, "unexpected projected unspent: {proj}");
+
+    assert_eq!(analytics.model_daily.len(), 1);
+    let m = &analytics.model_daily[0];
+    assert_eq!(m.provider, "anthropic-claude");
+    assert_eq!(m.harness, "claude");
+    assert_eq!(m.model, "claude-opus-4-6");
+    assert_eq!(m.runs_count, 1);
+    assert_eq!(m.input_tokens, 12_000);
+    assert_eq!(m.output_tokens, 3_500);
+}
+
+#[tokio::test]
+async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
+    use anvil_categorizer::{
+        AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use anvil_projects::{
+        Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
+    };
+    use anvil_protocol::{
+        ChatWidgetDto, GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode,
+        GoalDispatchStatus,
+    };
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::sync::broadcast;
+
+    struct GoalSignalCaptureOrganizer {
+        signals: Arc<StdMutex<Vec<(String, ProjectSignalSourceKind, Option<String>)>>>,
+    }
+
+    #[async_trait]
+    impl ProjectStackOrganizer for GoalSignalCaptureOrganizer {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "noop".into(),
+                model: Some("fake-pm".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                self.signals.lock().unwrap().push((
+                    project_id.to_string(),
+                    signal.source_kind,
+                    signal.required_harness,
+                ));
+            }
+            Ok(None)
+        }
+
+        async fn wake_shared_agent(
+            &self,
+            _req: AgentWakeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+            Ok(None)
+        }
+    }
+
+    let dir = temp_dir("goals_preflight");
+    let signals = Arc::new(StdMutex::new(Vec::new()));
+    let organizer = Arc::new(GoalSignalCaptureOrganizer {
+        signals: Arc::clone(&signals),
+    });
+
+    let rt = AnvilRuntime::start_with_overrides(
+        AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-goals-1".into()),
+            node_label: Some("goals-host".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        },
+        AnvilRuntimeOverrides {
+            organizer: Some(organizer),
+            ..AnvilRuntimeOverrides::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    let pid = ProjectId::new("anvil-agents");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Anvil Agents"))
+        .await
+        .unwrap();
+
+    // 1. Create an Evergreen Global Goal with default PreFlightVeto (5-min veto countdown).
+    let goal = rt
+        .upsert_global_goal(GlobalGoalDto {
+            id: String::new(),
+            title: "Continuous Code & Docs Review".into(),
+            description: "Review random untested modules and docs when cluster is idle".into(),
+            kind: GlobalGoalKind::Evergreen,
+            status: GlobalGoalStatus::Active,
+            priority: 20,
+            target_projects: vec!["*".into()],
+            excluded_projects: Vec::new(),
+            preferred_providers: vec!["anthropic-claude".into()],
+            preferred_harnesses: vec!["claude".into()],
+            autonomy: GoalAutonomyMode::PreFlightVeto,
+            cooldown_secs: 600,
+            last_dispatched_at: None,
+            dispatch_count: 0,
+            completed_count: 0,
+            vetoed_count: 0,
+            progress_notes: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .expect("create goal");
+
+    let mut ev_rx = rt.subscribe();
+
+    // 2. Stage a pre-flight dispatch -> must enter PendingVeto and publish a ChatWidgetDto::GoalDispatchNotice!
+    let staged1 = rt
+        .stage_goal_dispatch(
+            goal.id.clone(),
+            "anvil-agents".into(),
+            "Review telemetry.rs docs and edge cases".into(),
+            "Audit telemetry.rs for edge cases and doc clarity".into(),
+            "anthropic-claude".into(),
+            Some("claude-seven_day".into()),
+            "claude".into(),
+            None,
+            "Claude weekly has 72% remaining with 18h before reset".into(),
+            Some(300),
+        )
+        .await
+        .expect("stage dispatch 1");
+    assert_eq!(staged1.status, GoalDispatchStatus::PendingVeto);
+    assert!(staged1.execute_at.is_some());
+
+    // Wait briefly for OutboundChatBus delivery and confirm interactive GoalDispatchNotice widget arrived.
+    let _ = rt.outbound_bus().flush_now().await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut saw_widget = false;
+    while let Ok(env) = ev_rx.try_recv() {
+        if let DaemonEvent::OutboundDelivered { widgets, .. } = env.event {
+            for w in widgets {
+                if let ChatWidgetDto::GoalDispatchNotice(n) = w
+                    && n.dispatch_id == staged1.id
+                    && n.required_harness == "claude"
+                {
+                    saw_widget = true;
+                }
+            }
+        }
+    }
+    assert!(saw_widget, "expected GoalDispatchNotice widget on OutboundDelivered");
+
+    // 3. User vetoes staged1 -> status becomes Vetoed, goal.vetoed_count increments, zero signals fired!
+    let vetoed = rt
+        .veto_goal_dispatch(&staged1.id, Some("Working on something else".into()))
+        .await
+        .expect("veto dispatch 1");
+    assert_eq!(vetoed.status, GoalDispatchStatus::Vetoed);
+    let goal_after_veto = rt.get_global_goal(&goal.id).unwrap().unwrap();
+    assert_eq!(goal_after_veto.vetoed_count, 1);
+    assert!(signals.lock().unwrap().is_empty());
+
+    // 4. Stage a second dispatch and execute immediately -> Docking Pad receives GoalDirector signal pinned to `claude`!
+    let staged2 = rt
+        .stage_goal_dispatch(
+            goal.id.clone(),
+            "anvil-agents".into(),
+            "Audit README and CLI help accuracy".into(),
+            "Check README commands against anvil-agentd CLI".into(),
+            "anthropic-claude".into(),
+            Some("claude-seven_day".into()),
+            "claude".into(),
+            None,
+            "Spend expiring Claude weekly quota cleanly".into(),
+            Some(300),
+        )
+        .await
+        .expect("stage dispatch 2");
+
+    let executed = rt
+        .execute_goal_dispatch_now(&staged2.id)
+        .await
+        .expect("execute dispatch 2");
+    assert_eq!(executed.status, GoalDispatchStatus::Dispatched);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let captured = signals.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, "anvil-agents");
+    assert_eq!(captured[0].1, ProjectSignalSourceKind::GoalDirector);
+    assert_eq!(captured[0].2.as_deref(), Some("claude"));
+
+    let goal_after_run = rt.get_global_goal(&goal.id).unwrap().unwrap();
+    assert_eq!(goal_after_run.dispatch_count, 1);
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

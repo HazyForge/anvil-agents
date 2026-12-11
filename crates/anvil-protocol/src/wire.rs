@@ -14,6 +14,10 @@ use crate::chat::{
 };
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
+use crate::goals::{
+    DailyUsageAnalyticsDto, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
+    GoalDispatchDto,
+};
 use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform, NodeRole};
 use crate::ops::{
     OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
@@ -190,6 +194,45 @@ pub enum ClientRequest {
     InspectNodeResources {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_node: Option<String>,
+    },
+    /// Inspect Global Goals, active/recent Goal Director dispatches, policy config, and daily usage analytics.
+    GetGoalDirectorOverview {
+        #[serde(default = "default_usage_days")]
+        days: u32,
+    },
+    /// Create or update one cross-project Global Goal.
+    UpsertGlobalGoal {
+        goal: GlobalGoalDto,
+    },
+    /// Delete a Global Goal by ID.
+    DeleteGlobalGoal {
+        goal_id: String,
+    },
+    /// Update Goal Director autopilot & veto window configuration.
+    UpdateGoalDirectorConfig {
+        config: GoalDirectorConfigDto,
+    },
+    /// Trigger an immediate Goal Director evaluation sweep (optionally bypassing idle/interval gates when `force = true`).
+    TriggerGoalDirectorSweep {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Stop/veto a staged pre-flight or awaiting-approval Goal Director dispatch.
+    VetoGoalDispatch {
+        dispatch_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Immediately execute a pending pre-flight or awaiting-approval Goal Director dispatch without waiting for the countdown.
+    ExecuteGoalDispatchNow {
+        dispatch_id: String,
+    },
+    /// Query daily provider burn & per-model token usage analytics.
+    GetDailyUsageAnalytics {
+        #[serde(default = "default_usage_days")]
+        days: u32,
     },
     /// Inspect this node's active Ops code execution policy, mode, and detected script interpreters.
     GetOpsPolicy,
@@ -593,6 +636,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_usage_days() -> u32 {
+    7
+}
+
 /// Typed response payload inside [`DaemonWireFrame::Response`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -655,6 +702,11 @@ pub enum ClientResponsePayload {
     WorkspaceFileDiff(PeerFsDiffResponse),
     SubscriptionQuotas(SubscriptionQuotasSnapshot),
     NodeResources(ClusterResourcesSnapshot),
+    GoalDirectorOverview(GoalDirectorOverviewDto),
+    GlobalGoal(GlobalGoalDto),
+    GoalDirectorConfig(GoalDirectorConfigDto),
+    GoalDispatch(GoalDispatchDto),
+    DailyUsageAnalytics(DailyUsageAnalyticsDto),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

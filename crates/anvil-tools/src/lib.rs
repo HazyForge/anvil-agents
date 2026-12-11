@@ -64,6 +64,7 @@ pub enum HarnessFactoryId {
     Lookback,
     OutboundComposer,
     SystemOps,
+    GoalDirector,
     ProjectManager,
 }
 
@@ -82,6 +83,7 @@ impl HarnessFactoryId {
             Self::Lookback => "lookback",
             Self::OutboundComposer => "outbound_composer",
             Self::SystemOps => "system_ops",
+            Self::GoalDirector => "goal_director",
             Self::ProjectManager => "project_manager",
         }
     }
@@ -93,6 +95,7 @@ impl HarnessFactoryId {
             "lookback" => Some(Self::Lookback),
             "outbound_composer" => Some(Self::OutboundComposer),
             "system_ops" => Some(Self::SystemOps),
+            "goal_director" => Some(Self::GoalDirector),
             "project_manager" => Some(Self::ProjectManager),
             _ => None,
         }
@@ -105,6 +108,7 @@ impl HarnessFactoryId {
             Self::Lookback => "? Lookback Clarifier AI",
             Self::OutboundComposer => "Outbound Composer AI",
             Self::SystemOps => "System Ops & Cluster AI",
+            Self::GoalDirector => "Goal Director AI",
             Self::ProjectManager => "Project Manager AI",
         }
     }
@@ -117,6 +121,7 @@ impl HarnessFactoryId {
             Self::Lookback => LookbackCapability::CATALOG,
             Self::OutboundComposer => OutboundComposerCapability::CATALOG,
             Self::SystemOps => SystemOpsTool::CATALOG,
+            Self::GoalDirector => GoalDirectorTool::CATALOG,
             Self::ProjectManager => ProjectManagerTool::CATALOG,
         }
     }
@@ -129,6 +134,7 @@ impl HarnessFactoryId {
             Self::Lookback => "LookbackCapability",
             Self::OutboundComposer => "OutboundComposerCapability",
             Self::SystemOps => "SystemOpsTool",
+            Self::GoalDirector => "GoalDirectorTool",
             Self::ProjectManager => "ProjectManagerTool",
         }
     }
@@ -152,6 +158,7 @@ pub enum ToolGroup {
     Config,
     Terminal,
     Browser,
+    Goals,
 }
 
 impl ToolGroup {
@@ -171,6 +178,7 @@ impl ToolGroup {
             Self::Config => "Runtime Config & Debug",
             Self::Terminal => "Ops Code & Terminal",
             Self::Browser => "Browser, CUA & Handoff",
+            Self::Goals => "Global Goals & Quotas",
         }
     }
 }
@@ -195,6 +203,7 @@ pub enum ToolTarget {
     RuntimeConfig,
     HostTerminal,
     BrowserHost,
+    GoalLedger,
 }
 
 /// Compile-time metadata record generated for every variant of an `AnvilToolCatalog` enum.
@@ -871,6 +880,120 @@ pub enum SystemOpsTool {
     ManageSchedules,
 }
 
+/// Authoritative tool catalog for the Goal Director AI (`goal_director`).
+///
+/// Orchestrates cross-project Global Goals, analyzes daily per-provider/per-model quota burn rates
+/// and reset windows, stages pre-flight veto-window dispatches onto idle projects, and lets the
+/// user create, steer, veto, or prioritize studio-wide goals via natural chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalDirectorTool {
+    // Row 0 — Read-Only Global Goals, Daily Usage & Idle Inspection
+    #[tool(
+        name = "inspect_global_goals",
+        label = "goals?",
+        group = Inspect,
+        target = GoalLedger,
+        row = 0,
+        col = 0,
+        mutates_stack = false,
+        desc = "Inspect all Global Goals, pending pre-flight veto dispatches, recent dispatch history, and Goal Director autopilot config."
+    )]
+    InspectGlobalGoals,
+    #[tool(
+        name = "inspect_quota_and_daily_usage",
+        label = "quota+",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 0,
+        col = 1,
+        mutates_stack = false,
+        desc = "Inspect live subscription quotas across providers (Google AI Ultra, OpenAI Codex, Anthropic Claude), reset countdowns, 7-day daily burn rates, projected unspent quota at reset, and daily per-model token/run usage."
+    )]
+    InspectQuotaAndDailyUsage,
+    #[tool(
+        name = "inspect_cluster_idle_state",
+        label = "idle?",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 0,
+        col = 2,
+        mutates_stack = false,
+        desc = "Inspect cluster idle duration, active builders, node CPU/RAM/disk health, and per-project stack idle status + recent completed work."
+    )]
+    InspectClusterIdleState,
+
+    // Row 1 — Goal Management
+    #[tool(
+        name = "upsert_global_goal",
+        label = "+goal",
+        group = Goals,
+        target = GoalLedger,
+        row = 1,
+        col = 0,
+        mutates_stack = true,
+        desc = "Create or update a cross-project Global Goal (milestone or evergreen, priority, target projects or *, preferred providers/harnesses, autonomy mode, cooldown)."
+    )]
+    UpsertGlobalGoal,
+    #[tool(
+        name = "update_global_goal_status",
+        label = "gStat",
+        group = Goals,
+        target = GoalLedger,
+        row = 1,
+        col = 1,
+        mutates_stack = true,
+        desc = "Pause, resume, mark achieved, archive, or append a progress reflection note to an existing Global Goal."
+    )]
+    UpdateGlobalGoalStatus,
+    #[tool(
+        name = "delete_global_goal",
+        label = "delG",
+        group = Goals,
+        target = GoalLedger,
+        row = 1,
+        col = 2,
+        mutates_stack = true,
+        desc = "Delete an existing Global Goal by ID."
+    )]
+    DeleteGlobalGoal,
+
+    // Row 2 — Dynamic Dispatch, Pre-Flight Veto & Policy Control
+    #[tool(
+        name = "stage_goal_dispatch",
+        label = "stage!",
+        group = Builder,
+        target = TodoStack,
+        row = 2,
+        col = 0,
+        mutates_stack = true,
+        desc = "Stage a concrete work slice for an active Global Goal on an eligible project pinned to a specific expiring provider/harness, posting a pre-flight veto notice (5-minute default countdown) to chat so the user can stop it or let it run."
+    )]
+    StageGoalDispatch,
+    #[tool(
+        name = "manage_goal_dispatch",
+        label = "veto!",
+        group = Control,
+        target = OutboundBus,
+        row = 2,
+        col = 1,
+        mutates_stack = true,
+        desc = "Veto/cancel a pending pre-flight Goal Director dispatch (e.g. when the user says stop/cancel) or execute it immediately without waiting for the countdown."
+    )]
+    ManageGoalDispatch,
+    #[tool(
+        name = "update_goal_director_policy",
+        label = "pol!",
+        group = Config,
+        target = RuntimeConfig,
+        row = 2,
+        col = 2,
+        mutates_stack = true,
+        desc = "Update Goal Director autopilot settings (enabled, veto_window_secs, evaluation_interval_secs, idle_grace_secs, reserve_floor_percent, max_concurrent_goal_runs, allow_busy_projects) or defer the next evaluation dynamically."
+    )]
+    UpdateGoalDirectorPolicy,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -969,5 +1092,24 @@ mod tests {
         assert!(SystemOpsTool::ManageComposableContexts.mutates_stack());
         assert!(SystemOpsTool::ManageSchedules.mutates_stack());
         assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
+    }
+
+    #[test]
+    fn goal_director_catalog_has_nine_real_tools_and_valid_slots() {
+        assert_eq!(GoalDirectorTool::ALL.len(), GoalDirectorTool::CATALOG.len());
+        assert_eq!(GoalDirectorTool::ALL.len(), 9);
+        assert_catalog_well_formed(GoalDirectorTool::CATALOG);
+        assert_eq!(
+            HarnessFactoryId::parse("goal_director"),
+            Some(HarnessFactoryId::GoalDirector)
+        );
+        assert_eq!(HarnessFactoryId::GoalDirector.catalog().len(), 9);
+        for tool in GoalDirectorTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(GoalDirectorTool::from_name(tool.name()), Some(*tool));
+        }
+        assert!(GoalDirectorTool::StageGoalDispatch.mutates_stack());
+        assert!(GoalDirectorTool::ManageGoalDispatch.mutates_stack());
+        assert!(!GoalDirectorTool::InspectQuotaAndDailyUsage.mutates_stack());
     }
 }

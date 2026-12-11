@@ -43,6 +43,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "profile" | "profiles" => cmd_profile(rest).await,
         "contexts" => cmd_contexts(rest).await,
         "schedule" | "schedules" => cmd_schedules(rest).await,
+        "goal" | "goals" => cmd_goals(rest).await,
         "sync" => cmd_sync(rest).await,
         "ops" => cmd_ops(rest).await,
         "quotas" | "quota" => cmd_quotas(rest).await,
@@ -85,6 +86,8 @@ MESSAGE & CLIENT COMMANDS:
                             Manage application-level Composable Contexts (laws, guardrails, skills)
   schedules <list|add|pause|resume|fire|delete> [options]
                             Manage Global Scheduler timers (single project or `*` all projects)
+  goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|config> [options]
+                            Manage cross-project Global Goals, daily quota usage & Goal Director autopilot
   sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
   ops <run|watch|cancel|policy> [options]
                             Run & stream scripts across local/peer/all cluster nodes from one location
@@ -587,11 +590,25 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
                         } => {
                             println!("\n[assistant] {content}");
                             for w in widgets {
-                                let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
-                                println!("  [receipt: {} | {}] {} — {}", r.project_id, r.status, r.goal, r.understood);
-                                if r.items.len() >= 2 {
-                                    for it in &r.items {
-                                        println!("     • {} [{}]", it.title, it.status);
+                                match w {
+                                    anvil_protocol::ChatWidgetDto::QueueReceipt(r) => {
+                                        println!("  [receipt: {} | {}] {} — {}", r.project_id, r.status, r.goal, r.understood);
+                                        if r.items.len() >= 2 {
+                                            for it in &r.items {
+                                                println!("     • {} [{}]", it.title, it.status);
+                                            }
+                                        }
+                                    }
+                                    anvil_protocol::ChatWidgetDto::GoalDispatchNotice(n) => {
+                                        println!(
+                                            "  [goal-director {} | {}] {} -> {} ({}/{})",
+                                            n.dispatch_id,
+                                            n.status.as_str(),
+                                            n.title,
+                                            n.project_id,
+                                            n.provider,
+                                            n.required_harness
+                                        );
                                     }
                                 }
                             }
@@ -634,11 +651,24 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
     for entry in &page.entries {
         println!("[{}] {}", entry.sender, entry.content);
         for w in &entry.widgets {
-            let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
-            println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
-            if r.items.len() >= 2 {
-                for it in &r.items {
-                    println!("       • {} [{}]", it.title, it.status);
+            match w {
+                anvil_protocol::ChatWidgetDto::QueueReceipt(r) => {
+                    println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
+                    if r.items.len() >= 2 {
+                        for it in &r.items {
+                            println!("       • {} [{}]", it.title, it.status);
+                        }
+                    }
+                }
+                anvil_protocol::ChatWidgetDto::GoalDispatchNotice(n) => {
+                    println!(
+                        "   └─ [Goal Director {} · {}] {} -> {} ({})",
+                        n.dispatch_id,
+                        n.status.as_str(),
+                        n.title,
+                        n.project_id,
+                        n.required_harness
+                    );
                 }
             }
         }
@@ -740,11 +770,25 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
                             DaemonEvent::OutboundDelivered { content, widgets, requires_reply, .. } => {
                                 println!("\n[assistant] {content}");
                                 for w in widgets {
-                                    let anvil_protocol::ChatWidgetDto::QueueReceipt(r) = w;
-                                    println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
-                                    if r.items.len() >= 2 {
-                                        for it in &r.items {
-                                            println!("       • {} [{}]", it.title, it.status);
+                                    match w {
+                                        anvil_protocol::ChatWidgetDto::QueueReceipt(r) => {
+                                            println!("   └─ [{} · {}] {}", r.project_id, r.status, r.goal);
+                                            if r.items.len() >= 2 {
+                                                for it in &r.items {
+                                                    println!("       • {} [{}]", it.title, it.status);
+                                                }
+                                            }
+                                        }
+                                        anvil_protocol::ChatWidgetDto::GoalDispatchNotice(n) => {
+                                            println!(
+                                                "   └─ [Goal Director {} · {}] {} -> {} ({}) — run `anvil-agentd goals veto {}` to stop",
+                                                n.dispatch_id,
+                                                n.status.as_str(),
+                                                n.title,
+                                                n.project_id,
+                                                n.required_harness,
+                                                n.dispatch_id
+                                            );
                                         }
                                     }
                                 }
@@ -2456,6 +2500,332 @@ async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let sub_args = if rest.is_empty() { &[][..] } else { &rest[1..] };
+
+    match sub {
+        "list" | "ls" | "status" => {
+            let ov = client.goal_director_overview(7).await?;
+            println!(
+                "Goal Director: enabled={} | idle={} ({}s, {} active builders) | veto={}s | reserve={:.0}% | eval={}s",
+                ov.config.enabled,
+                ov.cluster_idle,
+                ov.idle_secs,
+                ov.active_builders_count,
+                ov.config.veto_window_secs,
+                ov.config.reserve_floor_percent,
+                ov.config.evaluation_interval_secs
+            );
+            if let Some(ref s) = ov.config.last_decision_summary {
+                println!("  last decision: {s}");
+            }
+            let pending: Vec<_> = ov.dispatches.iter().filter(|d| d.status.is_pending()).collect();
+            if !pending.is_empty() {
+                println!("\nPending Pre-Flight Dispatches ({}):", pending.len());
+                for d in pending {
+                    println!(
+                        "  {} [{}] {} -> {} ({} / {}) exec_at={:?}",
+                        d.id,
+                        d.status.as_str(),
+                        d.title,
+                        d.project_id,
+                        d.provider,
+                        d.required_harness,
+                        d.execute_at
+                    );
+                }
+            }
+            println!("\nGlobal Goals ({}):", ov.goals.len());
+            for g in &ov.goals {
+                let scope = if g.target_projects.is_empty() {
+                    "*".to_string()
+                } else {
+                    g.target_projects.join(",")
+                };
+                println!(
+                    "  {} [{} · {} · p={} · {}] {} (scope={}, runs={}, done={}, vetoed={})",
+                    g.id,
+                    g.status.as_str(),
+                    g.kind.as_str(),
+                    g.priority,
+                    g.autonomy.as_str(),
+                    g.title,
+                    scope,
+                    g.dispatch_count,
+                    g.completed_count,
+                    g.vetoed_count
+                );
+            }
+            Ok(())
+        }
+        "add" => {
+            let mut title = String::new();
+            let mut description = String::new();
+            let mut kind = anvil_protocol::GlobalGoalKind::Evergreen;
+            let mut autonomy = anvil_protocol::GoalAutonomyMode::PreFlightVeto;
+            let mut priority: i32 = 10;
+            let mut projects: Vec<String> = vec!["*".to_string()];
+            let mut providers: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--title" => {
+                        i += 1;
+                        title = sub_args.get(i).ok_or("--title requires a value")?.clone();
+                    }
+                    "--desc" | "--description" => {
+                        i += 1;
+                        description = sub_args.get(i).ok_or("--desc requires a value")?.clone();
+                    }
+                    "--kind" => {
+                        i += 1;
+                        kind = match sub_args.get(i).map(String::as_str) {
+                            Some("milestone") => anvil_protocol::GlobalGoalKind::Milestone,
+                            _ => anvil_protocol::GlobalGoalKind::Evergreen,
+                        };
+                    }
+                    "--autonomy" => {
+                        i += 1;
+                        autonomy = match sub_args.get(i).map(String::as_str) {
+                            Some("propose_only") => anvil_protocol::GoalAutonomyMode::ProposeOnly,
+                            Some("immediate") => anvil_protocol::GoalAutonomyMode::Immediate,
+                            _ => anvil_protocol::GoalAutonomyMode::PreFlightVeto,
+                        };
+                    }
+                    "--priority" => {
+                        i += 1;
+                        priority = sub_args
+                            .get(i)
+                            .ok_or("--priority requires a number")?
+                            .parse()
+                            .map_err(|_| "invalid --priority")?;
+                    }
+                    "--projects" => {
+                        i += 1;
+                        projects = sub_args
+                            .get(i)
+                            .ok_or("--projects requires a comma-separated list")?
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "--providers" => {
+                        i += 1;
+                        providers = sub_args
+                            .get(i)
+                            .ok_or("--providers requires a comma-separated list")?
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    other if title.is_empty() && !other.starts_with('-') => {
+                        title = other.to_string();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if title.trim().is_empty() {
+                return Err("usage: anvil-agentd goals add \"<title>\" [--desc TEXT] [--kind evergreen|milestone] [--projects *,proj] [--priority 10]".to_string());
+            }
+            let saved = client
+                .upsert_global_goal(anvil_protocol::GlobalGoalDto {
+                    id: String::new(),
+                    title,
+                    description,
+                    kind,
+                    status: anvil_protocol::GlobalGoalStatus::Active,
+                    priority,
+                    target_projects: projects,
+                    excluded_projects: Vec::new(),
+                    preferred_providers: providers,
+                    preferred_harnesses: Vec::new(),
+                    autonomy,
+                    cooldown_secs: 1800,
+                    last_dispatched_at: None,
+                    dispatch_count: 0,
+                    completed_count: 0,
+                    vetoed_count: 0,
+                    progress_notes: Vec::new(),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                })
+                .await?;
+            println!("Saved Global Goal {} — {}", saved.id, saved.title);
+            Ok(())
+        }
+        "pause" | "resume" | "achieve" => {
+            let goal_id = sub_args
+                .first()
+                .ok_or_else(|| format!("usage: anvil-agentd goals {sub} <goal-id>"))?;
+            let ov = client.goal_director_overview(7).await?;
+            let mut g = ov
+                .goals
+                .into_iter()
+                .find(|g| g.id == *goal_id)
+                .ok_or_else(|| format!("Global Goal `{goal_id}` not found"))?;
+            g.status = match sub {
+                "pause" => anvil_protocol::GlobalGoalStatus::Paused,
+                "achieve" => anvil_protocol::GlobalGoalStatus::Achieved,
+                _ => anvil_protocol::GlobalGoalStatus::Active,
+            };
+            let saved = client.upsert_global_goal(g).await?;
+            println!("Updated {} -> {}", saved.id, saved.status.as_str());
+            Ok(())
+        }
+        "delete" | "rm" => {
+            let goal_id = sub_args
+                .first()
+                .ok_or("usage: anvil-agentd goals delete <goal-id>")?;
+            let msg = client.delete_global_goal(goal_id.clone()).await?;
+            println!("{msg}");
+            Ok(())
+        }
+        "sweep" => {
+            let force = sub_args.iter().any(|a| a == "--force");
+            let val = client
+                .trigger_goal_director_sweep(Some("cli_manual_sweep".to_string()), force)
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+            );
+            Ok(())
+        }
+        "veto" | "stop" => {
+            let dispatch_id = sub_args
+                .first()
+                .ok_or("usage: anvil-agentd goals veto <dispatch-id> [reason]")?;
+            let reason = if sub_args.len() > 1 {
+                Some(sub_args[1..].join(" "))
+            } else {
+                None
+            };
+            let updated = client
+                .veto_goal_dispatch(dispatch_id.clone(), reason)
+                .await?;
+            println!("Vetoed {} ({})", updated.id, updated.title);
+            Ok(())
+        }
+        "run-now" | "approve" => {
+            let dispatch_id = sub_args
+                .first()
+                .ok_or("usage: anvil-agentd goals run-now <dispatch-id>")?;
+            let updated = client.execute_goal_dispatch_now(dispatch_id.clone()).await?;
+            println!(
+                "Dispatched {} ({}) -> {}",
+                updated.id, updated.title, updated.project_id
+            );
+            Ok(())
+        }
+        "usage" => {
+            let days = sub_args
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(7);
+            let analytics = client.daily_usage_analytics(days).await?;
+            println!("Quota Pace Insights (last {}d):", analytics.days);
+            for p in &analytics.pace_insights {
+                let proj = p
+                    .projected_unspent_at_reset_percent
+                    .map(|v| format!("proj_unused={v:.1}%"))
+                    .unwrap_or_else(|| "proj_unused=n/a".to_string());
+                println!(
+                    "  {} [{}] rem={:.1}% | today={:.1}% | 7d_avg={:.1}%/d | {}",
+                    p.display_name,
+                    p.window_label,
+                    p.remaining_percent,
+                    p.today_burn_percent,
+                    p.avg_daily_burn_percent_7d,
+                    proj
+                );
+            }
+            if !analytics.model_daily.is_empty() {
+                println!("\nDaily Model Usage:");
+                for m in analytics.model_daily.iter().take(20) {
+                    println!(
+                        "  {} | {} | {} | {} | runs={} in={} out={}",
+                        m.date,
+                        m.provider,
+                        m.harness,
+                        m.model,
+                        m.runs_count,
+                        m.input_tokens,
+                        m.output_tokens
+                    );
+                }
+            }
+            Ok(())
+        }
+        "config" => {
+            let ov = client.goal_director_overview(7).await?;
+            let mut cfg = ov.config;
+            let mut changed = false;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--enabled" => {
+                        i += 1;
+                        cfg.enabled = sub_args.get(i).map(|s| s == "true").unwrap_or(true);
+                        changed = true;
+                    }
+                    "--veto-secs" => {
+                        i += 1;
+                        cfg.veto_window_secs = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --veto-secs")?;
+                        changed = true;
+                    }
+                    "--reserve" => {
+                        i += 1;
+                        cfg.reserve_floor_percent = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --reserve")?;
+                        changed = true;
+                    }
+                    "--idle-secs" => {
+                        i += 1;
+                        cfg.idle_grace_secs = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --idle-secs")?;
+                        changed = true;
+                    }
+                    "--eval-secs" => {
+                        i += 1;
+                        cfg.evaluation_interval_secs = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --eval-secs")?;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let out = if changed {
+                client.update_goal_director_config(cfg).await?
+            } else {
+                cfg
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown goals subcommand `{other}` (use list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|config)"
+        )),
+    }
 }
 
 async fn wait_for_shutdown_signal() {

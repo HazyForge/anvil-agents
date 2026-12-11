@@ -13,6 +13,7 @@ pub enum StrictSubjectKind {
     NewProject,
     DiscoverProject,
     SystemOps,
+    GoalDirector,
     General,
     Unsure,
 }
@@ -20,9 +21,9 @@ pub enum StrictSubjectKind {
 /// OpenAI `strict: true` structured output schema for a single cut clause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StrictCutClause {
-    /// Routing target kind: "project", "new_project", "discover_project", "system_ops", "general", or "unsure".
+    /// Routing target kind: "project", "new_project", "discover_project", "system_ops", "goal_director", "general", or "unsure".
     pub subject_kind: StrictSubjectKind,
-    /// Canonical project ID/alias when subject_kind is "project", suggested new project name when "new_project", project search query when "discover_project", or short ops topic (e.g. "nodes", "mesh", "config", "capabilities") when "system_ops"; otherwise null.
+    /// Canonical project ID/alias when subject_kind is "project", suggested new project name when "new_project", project search query when "discover_project", short ops topic when "system_ops", or short goals topic (e.g. "goals", "veto", "quota_pace", "sweep", "policy") when "goal_director"; otherwise null.
     pub project_ref: Option<String>,
     /// Short 1-sentence summary when subject_kind is "new_project"; otherwise null.
     pub new_project_summary: Option<String>,
@@ -143,6 +144,16 @@ impl StrictCutBurst {
                             .unwrap_or("system_ops")
                             .to_string();
                         ClauseSubject::SystemOps { topic }
+                    }
+                    StrictSubjectKind::GoalDirector => {
+                        let topic = c
+                            .project_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("goals")
+                            .to_string();
+                        ClauseSubject::GoalDirector { topic }
                     }
                     StrictSubjectKind::General => ClauseSubject::General,
                     StrictSubjectKind::Unsure => ClauseSubject::Unsure {

@@ -12,9 +12,14 @@ import type {
   ComposedContextsPreviewResponse,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
+  DailyUsageAnalyticsDto,
   EditorOption,
   FileVisualDiff,
   FsTreeEntryViz,
+  GlobalGoalDto,
+  GoalDirectorConfigDto,
+  GoalDirectorOverviewDto,
+  GoalDispatchDto,
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
   LocalDirBrowseListing,
@@ -614,5 +619,29 @@ export const bridgeApi = {
     const qs = node ? `?node=${encodeURIComponent(node)}` : "";
     return getJson<{ ok: boolean; resources: ClusterResourcesSnapshot }>(`/api/resources${qs}`);
   },
+  getGoalsOverview: (days = 7) =>
+    getJson<{ ok: boolean; overview: GoalDirectorOverviewDto }>(`/api/goals?days=${days}`),
+  upsertGlobalGoal: (goal: GlobalGoalDto) =>
+    postJson<{ ok: boolean; goal: GlobalGoalDto }>("/api/goals/upsert", goal),
+  deleteGlobalGoal: (goal_id: string) =>
+    postJson<{ ok: boolean; message: string }>("/api/goals/delete", { goal_id }),
+  updateGoalDirectorConfig: (config: GoalDirectorConfigDto) =>
+    postJson<{ ok: boolean; config: GoalDirectorConfigDto }>("/api/goals/config", config),
+  triggerGoalDirectorSweep: (reason?: string, force = false) =>
+    postJson<{ ok: boolean; result: Record<string, unknown> }>("/api/goals/sweep", {
+      reason,
+      force,
+    }),
+  vetoGoalDispatch: (dispatch_id: string, reason?: string) =>
+    postJson<{ ok: boolean; dispatch: GoalDispatchDto }>("/api/goals/dispatches/veto", {
+      dispatch_id,
+      reason,
+    }),
+  executeGoalDispatchNow: (dispatch_id: string) =>
+    postJson<{ ok: boolean; dispatch: GoalDispatchDto }>("/api/goals/dispatches/run-now", {
+      dispatch_id,
+    }),
+  getDailyUsageAnalytics: (days = 7) =>
+    getJson<{ ok: boolean; analytics: DailyUsageAnalyticsDto }>(`/api/usage/daily?days=${days}`),
   reset: () => postJson("/api/reset"),
 };

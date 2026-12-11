@@ -7,6 +7,7 @@ import { RunsProjectsDrawer, type DrawerTab } from "./components/RunsProjectsDra
 import { ConnectionsModal, type ConnectionsModalTab } from "./components/ConnectionsModal";
 import { BrowserHandoffModal } from "./components/BrowserHandoffModal";
 import { QuotasModal } from "./components/QuotasModal";
+import { GoalsModal } from "./components/GoalsModal";
 import { SearchPalette } from "./components/SearchPalette";
 import { FileDiffModal } from "./components/FileDiffModal";
 
@@ -59,6 +60,7 @@ export const App: React.FC = () => {
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [connectionsTab, setConnectionsTab] = useState<ConnectionsModalTab>("connections");
   const [quotasOpen, setQuotasOpen] = useState(false);
+  const [goalsOpen, setGoalsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeHandoff, setActiveHandoff] = useState<BrowserHandoffSessionDto | null>(null);
   const [diffProject, setDiffProject] = useState<{ id: string; name: string } | null>(null);
@@ -191,6 +193,10 @@ export const App: React.FC = () => {
           setQuotasOpen(true);
           void desktopApi.refreshTelemetry(false);
         }}
+        onOpenGoals={() => {
+          setGoalsOpen(true);
+          void desktopApi.refreshGoalsOverview(7).then(setSnapshot);
+        }}
         onSelectProject={handleSelectProject}
         onSwitchRuntimeProfile={(id) => void desktopApi.switchRuntimeProfile(id)}
       />
@@ -229,6 +235,16 @@ export const App: React.FC = () => {
         onOpenConnections={openConnections}
         onReconnect={() => void desktopApi.reconnectNow()}
         onSelectProject={handleSelectProject}
+        onVetoGoalDispatch={async (id) => {
+          await desktopApi.vetoGoalDispatch(id, "Stopped from Desktop chat");
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
+        onRunGoalDispatchNow={async (id) => {
+          await desktopApi.executeGoalDispatchNow(id);
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
       />
 
       <RunsProjectsDrawer
@@ -295,6 +311,44 @@ export const App: React.FC = () => {
           setSnapshot(next);
         }}
         onClose={() => setQuotasOpen(false)}
+      />
+
+      <GoalsModal
+        open={goalsOpen}
+        overview={snapshot.goals_overview}
+        projects={snapshot.projects}
+        onRefresh={async () => {
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
+        onUpsertGoal={async (goal) => {
+          const next = await desktopApi.upsertGlobalGoal(goal);
+          setSnapshot(next);
+        }}
+        onDeleteGoal={async (goalId) => {
+          const next = await desktopApi.deleteGlobalGoal(goalId);
+          setSnapshot(next);
+        }}
+        onUpdateConfig={async (cfg) => {
+          const next = await desktopApi.updateGoalDirectorConfig(cfg);
+          setSnapshot(next);
+        }}
+        onSweepNow={async (force) => {
+          await desktopApi.triggerGoalDirectorSweep("desktop_manual_sweep", force);
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
+        onVetoDispatch={async (dispatchId) => {
+          await desktopApi.vetoGoalDispatch(dispatchId, "Stopped from Desktop Goals modal");
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
+        onRunDispatchNow={async (dispatchId) => {
+          await desktopApi.executeGoalDispatchNow(dispatchId);
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
+        onClose={() => setGoalsOpen(false)}
       />
 
       <SearchPalette

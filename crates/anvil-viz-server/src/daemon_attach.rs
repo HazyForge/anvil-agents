@@ -11,8 +11,8 @@ use std::time::Duration;
 use anvil_agentd::DaemonClient;
 use anvil_categorizer::{CategorizerEvent, OutboundBusEvent};
 use anvil_iso::{
-    BurstFlushReason, ChatWidgetViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
-    QueueReceiptItemViz, VizEvent,
+    BurstFlushReason, ChatWidgetViz, GoalDispatchNoticeViz, OutboundItemViz, PmInboxItemViz,
+    ProjectQueueReceiptViz, QueueReceiptItemViz, VizEvent,
 };
 use anvil_projects::GlobalProjectContext;
 use anvil_protocol::{
@@ -253,6 +253,23 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                                     status: it.status.clone(),
                                 })
                                 .collect(),
+                        })
+                    }
+                    ChatWidgetDto::GoalDispatchNotice(n) => {
+                        ChatWidgetViz::GoalDispatchNotice(GoalDispatchNoticeViz {
+                            dispatch_id: n.dispatch_id.clone(),
+                            goal_id: n.goal_id.clone(),
+                            goal_title: n.goal_title.clone(),
+                            project_id: n.project_id.clone(),
+                            title: n.title.clone(),
+                            provider: n.provider.clone(),
+                            required_harness: n.required_harness.clone(),
+                            required_model: n.required_model.clone(),
+                            rationale: n.rationale.clone(),
+                            status: n.status.as_str().to_string(),
+                            execute_at: n.execute_at.map(|t| t.to_rfc3339()),
+                            remaining_percent_label: n.remaining_percent_label.clone(),
+                            reset_countdown_label: n.reset_countdown_label.clone(),
                         })
                     }
                 })
@@ -743,6 +760,7 @@ pub enum DaemonPumpUpdate {
     ProfilesCatalogChanged,
     ClusterChanged,
     ContextsChanged,
+    GoalsChanged,
     BuildingModelsChanged {
         models: std::collections::BTreeMap<String, String>,
     },
@@ -892,6 +910,41 @@ where
                                         cursor = envelope.cursor;
                                     }
                                     on_update(DaemonPumpUpdate::ContextsChanged).await;
+                                }
+                                DaemonEvent::GlobalGoalUpdated { .. }
+                                | DaemonEvent::GlobalGoalDeleted { .. }
+                                | DaemonEvent::GoalDirectorConfigUpdated { .. }
+                                | DaemonEvent::GoalDispatchUpdated { .. } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::GoalsChanged).await;
+                                }
+                                DaemonEvent::GoalDirectorRunStatus {
+                                    status,
+                                    summary,
+                                    model,
+                                    input_tokens,
+                                    output_tokens,
+                                    ..
+                                } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::Viz(
+                                        VizEvent::GoalDirectorStatus {
+                                            enabled: true,
+                                            active_goals: 0,
+                                            pending_vetos: 0,
+                                            status: status.clone(),
+                                            summary: summary.clone(),
+                                            model: model.clone(),
+                                            input_tokens: *input_tokens,
+                                            output_tokens: *output_tokens,
+                                        },
+                                    ))
+                                    .await;
+                                    on_update(DaemonPumpUpdate::GoalsChanged).await;
                                 }
                                 DaemonEvent::BuildingModelsUpdated { models } => {
                                     on_update(DaemonPumpUpdate::BuildingModelsChanged {

@@ -722,6 +722,187 @@ impl DaemonClient {
         }
     }
 
+    pub async fn goal_director_overview(
+        &self,
+        days: u32,
+    ) -> Result<anvil_protocol::GoalDirectorOverviewDto, String> {
+        match self
+            .call(ClientRequest::GetGoalDirectorOverview { days }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::GoalDirectorOverview(ov)),
+                ..
+            } => Ok(ov),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected goal overview response: {other:?}")),
+        }
+    }
+
+    pub async fn upsert_global_goal(
+        &self,
+        goal: anvil_protocol::GlobalGoalDto,
+    ) -> Result<anvil_protocol::GlobalGoalDto, String> {
+        match self
+            .call(ClientRequest::UpsertGlobalGoal { goal }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::GlobalGoal(saved)),
+                ..
+            } => Ok(saved),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected upsert goal response: {other:?}")),
+        }
+    }
+
+    pub async fn delete_global_goal(&self, goal_id: String) -> Result<String, String> {
+        match self
+            .call(ClientRequest::DeleteGlobalGoal { goal_id }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Ack { message }),
+                ..
+            } => Ok(message),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected delete goal response: {other:?}")),
+        }
+    }
+
+    pub async fn update_goal_director_config(
+        &self,
+        config: anvil_protocol::GoalDirectorConfigDto,
+    ) -> Result<anvil_protocol::GoalDirectorConfigDto, String> {
+        match self
+            .call(ClientRequest::UpdateGoalDirectorConfig { config }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::GoalDirectorConfig(saved)),
+                ..
+            } => Ok(saved),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected goal config response: {other:?}")),
+        }
+    }
+
+    pub async fn trigger_goal_director_sweep(
+        &self,
+        reason: Option<String>,
+        force: bool,
+    ) -> Result<serde_json::Value, String> {
+        match self
+            .call(ClientRequest::TriggerGoalDirectorSweep { reason, force }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Json(val)),
+                ..
+            } => Ok(val),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected goal sweep response: {other:?}")),
+        }
+    }
+
+    pub async fn veto_goal_dispatch(
+        &self,
+        dispatch_id: String,
+        reason: Option<String>,
+    ) -> Result<anvil_protocol::GoalDispatchDto, String> {
+        match self
+            .call(
+                ClientRequest::VetoGoalDispatch {
+                    dispatch_id,
+                    reason,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::GoalDispatch(d)),
+                ..
+            } => Ok(d),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected veto dispatch response: {other:?}")),
+        }
+    }
+
+    pub async fn execute_goal_dispatch_now(
+        &self,
+        dispatch_id: String,
+    ) -> Result<anvil_protocol::GoalDispatchDto, String> {
+        match self
+            .call(ClientRequest::ExecuteGoalDispatchNow { dispatch_id }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::GoalDispatch(d)),
+                ..
+            } => Ok(d),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected execute dispatch response: {other:?}")),
+        }
+    }
+
+    pub async fn daily_usage_analytics(
+        &self,
+        days: u32,
+    ) -> Result<anvil_protocol::DailyUsageAnalyticsDto, String> {
+        match self
+            .call(ClientRequest::GetDailyUsageAnalytics { days }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::DailyUsageAnalytics(a)),
+                ..
+            } => Ok(a),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected usage analytics response: {other:?}")),
+        }
+    }
+
     pub async fn run_ops_code(
         &self,
         request: OpsCodeExecRequest,

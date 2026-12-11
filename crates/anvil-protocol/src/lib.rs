@@ -8,6 +8,7 @@ pub mod browser;
 pub mod chat;
 pub mod cursor;
 pub mod events;
+pub mod goals;
 pub mod node;
 pub mod ops;
 pub mod peer;
@@ -31,6 +32,12 @@ pub use chat::{
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};
+pub use goals::{
+    DailyModelUsageDto, DailyProviderUsageDto, DailyUsageAnalyticsDto, GlobalGoalDto,
+    GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto,
+    GoalDirectorOverviewDto, GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus,
+    GoalProgressNoteDto, ProviderPaceInsightDto,
+};
 pub use node::{
     ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS, MeshLocalEndpoint,
     MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PROTOCOL_VERSION,

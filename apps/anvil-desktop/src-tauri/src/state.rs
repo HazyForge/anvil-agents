@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anvil_protocol::{
     BrowserHandoffSessionDto, BrowserHandoffStatus, ChatActivityState, ChatStackSummaryDto,
     ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClientSurface, ClusterResourcesSnapshot,
-    ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor, NodeRole,
-    PendingReplyItem, PmInboxItemDto, ProfileCatalogDto, ProjectOverviewDto,
-    SubscriptionQuotasSnapshot, WorkspaceHostStatus,
+    ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor,
+    GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem, PmInboxItemDto,
+    ProfileCatalogDto, ProjectOverviewDto, SubscriptionQuotasSnapshot, WorkspaceHostStatus,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -232,6 +232,8 @@ pub struct DesktopSnapshot {
     pub quotas: Option<SubscriptionQuotasSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ClusterResourcesSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goals_overview: Option<GoalDirectorOverviewDto>,
     pub attention: AttentionSummary,
 }
 
@@ -279,6 +281,7 @@ pub struct DesktopStateStore {
     pub profile_catalog: Option<ProfileCatalogDto>,
     pub quotas: Option<SubscriptionQuotasSnapshot>,
     pub resources: Option<ClusterResourcesSnapshot>,
+    pub goals_overview: Option<GoalDirectorOverviewDto>,
     notified_keys: HashSet<String>,
 }
 
@@ -307,6 +310,7 @@ impl DesktopStateStore {
             profile_catalog: None,
             quotas: None,
             resources: None,
+            goals_overview: None,
             notified_keys: HashSet::new(),
         }
     }
@@ -1227,6 +1231,54 @@ impl DesktopStateStore {
                     h.state_epoch = state_epoch;
                 }
             }
+            DaemonEvent::GlobalGoalUpdated { goal } => {
+                if let Some(ref mut ov) = self.goals_overview {
+                    if let Some(slot) = ov.goals.iter_mut().find(|g| g.id == goal.id) {
+                        *slot = goal;
+                    } else {
+                        ov.goals.insert(0, goal);
+                    }
+                }
+            }
+            DaemonEvent::GlobalGoalDeleted { goal_id } => {
+                if let Some(ref mut ov) = self.goals_overview {
+                    ov.goals.retain(|g| g.id != goal_id);
+                }
+            }
+            DaemonEvent::GoalDirectorConfigUpdated { config } => {
+                if let Some(ref mut ov) = self.goals_overview {
+                    ov.config = config;
+                }
+            }
+            DaemonEvent::GoalDispatchUpdated { dispatch } => {
+                let is_new_pending = dispatch.status == GoalDispatchStatus::PendingVeto;
+                let dispatch_id = dispatch.id.clone();
+                let title = dispatch.title.clone();
+                let project_id = dispatch.project_id.clone();
+                let provider = dispatch.provider.clone();
+                let harness = dispatch.required_harness.clone();
+                if let Some(ref mut ov) = self.goals_overview {
+                    if let Some(slot) = ov.dispatches.iter_mut().find(|d| d.id == dispatch.id) {
+                        *slot = dispatch;
+                    } else {
+                        ov.dispatches.insert(0, dispatch);
+                    }
+                }
+                if live && is_new_pending {
+                    let key = format!("goal_dispatch:{dispatch_id}");
+                    if self.notified_keys.insert(key) {
+                        notifications.push(NotificationEvent::PendingReply {
+                            message_id: dispatch_id,
+                            destination: self.active_destination.clone(),
+                            project_id: Some(project_id.clone()),
+                            title: format!("Goal Director: {title}"),
+                            body: format!(
+                                "Starting on {project_id} via {harness} ({provider}) after veto countdown — open Anvil to stop or run now."
+                            ),
+                        });
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -1374,6 +1426,7 @@ impl DesktopStateStore {
             profile_catalog: self.profile_catalog.clone(),
             quotas: self.quotas.clone(),
             resources: self.resources.clone(),
+            goals_overview: self.goals_overview.clone(),
             attention: self.attention_summary(),
         }
     }

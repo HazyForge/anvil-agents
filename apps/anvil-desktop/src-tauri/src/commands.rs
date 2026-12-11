@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
-    DiscoveredMeshPeer, PeerFsDiffResponse, PeerFsTreeResponse,
+    DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto, PeerFsDiffResponse,
+    PeerFsTreeResponse,
 };
 use tauri::{AppHandle, State};
 
@@ -252,6 +253,73 @@ pub async fn refresh_telemetry(
     refresh_quotas: bool,
 ) -> Result<DesktopSnapshot, String> {
     engine.refresh_telemetry(&app, refresh_quotas).await
+}
+
+#[tauri::command]
+pub async fn refresh_goals_overview(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    days: Option<u32>,
+) -> Result<DesktopSnapshot, String> {
+    engine.refresh_goals_overview(&app, days.unwrap_or(7)).await
+}
+
+#[tauri::command]
+pub async fn upsert_global_goal(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    goal: GlobalGoalDto,
+) -> Result<DesktopSnapshot, String> {
+    engine.upsert_global_goal(&app, goal).await
+}
+
+#[tauri::command]
+pub async fn delete_global_goal(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    goal_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.delete_global_goal(&app, goal_id).await
+}
+
+#[tauri::command]
+pub async fn update_goal_director_config(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    config: GoalDirectorConfigDto,
+) -> Result<DesktopSnapshot, String> {
+    engine.update_goal_director_config(&app, config).await
+}
+
+#[tauri::command]
+pub async fn trigger_goal_director_sweep(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    reason: Option<String>,
+    force: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    engine
+        .trigger_goal_director_sweep(&app, reason, force.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn veto_goal_dispatch(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    dispatch_id: String,
+    reason: Option<String>,
+) -> Result<GoalDispatchDto, String> {
+    engine.veto_goal_dispatch(&app, dispatch_id, reason).await
+}
+
+#[tauri::command]
+pub async fn execute_goal_dispatch_now(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    dispatch_id: String,
+) -> Result<GoalDispatchDto, String> {
+    engine.execute_goal_dispatch_now(&app, dispatch_id).await
 }
 
 #[tauri::command]

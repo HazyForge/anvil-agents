@@ -18,6 +18,7 @@ import {
 import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
 import { ContextsPanel } from "./ContextsPanel";
 import { SchedulerPanel } from "./SchedulerPanel";
+import { GoalsPanel } from "./GoalsPanel";
 import {
   OpsCodeInlineChatStream,
   OpsCodeTabView,
@@ -73,6 +74,7 @@ type StudioTab =
   | "builder"
   | "contexts"
   | "schedules"
+  | "goals"
   | "behaviors"
   | "events"
   | "recordings";
@@ -1581,6 +1583,30 @@ export default function App() {
   const [resourcesSnapshot, setResourcesSnapshot] = useState<ClusterResourcesSnapshot | null>(null);
   const [quotasLoading, setQuotasLoading] = useState(false);
   const [quotasError, setQuotasError] = useState<string | null>(null);
+  const [goalsRefreshNonce, setGoalsRefreshNonce] = useState(0);
+  const [activeGoalsCount, setActiveGoalsCount] = useState(0);
+  const [pendingGoalVetosCount, setPendingGoalVetosCount] = useState(0);
+
+  const syncGoalsBadge = useCallback(async () => {
+    try {
+      const res = await bridgeApi.getGoalsOverview(7);
+      if (res?.overview) {
+        setActiveGoalsCount(res.overview.goals.filter((g) => g.status === "active").length);
+        setPendingGoalVetosCount(
+          res.overview.dispatches.filter(
+            (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
+          ).length
+        );
+      }
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!connectedToRustServer) return;
+    void syncGoalsBadge();
+  }, [connectedToRustServer, goalsRefreshNonce, syncGoalsBadge]);
 
   const loadQuotasAndResources = useCallback(async (forceRefresh = false) => {
     setQuotasLoading(true);
@@ -2578,6 +2604,8 @@ export default function App() {
                 setGlobalPrompt(snap.global_context_prompt);
               })
               .catch(() => {});
+          } else if (msg.kind === "goals_updated") {
+            setGoalsRefreshNonce((n) => n + 1);
           } else if (msg.kind === "profiles_updated") {
             if (msg.catalog) {
               lastStateEpochRef.current = msg.catalog.state_epoch;
@@ -4263,6 +4291,11 @@ export default function App() {
                 setTab("schedules");
                 setSchedulesRefreshNonce((n) => n + 1);
               }}
+              onOpenGoals={() => {
+                setStudioOpen(true);
+                setTab("goals");
+                setGoalsRefreshNonce((n) => n + 1);
+              }}
               onIsoAction={handleIsoAction}
               onUpdateBuildingModel={handleUpdateBuildingModel}
               canEditBuildingModels={connectedToRustServer && !activeRecording && !showcaseMode}
@@ -4907,6 +4940,25 @@ export default function App() {
                 }}
               >
                 Schedules{armedSchedulesCount > 0 ? ` (${armedSchedulesCount})` : ""}
+              </button>
+              <button
+                className={tab === "goals" ? "active" : ""}
+                onClick={() => {
+                  setTab("goals");
+                  setGoalsRefreshNonce((n) => n + 1);
+                }}
+                style={
+                  pendingGoalVetosCount > 0
+                    ? { borderColor: "#f59e0b", color: "#b45309", fontWeight: 700 }
+                    : undefined
+                }
+              >
+                Goals
+                {pendingGoalVetosCount > 0
+                  ? ` (⏱${pendingGoalVetosCount})`
+                  : activeGoalsCount > 0
+                  ? ` (${activeGoalsCount})`
+                  : ""}
               </button>
               <button
                 className={tab === "behaviors" ? "active" : ""}
@@ -5561,7 +5613,22 @@ export default function App() {
                               <>
                                 <ChatMarkdown content={m.content} />
                                 {!textFallbackPreview && m.widgets && m.widgets.length > 0 && (
-                                  <ChatWidgetList widgets={m.widgets} />
+                                  <ChatWidgetList
+                                    widgets={m.widgets}
+                                    onVetoGoalDispatch={async (dispatchId) => {
+                                      await bridgeApi.vetoGoalDispatch(
+                                        dispatchId,
+                                        "Stopped from Studio chat card"
+                                      );
+                                      setGoalsRefreshNonce((n) => n + 1);
+                                      showToast("Stopped Goal Director run before dispatch");
+                                    }}
+                                    onExecuteGoalDispatchNow={async (dispatchId) => {
+                                      await bridgeApi.executeGoalDispatchNow(dispatchId);
+                                      setGoalsRefreshNonce((n) => n + 1);
+                                      showToast("Started Goal Director run immediately");
+                                    }}
+                                  />
                                 )}
                               </>
                             ) : (
@@ -6518,6 +6585,26 @@ export default function App() {
                     onToast={showToast}
                     onTasksChanged={(nextTasks) => {
                       setScheduledTasks(nextTasks);
+                    }}
+                  />
+                )}
+
+                {tab === "goals" && (
+                  <GoalsPanel
+                    connected={connectedToRustServer}
+                    projects={globalContext.projects}
+                    refreshVersion={goalsRefreshNonce}
+                    onFocusGoalDirectorOnMap={() => {
+                      viewportRef.current?.focusNode("goal_director");
+                    }}
+                    onToast={showToast}
+                    onOverviewChanged={(ov) => {
+                      setActiveGoalsCount(ov.goals.filter((g) => g.status === "active").length);
+                      setPendingGoalVetosCount(
+                        ov.dispatches.filter(
+                          (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
+                        ).length
+                      );
                     }}
                   />
                 )}

@@ -8,7 +8,8 @@ use std::time::Duration;
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
     ClientRequest, ClientResponsePayload, ClientSurface, DaemonEvent, DaemonWireFrame,
-    DiscoveredMeshPeer, PeerFsDiffResponse, PeerFsTreeResponse,
+    DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
+    GoalDispatchDto, PeerFsDiffResponse, PeerFsTreeResponse,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -741,8 +742,180 @@ impl DesktopEngine {
                 guard.set_health_and_cluster(None, Some(c));
             }
         }
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
+    }
+
+    async fn refresh_goals_overview_inner(
+        &self,
+        conn: &ConnectionProfile,
+        days: u32,
+    ) -> Result<GoalDirectorOverviewDto, String> {
+        match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::GetGoalDirectorOverview { days },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::GoalDirectorOverview(ov) => {
+                self.store.lock().unwrap().goals_overview = Some(ov.clone());
+                Ok(ov)
+            }
+            other => Err(format!("unexpected goals overview response: {other:?}")),
+        }
+    }
+
+    pub async fn refresh_goals_overview(
+        &self,
+        app: &AppHandle,
+        days: u32,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        let _ = self.refresh_goals_overview_inner(&conn, days).await?;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn upsert_global_goal(
+        &self,
+        app: &AppHandle,
+        goal: GlobalGoalDto,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::UpsertGlobalGoal { goal },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn delete_global_goal(
+        &self,
+        app: &AppHandle,
+        goal_id: String,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::DeleteGlobalGoal { goal_id },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn update_goal_director_config(
+        &self,
+        app: &AppHandle,
+        config: GoalDirectorConfigDto,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::UpdateGoalDirectorConfig { config },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn trigger_goal_director_sweep(
+        &self,
+        app: &AppHandle,
+        reason: Option<String>,
+        force: bool,
+    ) -> Result<serde_json::Value, String> {
+        let conn = self.active_connection()?;
+        let val = match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::TriggerGoalDirectorSweep { reason, force },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::Json(v) => v,
+            other => serde_json::json!({ "ok": true, "payload": format!("{other:?}") }),
+        };
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(val)
+    }
+
+    pub async fn veto_goal_dispatch(
+        &self,
+        app: &AppHandle,
+        dispatch_id: String,
+        reason: Option<String>,
+    ) -> Result<GoalDispatchDto, String> {
+        let conn = self.active_connection()?;
+        let updated = match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::VetoGoalDispatch {
+                dispatch_id,
+                reason,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::GoalDispatch(d) => d,
+            other => return Err(format!("unexpected veto response: {other:?}")),
+        };
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(updated)
+    }
+
+    pub async fn execute_goal_dispatch_now(
+        &self,
+        app: &AppHandle,
+        dispatch_id: String,
+    ) -> Result<GoalDispatchDto, String> {
+        let conn = self.active_connection()?;
+        let updated = match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ExecuteGoalDispatchNow { dispatch_id },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::GoalDispatch(d) => d,
+            other => return Err(format!("unexpected execute response: {other:?}")),
+        };
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(updated)
     }
 
     pub async fn discover_mesh_peers(&self) -> Result<Vec<DiscoveredMeshPeer>, String> {

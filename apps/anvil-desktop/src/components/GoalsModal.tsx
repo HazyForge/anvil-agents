@@ -1,0 +1,534 @@
+import React, { useEffect, useState } from "react";
+import type {
+  GlobalGoalDto,
+  GlobalGoalKind,
+  GoalAutonomyMode,
+  GoalDirectorConfigDto,
+  GoalDirectorOverviewDto,
+  GoalDispatchDto,
+  ProjectOverviewDto,
+} from "../types";
+import { RefreshIcon, XIcon } from "./AnvilIcon";
+
+interface GoalsModalProps {
+  open: boolean;
+  overview?: GoalDirectorOverviewDto | null;
+  projects: ProjectOverviewDto[];
+  onRefresh: () => Promise<void>;
+  onUpsertGoal: (goal: GlobalGoalDto) => Promise<void>;
+  onDeleteGoal: (goalId: string) => Promise<void>;
+  onUpdateConfig: (cfg: GoalDirectorConfigDto) => Promise<void>;
+  onSweepNow: (force: boolean) => Promise<void>;
+  onVetoDispatch: (dispatchId: string) => Promise<void>;
+  onRunDispatchNow: (dispatchId: string) => Promise<void>;
+  onClose: () => void;
+}
+
+function fmtSecs(secs?: number | null): string {
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs <= 0) return "—";
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function fmtCountdown(executeAt?: string | null, nowMs?: number): string {
+  if (!executeAt) return "";
+  const ts = Date.parse(executeAt);
+  if (Number.isNaN(ts)) return "";
+  const rem = Math.max(0, Math.ceil((ts - (nowMs ?? Date.now())) / 1000));
+  if (rem <= 0) return "dispatching…";
+  return `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, "0")}`;
+}
+
+export const GoalsModal: React.FC<GoalsModalProps> = ({
+  open,
+  overview,
+  projects,
+  onRefresh,
+  onUpsertGoal,
+  onDeleteGoal,
+  onUpdateConfig,
+  onSweepNow,
+  onVetoDispatch,
+  onRunDispatchNow,
+  onClose,
+}) => {
+  const [refreshing, setRefreshing] = useState(false);
+  const [sweeping, setSweeping] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [kind, setKind] = useState<GlobalGoalKind>("evergreen");
+  const [autonomy, setAutonomy] = useState<GoalAutonomyMode>("pre_flight_veto");
+  const [priority, setPriority] = useState(10);
+  const [targetScope, setTargetScope] = useState("*");
+  const [policyDraft, setPolicyDraft] = useState<GoalDirectorConfigDto | null>(null);
+
+  useEffect(() => {
+    if (overview?.config) {
+      setPolicyDraft(overview.config);
+    }
+  }, [overview?.config]);
+
+  const pendingDispatches = (overview?.dispatches ?? []).filter(
+    (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
+  );
+
+  useEffect(() => {
+    if (!open || pendingDispatches.length === 0) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [open, pendingDispatches.length]);
+
+  if (!open) return null;
+
+  const resetForm = () => {
+    setEditingId(null);
+    setTitle("");
+    setDescription("");
+    setKind("evergreen");
+    setAutonomy("pre_flight_veto");
+    setPriority(10);
+    setTargetScope("*");
+  };
+
+  const openEdit = (g: GlobalGoalDto) => {
+    setEditingId(g.id);
+    setTitle(g.title);
+    setDescription(g.description);
+    setKind(g.kind);
+    setAutonomy(g.autonomy);
+    setPriority(g.priority);
+    setTargetScope(g.target_projects.length === 0 ? "*" : g.target_projects.join(", "));
+    setShowForm(true);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    const existing = editingId ? overview?.goals.find((g) => g.id === editingId) : undefined;
+    const nowIso = new Date().toISOString();
+    const targets = targetScope
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await onUpsertGoal({
+      id: existing?.id ?? "",
+      title: title.trim(),
+      description: description.trim(),
+      kind,
+      status: existing?.status ?? "active",
+      priority,
+      target_projects: targets.length > 0 ? targets : ["*"],
+      excluded_projects: existing?.excluded_projects ?? [],
+      preferred_providers: existing?.preferred_providers ?? [],
+      preferred_harnesses: existing?.preferred_harnesses ?? [],
+      autonomy,
+      cooldown_secs: existing?.cooldown_secs ?? 1800,
+      last_dispatched_at: existing?.last_dispatched_at ?? null,
+      dispatch_count: existing?.dispatch_count ?? 0,
+      completed_count: existing?.completed_count ?? 0,
+      vetoed_count: existing?.vetoed_count ?? 0,
+      progress_notes: existing?.progress_notes ?? [],
+      created_at: existing?.created_at ?? nowIso,
+      updated_at: nowIso,
+    });
+    resetForm();
+    setShowForm(false);
+  };
+
+  const goals = overview?.goals ?? [];
+  const pace = overview?.analytics?.pace_insights ?? [];
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-card modal-lg"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-label="Global Goals and Goal Director"
+      >
+        <div className="modal-head">
+          <div>
+            <h2 className="modal-title">Global Goals &amp; Goal Director</h2>
+            <p className="modal-subtitle">
+              Cross-project objectives driven by daily quota burn &amp; idle-time pre-flight veto runs.
+            </p>
+          </div>
+          <div className="modal-head-actions">
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              disabled={sweeping}
+              onClick={async () => {
+                setSweeping(true);
+                try {
+                  await onSweepNow(true);
+                } finally {
+                  setSweeping(false);
+                }
+              }}
+            >
+              <span>{sweeping ? "Evaluating…" : "⚡ Evaluate Now"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              disabled={refreshing}
+              onClick={async () => {
+                setRefreshing(true);
+                try {
+                  await onRefresh();
+                } finally {
+                  setRefreshing(false);
+                }
+              }}
+            >
+              <RefreshIcon size={13} />
+              <span>{refreshing ? "Refreshing…" : "Refresh"}</span>
+            </button>
+            <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+              <XIcon size={16} />
+            </button>
+          </div>
+        </div>
+
+        <div className="modal-body">
+          <div className="modal-stack">
+            {overview && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                <span className={`mono-chip ${overview.config.enabled ? "emerald" : ""}`}>
+                  Autopilot: {overview.config.enabled ? "ON" : "PAUSED"}
+                </span>
+                <span className="mono-chip">
+                  {overview.cluster_idle
+                    ? `Idle (${fmtSecs(overview.idle_secs)})`
+                    : `Busy (${overview.active_builders_count} builders)`}
+                </span>
+                <span className="mono-chip">Veto: {fmtSecs(overview.config.veto_window_secs)}</span>
+                <span className="mono-chip">
+                  Reserve: {Math.round(overview.config.reserve_floor_percent)}%
+                </span>
+                <button
+                  type="button"
+                  className="btn-primary-sm"
+                  style={{ marginLeft: "auto" }}
+                  onClick={() => {
+                    resetForm();
+                    setShowForm((v) => !v);
+                  }}
+                >
+                  {showForm ? "Close Form" : "+ New Global Goal"}
+                </button>
+              </div>
+            )}
+
+            {overview?.config.last_decision_summary && (
+              <div className="probe-line">
+                <strong>Latest decision:</strong> {overview.config.last_decision_summary}
+              </div>
+            )}
+
+            {pendingDispatches.length > 0 && (
+              <>
+                <div className="section-label">
+                  Pre-Flight Veto Queue ({pendingDispatches.length})
+                </div>
+                {pendingDispatches.map((d: GoalDispatchDto) => (
+                  <div
+                    key={d.id}
+                    className="telemetry-card"
+                    style={{ borderColor: "var(--amber, #f59e0b)" }}
+                  >
+                    <div className="telemetry-head">
+                      <div>
+                        <div className="telemetry-title">
+                          {d.title} → {d.project_id}
+                        </div>
+                        <div className="telemetry-sub">
+                          Goal: {d.goal_title} · {d.provider} → {d.required_harness}
+                        </div>
+                      </div>
+                      <span className="mono-chip">
+                        {d.status === "pending_veto"
+                          ? `Starts in ${fmtCountdown(d.execute_at, nowMs)}`
+                          : "Awaiting approval"}
+                      </span>
+                    </div>
+                    <p style={{ margin: "6px 0", fontSize: 12, opacity: 0.85 }}>{d.rationale}</p>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        style={{ color: "#ef4444" }}
+                        onClick={() => void onVetoDispatch(d.id)}
+                      >
+                        Stop / Veto
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary-sm"
+                        onClick={() => void onRunDispatchNow(d.id)}
+                      >
+                        Run Now
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </>
+            )}
+
+            {showForm && (
+              <form className="telemetry-card" onSubmit={(e) => void handleSubmit(e)}>
+                <div className="section-label">
+                  {editingId ? "Edit Global Goal" : "Create Global Goal"}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
+                  <input
+                    className="field-input"
+                    type="text"
+                    placeholder="Title (e.g. Random Code & Docs Review)"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    required
+                  />
+                  <textarea
+                    className="field-input"
+                    rows={3}
+                    placeholder="Criteria, focus areas, or instructions for the Goal Director…"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                  />
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                    <select
+                      className="field-input"
+                      value={kind}
+                      onChange={(e) => setKind(e.target.value as GlobalGoalKind)}
+                    >
+                      <option value="evergreen">Evergreen</option>
+                      <option value="milestone">Milestone</option>
+                    </select>
+                    <select
+                      className="field-input"
+                      value={autonomy}
+                      onChange={(e) => setAutonomy(e.target.value as GoalAutonomyMode)}
+                    >
+                      <option value="pre_flight_veto">Pre-flight Veto (5m)</option>
+                      <option value="propose_only">Propose Only</option>
+                      <option value="immediate">Immediate</option>
+                    </select>
+                    <input
+                      className="field-input"
+                      type="number"
+                      value={priority}
+                      onChange={(e) => setPriority(Number(e.target.value) || 0)}
+                      placeholder="Priority"
+                    />
+                  </div>
+                  <input
+                    className="field-input"
+                    type="text"
+                    value={targetScope}
+                    onChange={(e) => setTargetScope(e.target.value)}
+                    placeholder={`Projects (* or ${projects.map((p) => p.project_id).join(", ")})`}
+                  />
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button type="submit" className="btn-primary-sm">
+                      {editingId ? "Save Changes" : "Create Goal"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => {
+                        resetForm();
+                        setShowForm(false);
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+
+            <div className="section-label">Global Goals ({goals.length})</div>
+            {goals.length === 0 ? (
+              <div className="drawer-empty">
+                No Global Goals yet. Create one above or tell Anvil in chat (e.g. "Add a global goal
+                to randomly review code and docs when idle").
+              </div>
+            ) : (
+              <div className="quota-grid">
+                {goals.map((g) => (
+                  <div key={g.id} className="telemetry-card">
+                    <div className="telemetry-head">
+                      <div>
+                        <div className="telemetry-title">{g.title}</div>
+                        <div className="telemetry-sub">
+                          {g.kind} · scope{" "}
+                          {g.target_projects.length === 0 ? "*" : g.target_projects.join(",")} ·{" "}
+                          {g.dispatch_count} runs · {g.completed_count} done · {g.vetoed_count}{" "}
+                          vetoed
+                        </div>
+                      </div>
+                      <span className={`mono-chip ${g.status === "active" ? "emerald" : ""}`}>
+                        {g.status} · p={g.priority}
+                      </span>
+                    </div>
+                    {g.description && (
+                      <p style={{ margin: "6px 0", fontSize: 12, opacity: 0.85 }}>
+                        {g.description}
+                      </p>
+                    )}
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        onClick={() => openEdit(g)}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        onClick={() =>
+                          void onUpsertGoal({
+                            ...g,
+                            status: g.status === "active" ? "paused" : "active",
+                          })
+                        }
+                      >
+                        {g.status === "active" ? "Pause" : "Activate"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        style={{ color: "#ef4444" }}
+                        onClick={() => void onDeleteGoal(g.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="section-label">Daily Quota Burn &amp; Projected Unused at Reset</div>
+            {pace.length === 0 ? (
+              <div className="drawer-empty">No quota pace insights sampled yet.</div>
+            ) : (
+              <div className="quota-grid">
+                {pace.map((p) => (
+                  <div key={`${p.provider}:${p.window_id}`} className="telemetry-card">
+                    <div className="telemetry-head">
+                      <div>
+                        <div className="telemetry-title">{p.display_name}</div>
+                        <div className="telemetry-sub">
+                          {p.window_label} · resets in {fmtSecs(p.reset_after_secs)}
+                        </div>
+                      </div>
+                      <span className="mono-chip">{Math.round(p.remaining_percent)}% left</span>
+                    </div>
+                    <div style={{ fontSize: 12, marginTop: 6, opacity: 0.88 }}>
+                      Today: <strong>{p.today_burn_percent.toFixed(1)}%</strong> · 7d avg:{" "}
+                      <strong>{p.avg_daily_burn_percent_7d.toFixed(1)}%/d</strong>
+                      {typeof p.projected_unspent_at_reset_percent === "number" && (
+                        <>
+                          {" "}
+                          · Est. unused at reset:{" "}
+                          <strong>{p.projected_unspent_at_reset_percent.toFixed(1)}%</strong>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {policyDraft && (
+              <div className="telemetry-card">
+                <div className="section-label">Autopilot Policy</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.enabled}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, enabled: e.target.checked })
+                      }
+                    />
+                    <span>Enable idle-time Goal Director evaluations</span>
+                  </label>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                    <label style={{ fontSize: 11.5 }}>
+                      Veto Window (s)
+                      <input
+                        className="field-input"
+                        type="number"
+                        min={15}
+                        max={3600}
+                        value={policyDraft.veto_window_secs}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            veto_window_secs: Number(e.target.value) || 300,
+                          })
+                        }
+                      />
+                    </label>
+                    <label style={{ fontSize: 11.5 }}>
+                      Reserve Floor (%)
+                      <input
+                        className="field-input"
+                        type="number"
+                        min={5}
+                        max={80}
+                        value={policyDraft.reserve_floor_percent}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            reserve_floor_percent: Number(e.target.value) || 20,
+                          })
+                        }
+                      />
+                    </label>
+                    <label style={{ fontSize: 11.5 }}>
+                      Idle Grace (s)
+                      <input
+                        className="field-input"
+                        type="number"
+                        min={0}
+                        max={7200}
+                        value={policyDraft.idle_grace_secs}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            idle_grace_secs: Number(e.target.value) || 300,
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-primary-sm"
+                    style={{ alignSelf: "flex-start" }}
+                    onClick={() => void onUpdateConfig(policyDraft)}
+                  >
+                    Save Policy
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

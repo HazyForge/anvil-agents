@@ -79,6 +79,7 @@ pub enum VizEventKind {
     WorkspaceReplicated,
     LlmUsageRecorded,
     BuilderTokenUsage,
+    GoalDirectorStatus,
 }
 
 impl VizEventKind {
@@ -135,6 +136,7 @@ impl VizEventKind {
             Self::WorkspaceReplicated => "workspace_replicated",
             Self::LlmUsageRecorded => "llm_usage_recorded",
             Self::BuilderTokenUsage => "builder_token_usage",
+            Self::GoalDirectorStatus => "goal_director_status",
         }
     }
 }
@@ -243,7 +245,7 @@ pub struct OutboundItemViz {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueReceiptItemViz {
     pub title: String,
-    /// `"queued"`, `"in_progress"`, `"updated"`, or `"waiting_to_start"`.
+    /// `"queued"`, `"in_progress"`, `"updated"`, `"waiting_to_start"`, or `"completed"`.
     pub status: String,
 }
 
@@ -256,7 +258,7 @@ pub struct ProjectQueueReceiptViz {
     pub supersedes_key: Option<String>,
     pub project_id: String,
     pub project_name: String,
-    /// `"queued"`, `"in_progress"`, `"updated"`, or `"waiting_to_start"`.
+    /// `"queued"`, `"in_progress"`, `"updated"`, `"waiting_to_start"`, or `"completed"`.
     pub status: String,
     pub goal: String,
     pub understood: String,
@@ -266,11 +268,34 @@ pub struct ProjectQueueReceiptViz {
     pub items: Vec<QueueReceiptItemViz>,
 }
 
+/// Inline interactive Goal Director pre-flight notice card carried on `VizEvent::OutboundDelivered`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalDispatchNoticeViz {
+    pub dispatch_id: String,
+    pub goal_id: String,
+    pub goal_title: String,
+    pub project_id: String,
+    pub title: String,
+    pub provider: String,
+    pub required_harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
+    pub rationale: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_countdown_label: Option<String>,
+}
+
 /// Strictly typed read-only Chat widget union carried on `VizEvent::OutboundDelivered`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatWidgetViz {
     ProjectQueueReceipt(ProjectQueueReceiptViz),
+    GoalDispatchNotice(GoalDispatchNoticeViz),
 }
 
 /// Non-blocking latency & fidelity telemetry carried on `VizEvent::OutboundDelivered`.
@@ -924,6 +949,25 @@ pub enum VizEvent {
         #[serde(default)]
         cached_input_tokens: u64,
     },
+    /// Live status update from the cross-project Goal Director station (active goals, pending vetoes, sweep state).
+    GoalDirectorStatus {
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        active_goals: usize,
+        #[serde(default)]
+        pending_vetos: usize,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+    },
 }
 
 impl VizEvent {
@@ -980,6 +1024,7 @@ impl VizEvent {
             Self::WorkspaceReplicated { .. } => VizEventKind::WorkspaceReplicated,
             Self::LlmUsageRecorded { .. } => VizEventKind::LlmUsageRecorded,
             Self::BuilderTokenUsage { .. } => VizEventKind::BuilderTokenUsage,
+            Self::GoalDirectorStatus { .. } => VizEventKind::GoalDirectorStatus,
         }
     }
 }

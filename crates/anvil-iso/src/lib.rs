@@ -36,7 +36,7 @@ pub use belt_router::{
     ObstacleRect, RoutedBelt,
 };
 pub use events::{
-    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz,
+    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz,
     OutboundDeliveryTelemetryViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
     QueueReceiptItemViz, VizEvent, VizEventKind, WorktreeViz,
 };

@@ -59,6 +59,8 @@ pub enum ProjectSignalSourceKind {
     /// System Ops & Cluster Gate (`lane_ops`) delivering host/environment/peer diagnostics or
     /// setup completion back to a project's Docking Pad (`DOCK`) so the PM can resume automatically.
     SystemOps,
+    /// Goal Director dispatching idle-time / expiring-quota work slices toward a Global Goal.
+    GoalDirector,
 }
 
 impl ProjectSignalSourceKind {
@@ -69,6 +71,7 @@ impl ProjectSignalSourceKind {
             Self::Scheduler => "scheduler",
             Self::Agent => "agent",
             Self::SystemOps => "system_ops",
+            Self::GoalDirector => "goal_director",
         }
     }
 }

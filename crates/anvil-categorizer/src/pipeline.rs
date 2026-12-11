@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 
 use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
 use crate::error::Result;
+use crate::goal_director::{GoalDirectorAgent, GoalDirectorRequest};
 use crate::model_factory::{SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot};
 use crate::outbound::{
     OutboundBatchConfig, OutboundChatBus, OutboundDestination, OutboundFacts, OutboundItem,
@@ -33,6 +34,7 @@ pub struct BurstPipeline {
     workspace_adopter: Option<Arc<dyn WorkspaceAdopter>>,
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops_agent: Option<Arc<dyn SystemOpsAgent>>,
+    goal_director_agent: Option<Arc<dyn GoalDirectorAgent>>,
     cluster_context_provider: Option<Arc<dyn ClusterContextProvider>>,
     /// Mandatory single outbound delivery path — `BurstPipeline` never writes `Sender::Assistant` directly.
     outbound_bus: OutboundChatBus,
@@ -72,6 +74,7 @@ impl BurstPipeline {
             workspace_adopter: None,
             project_discoverer: None,
             system_ops_agent: None,
+            goal_director_agent: None,
             cluster_context_provider: None,
             outbound_bus,
             flush_bus_per_burst: true,
@@ -115,6 +118,13 @@ impl BurstPipeline {
     /// configuration, debugging, and connecting/diagnosing peer nodes.
     pub fn with_system_ops_agent(mut self, agent: Arc<dyn SystemOpsAgent>) -> Self {
         self.system_ops_agent = Some(agent);
+        self
+    }
+
+    /// Attach the Goal Director primitive agent gate (`goal_director`) for cross-project Global Goals,
+    /// daily quota/model pacing, autonomous sweeps, and pre-flight dispatch vetoes.
+    pub fn with_goal_director_agent(mut self, agent: Arc<dyn GoalDirectorAgent>) -> Self {
+        self.goal_director_agent = Some(agent);
         self
     }
 
@@ -789,6 +799,70 @@ impl BurstPipeline {
                             .with_title(format!("System Ops ({topic})")),
                     );
                 }
+                RouteAction::HandledGoalDirector { topic, directive } => {
+                    let ctx_dump = global_context.render_for_prompt();
+                    let answer = if let Some(gd_agent) = &self.goal_director_agent {
+                        let configured_model = gd_agent.resolved_model_name();
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "goal_director".to_string(),
+                            project_id: None,
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: format!("[{topic}] {directive}"),
+                            context_preview: ctx_dump,
+                        });
+                        let req = GoalDirectorRequest {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            topic: topic.clone(),
+                            directive: directive.clone(),
+                            history_tail: history_tail.to_vec(),
+                            global_context: global_context.clone(),
+                        };
+                        match gd_agent.handle(req, Some(&self.events)).await {
+                            Ok(out) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "goal_director".to_string(),
+                                    project_id: None,
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content.clone(),
+                                });
+                                out.content
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "goal_director".to_string(),
+                                    project_id: None,
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                });
+                                format!("Goal Director failed while handling `{topic}`: {e}")
+                            }
+                        }
+                    } else {
+                        format!(
+                            "Goal Director (`{topic}`) is not configured on this runtime yet — received: {directive}"
+                        )
+                    };
+                    let facts = OutboundFacts::default()
+                        .with_subject(format!("Goal Director ({topic})"))
+                        .with_fact(answer.clone());
+                    outbound_items.push(
+                        OutboundItem::result("goal_director", answer)
+                            .with_lane("goal_director")
+                            .with_burst(burst_id.to_string())
+                            .with_facts(facts)
+                            .with_title(format!("Goal Director ({topic})")),
+                    );
+                }
                 RouteAction::RoutedGeneral { question } => {
                     let ctx_dump = global_context.render_for_prompt();
                     let answer = if let Some(speaker) = &self.responder {
@@ -1027,6 +1101,14 @@ impl BurstPipeline {
         match &clause.subject {
             ClauseSubject::SystemOps { topic } => Ok(vec![(
                 RouteAction::HandledSystemOps {
+                    topic: topic.clone(),
+                    directive: clause.directive.clone(),
+                },
+                false,
+            )]),
+
+            ClauseSubject::GoalDirector { topic } => Ok(vec![(
+                RouteAction::HandledGoalDirector {
                     topic: topic.clone(),
                     directive: clause.directive.clone(),
                 },

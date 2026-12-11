@@ -21,6 +21,9 @@ pub enum ClauseSubject {
     /// Internal Anvil Agents configuration, daemon/mesh debugging, and connecting or managing
     /// cluster peer nodes & capabilities (`OPS` / `lane_ops` primitive agent gate).
     SystemOps { topic: String },
+    /// Cross-project Global Goals, quota utilization autopilot, daily usage pacing, and pre-flight
+    /// dispatch veto/run-now management (`goal_director` primitive agent gate).
+    GoalDirector { topic: String },
     /// Decoupled general knowledge / architecture question (`Q` lane).
     General,
     /// Insufficient context or genuinely ambiguous target (`?` Deep Lookback / Clarify lane).

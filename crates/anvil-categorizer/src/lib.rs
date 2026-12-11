@@ -5,6 +5,7 @@
 pub mod capability_hook;
 pub mod discovery;
 pub mod error;
+pub mod goal_director;
 pub mod harness_categorizer;
 pub mod model_factory;
 pub mod outbound;
@@ -23,20 +24,21 @@ pub use discovery::{
     StrictDiscoveryOutput, is_excluded_dir_name, is_excluded_file_name,
 };
 pub use error::{CategorizerError, Result};
+pub use goal_director::{GoalDirectorAgent, GoalDirectorOutput, GoalDirectorRequest};
 pub use harness_categorizer::HarnessCategorizer;
 pub use model_factory::{
     BuildingModelRegistry, DEFAULT_MODEL, DynamicModel, LlmProviderStatus, RoutedBuildingModel,
-    SLOT_CATEGORIZER, SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER,
+    SLOT_CATEGORIZER, SLOT_GOAL_DIRECTOR, SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER,
     SLOT_PROJECT_MANAGER, SLOT_SYSTEM_OPS, build_live_openai_model,
     build_live_openai_model_with_override, build_outbound_instant_model,
     normalize_building_model_slot, project_manager_slot,
 };
 pub use outbound::{
-    ChatWidget, ComposedOutboundOutput, HarnessOutboundComposer, OutboundBatchConfig,
-    OutboundBusEvent, OutboundChatBus, OutboundComposeContext, OutboundComposer, OutboundDelivery,
-    OutboundDeliveryMode, OutboundDeliveryTelemetry, OutboundDestination, OutboundFacts,
-    OutboundItem, OutboundKind, OutboundPublisher, ProjectQueueReceiptWidget, QueueReceiptItem,
-    QueueReceiptStatus,
+    ChatWidget, ComposedOutboundOutput, GoalDispatchNoticeWidget, HarnessOutboundComposer,
+    OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, OutboundComposeContext,
+    OutboundComposer, OutboundDelivery, OutboundDeliveryMode, OutboundDeliveryTelemetry,
+    OutboundDestination, OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher,
+    ProjectQueueReceiptWidget, QueueReceiptItem, QueueReceiptStatus,
     ReceiptActionKind, ReceiptLedgerEntry, StackReceiptHint, StackReceiptVerifier,
     StrictOutboundCompose, StrictReceiptDraft, VerifiedProjectStackInfo, VerifiedReceiptAnchor,
     sanitize_plain_text,

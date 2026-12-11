@@ -765,6 +765,7 @@ fn normalize_token_lane(raw: &str) -> String {
         "general" | "general_q" | "q" => "general_q".to_string(),
         "unsure" | "lookback" | "?" => "lookback".to_string(),
         "system_ops" | "ops" => "system_ops".to_string(),
+        "goal_director" | "goals" => "goal_director".to_string(),
         "discovery" => "discovery".to_string(),
         "specialist" => "specialist".to_string(),
         "outbound" | "outbound_composer" | "composer" => "outbound_composer".to_string(),
@@ -1005,6 +1006,7 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "outbound_bus"    @ ( 19, -28, 0),
         node "global"          @ ( 48, -17, 0),
         node "scheduler"       @ ( 68, -17, 0),
+        node "goal_director"   @ ( 85, -38, 0),
         node "agent_hall"      @ ( 85, -19, 0),
         node "fluff_bin"       @ ( -6,  16, 0),
         node "lane_q"          @ ( 10,  23, 0),
@@ -1124,6 +1126,11 @@ pub struct IsoSceneEngine {
     pub(crate) q_call: LlmCallSiteState,
     pub(crate) unsure_call: LlmCallSiteState,
     pub(crate) ops_call: LlmCallSiteState,
+    pub(crate) goal_director_call: LlmCallSiteState,
+    pub(crate) goal_director_enabled: bool,
+    pub(crate) goal_director_active_goals: usize,
+    pub(crate) goal_director_pending_vetos: usize,
+    pub(crate) goal_director_summary: Option<String>,
     pub(crate) project_calls: BTreeMap<String, LlmCallSiteState>,
     pub(crate) project_tool_calls: Vec<ProjectToolCallViz>,
     pub(crate) factory_capability_calls: Vec<FactoryCapabilityCallViz>,
@@ -1189,6 +1196,11 @@ impl IsoSceneEngine {
             q_call: LlmCallSiteState::default(),
             unsure_call: LlmCallSiteState::default(),
             ops_call: LlmCallSiteState::default(),
+            goal_director_call: LlmCallSiteState::default(),
+            goal_director_enabled: true,
+            goal_director_active_goals: 0,
+            goal_director_pending_vetos: 0,
+            goal_director_summary: None,
             project_calls: BTreeMap::new(),
             project_tool_calls: Vec::new(),
             factory_capability_calls: Vec::new(),
@@ -1807,13 +1819,14 @@ impl IsoSceneEngine {
         let mut placer = crate::floor_layout::FloorPlacer::new();
 
         // 1. Always-present core stations (base pad + attached wings + docks + tool decks)
-        const CORE_IDS: [&str; 10] = [
+        const CORE_IDS: [&str; 11] = [
             "history",
             "belt",
             "router_splitter",
             "outbound_bus",
             "global",
             "scheduler",
+            "goal_director",
             "fluff_bin",
             "lane_q",
             "lane_unsure",
@@ -2195,6 +2208,8 @@ impl IsoSceneEngine {
         self.q_call = LlmCallSiteState::default();
         self.unsure_call = LlmCallSiteState::default();
         self.ops_call = LlmCallSiteState::default();
+        self.goal_director_call = LlmCallSiteState::default();
+        self.goal_director_summary = None;
         self.project_calls.clear();
         self.project_tool_calls.clear();
         self.factory_capability_calls.clear();
@@ -2263,6 +2278,8 @@ impl IsoSceneEngine {
                 Some(self.unsure_call.model_label().to_string())
             } else if self.ops_call.is_calling() {
                 Some(self.ops_call.model_label().to_string())
+            } else if self.goal_director_call.is_calling() {
+                Some(self.goal_director_call.model_label().to_string())
             } else if self.outbound_composer_call.is_calling() {
                 Some(self.outbound_composer_call.model_label().to_string())
             } else {
@@ -2582,6 +2599,7 @@ impl IsoSceneEngine {
                     "general" => &mut self.q_call,
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
+                    "goal_director" => &mut self.goal_director_call,
                     "project" => {
                         let key = project_id
                             .clone()
@@ -2639,6 +2657,7 @@ impl IsoSceneEngine {
                     "general" => &mut self.q_call,
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
+                    "goal_director" => &mut self.goal_director_call,
                     "project" => {
                         let key = project_id
                             .clone()
@@ -2703,6 +2722,7 @@ impl IsoSceneEngine {
                     "general" => &mut self.q_call,
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
+                    "goal_director" => &mut self.goal_director_call,
                     "project" => {
                         let key = project_id
                             .clone()
@@ -4752,6 +4772,7 @@ impl IsoSceneEngine {
                         "general_q" => Some(&mut self.q_call),
                         "lookback" => Some(&mut self.unsure_call),
                         "system_ops" => Some(&mut self.ops_call),
+                        "goal_director" => Some(&mut self.goal_director_call),
                         "outbound_composer" => Some(&mut self.outbound_composer_call),
                         "project_pm" => project_id.as_deref().map(|pid| {
                             self.project_calls.entry(pid.to_string()).or_default()
@@ -4804,6 +4825,45 @@ impl IsoSceneEngine {
                     .saturating_add(cached_input_tokens);
                 slot.last_active_tick = tick;
                 proj.last_touched_tick = tick;
+            }
+            VizEvent::GoalDirectorStatus {
+                enabled,
+                active_goals,
+                pending_vetos,
+                status,
+                summary,
+                model,
+                input_tokens,
+                output_tokens,
+            } => {
+                self.goal_director_enabled = enabled;
+                self.goal_director_active_goals = active_goals;
+                self.goal_director_pending_vetos = pending_vetos;
+                if !summary.trim().is_empty() {
+                    self.goal_director_summary = Some(summary.clone());
+                }
+                match status.as_str() {
+                    "started" | "calling" => {
+                        self.goal_director_call.status = "calling".to_string();
+                        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                            self.goal_director_call.model = Some(m);
+                        }
+                    }
+                    "completed" => {
+                        self.goal_director_call.status = "completed".to_string();
+                        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                            self.goal_director_call.model = Some(m);
+                        }
+                        self.goal_director_call.input_tokens = input_tokens;
+                        self.goal_director_call.output_tokens = output_tokens;
+                        self.goal_director_call.output_preview = Some(summary);
+                    }
+                    "failed" => {
+                        self.goal_director_call.status = "failed".to_string();
+                        self.goal_director_call.error = Some(summary);
+                    }
+                    _ => {}
+                }
             }
         }
     }

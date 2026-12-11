@@ -118,6 +118,14 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/schedules/upsert", post(upsert_schedule))
         .route("/api/schedules/delete", post(delete_schedule))
         .route("/api/schedules/fire", post(fire_schedule))
+        .route("/api/goals", get(get_goals_overview_api))
+        .route("/api/goals/upsert", post(upsert_global_goal_api))
+        .route("/api/goals/delete", post(delete_global_goal_api))
+        .route("/api/goals/config", post(update_goal_director_config_api))
+        .route("/api/goals/sweep", post(trigger_goal_director_sweep_api))
+        .route("/api/goals/dispatches/veto", post(veto_goal_dispatch_api))
+        .route("/api/goals/dispatches/run-now", post(execute_goal_dispatch_now_api))
+        .route("/api/usage/daily", get(get_daily_usage_api))
         .route("/api/projects/fs-tree", get(project_fs_tree))
         .route("/api/projects/file-diff", get(project_file_diff))
         .route("/api/projects/open-in-editor", post(project_open_in_editor))
@@ -2114,6 +2122,159 @@ async fn inspect_resources(
         Ok(snap) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "resources": snap })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct GoalsDaysQuery {
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+async fn get_goals_overview_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<GoalsDaysQuery>,
+) -> impl IntoResponse {
+    match bridge.goal_director_overview(q.days.unwrap_or(7)).await {
+        Ok(overview) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "overview": overview })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn upsert_global_goal_api(
+    State(bridge): State<LiveBridge>,
+    Json(goal): Json<anvil_protocol::GlobalGoalDto>,
+) -> impl IntoResponse {
+    match bridge.upsert_global_goal(goal).await {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "goal": saved }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteGoalBody {
+    goal_id: String,
+}
+
+async fn delete_global_goal_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<DeleteGoalBody>,
+) -> impl IntoResponse {
+    match bridge.delete_global_goal(body.goal_id).await {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": message })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn update_goal_director_config_api(
+    State(bridge): State<LiveBridge>,
+    Json(config): Json<anvil_protocol::GoalDirectorConfigDto>,
+) -> impl IntoResponse {
+    match bridge.update_goal_director_config(config).await {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "config": saved }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SweepReqBody {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn trigger_goal_director_sweep_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<SweepReqBody>,
+) -> impl IntoResponse {
+    match bridge
+        .trigger_goal_director_sweep(body.reason, body.force)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VetoDispatchReqBody {
+    dispatch_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn veto_goal_dispatch_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<VetoDispatchReqBody>,
+) -> impl IntoResponse {
+    match bridge.veto_goal_dispatch(body.dispatch_id, body.reason).await {
+        Ok(dispatch) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "dispatch": dispatch })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecDispatchReqBody {
+    dispatch_id: String,
+}
+
+async fn execute_goal_dispatch_now_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<ExecDispatchReqBody>,
+) -> impl IntoResponse {
+    match bridge.execute_goal_dispatch_now(body.dispatch_id).await {
+        Ok(dispatch) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "dispatch": dispatch })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn get_daily_usage_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<GoalsDaysQuery>,
+) -> impl IntoResponse {
+    match bridge.daily_usage_analytics(q.days.unwrap_or(7)).await {
+        Ok(analytics) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "analytics": analytics })),
         ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,

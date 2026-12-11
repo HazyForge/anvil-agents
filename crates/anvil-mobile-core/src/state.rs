@@ -649,6 +649,21 @@ fn map_widget(widget: &ChatWidgetDto) -> MobileQueueReceipt {
                 })
                 .collect(),
         },
+        ChatWidgetDto::GoalDispatchNotice(n) => MobileQueueReceipt {
+            receipt_key: format!("goal-dispatch:{}", n.dispatch_id),
+            supersedes_key: None,
+            project_id: n.project_id.clone(),
+            project_name: format!("Goal Director · {}", n.goal_title),
+            goal: n.title.clone(),
+            understood: n.rationale.clone(),
+            status: n.status.as_str().to_string(),
+            next_step: Some(format!(
+                "{} -> {} · reply \"stop\" to veto",
+                n.provider, n.required_harness
+            )),
+            stack_revision: 0,
+            items: Vec::new(),
+        },
     }
 }
 

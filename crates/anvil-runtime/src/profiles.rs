@@ -672,6 +672,9 @@ pub fn build_empty_snapshot(
         composable_contexts_json: Vec::new(),
         building_models: BTreeMap::new(),
         burst_config,
+        global_goals_json: Vec::new(),
+        goal_dispatches_json: Vec::new(),
+        goal_director_config: None,
     }
 }
 

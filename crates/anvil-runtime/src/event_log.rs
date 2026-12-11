@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use anvil_protocol::{
     ChatTimelineEntry, ChatTimelinePage, ClaimedDeviceTokenDto, ClientSurface, DaemonEvent,
-    DaemonEventEnvelope, DaemonWireFrame, EventCursor, NodeId, NotificationHookDto,
-    NotificationHookTarget, PairedDeviceDto, PairingCodeDto, PendingReplyItem, SubscriptionTopic,
+    DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto, DailyProviderUsageDto,
+    DailyUsageAnalyticsDto, EventCursor, GlobalGoalDto, GoalDispatchDto, GoalDispatchStatus,
+    NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
+    PendingReplyItem, ProviderPaceInsightDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -139,7 +141,76 @@ impl DaemonStore {
                 hook_id TEXT PRIMARY KEY,
                 config_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS global_goals (
+                id TEXT PRIMARY KEY,
+                goal_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS goal_dispatches (
+                id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                execute_at TEXT,
+                dispatch_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_goal_dispatches_status_exec
+                ON goal_dispatches(status, execute_at);
+            CREATE INDEX IF NOT EXISTS idx_goal_dispatches_goal_created
+                ON goal_dispatches(goal_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS quota_usage_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date_utc TEXT NOT NULL,
+                sampled_at TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                window_id TEXT NOT NULL,
+                window_kind TEXT NOT NULL,
+                remaining_percent REAL NOT NULL,
+                used_percent REAL NOT NULL,
+                resets_at TEXT,
+                reset_after_secs INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_quota_samples_lookup
+                ON quota_usage_samples(provider, window_id, sampled_at DESC);
+
+            CREATE TABLE IF NOT EXISTS quota_daily_rollup (
+                date_utc TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                window_id TEXT NOT NULL,
+                window_kind TEXT NOT NULL,
+                samples_count INTEGER NOT NULL,
+                min_remaining REAL NOT NULL,
+                max_remaining REAL NOT NULL,
+                last_remaining REAL NOT NULL,
+                estimated_used_delta REAL NOT NULL,
+                resets_detected INTEGER NOT NULL,
+                latest_resets_at TEXT,
+                latest_reset_after_secs INTEGER,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (date_utc, provider, window_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_quota_daily_rollup_date
+                ON quota_daily_rollup(date_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS model_daily_usage (
+                date_utc TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                model TEXT NOT NULL,
+                runs_count INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cached_input_tokens INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (date_utc, provider, harness, model)
+            );
+            CREATE INDEX IF NOT EXISTS idx_model_daily_usage_date
+                ON model_daily_usage(date_utc DESC);",
         )
         .map_err(sqlite_err)?;
 
@@ -973,6 +1044,592 @@ impl DaemonStore {
             Ok(changed > 0)
         })
     }
+
+    // -------------------------------------------------------------------------
+    // Global Goals & Goal Director Dispatches
+    // -------------------------------------------------------------------------
+
+    pub fn list_global_goals(&self) -> Result<Vec<GlobalGoalDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT goal_json FROM global_goals ORDER BY updated_at DESC")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut goals = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(g) = serde_json::from_str::<GlobalGoalDto>(&raw) {
+                    goals.push(g);
+                }
+            }
+            goals.sort_by(|a, b| {
+                goal_status_rank(a.status)
+                    .cmp(&goal_status_rank(b.status))
+                    .then_with(|| b.priority.cmp(&a.priority))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            Ok(goals)
+        })
+    }
+
+    pub fn get_global_goal(&self, goal_id: &str) -> Result<Option<GlobalGoalDto>> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT goal_json FROM global_goals WHERE id = ?1",
+                    params![goal_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match raw {
+                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn upsert_global_goal(&self, mut goal: GlobalGoalDto) -> Result<GlobalGoalDto> {
+        let now = Utc::now();
+        if goal.id.trim().is_empty() {
+            goal.id = format!("goal-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            goal.created_at = now;
+        }
+        goal.updated_at = now;
+        let json = serde_json::to_string(&goal)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO global_goals (id, goal_json, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET goal_json = excluded.goal_json, updated_at = excluded.updated_at",
+                params![goal.id, json, format_ts(&goal.updated_at)],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })?;
+        Ok(goal)
+    }
+
+    pub fn delete_global_goal(&self, goal_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            let changed = conn
+                .execute("DELETE FROM global_goals WHERE id = ?1", params![goal_id])
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn replace_global_goals(&self, goals: &[GlobalGoalDto]) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            tx.execute("DELETE FROM global_goals", [])
+                .map_err(sqlite_err)?;
+            for goal in goals {
+                let json = serde_json::to_string(goal)?;
+                tx.execute(
+                    "INSERT INTO global_goals (id, goal_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![goal.id, json, format_ts(&goal.updated_at)],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn list_goal_dispatches(&self, limit: usize) -> Result<Vec<GoalDispatchDto>> {
+        let cap = limit.clamp(1, 500) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT dispatch_json FROM goal_dispatches ORDER BY created_at DESC LIMIT ?1",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cap], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(d) = serde_json::from_str::<GoalDispatchDto>(&raw) {
+                    out.push(d);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_goal_dispatch(&self, dispatch_id: &str) -> Result<Option<GoalDispatchDto>> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT dispatch_json FROM goal_dispatches WHERE id = ?1",
+                    params![dispatch_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match raw {
+                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn upsert_goal_dispatch(&self, dispatch: &GoalDispatchDto) -> Result<()> {
+        let json = serde_json::to_string(dispatch)?;
+        let exec_at = dispatch.execute_at.as_ref().map(format_ts);
+        let now_s = format_ts(&Utc::now());
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO goal_dispatches (
+                    id, goal_id, status, execute_at, dispatch_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    goal_id = excluded.goal_id,
+                    status = excluded.status,
+                    execute_at = excluded.execute_at,
+                    dispatch_json = excluded.dispatch_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    dispatch.id,
+                    dispatch.goal_id,
+                    dispatch.status.as_str(),
+                    exec_at,
+                    json,
+                    format_ts(&dispatch.created_at),
+                    now_s,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn replace_goal_dispatches(&self, dispatches: &[GoalDispatchDto]) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            tx.execute("DELETE FROM goal_dispatches", [])
+                .map_err(sqlite_err)?;
+            let now_s = format_ts(&Utc::now());
+            for d in dispatches {
+                let json = serde_json::to_string(d)?;
+                let exec_at = d.execute_at.as_ref().map(format_ts);
+                tx.execute(
+                    "INSERT INTO goal_dispatches (
+                        id, goal_id, status, execute_at, dispatch_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        d.id,
+                        d.goal_id,
+                        d.status.as_str(),
+                        exec_at,
+                        json,
+                        format_ts(&d.created_at),
+                        now_s,
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn due_pending_veto_dispatches(&self, now: DateTime<Utc>) -> Result<Vec<GoalDispatchDto>> {
+        let all = self.list_goal_dispatches(200)?;
+        Ok(all
+            .into_iter()
+            .filter(|d| {
+                d.status == GoalDispatchStatus::PendingVeto
+                    && d.execute_at.is_some_and(|t| t <= now)
+            })
+            .collect())
+    }
+
+    pub fn active_or_pending_goal_dispatches(&self) -> Result<Vec<GoalDispatchDto>> {
+        let all = self.list_goal_dispatches(200)?;
+        Ok(all
+            .into_iter()
+            .filter(|d| d.status.is_active_or_pending())
+            .collect())
+    }
+
+    // -------------------------------------------------------------------------
+    // Daily Subscription Quota & Per-Model Usage Ledger
+    // -------------------------------------------------------------------------
+
+    /// Record a live [`SubscriptionQuotasSnapshot`] into time-series & daily burn rollups,
+    /// pruning rows older than `retention_days`.
+    pub fn record_quota_snapshot(
+        &self,
+        snap: &SubscriptionQuotasSnapshot,
+        retention_days: u32,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let date_utc = now.format("%Y-%m-%d").to_string();
+        let now_iso = format_ts(&now);
+        let cutoff_date = (now - Duration::days(retention_days.clamp(7, 90) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            for sub in &snap.subscriptions {
+                if sub.status != "ok" {
+                    continue;
+                }
+                for w in &sub.windows {
+                    // Find most recent previous remaining_percent for this (provider, window_id)
+                    let prev_remaining: Option<f64> = tx
+                        .query_row(
+                            "SELECT last_remaining FROM quota_daily_rollup
+                             WHERE provider = ?1 AND window_id = ?2
+                             ORDER BY date_utc DESC LIMIT 1",
+                            params![sub.provider, w.id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(sqlite_err)?;
+
+                    let mut delta_used = 0.0_f64;
+                    let mut reset_inc = 0_i64;
+                    if let Some(prev) = prev_remaining {
+                        if w.remaining_percent + 0.05 < prev {
+                            delta_used = (prev - w.remaining_percent).max(0.0);
+                        } else if w.remaining_percent > prev + 10.0 {
+                            reset_inc = 1;
+                        }
+                    }
+
+                    tx.execute(
+                        "INSERT INTO quota_usage_samples (
+                            date_utc, sampled_at, provider, window_id, window_kind,
+                            remaining_percent, used_percent, resets_at, reset_after_secs
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            date_utc,
+                            now_iso,
+                            sub.provider,
+                            w.id,
+                            w.window,
+                            w.remaining_percent,
+                            w.used_percent,
+                            w.resets_at,
+                            w.reset_after_secs.map(|v| v as i64),
+                        ],
+                    )
+                    .map_err(sqlite_err)?;
+
+                    let existing_today: Option<(i64, f64, f64, f64, i64)> = tx
+                        .query_row(
+                            "SELECT samples_count, min_remaining, max_remaining, estimated_used_delta, resets_detected
+                             FROM quota_daily_rollup
+                             WHERE date_utc = ?1 AND provider = ?2 AND window_id = ?3",
+                            params![date_utc, sub.provider, w.id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        )
+                        .optional()
+                        .map_err(sqlite_err)?;
+
+                    match existing_today {
+                        Some((cnt, min_r, max_r, used_sum, resets)) => {
+                            let new_min = min_r.min(w.remaining_percent);
+                            let new_max = max_r.max(w.remaining_percent);
+                            let new_used = ((used_sum + delta_used) * 100.0).round() / 100.0;
+                            tx.execute(
+                                "UPDATE quota_daily_rollup SET
+                                    window_kind = ?4,
+                                    samples_count = ?5,
+                                    min_remaining = ?6,
+                                    max_remaining = ?7,
+                                    last_remaining = ?8,
+                                    estimated_used_delta = ?9,
+                                    resets_detected = ?10,
+                                    latest_resets_at = ?11,
+                                    latest_reset_after_secs = ?12,
+                                    updated_at = ?13
+                                 WHERE date_utc = ?1 AND provider = ?2 AND window_id = ?3",
+                                params![
+                                    date_utc,
+                                    sub.provider,
+                                    w.id,
+                                    w.window,
+                                    cnt + 1,
+                                    new_min,
+                                    new_max,
+                                    w.remaining_percent,
+                                    new_used,
+                                    resets + reset_inc,
+                                    w.resets_at,
+                                    w.reset_after_secs.map(|v| v as i64),
+                                    now_iso,
+                                ],
+                            )
+                            .map_err(sqlite_err)?;
+                        }
+                        None => {
+                            let init_used = (delta_used * 100.0).round() / 100.0;
+                            tx.execute(
+                                "INSERT INTO quota_daily_rollup (
+                                    date_utc, provider, window_id, window_kind,
+                                    samples_count, min_remaining, max_remaining, last_remaining,
+                                    estimated_used_delta, resets_detected,
+                                    latest_resets_at, latest_reset_after_secs, updated_at
+                                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                params![
+                                    date_utc,
+                                    sub.provider,
+                                    w.id,
+                                    w.window,
+                                    w.remaining_percent,
+                                    init_used,
+                                    reset_inc,
+                                    w.resets_at,
+                                    w.reset_after_secs.map(|v| v as i64),
+                                    now_iso,
+                                ],
+                            )
+                            .map_err(sqlite_err)?;
+                        }
+                    }
+                }
+            }
+
+            tx.execute(
+                "DELETE FROM quota_usage_samples WHERE date_utc < ?1",
+                params![cutoff_date],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
+                "DELETE FROM quota_daily_rollup WHERE date_utc < ?1",
+                params![cutoff_date],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
+                "DELETE FROM model_daily_usage WHERE date_utc < ?1",
+                params![cutoff_date],
+            )
+            .map_err(sqlite_err)?;
+
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn query_daily_provider_usage(&self, days: u32) -> Result<Vec<DailyProviderUsageDto>> {
+        let days = days.clamp(1, 90);
+        let cutoff = (Utc::now() - Duration::days((days as i64) - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT date_utc, provider, window_id, window_kind, samples_count,
+                            min_remaining, max_remaining, last_remaining, estimated_used_delta,
+                            resets_detected, latest_resets_at, latest_reset_after_secs
+                     FROM quota_daily_rollup
+                     WHERE date_utc >= ?1
+                     ORDER BY date_utc DESC, provider ASC, window_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| {
+                    Ok(DailyProviderUsageDto {
+                        date: r.get(0)?,
+                        provider: r.get(1)?,
+                        window_id: r.get(2)?,
+                        window_kind: r.get(3)?,
+                        samples_count: r.get::<_, i64>(4)?.max(0) as u32,
+                        min_remaining_percent: r.get(5)?,
+                        max_remaining_percent: r.get(6)?,
+                        latest_remaining_percent: r.get(7)?,
+                        estimated_used_delta_percent: r.get(8)?,
+                        resets_detected: r.get::<_, i64>(9)?.max(0) as u32,
+                        latest_resets_at: r.get(10)?,
+                        latest_reset_after_secs: r
+                            .get::<_, Option<i64>>(11)?
+                            .map(|v| v.max(0) as u64),
+                    })
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn query_daily_model_usage(&self, days: u32) -> Result<Vec<DailyModelUsageDto>> {
+        let days = days.clamp(1, 90);
+        let cutoff = (Utc::now() - Duration::days((days as i64) - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT date_utc, provider, harness, model, runs_count,
+                            input_tokens, output_tokens, cached_input_tokens
+                     FROM model_daily_usage
+                     WHERE date_utc >= ?1
+                     ORDER BY date_utc DESC, (input_tokens + output_tokens) DESC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| {
+                    Ok(DailyModelUsageDto {
+                        date: r.get(0)?,
+                        provider: r.get(1)?,
+                        harness: r.get(2)?,
+                        model: r.get(3)?,
+                        runs_count: r.get::<_, i64>(4)?.max(0) as u64,
+                        input_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                        output_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                        cached_input_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                    })
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Build a complete [`DailyUsageAnalyticsDto`] merging live subscription windows with
+    /// durable daily burn history and per-model token consumption.
+    pub fn build_daily_usage_analytics(
+        &self,
+        live_quotas: &SubscriptionQuotasSnapshot,
+        reserve_floor_percent: f64,
+        days: u32,
+    ) -> Result<DailyUsageAnalyticsDto> {
+        let days = days.clamp(1, 90);
+        let provider_daily = self.query_daily_provider_usage(days)?;
+        let model_daily = self.query_daily_model_usage(days)?;
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let last_7d_cutoff = (Utc::now() - Duration::days(6))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let mut pace_insights = Vec::new();
+        for sub in &live_quotas.subscriptions {
+            if sub.status != "ok" {
+                continue;
+            }
+            for w in &sub.windows {
+                let matching_7d: Vec<&DailyProviderUsageDto> = provider_daily
+                    .iter()
+                    .filter(|d| {
+                        d.provider == sub.provider
+                            && d.window_id == w.id
+                            && d.date >= last_7d_cutoff
+                    })
+                    .collect();
+                let today_burn = matching_7d
+                    .iter()
+                    .find(|d| d.date == today)
+                    .map(|d| d.estimated_used_delta_percent)
+                    .unwrap_or(0.0);
+                let avg_daily_burn = if matching_7d.is_empty() {
+                    // Cold-start estimate from the current window's used_percent when no multi-day history exists yet.
+                    if w.window == "weekly" || w.window == "7d" {
+                        if let Some(secs) = w.reset_after_secs {
+                            let elapsed_days =
+                                ((7.0 * 86_400.0 - secs as f64).max(3600.0)) / 86_400.0;
+                            ((w.used_percent / elapsed_days) * 10.0).round() / 10.0
+                        } else {
+                            ((w.used_percent / 7.0) * 10.0).round() / 10.0
+                        }
+                    } else {
+                        (today_burn * 10.0).round() / 10.0
+                    }
+                } else {
+                    let sum: f64 = matching_7d
+                        .iter()
+                        .map(|d| d.estimated_used_delta_percent)
+                        .sum();
+                    ((sum / matching_7d.len() as f64) * 10.0).round() / 10.0
+                };
+
+                let projected_unspent = w.reset_after_secs.map(|secs| {
+                    let days_left = secs as f64 / 86_400.0;
+                    let expected_more_burn = avg_daily_burn * days_left;
+                    (((w.remaining_percent - expected_more_burn).max(0.0)) * 10.0).round() / 10.0
+                });
+
+                pace_insights.push(ProviderPaceInsightDto {
+                    provider: sub.provider.clone(),
+                    display_name: sub.display_name.clone(),
+                    harnesses: sub.harnesses.clone(),
+                    window_id: w.id.clone(),
+                    window_label: w.label.clone(),
+                    window_kind: w.window.clone(),
+                    remaining_percent: w.remaining_percent,
+                    used_percent: w.used_percent,
+                    resets_at: w.resets_at.clone(),
+                    reset_after_secs: w.reset_after_secs,
+                    today_burn_percent: (today_burn * 10.0).round() / 10.0,
+                    avg_daily_burn_percent_7d: avg_daily_burn,
+                    projected_unspent_at_reset_percent: projected_unspent,
+                    above_reserve_floor: w.remaining_percent > reserve_floor_percent,
+                });
+            }
+        }
+
+        Ok(DailyUsageAnalyticsDto {
+            generated_at: Utc::now(),
+            days,
+            pace_insights,
+            provider_daily,
+            model_daily,
+        })
+    }
+}
+
+fn goal_status_rank(status: anvil_protocol::GlobalGoalStatus) -> u8 {
+    match status {
+        anvil_protocol::GlobalGoalStatus::Active => 0,
+        anvil_protocol::GlobalGoalStatus::Paused => 1,
+        anvil_protocol::GlobalGoalStatus::Achieved => 2,
+        anvil_protocol::GlobalGoalStatus::Archived => 3,
+    }
+}
+
+pub fn infer_provider_from_harness_or_model(harness: &str, model: &str) -> &'static str {
+    let h = harness.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    if h == "claude"
+        || m.contains("claude")
+        || m.contains("sonnet")
+        || m.contains("opus")
+        || m.contains("haiku")
+    {
+        "anthropic-claude"
+    } else if h == "agy"
+        || m.contains("gemini")
+        || m.contains("google-ai")
+        || m.contains("google/")
+        || m.contains("neon")
+    {
+        "google-ai-ultra"
+    } else if h == "codex"
+        || m.contains("gpt")
+        || m.contains("codex")
+        || m.contains("openai")
+        || m.contains("sol")
+        || m.contains("astra")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+    {
+        "openai-codex"
+    } else {
+        "other"
+    }
 }
 
 fn event_kind_name(event: &DaemonEvent) -> &'static str {
@@ -1013,6 +1670,11 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::ProfilesCatalogChanged => "profiles_catalog_changed",
         DaemonEvent::BurstConfigUpdated { .. } => "burst_config_updated",
         DaemonEvent::BuildingModelsUpdated { .. } => "building_models_updated",
+        DaemonEvent::GlobalGoalUpdated { .. } => "global_goal_updated",
+        DaemonEvent::GlobalGoalDeleted { .. } => "global_goal_deleted",
+        DaemonEvent::GoalDirectorConfigUpdated { .. } => "goal_director_config_updated",
+        DaemonEvent::GoalDispatchUpdated { .. } => "goal_dispatch_updated",
+        DaemonEvent::GoalDirectorRunStatus { .. } => "goal_director_run_status",
     }
 }
 
@@ -1084,9 +1746,102 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
             )
             .map_err(sqlite_err)?;
         }
+        DaemonEvent::BuilderTokenUsage {
+            harness,
+            model,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            ..
+        } if *input_tokens > 0 || *output_tokens > 0 => {
+            let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
+            let norm_model = if model.trim().is_empty() {
+                format!("{harness}:default")
+            } else {
+                model.trim().to_string()
+            };
+            let provider = infer_provider_from_harness_or_model(harness, &norm_model);
+            record_model_usage_tx(
+                tx,
+                &date_utc,
+                provider,
+                harness,
+                &norm_model,
+                *input_tokens,
+                *output_tokens,
+                *cached_input_tokens,
+                &format_ts(&envelope.timestamp),
+            )?;
+        }
+        DaemonEvent::LlmUsageRecorded {
+            lane,
+            model,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            ..
+        } if *input_tokens > 0 || *output_tokens > 0 => {
+            let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
+            let norm_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("control_plane:default")
+                .to_string();
+            let provider = infer_provider_from_harness_or_model(lane, &norm_model);
+            record_model_usage_tx(
+                tx,
+                &date_utc,
+                provider,
+                &format!("ctrl:{lane}"),
+                &norm_model,
+                *input_tokens,
+                *output_tokens,
+                *cached_input_tokens,
+                &format_ts(&envelope.timestamp),
+            )?;
+        }
         _ => {}
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_model_usage_tx(
+    tx: &rusqlite::Transaction<'_>,
+    date_utc: &str,
+    provider: &str,
+    harness: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    updated_at: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO model_daily_usage (
+            date_utc, provider, harness, model, runs_count,
+            input_tokens, output_tokens, cached_input_tokens, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)
+         ON CONFLICT(date_utc, provider, harness, model) DO UPDATE SET
+            runs_count = model_daily_usage.runs_count + 1,
+            input_tokens = model_daily_usage.input_tokens + excluded.input_tokens,
+            output_tokens = model_daily_usage.output_tokens + excluded.output_tokens,
+            cached_input_tokens = model_daily_usage.cached_input_tokens + excluded.cached_input_tokens,
+            updated_at = excluded.updated_at",
+        params![
+            date_utc,
+            provider,
+            harness,
+            model,
+            input_tokens as i64,
+            output_tokens as i64,
+            cached_input_tokens as i64,
+            updated_at,
+        ],
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 

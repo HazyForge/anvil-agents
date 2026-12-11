@@ -1,0 +1,921 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { bridgeApi } from "./client";
+import type {
+  GlobalGoalDto,
+  GlobalGoalKind,
+  GoalAutonomyMode,
+  GoalDirectorConfigDto,
+  GoalDirectorOverviewDto,
+  GoalDispatchDto,
+  ProjectSnapshot,
+} from "./types";
+
+interface GoalsPanelProps {
+  connected: boolean;
+  projects: ProjectSnapshot[];
+  refreshVersion: number;
+  onFocusGoalDirectorOnMap: () => void;
+  onToast: (msg: string) => void;
+  onOverviewChanged?: (overview: GoalDirectorOverviewDto) => void;
+}
+
+function fmtSecs(secs?: number | null): string {
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs <= 0) return "—";
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function fmtCountdown(executeAt?: string | null, nowMs?: number): string {
+  if (!executeAt) return "";
+  const ts = Date.parse(executeAt);
+  if (Number.isNaN(ts)) return "";
+  const rem = Math.max(0, Math.ceil((ts - (nowMs ?? Date.now())) / 1000));
+  if (rem <= 0) return "dispatching…";
+  return `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, "0")}`;
+}
+
+export const GoalsPanel: React.FC<GoalsPanelProps> = ({
+  connected,
+  projects,
+  refreshVersion,
+  onFocusGoalDirectorOnMap,
+  onToast,
+  onOverviewChanged,
+}) => {
+  const [overview, setOverview] = useState<GoalDirectorOverviewDto | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [sweeping, setSweeping] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [expandedGoalId, setExpandedGoalId] = useState<string | null>(null);
+
+  // Create / edit goal form state
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [kind, setKind] = useState<GlobalGoalKind>("evergreen");
+  const [priority, setPriority] = useState(10);
+  const [targetScope, setTargetScope] = useState("*");
+  const [preferredProviders, setPreferredProviders] = useState<string[]>([]);
+  const [autonomy, setAutonomy] = useState<GoalAutonomyMode>("pre_flight_veto");
+  const [cooldownMins, setCooldownMins] = useState(30);
+  const [savingGoal, setSavingGoal] = useState(false);
+
+  // Policy draft
+  const [policyDraft, setPolicyDraft] = useState<GoalDirectorConfigDto | null>(null);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+
+  const loadOverview = useCallback(async () => {
+    if (!connected) return;
+    setLoading(true);
+    try {
+      const res = await bridgeApi.getGoalsOverview(7);
+      if (res?.overview) {
+        setOverview(res.overview);
+        setPolicyDraft(res.overview.config);
+        onOverviewChanged?.(res.overview);
+      }
+    } catch (e) {
+      onToast(`Failed to load Global Goals: ${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [connected, onOverviewChanged, onToast]);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview, refreshVersion]);
+
+  const pendingDispatches = (overview?.dispatches ?? []).filter(
+    (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
+  );
+
+  useEffect(() => {
+    if (pendingDispatches.length === 0) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [pendingDispatches.length]);
+
+  const resetForm = () => {
+    setEditingGoalId(null);
+    setTitle("");
+    setDescription("");
+    setKind("evergreen");
+    setPriority(10);
+    setTargetScope("*");
+    setPreferredProviders([]);
+    setAutonomy("pre_flight_veto");
+    setCooldownMins(30);
+  };
+
+  const openEditGoal = (g: GlobalGoalDto) => {
+    setEditingGoalId(g.id);
+    setTitle(g.title);
+    setDescription(g.description);
+    setKind(g.kind);
+    setPriority(g.priority);
+    setTargetScope(
+      g.target_projects.length === 0 ? "*" : g.target_projects.join(", ")
+    );
+    setPreferredProviders(g.preferred_providers ?? []);
+    setAutonomy(g.autonomy);
+    setCooldownMins(Math.max(1, Math.round((g.cooldown_secs || 1800) / 60)));
+    setShowCreateForm(true);
+  };
+
+  const handleSaveGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    setSavingGoal(true);
+    try {
+      const existing = editingGoalId
+        ? overview?.goals.find((g) => g.id === editingGoalId)
+        : undefined;
+      const targets = targetScope
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const nowIso = new Date().toISOString();
+      const payload: GlobalGoalDto = {
+        id: existing?.id ?? "",
+        title: title.trim(),
+        description: description.trim(),
+        kind,
+        status: existing?.status ?? "active",
+        priority,
+        target_projects: targets.length > 0 ? targets : ["*"],
+        excluded_projects: existing?.excluded_projects ?? [],
+        preferred_providers: preferredProviders,
+        preferred_harnesses: existing?.preferred_harnesses ?? [],
+        autonomy,
+        cooldown_secs: Math.max(60, cooldownMins * 60),
+        last_dispatched_at: existing?.last_dispatched_at ?? null,
+        dispatch_count: existing?.dispatch_count ?? 0,
+        completed_count: existing?.completed_count ?? 0,
+        vetoed_count: existing?.vetoed_count ?? 0,
+        progress_notes: existing?.progress_notes ?? [],
+        created_at: existing?.created_at ?? nowIso,
+        updated_at: nowIso,
+      };
+      await bridgeApi.upsertGlobalGoal(payload);
+      onToast(editingGoalId ? "Updated Global Goal" : "Created Global Goal");
+      resetForm();
+      setShowCreateForm(false);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Save goal failed: ${String(err)}`);
+    } finally {
+      setSavingGoal(false);
+    }
+  };
+
+  const handleSetGoalStatus = async (
+    g: GlobalGoalDto,
+    status: GlobalGoalDto["status"]
+  ) => {
+    try {
+      await bridgeApi.upsertGlobalGoal({ ...g, status });
+      onToast(`Goal "${g.title}" -> ${status}`);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Update status failed: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteGoal = async (g: GlobalGoalDto) => {
+    try {
+      await bridgeApi.deleteGlobalGoal(g.id);
+      onToast(`Deleted Global Goal "${g.title}"`);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Delete failed: ${String(err)}`);
+    }
+  };
+
+  const handleVeto = async (d: GoalDispatchDto) => {
+    try {
+      await bridgeApi.vetoGoalDispatch(d.id, "Stopped from Studio Goals panel");
+      onToast(`Stopped "${d.title}" before dispatch`);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Veto failed: ${String(err)}`);
+    }
+  };
+
+  const handleRunNow = async (d: GoalDispatchDto) => {
+    try {
+      await bridgeApi.executeGoalDispatchNow(d.id);
+      onToast(`Dispatched "${d.title}" to ${d.project_id}`);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Run now failed: ${String(err)}`);
+    }
+  };
+
+  const handleSweep = async (force: boolean) => {
+    setSweeping(true);
+    try {
+      const res = await bridgeApi.triggerGoalDirectorSweep("studio_manual_sweep", force);
+      const summary =
+        typeof res?.result?.summary === "string"
+          ? res.result.summary
+          : typeof res?.result?.reason === "string"
+          ? res.result.reason
+          : "Goal Director sweep completed";
+      onToast(summary.slice(0, 140));
+      await loadOverview();
+    } catch (err) {
+      onToast(`Sweep failed: ${String(err)}`);
+    } finally {
+      setSweeping(false);
+    }
+  };
+
+  const handleSavePolicy = async () => {
+    if (!policyDraft) return;
+    setSavingPolicy(true);
+    try {
+      await bridgeApi.updateGoalDirectorConfig(policyDraft);
+      onToast("Updated Goal Director policy");
+      await loadOverview();
+    } catch (err) {
+      onToast(`Update policy failed: ${String(err)}`);
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const toggleProviderPref = (prov: string) => {
+    setPreferredProviders((prev) =>
+      prev.includes(prov) ? prev.filter((p) => p !== prov) : [...prev, prov]
+    );
+  };
+
+  const goals = overview?.goals ?? [];
+  const pace = overview?.analytics?.pace_insights ?? [];
+  const modelDaily = overview?.analytics?.model_daily ?? [];
+  const recentDispatches = (overview?.dispatches ?? []).filter(
+    (d) => d.status !== "pending_veto" && d.status !== "awaiting_approval"
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {/* Header / Status card */}
+      <div className="card">
+        <div className="card-title">
+          <span>Goal Director · Global Goals</span>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={onFocusGoalDirectorOnMap}
+              title="Focus the 3D Goal Director station on the Iso floor"
+            >
+              Locate on Map
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={!connected || loading}
+              onClick={() => void loadOverview()}
+            >
+              {loading ? "…" : "↻"}
+            </button>
+          </div>
+        </div>
+        <p style={{ margin: "0 0 8px", fontSize: 11, color: "#475569" }}>
+          Cross-project objectives above individual stacks. Monitors daily burn per provider/model
+          and puts expiring quota to work when idle — with a pre-flight veto countdown so you can
+          stop any run.
+        </p>
+        {overview && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8, fontSize: 11 }}>
+            <span
+              className="badge"
+              style={{
+                background: overview.config.enabled ? "#dcfce7" : "#f1f5f9",
+                color: overview.config.enabled ? "#166534" : "#475569",
+              }}
+            >
+              Autopilot: {overview.config.enabled ? "ON" : "PAUSED"}
+            </span>
+            <span
+              className="badge"
+              style={{
+                background: overview.cluster_idle ? "#e0f2fe" : "#fef3c7",
+                color: overview.cluster_idle ? "#075985" : "#92400e",
+              }}
+            >
+              {overview.cluster_idle
+                ? `Idle (${fmtSecs(overview.idle_secs)})`
+                : `Active (${overview.active_builders_count} builders)`}
+            </span>
+            <span className="badge">
+              Veto: {fmtSecs(overview.config.veto_window_secs)}
+            </span>
+            <span className="badge">
+              Reserve: {Math.round(overview.config.reserve_floor_percent)}%
+            </span>
+          </div>
+        )}
+        {overview?.config.last_decision_summary && (
+          <div
+            style={{
+              fontSize: 11,
+              color: "#334155",
+              background: "#f8fafc",
+              border: "1px solid #e2e8f0",
+              borderRadius: 6,
+              padding: "6px 8px",
+              marginBottom: 8,
+            }}
+          >
+            <strong>Latest decision:</strong> {overview.config.last_decision_summary}
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="primary-btn"
+            style={{ fontSize: 11, padding: "5px 10px" }}
+            disabled={!connected}
+            onClick={() => {
+              resetForm();
+              setShowCreateForm((v) => !v);
+            }}
+          >
+            {showCreateForm ? "Close Form" : "+ New Global Goal"}
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            disabled={!connected || sweeping}
+            onClick={() => void handleSweep(true)}
+            title="Ask the Goal Director AI to evaluate current quotas, daily usage, and goals right now"
+          >
+            {sweeping ? "Evaluating…" : "⚡ Evaluate Now"}
+          </button>
+        </div>
+      </div>
+
+      {/* Pending Pre-Flight Veto Queue */}
+      {pendingDispatches.length > 0 && (
+        <div
+          className="card"
+          style={{
+            borderColor: "#f59e0b",
+            background: "rgba(254, 243, 199, 0.45)",
+          }}
+        >
+          <div className="card-title" style={{ color: "#92400e" }}>
+            <span>⏱ Pre-Flight Veto Queue ({pendingDispatches.length})</span>
+          </div>
+          {pendingDispatches.map((d) => (
+            <div
+              key={d.id}
+              style={{
+                border: "1px solid #fbbf24",
+                background: "#fffbeb",
+                borderRadius: 8,
+                padding: 8,
+                marginBottom: 6,
+                fontSize: 11.5,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 6,
+                  marginBottom: 4,
+                }}
+              >
+                <strong>
+                  {d.title} → <code>{d.project_id}</code>
+                </strong>
+                <span
+                  style={{
+                    fontFamily: "monospace",
+                    fontWeight: 700,
+                    color: "#b45309",
+                    background: "#fef3c7",
+                    padding: "2px 6px",
+                    borderRadius: 99,
+                  }}
+                >
+                  {d.status === "pending_veto"
+                    ? `Starts in ${fmtCountdown(d.execute_at, nowMs)}`
+                    : "Awaiting approval"}
+                </span>
+              </div>
+              <div style={{ color: "#475569", marginBottom: 4 }}>
+                Goal: <strong>{d.goal_title}</strong> · {d.provider} → <code>{d.required_harness}</code>
+                {typeof d.remaining_percent_at_plan === "number"
+                  ? ` (${Math.round(d.remaining_percent_at_plan)}% left)`
+                  : ""}
+              </div>
+              <div style={{ color: "#334155", marginBottom: 6 }}>{d.rationale}</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  style={{ borderColor: "#dc2626", color: "#b91c1c" }}
+                  onClick={() => void handleVeto(d)}
+                >
+                  Stop / Veto
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  style={{ borderColor: "#059669", color: "#047857" }}
+                  onClick={() => void handleRunNow(d)}
+                >
+                  Run Now
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Create / Edit Goal Form */}
+      {showCreateForm && (
+        <form className="card" onSubmit={(e) => void handleSaveGoal(e)}>
+          <div className="card-title">
+            <span>{editingGoalId ? "Edit Global Goal" : "New Global Goal"}</span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 7, fontSize: 11.5 }}>
+            <input
+              type="text"
+              placeholder="Goal title (e.g. Continuous Code & Docs Review)"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              required
+            />
+            <textarea
+              rows={3}
+              placeholder="Criteria, focus areas, or instructions (e.g. Randomly pick untested modules, stale docs, or rough UX spots across projects and propose/implement clean improvements)"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label>
+                Kind
+                <select
+                  value={kind}
+                  onChange={(e) => setKind(e.target.value as GlobalGoalKind)}
+                  style={{ width: "100%", marginTop: 2 }}
+                >
+                  <option value="evergreen">Evergreen (ongoing)</option>
+                  <option value="milestone">Milestone (finite target)</option>
+                </select>
+              </label>
+              <label>
+                Autonomy
+                <select
+                  value={autonomy}
+                  onChange={(e) => setAutonomy(e.target.value as GoalAutonomyMode)}
+                  style={{ width: "100%", marginTop: 2 }}
+                >
+                  <option value="pre_flight_veto">Pre-flight notice + veto timer</option>
+                  <option value="propose_only">Propose only (manual Run Now)</option>
+                  <option value="immediate">Immediate dispatch</option>
+                </select>
+              </label>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label>
+                Priority
+                <input
+                  type="number"
+                  value={priority}
+                  onChange={(e) => setPriority(Number(e.target.value) || 0)}
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+              <label>
+                Cooldown (mins)
+                <input
+                  type="number"
+                  min={1}
+                  value={cooldownMins}
+                  onChange={(e) => setCooldownMins(Math.max(1, Number(e.target.value) || 30))}
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+            </div>
+            <label>
+              Target Projects (<code>*</code> for all, or comma-separated IDs:{" "}
+              {projects.map((p) => p.project.id).join(", ") || "none"})
+              <input
+                type="text"
+                value={targetScope}
+                onChange={(e) => setTargetScope(e.target.value)}
+                style={{ width: "100%", marginTop: 2 }}
+              />
+            </label>
+            <div>
+              <div style={{ marginBottom: 3 }}>Preferred Providers (optional — empty = any):</div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {["anthropic-claude", "openai-codex", "google-ai-ultra"].map((prov) => (
+                  <label key={prov} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={preferredProviders.includes(prov)}
+                      onChange={() => toggleProviderPref(prov)}
+                    />
+                    <span>{prov}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+              <button type="submit" className="primary-btn" disabled={savingGoal}>
+                {savingGoal ? "Saving…" : editingGoalId ? "Save Changes" : "Create Goal"}
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => {
+                  resetForm();
+                  setShowCreateForm(false);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Global Goals List */}
+      <div className="card">
+        <div className="card-title">
+          <span>Global Goals ({goals.length})</span>
+        </div>
+        {goals.length === 0 ? (
+          <div style={{ fontSize: 11.5, color: "#64748b" }}>
+            No Global Goals yet. Add a Milestone or Evergreen goal (like random code/docs review
+            when idle) — or just ask in Chat!
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+            {goals.map((g) => {
+              const expanded = expandedGoalId === g.id;
+              return (
+                <div
+                  key={g.id}
+                  style={{
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 8,
+                    padding: 8,
+                    background: g.status === "active" ? "#fff" : "#f8fafc",
+                    fontSize: 11.5,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
+                    <strong>{g.title}</strong>
+                    <span className="badge">
+                      {g.status} · {g.kind} · p={g.priority}
+                    </span>
+                  </div>
+                  {g.description && (
+                    <div style={{ color: "#475569", marginTop: 3 }}>{g.description}</div>
+                  )}
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      marginTop: 5,
+                      fontSize: 10.5,
+                      color: "#64748b",
+                    }}
+                  >
+                    <span>
+                      scope:{" "}
+                      <code>
+                        {g.target_projects.length === 0 ? "*" : g.target_projects.join(",")}
+                      </code>
+                    </span>
+                    <span>autonomy: {g.autonomy}</span>
+                    <span>
+                      runs: {g.dispatch_count} · done: {g.completed_count} · vetoed:{" "}
+                      {g.vetoed_count}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => openEditGoal(g)}
+                    >
+                      Edit
+                    </button>
+                    {g.status === "active" ? (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => void handleSetGoalStatus(g, "paused")}
+                      >
+                        Pause
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => void handleSetGoalStatus(g, "active")}
+                      >
+                        Activate
+                      </button>
+                    )}
+                    {g.status !== "achieved" && g.kind === "milestone" && (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => void handleSetGoalStatus(g, "achieved")}
+                      >
+                        Mark Achieved
+                      </button>
+                    )}
+                    {(g.progress_notes?.length ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => setExpandedGoalId(expanded ? null : g.id)}
+                      >
+                        {expanded
+                          ? "Hide Log"
+                          : `Log (${g.progress_notes?.length ?? 0})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      style={{ color: "#b91c1c" }}
+                      onClick={() => void handleDeleteGoal(g)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                  {expanded && g.progress_notes && g.progress_notes.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        paddingTop: 6,
+                        borderTop: "1px solid #e2e8f0",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        fontSize: 10.5,
+                      }}
+                    >
+                      {[...g.progress_notes].reverse().slice(0, 8).map((n) => (
+                        <div key={n.id} style={{ color: "#334155" }}>
+                          <strong>[{n.kind}]</strong> {n.summary}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Daily Quota Pace & Per-Model Usage */}
+      <div className="card">
+        <div className="card-title">
+          <span>Daily Quota Burn &amp; Model Usage (7d)</span>
+        </div>
+        {pace.length === 0 ? (
+          <div style={{ fontSize: 11, color: "#64748b" }}>
+            Waiting for live subscription quota samples…
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}>
+            {pace.map((p) => (
+              <div
+                key={`${p.provider}:${p.window_id}`}
+                style={{
+                  border: "1px solid #e2e8f0",
+                  borderRadius: 6,
+                  padding: "6px 8px",
+                  fontSize: 11,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                  <strong>
+                    {p.display_name} · {p.window_label}
+                  </strong>
+                  <span>
+                    {Math.round(p.remaining_percent)}% left · resets in{" "}
+                    {fmtSecs(p.reset_after_secs)}
+                  </span>
+                </div>
+                <div style={{ color: "#475569", marginTop: 2 }}>
+                  Today: <strong>{p.today_burn_percent.toFixed(1)}%</strong> · 7d avg:{" "}
+                  <strong>{p.avg_daily_burn_percent_7d.toFixed(1)}%/d</strong>
+                  {typeof p.projected_unspent_at_reset_percent === "number" && (
+                    <>
+                      {" "}
+                      · Est. unused at reset:{" "}
+                      <strong
+                        style={{
+                          color:
+                            p.projected_unspent_at_reset_percent >= 25
+                              ? "#d97706"
+                              : "#059669",
+                        }}
+                      >
+                        {p.projected_unspent_at_reset_percent.toFixed(1)}%
+                      </strong>
+                    </>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {modelDaily.length > 0 && (
+          <details>
+            <summary style={{ cursor: "pointer", fontSize: 11, fontWeight: 600 }}>
+              Daily Per-Model Token Ledger ({modelDaily.length} rows)
+            </summary>
+            <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3, fontSize: 10.5 }}>
+              {modelDaily.slice(0, 14).map((m, idx) => (
+                <div
+                  key={`${m.date}-${m.provider}-${m.harness}-${m.model}-${idx}`}
+                  style={{ display: "flex", justifyContent: "space-between", gap: 6 }}
+                >
+                  <span>
+                    <code>{m.date}</code> · {m.harness} · <strong>{m.model}</strong>
+                  </span>
+                  <span style={{ fontFamily: "monospace", color: "#475569" }}>
+                    {m.runs_count}r · {fmtTokens(m.input_tokens)}in/{fmtTokens(m.output_tokens)}out
+                  </span>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+      </div>
+
+      {/* Policy Settings */}
+      {policyDraft && (
+        <details className="card">
+          <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 700 }}>
+            Goal Director Autopilot Policy
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 7, marginTop: 8, fontSize: 11.5 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={policyDraft.enabled}
+                onChange={(e) =>
+                  setPolicyDraft({ ...policyDraft, enabled: e.target.checked })
+                }
+              />
+              <span>Enable automatic idle-time Goal Director evaluations</span>
+            </label>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label>
+                Pre-flight Veto (secs)
+                <input
+                  type="number"
+                  min={15}
+                  max={3600}
+                  value={policyDraft.veto_window_secs}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      veto_window_secs: Number(e.target.value) || 300,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+              <label>
+                Reserve Floor (%)
+                <input
+                  type="number"
+                  min={5}
+                  max={80}
+                  value={policyDraft.reserve_floor_percent}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      reserve_floor_percent: Number(e.target.value) || 20,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+              <label>
+                Idle Grace (secs)
+                <input
+                  type="number"
+                  min={0}
+                  max={7200}
+                  value={policyDraft.idle_grace_secs}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      idle_grace_secs: Number(e.target.value) || 300,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+              <label>
+                Eval Cadence (secs)
+                <input
+                  type="number"
+                  min={60}
+                  max={14400}
+                  value={policyDraft.evaluation_interval_secs}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      evaluation_interval_secs: Number(e.target.value) || 900,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+            </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={policyDraft.allow_busy_projects}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    allow_busy_projects: e.target.checked,
+                  })
+                }
+              />
+              <span>Allow targeting busy projects (default: idle projects only)</span>
+            </label>
+            <button
+              type="button"
+              className="primary-btn"
+              disabled={savingPolicy}
+              onClick={() => void handleSavePolicy()}
+            >
+              {savingPolicy ? "Saving…" : "Save Policy"}
+            </button>
+          </div>
+        </details>
+      )}
+
+      {/* Recent Dispatch History */}
+      {recentDispatches.length > 0 && (
+        <details className="card">
+          <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 700 }}>
+            Recent Goal Dispatches ({recentDispatches.length})
+          </summary>
+          <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 5, fontSize: 11 }}>
+            {recentDispatches.slice(0, 10).map((d) => (
+              <div
+                key={d.id}
+                style={{
+                  borderBottom: "1px solid #f1f5f9",
+                  paddingBottom: 4,
+                }}
+              >
+                <div>
+                  <strong>[{d.status}]</strong> {d.title} → <code>{d.project_id}</code> (
+                  {d.required_harness})
+                </div>
+                {d.resolution_note && (
+                  <div style={{ color: "#64748b", fontSize: 10.5 }}>{d.resolution_note}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+};
