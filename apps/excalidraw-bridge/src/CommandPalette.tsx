@@ -391,17 +391,23 @@ export const ClusterDoctorModal: React.FC<ClusterDoctorModalProps> = ({
   const overall = report ? resolveOverallStatus(report) : null;
   const checks = report?.checks ?? [];
   const passCount =
-    typeof report?.pass_count === "number"
-      ? report.pass_count
-      : checks.filter((c) => c.severity === "pass").length;
+    typeof report?.passed === "number"
+      ? report.passed
+      : typeof report?.pass_count === "number"
+        ? report.pass_count
+        : checks.filter((c) => c.severity === "pass").length;
   const warnCount =
-    typeof report?.warn_count === "number"
-      ? report.warn_count
-      : checks.filter((c) => c.severity === "warn").length;
+    typeof report?.warnings === "number"
+      ? report.warnings
+      : typeof report?.warn_count === "number"
+        ? report.warn_count
+        : checks.filter((c) => c.severity === "warn").length;
   const failCount =
-    typeof report?.fail_count === "number"
-      ? report.fail_count
-      : checks.filter((c) => c.severity === "fail").length;
+    typeof report?.failures === "number"
+      ? report.failures
+      : typeof report?.fail_count === "number"
+        ? report.fail_count
+        : checks.filter((c) => c.severity === "fail").length;
   const timestamp = formatDoctorTimestamp(report?.generated_at ?? report?.checked_at);
 
   const is404Error = Boolean(error && /\b404\b/i.test(error));
@@ -473,13 +479,23 @@ export const ClusterDoctorModal: React.FC<ClusterDoctorModalProps> = ({
                       {checks.length} diagnostic check{checks.length === 1 ? "" : "s"} evaluated
                     </span>
                   )}
-                  {(report.node_label || report.node_id || timestamp) && (
+                  {(report.active_profile_id || report.node_label || report.node_id || timestamp) && (
                     <span className="doctor-overall-sub">
-                      {report.node_label || report.node_id
-                        ? `Node: ${report.node_label || report.node_id}`
-                        : ""}
-                      {(report.node_label || report.node_id) && timestamp ? " · " : ""}
-                      {timestamp}
+                      {[
+                        report.active_profile_id
+                          ? `Profile: ${report.active_profile_id}${
+                              typeof report.state_epoch === "number"
+                                ? ` (epoch ${report.state_epoch})`
+                                : ""
+                            }`
+                          : null,
+                        report.node_label || report.node_id
+                          ? `Node: ${report.node_label || report.node_id}`
+                          : null,
+                        timestamp || null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
                     </span>
                   )}
                 </div>
@@ -496,7 +512,7 @@ export const ClusterDoctorModal: React.FC<ClusterDoctorModalProps> = ({
             ) : (
               <div className="doctor-checks-list">
                 {checks.map((check) => {
-                  const nodeLabel = check.node_label || check.node_id;
+                  const nodeLabel = check.node || check.node_label || check.node_id;
                   return (
                     <div
                       key={`${check.id}:${nodeLabel ?? "cluster"}`}

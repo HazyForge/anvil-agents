@@ -1739,6 +1739,7 @@ export interface DoctorCheckDto {
   category?: string;
   severity: DoctorSeverity;
   summary: string;
+  node?: string | null;
   node_id?: string | null;
   node_label?: string | null;
   remediation?: string | null;
@@ -1752,8 +1753,13 @@ export interface ClusterDoctorReport {
   generated_at?: string;
   checked_at?: string;
   summary?: string;
+  active_profile_id?: string;
+  state_epoch?: number;
   node_id?: string | null;
   node_label?: string | null;
+  passed?: number;
+  warnings?: number;
+  failures?: number;
   pass_count?: number;
   warn_count?: number;
   fail_count?: number;
