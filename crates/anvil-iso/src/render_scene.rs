@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use anvil_tools::{
     CapabilityKind, ComposableContext, CompositionRole, ContextKind, HarnessFactoryId,
@@ -9,10 +9,8 @@ use crate::belt_router::{BeltRouter, BeltSpec, BeltTerminal, ObstacleRect};
 use crate::events::VizEventKind;
 use crate::floor_layout::{
     AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, CLUSTER_NODE_BAY_GAP, CLUSTER_NODE_BAY_W,
-    CONTEXT_SLAB_GAP, CONTEXT_SLAB_W, MAX_VISIBLE_WORKTREES, WT_BOARD_GAP, agent_hall_dimensions,
-    cluster_mesh_dimensions, contexts_hub_dimensions, fs_island_dimensions,
-    fs_tree_plinth_dimensions, preferred_project_slot, sync_node_group_bounds,
-    worktree_board_dimensions,
+    CONTEXT_SLAB_GAP, CONTEXT_SLAB_W, agent_hall_dimensions, cluster_mesh_dimensions,
+    contexts_hub_dimensions, preferred_project_slot, sync_node_group_bounds,
 };
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
@@ -24,9 +22,7 @@ use crate::render_ir::{
 use crate::rules::BehaviorOp;
 use crate::scene::{
     BuilderSlotViz, BurstBeltStatus, DaemonTopologyViz, FactoryCapabilityCallViz, IsoSceneEngine,
-    LlmCallSiteState, ProjectVizState, ancestor_dirs, default_model_for_harness,
-    effective_builder_slots, effective_staged_worktree_index, effective_worktrees,
-    keep_worktree_in_view, palette_for_part, project_palette, render_template,
+    LlmCallSiteState, effective_builder_slots, palette_for_part, project_palette, render_template,
 };
 use crate::sop::IsoPalette;
 
@@ -50,7 +46,7 @@ fn project_fallback(pidx: usize) -> IsoCoord {
     preferred_project_slot(pidx)
 }
 
-fn harness_bay_palette(harness: &str) -> IsoPalette {
+pub(crate) fn harness_bay_palette(harness: &str) -> IsoPalette {
     match harness.trim().to_ascii_lowercase().as_str() {
         "codex" => IsoPalette::Blue,
         "claude" => IsoPalette::Purple,
@@ -60,7 +56,7 @@ fn harness_bay_palette(harness: &str) -> IsoPalette {
     }
 }
 
-fn harness_accent_hex(harness: &str) -> &'static str {
+pub(crate) fn harness_accent_hex(harness: &str) -> &'static str {
     match harness.trim().to_ascii_lowercase().as_str() {
         "codex" => "#1d4ed8",
         "claude" => "#7e22ce",
@@ -115,7 +111,7 @@ fn contract_channel_label(harness: &str) -> &'static str {
     }
 }
 
-fn short_scope_label(slot: &BuilderSlotViz) -> String {
+pub(crate) fn short_scope_label(slot: &BuilderSlotViz) -> String {
     if let Some(first) = slot.owned_paths.first() {
         let trimmed = first.trim().trim_end_matches("/**");
         let base = if trimmed.is_empty() {
@@ -136,7 +132,7 @@ fn short_scope_label(slot: &BuilderSlotViz) -> String {
     }
 }
 
-fn resolve_display_worker_label(worker_id: &str, topo: Option<&DaemonTopologyViz>) -> String {
+pub(crate) fn resolve_display_worker_label(worker_id: &str, topo: Option<&DaemonTopologyViz>) -> String {
     let trimmed = worker_id.trim();
     if trimmed.is_empty() || trimmed == "local" {
         return topo
@@ -174,6 +170,135 @@ fn is_remote_worker_id(worker_id: &str, topo: Option<&DaemonTopologyViz>) -> boo
         && topo
             .map(|t| t.node_id != trimmed && t.node_label != trimmed)
             .unwrap_or(true)
+}
+
+pub(crate) fn sanitize_id_part(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.len() > 20 {
+        out.truncate(20);
+    }
+    if out.is_empty() {
+        "node".to_string()
+    } else {
+        out
+    }
+}
+
+pub(crate) struct NodePlatformMeta {
+    pub(crate) display_label: String,
+    pub(crate) os: String,
+    pub(crate) environment: String,
+    pub(crate) online: bool,
+    pub(crate) is_local: bool,
+    pub(crate) capabilities: Vec<String>,
+    pub(crate) harnesses: Vec<String>,
+}
+
+pub(crate) fn resolve_node_platform_meta(
+    worker_key: &str,
+    host_offline_hint: bool,
+    topo: Option<&DaemonTopologyViz>,
+) -> NodePlatformMeta {
+    let w = worker_key.trim();
+    if let Some(t) = topo.filter(|t| t.attached) {
+        let matches_self = w.is_empty()
+            || w.eq_ignore_ascii_case("local")
+            || w.eq_ignore_ascii_case(&t.node_id)
+            || (!t.node_label.trim().is_empty() && w.eq_ignore_ascii_case(&t.node_label));
+        if matches_self {
+            let lbl = if t.node_label.trim().is_empty() {
+                "local".to_string()
+            } else {
+                t.node_label.clone()
+            };
+            return NodePlatformMeta {
+                display_label: lbl,
+                os: t.self_os.clone(),
+                environment: t.self_environment.clone(),
+                online: !host_offline_hint,
+                is_local: true,
+                capabilities: t.self_capabilities.clone(),
+                harnesses: t.self_harnesses.clone(),
+            };
+        }
+        if let Some(peer) = t.peers.iter().find(|p| {
+            p.node_id.eq_ignore_ascii_case(w)
+                || (!p.label.trim().is_empty() && p.label.eq_ignore_ascii_case(w))
+        }) {
+            let lbl = if peer.label.trim().is_empty() {
+                peer.node_id.clone()
+            } else {
+                peer.label.clone()
+            };
+            return NodePlatformMeta {
+                display_label: lbl,
+                os: peer.os.clone(),
+                environment: peer.environment.clone(),
+                online: peer.online && !host_offline_hint,
+                is_local: false,
+                capabilities: peer.capabilities.clone(),
+                harnesses: peer.harnesses.clone(),
+            };
+        }
+    }
+    let display = resolve_display_worker_label(worker_key, topo);
+    let lower = display.to_ascii_lowercase();
+    let env = if lower.contains("arch") {
+        "archlinux".to_string()
+    } else if lower.contains("wsl") || lower.contains("ubuntu") {
+        "wsl".to_string()
+    } else if lower.contains("mac") {
+        "macos".to_string()
+    } else {
+        String::new()
+    };
+    NodePlatformMeta {
+        display_label: display,
+        os: if env == "macos" { "macos".into() } else { "linux".into() },
+        environment: env,
+        online: !host_offline_hint,
+        is_local: w.is_empty() || w.eq_ignore_ascii_case("local"),
+        capabilities: Vec::new(),
+        harnesses: Vec::new(),
+    }
+}
+
+/// Distinct, equivalent machine platform color palette for each Per-Node Platform Island.
+pub(crate) fn node_platform_theme(meta: &NodePlatformMeta) -> (IsoPalette, &'static str, String) {
+    let badge = cluster_platform_badge(&meta.os, &meta.environment, &meta.capabilities);
+    if !meta.online {
+        return (IsoPalette::Red, "#dc2626", "OFFLINE".to_string());
+    }
+    let lbl_l = meta.display_label.to_ascii_lowercase();
+    let env_l = meta.environment.to_ascii_lowercase();
+    let os_l = meta.os.to_ascii_lowercase();
+    if env_l.contains("arch") || lbl_l.contains("arch") {
+        (IsoPalette::Blue, "#2563eb", badge.to_ascii_uppercase())
+    } else if os_l.contains("mac") || lbl_l.contains("mac") {
+        (IsoPalette::Purple, "#7c3aed", badge.to_ascii_uppercase())
+    } else if env_l.contains("wsl") || lbl_l.contains("ubuntu") || meta.is_local {
+        (IsoPalette::Cyan, "#0891b2", badge.to_ascii_uppercase())
+    } else {
+        (IsoPalette::Green, "#0d9488", badge.to_ascii_uppercase())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MountedBayCoords {
+    pub(crate) node_id: String,
+    pub(crate) reactor_center: IsoCoord,
+    pub(crate) ws_center: IsoCoord,
+    pub(crate) north_port: IsoCoord,
+    pub(crate) south_port: IsoCoord,
 }
 
 /// Computes `(bay_x, bay_w)` for builder slot `idx` out of `slot_count` bays.
@@ -1517,6 +1642,7 @@ impl IsoSceneEngine {
             label: "+ Adopt Repo".into(),
             action: "belt_adopt_repo".into(),
             project_id: String::new(),
+            worker_id: None,
             target_path: None,
             accent: "#0f766e".into(),
             disabled: false,
@@ -2128,6 +2254,7 @@ impl IsoSceneEngine {
             .find(VizEventKind::WorkSteered, BehaviorOp::AttachBadge);
         let kb_rule = self.rules.find(VizEventKind::KbUpdated, BehaviorOp::StackZ);
 
+        let mut mounted_bay_coords: HashMap<(String, String), MountedBayCoords> = HashMap::new();
         for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
             let node_key = format!("project:{pidx}");
             let pcell = self.anchor(&node_key, project_fallback(pidx));
@@ -2139,8 +2266,8 @@ impl IsoSceneEngine {
                 label: proj.id.to_uppercase(),
                 anchor: pcell,
                 width: 16.0,
-                depth: 30.6,
-                bounds: IsoBounds::from_box(pcell.x, pcell.y, pcell.z, 16.0, 30.6, 0.5),
+                depth: 27.0,
+                bounds: IsoBounds::from_box(pcell.x, pcell.y, pcell.z, 16.0, 27.0, 0.5),
                 accent: "#862e9c".into(),
             });
 
@@ -2759,77 +2886,41 @@ impl IsoSceneEngine {
                 format!("{} queued", proj.queued.len())
             };
 
-            let proj_bound = proj.git_repo_state == "acquired";
-            let proj_host_offline = proj.git_repo_state == "host_offline";
-            let proj_has_host = proj_bound || proj_host_offline;
-            let proj_host_display =
-                resolve_display_worker_label(&proj.worker_id, self.daemon_topology.as_ref());
-            let proj_host_is_remote =
-                proj_has_host && is_remote_worker_id(&proj.worker_id, self.daemon_topology.as_ref());
-            let proj_replica_labels: Vec<String> = {
-                let mut seen: Vec<String> = Vec::new();
-                for r in &proj.replicas {
-                    let lbl = resolve_display_worker_label(r, self.daemon_topology.as_ref());
-                    if !lbl.is_empty() && !seen.iter().any(|s| s.eq_ignore_ascii_case(&lbl)) {
-                        seen.push(lbl);
-                    }
-                }
-                if proj_has_host
-                    && !proj_host_display.is_empty()
-                    && !seen
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(&proj_host_display))
-                {
-                    seen.push(proj_host_display.clone());
-                }
-                seen
-            };
-            let caption_host_suffix = if proj_host_offline {
-                format!(" · ○ {proj_host_display} offline")
-            } else if proj_bound {
-                if proj_replica_labels.len() > 1 {
-                    format!(" · @ {proj_host_display} ({}n)", proj_replica_labels.len())
-                } else {
-                    format!(" · @ {proj_host_display}")
-                }
+            let node_keys = self.sorted_project_node_keys(proj);
+            let node_count = node_keys.len();
+            let node_labels: Vec<String> = node_keys
+                .iter()
+                .map(|k| self.worker_display_label(k))
+                .collect();
+            let caption_nodes_suffix = if node_count >= 2 {
+                format!(" · {node_count} nodes")
+            } else if node_count == 0 {
+                " · unbound".to_string()
             } else {
-                " · cluster (unbound)".to_string()
+                String::new()
             };
+            let proj_caption_y = if node_count == 0 { 27.8 } else { 25.3 };
 
             primitives.push(RenderPrimitive::FloorCaption {
                 id: format!("cap_proj_{pidx}"),
                 node_id: node_key.clone(),
-                at: pcell.add(0.4, 31.6, 0.0),
+                at: pcell.add(0.4, proj_caption_y, 0.0),
                 title: proj.id.to_uppercase(),
-                metric: Some(format!("{active_metric}{caption_host_suffix}")),
-                color: if proj_host_offline {
-                    "#dc2626".into()
-                } else if proj_host_is_remote {
-                    "#0f766e".into()
-                } else {
-                    "#862e9c".into()
-                },
+                metric: Some(format!("{active_metric}{caption_nodes_suffix}")),
+                color: "#862e9c".into(),
             });
 
-            // Project Floor Roadside Banner (north-west shoulder, clear of IN dock, Hook, and DOCK!)
-            let host_banner_prefix = if proj_host_offline {
-                format!("○ {} OFF", proj_host_display.to_ascii_uppercase())
-            } else if proj_bound {
-                let glyph = if proj_host_is_remote { "●" } else { "★" };
-                format!("{glyph} {}", proj_host_display.to_ascii_uppercase())
-            } else {
-                "CLUSTER".to_string()
-            };
+            // Project Floor Roadside Banner (pure Leader control-plane identity — no node host badge!)
             let proj_banner_sub = if !proj.active_items.is_empty() {
-                format!("{host_banner_prefix} · {} ACTIVE", proj.active_items.len())
+                format!("{} ACTIVE", proj.active_items.len())
             } else if let Some(ref a) = proj.active {
-                format!("{host_banner_prefix} · {}", a.id.to_ascii_uppercase())
-            } else if !proj_has_host {
-                "CLUSTER · UNBOUND".to_string()
-            } else if proj_replica_labels.len() > 1 {
-                format!("{host_banner_prefix} · {} NODES", proj_replica_labels.len())
+                a.id.to_ascii_uppercase()
+            } else if node_count == 0 {
+                "UNBOUND".to_string()
+            } else if node_count >= 2 {
+                format!("READY · {node_count} NODES")
             } else {
-                format!("{host_banner_prefix} · READY")
+                "READY".to_string()
             };
             let proj_is_active = proj.active.is_some() || !proj.active_items.is_empty();
             emit_roadside_banner(
@@ -2847,19 +2938,11 @@ impl IsoSceneEngine {
                     subtitle: Some(proj_banner_sub),
                     accent: if proj_is_active {
                         "#ea580c".into()
-                    } else if proj_host_offline {
-                        "#dc2626".into()
-                    } else if proj_host_is_remote {
-                        "#0d9488".into()
                     } else {
                         badge_pal.colors().stroke.into()
                     },
                     palette: if proj_is_active {
                         IsoPalette::Orange
-                    } else if proj_host_offline {
-                        IsoPalette::Red
-                    } else if proj_host_is_remote {
-                        IsoPalette::Cyan
                     } else {
                         badge_pal
                     },
@@ -2867,35 +2950,26 @@ impl IsoSceneEngine {
                     anim: AnimHint::Static,
                     inspect: Some(InspectInfo {
                         title: format!("Project Floor: {}", proj.name),
-                        badge: if proj_host_offline {
-                            format!("{} OFFLINE", proj_host_display.to_ascii_uppercase())
-                        } else if proj_bound {
-                            proj_host_display.to_ascii_uppercase()
+                        badge: if node_count >= 2 {
+                            format!("{node_count} NODE ISLANDS")
+                        } else if node_count == 1 {
+                            "BOUND".into()
                         } else {
-                            "CLUSTER · UNBOUND".into()
+                            "UNBOUND".into()
                         },
-                        accent: if proj_host_is_remote {
-                            "#0d9488".into()
-                        } else {
-                            badge_pal.colors().stroke.into()
-                        },
+                        accent: badge_pal.colors().stroke.into(),
                         subtitle: Some(proj.summary.clone()),
-                        body: None,
+                        body: Some(
+                            "Project orchestration (PM AI, Outside Stack, KB, StackLease Protocol Bridge) runs on the Leader; worker harnesses and filesystems sit on their equivalent per-node platform islands beside this project."
+                                .into(),
+                        ),
                         fields: vec![
                             (
-                                "Active Host".into(),
-                                if proj_has_host {
-                                    proj_host_display.clone()
+                                "Node Platforms".into(),
+                                if node_labels.is_empty() {
+                                    "(none yet — unbound)".into()
                                 } else {
-                                    "Unbound (cluster-wide until first workspace)".into()
-                                },
-                            ),
-                            (
-                                "Synced Replicas".into(),
-                                if proj_replica_labels.is_empty() {
-                                    "(none yet)".into()
-                                } else {
-                                    proj_replica_labels.join(" ⇄ ")
+                                    node_labels.join(" ⇄ ")
                                 },
                             ),
                             ("Default Harness".into(), proj.default_agent.clone()),
@@ -2904,75 +2978,6 @@ impl IsoSceneEngine {
                     }),
                 },
             );
-
-            // Crisp Color-Coded Host / Cluster Ownership Pill floating above the Project Banner
-            let (host_pill_text, host_pill_bg) = if proj_host_offline {
-                (
-                    format!("○ {} · OFFLINE", proj_host_display.to_ascii_uppercase()),
-                    "#dc2626",
-                )
-            } else if proj_bound {
-                let glyph = if proj_host_is_remote { "●" } else { "★" };
-                let rep_suffix = if proj_replica_labels.len() > 1 {
-                    format!(" · {}N", proj_replica_labels.len())
-                } else {
-                    String::new()
-                };
-                (
-                    format!(
-                        "{glyph} {}{rep_suffix}",
-                        proj_host_display.to_ascii_uppercase()
-                    ),
-                    if proj_host_is_remote {
-                        "#0d9488"
-                    } else {
-                        "#0891b2"
-                    },
-                )
-            } else {
-                ("CLUSTER · UNBOUND".to_string(), "#475569")
-            };
-            primitives.push(RenderPrimitive::IsoBadge {
-                id: format!("phost_badge_{}", proj.id),
-                node_id: node_key.clone(),
-                at: pcell.add(3.6, -1.02, 3.25),
-                text: host_pill_text,
-                bg: host_pill_bg.into(),
-                fg: "#ffffff".into(),
-                pulse: false,
-                inspect: Some(InspectInfo {
-                    title: format!("Project Host Placement — {}", proj.name),
-                    badge: if proj_has_host {
-                        proj_host_display.to_ascii_uppercase()
-                    } else {
-                        "CLUSTER-PORTABLE".into()
-                    },
-                    accent: host_pill_bg.into(),
-                    subtitle: Some(if proj_has_host {
-                        format!(
-                            "Active workspace on `{proj_host_display}` ({})",
-                            proj.workspace_path.as_deref().unwrap_or("bound")
-                        )
-                    } else {
-                        "Machine-independent cluster project (no host checkout yet)".into()
-                    }),
-                    body: Some(if proj_has_host {
-                        "Projects are cluster-portable: work can stay warm on this host or JIT-sync its git tree + dirty edits to any other online cluster node anytime.".into()
-                    } else {
-                        "Control-plane metadata lives in the cluster. No filesystem checkout exists on any node yet — it will materialize on whichever node runs your first task.".into()
-                    }),
-                    fields: vec![
-                        (
-                            "Replicas".into(),
-                            if proj_replica_labels.is_empty() {
-                                "(none yet)".into()
-                            } else {
-                                proj_replica_labels.join(" ⇄ ")
-                            },
-                        ),
-                    ],
-                }),
-            });
 
             // Project Badge cube
             primitives.push(RenderPrimitive::Box {
@@ -4006,16 +4011,7 @@ impl IsoSceneEngine {
             // -----------------------------------------------------------------
             let builder_offline =
                 proj.git_repo_state == "host_offline" || proj.builder_status == "host_offline";
-            let builder_busy = !builder_offline
-                && (proj.builder_status == "busy"
-                    || builder_slots.iter().any(|s| s.status == "busy"));
             let builder_bound = proj.git_repo_state == "acquired" || builder_offline;
-            let leader_host_label = self
-                .daemon_topology
-                .as_ref()
-                .map(|t| t.node_label.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("local-leader");
             let active_is_inspect = proj_active_tool
                 .and_then(|t| ProjectManagerTool::from_name(&t.tool_name))
                 .is_some_and(|t| t.group() == ToolGroup::Inspect);
@@ -4168,25 +4164,6 @@ impl IsoSceneEngine {
                     dashed: !active_is_dispatch && slot_lease_state.is_none(),
                     animated: active_is_dispatch || slot_busy,
                 });
-                primitives.push(RenderPrimitive::Connector {
-                    id: if idx == 0 {
-                        format!("conn_bridge_to_builder_{}", proj.id)
-                    } else {
-                        format!("conn_bridge_to_builder_{}_{}", proj.id, slot.harness)
-                    },
-                    from: IsoCoord::new(down_x, pcell.y + 24.0, 0.72),
-                    to: IsoCoord::new(down_x, pcell.y + 25.6, 0.72),
-                    color: if slot_busy {
-                        "#ea580c".into()
-                    } else if builder_bound {
-                        slot_accent.into()
-                    } else {
-                        "#94a3b8".into()
-                    },
-                    dashed: !slot_busy,
-                    animated: slot_busy,
-                });
-
                 let up_color = if active_is_inspect {
                     "#0891b2"
                 } else if slot_lease_state == Some("settled") {
@@ -4194,18 +4171,6 @@ impl IsoSceneEngine {
                 } else {
                     "#94a3b8"
                 };
-                primitives.push(RenderPrimitive::Connector {
-                    id: if idx == 0 {
-                        format!("conn_builder_to_bridge_{}", proj.id)
-                    } else {
-                        format!("conn_builder_to_bridge_{}_{}", proj.id, slot.harness)
-                    },
-                    from: IsoCoord::new(up_x, pcell.y + 25.6, 0.72),
-                    to: IsoCoord::new(up_x, pcell.y + 24.0, 0.72),
-                    color: up_color.into(),
-                    dashed: true,
-                    animated: active_is_inspect,
-                });
                 primitives.push(RenderPrimitive::Connector {
                     id: if idx == 0 {
                         format!("conn_bridge_to_pm_{}", proj.id)
@@ -4530,773 +4495,172 @@ impl IsoSceneEngine {
             }
 
             // -----------------------------------------------------------------
-            // ZONE 3: SCULPTED 3D ARCHITECTURAL BUILDER BAYS (`codex`, `claude`, `agy`, `pi`)
-            // Each harness gets its own heavy dark machined chassis deck, illuminated status bezel,
-            // 3-tier Harness Reactor Tower (pedestal + core + signature-colored crown + floating
-            // claimed ticket), Role/Scope terminal, Git Workspace dock, and clean compact ModelTag.
+            // ZONE 3 & 4: EQUIVALENT PER-NODE PLATFORM ISLANDS (WITH MOUNTED WORKERS + FS)
+            // Projects always live on the Leader; each cluster node that holds a workspace or
+            // worker for this project gets its own equivalent draggable Node Platform Island
+            // hosting its mounted Builder Bay(s), Worktrees Board, and live Filesystem Tree!
             // -----------------------------------------------------------------
-            let any_remote_bay = builder_slots
+            let latest_proj_rep = self
+                .recent_replications
                 .iter()
-                .any(|s| is_remote_worker_id(&s.worker_id, self.daemon_topology.as_ref()));
-            if any_remote_bay {
-                let primary_remote_slot = builder_slots
-                    .iter()
-                    .find(|s| is_remote_worker_id(&s.worker_id, self.daemon_topology.as_ref()))
-                    .unwrap_or(&builder_slots[0]);
-                let remote_worker_display = resolve_display_worker_label(
-                    &primary_remote_slot.worker_id,
-                    self.daemon_topology.as_ref(),
-                );
-                let remote_accent = if builder_offline { "#dc2626" } else { "#0d9488" };
-                let remote_pal = if builder_offline {
-                    IsoPalette::Red
-                } else {
-                    IsoPalette::Cyan
-                };
-                let remote_center_x = bridge_x + bridge_w * 0.5;
+                .rev()
+                .find(|r| r.project_id == proj.id);
 
-                // Mesh Relay bar across the y+24.3 seam separating Leader Bridge from Remote Worker
-                primitives.push(RenderPrimitive::Box {
-                    id: format!("pbuilder_mesh_relay_{}", proj.id),
-                    node_id: node_key.clone(),
-                    x: bridge_x + 0.6,
-                    y: pcell.y + 24.3,
-                    z: 0.12,
-                    w: (bridge_w - 1.2).max(6.0),
-                    d: 0.9,
-                    h: 0.56,
-                    palette: if builder_offline {
-                        IsoPalette::Red
-                    } else {
-                        IsoPalette::Dark
-                    },
-                    opacity: 0.95,
-                    dashed: builder_offline,
-                    struck: builder_offline,
-                    face_label: Some(if builder_offline {
-                        "OFFLINE".into()
-                    } else {
-                        "MESH RPC".into()
-                    }),
-                    anim: if builder_busy || active_is_dispatch || active_is_inspect {
-                        AnimHint::PulseActive
-                    } else {
-                        AnimHint::Static
-                    },
-                    inspect: Some(InspectInfo {
-                        title: format!("Remote Worker Mesh Link — {}", proj.id),
-                        badge: if builder_offline {
-                            "HOST OFFLINE".into()
-                        } else {
-                            "MESH ONLINE".into()
-                        },
-                        accent: remote_accent.into(),
-                        subtitle: Some(format!(
-                            "Leader ({leader_host_label}) ⇄ Remote Worker ({remote_worker_display})"
-                        )),
-                        body: Some(if builder_offline {
-                            "Remote worker host is offline. Leader keeps chat, Outside Stack, KB, and other projects running while pausing dispatches to this remote builder until the host reconnects.".into()
-                        } else {
-                            "Execution boundary between Leader coordination (Outside Stack, KB, PM AI, StackLease) and the Remote Machine Worker running the coding harness & local git checkout.".into()
-                        }),
-                        fields: vec![
-                            ("Leader Host".into(), leader_host_label.into()),
-                            (
-                                "Remote Worker".into(),
-                                format!("{remote_worker_display} ({})", primary_remote_slot.worker_id),
-                            ),
-                            (
-                                "Host Status".into(),
-                                if builder_offline {
-                                    "HOST OFFLINE (builder paused)".into()
-                                } else {
-                                    "ONLINE".into()
-                                },
-                            ),
-                            (
-                                "Leader Owns".into(),
-                                "Outside Stack, KB, PM AI, StackLease, Outbound Bus".into(),
-                            ),
-                            (
-                                "Remote Worker Owns".into(),
-                                format!(
-                                    "{} subprocess, local git ws, Stage 2 diff/consult, JSONL stream",
-                                    primary_remote_slot.harness
-                                ),
-                            ),
-                        ],
-                    }),
-                });
+            if node_keys.is_empty() {
+                // Unbound cluster project: keep a compact muted standby bay below the Protocol Bridge
+                // so the operator can inspect and pre-select the default builder model before binding.
+                for (idx, slot) in builder_slots.iter().enumerate() {
+                    let (bay_x, bay_w) = builder_bay_layout(pcell, slot_count, idx);
+                    let bay_coords = self.emit_sculpted_builder_bay(
+                        proj,
+                        slot,
+                        idx == 0,
+                        multi_bay,
+                        &node_key,
+                        bay_x,
+                        pcell.y + 24.75,
+                        bay_w,
+                        false,
+                        false,
+                        None,
+                        None,
+                        &mut primitives,
+                        &mut building_models,
+                    );
+                    mounted_bay_coords.insert((proj.id.clone(), slot.harness.clone()), bay_coords);
+                }
+            } else {
+                let mut island_header_links: Vec<(String, IsoCoord, f64)> = Vec::new();
+                for (island_idx, wkey) in node_keys.iter().enumerate() {
+                    let Some(node_ws) = proj.node_workspaces.get(wkey) else {
+                        continue;
+                    };
+                    let island_info = self.emit_project_node_island(
+                        pidx,
+                        proj,
+                        node_ws,
+                        island_idx,
+                        node_count,
+                        &builder_slots,
+                        &mut nodes,
+                        &mut primitives,
+                        &mut building_models,
+                        &mut mounted_bay_coords,
+                    );
+                    island_header_links.push(island_info);
+                }
 
-                // Distinct Remote Machine perimeter slab enveloping Zone 3
-                primitives.push(RenderPrimitive::Box {
-                    id: format!("pbuilder_remote_frame_{}", proj.id),
-                    node_id: node_key.clone(),
-                    x: bridge_x - 0.5,
-                    y: pcell.y + 25.2,
-                    z: 0.0,
-                    w: bridge_w + 1.0,
-                    d: 5.7,
-                    h: 0.2,
-                    palette: remote_pal,
-                    opacity: if builder_offline { 0.45 } else { 0.34 },
-                    dashed: true,
-                    struck: false,
-                    face_label: None,
-                    anim: AnimHint::Static,
-                    inspect: None,
-                });
-
-                primitives.push(RenderPrimitive::FloorCaption {
-                    id: format!("pbuilder_remote_caption_{}", proj.id),
-                    node_id: node_key.clone(),
-                    at: IsoCoord::new(bridge_x, pcell.y + 32.5, 0.0),
-                    title: format!(
-                        "REMOTE MACHINE · {}",
-                        remote_worker_display.to_ascii_uppercase()
-                    ),
-                    metric: Some(if builder_offline {
-                        "HOST OFFLINE · PAUSED".into()
-                    } else {
-                        format!("mesh · {} · online", primary_remote_slot.harness)
-                    }),
-                    color: remote_accent.into(),
-                });
-
-                let remote_flow = if builder_offline {
-                    "idle"
-                } else if builder_busy || active_is_dispatch {
-                    "outbound"
-                } else if active_is_inspect || any_lease_state("settled") {
-                    "inbound"
-                } else {
-                    "idle"
-                };
-                primitives.push(RenderPrimitive::ExternalCable {
-                    id: format!("pbuilder_remote_cable_{}", proj.id),
-                    node_id: node_key.clone(),
-                    from: IsoCoord::new(remote_center_x, pcell.y + 42.0, 0.42),
-                    elbow_outer: IsoCoord::new(remote_center_x, pcell.y + 34.8, 0.42),
-                    elbow_inner: IsoCoord::new(remote_center_x, pcell.y + 32.8, 0.42),
-                    to: IsoCoord::new(remote_center_x, pcell.y + 30.9, 0.42),
-                    label: format!("WORKER · {}", remote_worker_display.to_ascii_uppercase()),
-                    detail: Some(if builder_offline {
-                        "host_offline · paused".into()
-                    } else {
-                        format!("remote · {}", primary_remote_slot.harness)
-                    }),
-                    color: remote_accent.into(),
-                    flow: remote_flow.into(),
-                    active: !builder_offline && remote_flow != "idle",
-                    inspect: Some(InspectInfo {
-                        title: format!("Remote Machine Worker · {remote_worker_display}"),
-                        badge: if builder_offline {
-                            "OFFLINE".into()
-                        } else {
-                            "CONNECTED".into()
-                        },
-                        accent: remote_accent.into(),
-                        subtitle: Some(format!(
-                            "{remote_worker_display}:{}",
-                            proj.workspace_path.as_deref().unwrap_or("(unbound)")
-                        )),
-                        body: Some(
-                            "Off-host worker daemon executing the project's coding builder harness directly against its local filesystem/git repo and streaming canonical events back to the Leader.".into(),
-                        ),
-                        fields: vec![
-                            ("Worker ID".into(), primary_remote_slot.worker_id.clone()),
-                            ("Harness".into(), primary_remote_slot.harness.clone()),
-                            ("Model".into(), primary_remote_slot.model.clone()),
-                            (
-                                "Flow".into(),
-                                match remote_flow {
-                                    "outbound" => "LEADER → REMOTE DISPATCH".into(),
-                                    "inbound" => "REMOTE → LEADER TELEMETRY".into(),
-                                    _ => if builder_offline {
-                                        "DISCONNECTED".into()
-                                    } else {
-                                        "IDLE".into()
-                                    },
-                                },
-                            ),
-                        ],
-                    }),
-                });
+                // Direct Inter-Island JIT Sync Conduit(s) between sibling Node Platform Islands!
+                if island_header_links.len() >= 2 {
+                    let sync_fresh = latest_proj_rep
+                        .is_some_and(|r| self.event_count.saturating_sub(r.tick) <= 4);
+                    for pair_idx in 0..(island_header_links.len() - 1) {
+                        let (_, left_cell, left_w) = &island_header_links[pair_idx];
+                        let (_, right_cell, _) = &island_header_links[pair_idx + 1];
+                        let from_pt = IsoCoord::new(left_cell.x + *left_w, left_cell.y + 1.25, 0.85);
+                        let to_pt = IsoCoord::new(right_cell.x, right_cell.y + 1.25, 0.85);
+                        primitives.push(RenderPrimitive::Connector {
+                            id: format!("conn_node_sync_{}_{}", proj.id, pair_idx),
+                            from: from_pt,
+                            to: to_pt,
+                            color: if sync_fresh {
+                                "#7c3aed".into()
+                            } else {
+                                "#0f766e".into()
+                            },
+                            dashed: !sync_fresh,
+                            animated: sync_fresh,
+                        });
+                    }
+                }
             }
 
-            // Render each sculpted Builder Bay side-by-side
+            // Protocol Bridge <-> Mounted Builder Bay Conduits (reaching directly onto each Node Island!)
             for (idx, slot) in builder_slots.iter().enumerate() {
                 let (bay_x, bay_w) = builder_bay_layout(pcell, slot_count, idx);
                 let slot_offline = builder_offline || slot.status == "host_offline";
-                let slot_err = !slot_offline && slot.status == "error";
                 let slot_busy = !slot_offline && slot.status == "busy";
-                let slot_settled =
-                    !slot_busy && slot.lease_state.as_deref() == Some("settled");
-                let sig_pal = harness_bay_palette(&slot.harness);
-                let sig_accent = harness_accent_hex(&slot.harness);
-                let slot_worker_display = resolve_display_worker_label(
-                    &slot.worker_id,
-                    self.daemon_topology.as_ref(),
-                );
+                let slot_accent = harness_accent_hex(&slot.harness);
+                let slot_lease_state = slot.lease_state.as_deref();
+                let down_x = bay_x + if multi_bay { 2.3 } else { 2.4 };
+                let up_x = bay_x + bay_w - if multi_bay { 2.1 } else { 2.2 };
 
-                // A. Heavy Dark Machined Chassis Deck
-                let deck_pal = if slot_err || slot_offline {
-                    IsoPalette::Red
-                } else if builder_bound || slot_busy {
-                    IsoPalette::Dark
+                let (bridge_from, target_in, target_out, bridge_to) = if let Some(mc) =
+                    mounted_bay_coords.get(&(proj.id.clone(), slot.harness.clone()))
+                {
+                    if mc.node_id == node_key {
+                        (
+                            IsoCoord::new(down_x, pcell.y + 24.0, 0.72),
+                            mc.north_port,
+                            mc.south_port,
+                            IsoCoord::new(up_x, pcell.y + 24.0, 0.72),
+                        )
+                    } else {
+                        (
+                            IsoCoord::new(bridge_right, pcell.y + 21.8 + (idx as f64) * 0.55, 0.82),
+                            mc.north_port,
+                            mc.south_port,
+                            IsoCoord::new(bridge_right, pcell.y + 22.8 + (idx as f64) * 0.55, 0.82),
+                        )
+                    }
                 } else {
-                    IsoPalette::Grey
-                };
-                let slot_is_ro = slot.access == "read_only";
-                let bay_badge = if slot_offline {
-                    "OFFLINE".to_string()
-                } else if proj.builder_paused {
-                    "PAUSED".to_string()
-                } else if slot_is_ro {
-                    format!("RO · {}", slot.status.to_uppercase())
-                } else {
-                    slot.status.to_uppercase()
-                };
-                let role_label = slot
-                    .role
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                    .map(|r| r.to_ascii_uppercase());
-                let owned_summary = if slot.owned_paths.is_empty() {
-                    "(entire workspace)".to_string()
-                } else {
-                    slot.owned_paths.join(", ")
+                    (
+                        IsoCoord::new(down_x, pcell.y + 24.0, 0.72),
+                        IsoCoord::new(down_x, pcell.y + 25.0, 0.72),
+                        IsoCoord::new(up_x, pcell.y + 25.0, 0.72),
+                        IsoCoord::new(up_x, pcell.y + 24.0, 0.72),
+                    )
                 };
 
-                let bay_pad_id = if idx == 0 {
-                    format!("pbuilder_pad_{}", proj.id)
-                } else {
-                    format!("pbuilder_bay_{}_{}_pad", proj.id, slot.harness)
-                };
-                let bay_inspect = InspectInfo {
-                    title: format!(
-                        "Builder Bay · {}{}{} — {}",
-                        slot.harness.to_ascii_uppercase(),
-                        if slot_is_ro { " [RO]" } else { "" },
-                        role_label
-                            .as_deref()
-                            .map(|r| format!(" [{r}]"))
-                            .unwrap_or_default(),
-                        proj.id
-                    ),
-                    badge: bay_badge,
-                    accent: if slot_err || slot_offline {
+                primitives.push(RenderPrimitive::Connector {
+                    id: if idx == 0 {
+                        format!("conn_bridge_to_builder_{}", proj.id)
+                    } else {
+                        format!("conn_bridge_to_builder_{}_{}", proj.id, slot.harness)
+                    },
+                    from: bridge_from,
+                    to: target_in,
+                    color: if slot_offline {
                         "#dc2626".into()
                     } else if slot_busy {
                         "#ea580c".into()
-                    } else {
-                        sig_accent.into()
-                    },
-                    subtitle: Some(format!(
-                        "{} · {} @ {}",
-                        slot.harness, slot.model, slot_worker_display
-                    )),
-                    body: Some(if !slot.rolling_summary.trim().is_empty() {
-                        slot.rolling_summary.clone()
                     } else if builder_bound {
-                        "Isolated managed coding harness bay; every emitted JSONL record is captured verbatim.".into()
+                        slot_accent.into()
                     } else {
-                        "Waiting for git_repo property to be bound before launching coding builder.".into()
-                    }),
-                    fields: vec![
-                        ("Harness".into(), slot.harness.clone()),
-                        ("Model".into(), slot.model.clone()),
-                        ("Access".into(), slot.access.clone()),
-                        ("Context Policy".into(), slot.context_policy.clone()),
-                        (
-                            "Applied Contexts".into(),
-                            self.format_applied_contexts_field(
-                                Some(&proj.id),
-                                &[],
-                                CompositionRole::Builder,
-                                Some(&slot.harness),
-                            ),
-                        ),
-                        (
-                            "Composed Skills".into(),
-                            if slot.skills.is_empty() {
-                                "(none)".into()
-                            } else {
-                                slot.skills.join(", ")
-                            },
-                        ),
-                        (
-                            "Role".into(),
-                            role_label.clone().unwrap_or_else(|| "(general)".into()),
-                        ),
-                        ("Owned Paths".into(), owned_summary.clone()),
-                        ("Host".into(), slot_worker_display.clone()),
-                        (
-                            "Workspace".into(),
-                            slot.worktree_path
-                                .clone()
-                                .or_else(|| proj.workspace_path.clone())
-                                .unwrap_or_else(|| "(unbound)".into()),
-                        ),
-                        (
-                            "Active Tool".into(),
-                            slot.active_tool
-                                .clone()
-                                .unwrap_or_else(|| "none".into()),
-                        ),
-                        (
-                            "Claimed Items".into(),
-                            if slot.claimed_work_ids.is_empty() {
-                                "(none)".into()
-                            } else {
-                                slot.claimed_work_ids.join(", ")
-                            },
-                        ),
-                    ],
-                };
-                primitives.push(RenderPrimitive::Box {
-                    id: bay_pad_id.clone(),
-                    node_id: node_key.clone(),
-                    x: bay_x,
-                    y: pcell.y + 25.6,
-                    z: 0.0,
-                    w: bay_w,
-                    d: 4.95,
-                    h: 0.48,
-                    palette: deck_pal,
-                    opacity: if builder_bound || slot_busy { 0.96 } else { 0.72 },
-                    dashed: !builder_bound && !slot_busy,
-                    struck: false,
-                    face_label: None,
-                    anim: AnimHint::Static,
-                    inspect: Some(bay_inspect.clone()),
-                });
-
-                // B. Front Illuminated Status Bezel Strip along south lip
-                let bezel_pal = if slot_err || slot_offline {
-                    IsoPalette::Red
-                } else if slot_busy {
-                    IsoPalette::Orange
-                } else if slot_is_ro {
-                    IsoPalette::Cyan
-                } else if slot_settled {
-                    IsoPalette::Green
-                } else if proj.builder_paused {
-                    IsoPalette::Yellow
-                } else if builder_bound {
-                    sig_pal
-                } else {
-                    IsoPalette::Grey
-                };
-                primitives.push(RenderPrimitive::Box {
-                    id: format!("pbuilder_bezel_{}_{}", proj.id, slot.harness),
-                    node_id: node_key.clone(),
-                    x: bay_x + 0.2,
-                    y: pcell.y + 30.05,
-                    z: 0.06,
-                    w: (bay_w - 0.4).max(2.0),
-                    d: 0.46,
-                    h: 0.62,
-                    palette: bezel_pal,
-                    opacity: if builder_bound || slot_busy { 0.98 } else { 0.55 },
-                    dashed: slot_offline || slot_is_ro,
-                    struck: false,
-                    face_label: None,
-                    anim: if slot_busy {
-                        AnimHint::PulseActive
-                    } else {
-                        AnimHint::Static
+                        "#94a3b8".into()
                     },
-                    inspect: None,
+                    dashed: !slot_busy,
+                    animated: slot_busy,
                 });
 
-                // C. 3-Tier Sculpted Harness Reactor Tower (Pedestal Collar + Core Cube + Signature Crown)
-                primitives.push(RenderPrimitive::Box {
+                let up_color = if active_is_inspect {
+                    "#0891b2"
+                } else if slot_lease_state == Some("settled") {
+                    "#15803d"
+                } else {
+                    "#94a3b8"
+                };
+                primitives.push(RenderPrimitive::Connector {
                     id: if idx == 0 {
-                        format!("pbuilder_base_{}", proj.id)
+                        format!("conn_builder_to_bridge_{}", proj.id)
                     } else {
-                        format!("pbuilder_bay_{}_{}_base", proj.id, slot.harness)
+                        format!("conn_builder_to_bridge_{}_{}", proj.id, slot.harness)
                     },
-                    node_id: node_key.clone(),
-                    x: bay_x + 0.65,
-                    y: pcell.y + 26.0,
-                    z: 0.50,
-                    w: 3.2,
-                    d: 3.0,
-                    h: 0.56,
-                    palette: IsoPalette::Grey,
-                    opacity: 0.96,
-                    dashed: false,
-                    struck: false,
-                    face_label: None,
-                    anim: AnimHint::Static,
-                    inspect: None,
-                });
-                let core_face = if slot_offline {
-                    "OFFLINE".to_string()
-                } else {
-                    slot.active_tool
-                        .as_deref()
-                        .map(|t| shorten_wt_label(t, 10))
-                        .unwrap_or_else(|| slot.harness.clone())
-                };
-                let core_pal = if slot_err || slot_offline {
-                    IsoPalette::Red
-                } else if slot_busy {
-                    IsoPalette::Orange
-                } else if builder_bound {
-                    sig_pal
-                } else {
-                    IsoPalette::Grey
-                };
-                primitives.push(RenderPrimitive::Box {
-                    id: if idx == 0 {
-                        format!("pbuilder_cube_{}", proj.id)
-                    } else {
-                        format!("pbuilder_bay_{}_{}_core", proj.id, slot.harness)
-                    },
-                    node_id: node_key.clone(),
-                    x: bay_x + 0.95,
-                    y: pcell.y + 26.3,
-                    z: 1.08,
-                    w: 2.6,
-                    d: 2.4,
-                    h: 1.52,
-                    palette: core_pal,
-                    opacity: if slot_offline {
-                        0.78
-                    } else if builder_bound || slot_busy {
-                        1.0
-                    } else {
-                        0.72
-                    },
-                    dashed: !builder_bound || slot_offline,
-                    struck: slot_err || slot_offline,
-                    face_label: Some(core_face),
-                    anim: if slot_busy {
-                        AnimHint::PulseActive
-                    } else {
-                        AnimHint::Static
-                    },
-                    inspect: None,
-                });
-
-                // Tier 3: Signature-Colored Harness Crown Cap (preserves Blue=Codex / Purple=Claude even while core pulses orange!)
-                primitives.push(RenderPrimitive::Box {
-                    id: format!("pbuilder_crest_{}_{}", proj.id, slot.harness),
-                    node_id: node_key.clone(),
-                    x: bay_x + 1.3,
-                    y: pcell.y + 26.65,
-                    z: 2.62,
-                    w: 1.9,
-                    d: 1.7,
-                    h: 0.44,
-                    palette: if slot_offline || slot_err {
-                        IsoPalette::Red
-                    } else {
-                        sig_pal
-                    },
-                    opacity: if builder_bound || slot_busy { 0.98 } else { 0.65 },
-                    dashed: false,
-                    struck: false,
-                    face_label: Some(slot.harness.clone()),
-                    anim: AnimHint::Static,
-                    inspect: None,
-                });
-
-                // Floating Claimed Work Ticket Cube directly atop the Bay Reactor when actively leased
-                if !slot.claimed_work_ids.is_empty()
-                    && (slot_busy || slot.lease_state.as_deref() == Some("active"))
-                {
-                    let ticket_label = if slot.claimed_work_ids.len() == 1 {
-                        slot.claimed_work_ids[0].clone()
-                    } else {
-                        format!("{}+{}", slot.claimed_work_ids[0], slot.claimed_work_ids.len() - 1)
-                    };
-                    primitives.push(RenderPrimitive::Box {
-                        id: format!("pbuilder_ticket_{}_{}", proj.id, slot.harness),
-                        node_id: node_key.clone(),
-                        x: bay_x + 1.55,
-                        y: pcell.y + 26.85,
-                        z: 3.16,
-                        w: 1.4,
-                        d: 1.3,
-                        h: 0.85,
-                        palette: if slot_busy {
-                            IsoPalette::Orange
-                        } else {
-                            IsoPalette::Cyan
-                        },
-                        opacity: 1.0,
-                        dashed: false,
-                        struck: false,
-                        face_label: Some(ticket_label),
-                        anim: if slot_busy {
-                            AnimHint::PulseActive
-                        } else {
-                            AnimHint::DropIn
-                        },
-                        inspect: None,
-                    });
-                }
-
-                // D1. Role & Owned-Paths Scope Module beside the Reactor
-                let (scope_x, scope_y, scope_w, scope_d) = if multi_bay {
-                    (bay_x + 4.35, pcell.y + 26.0, 3.9, 1.7)
-                } else {
-                    (bay_x + 4.7, pcell.y + 26.15, 4.1, 2.65)
-                };
-                let role_face = role_label
-                    .clone()
-                    .unwrap_or_else(|| short_scope_label(slot));
-                let has_explicit_scope = role_label.is_some() || !slot.owned_paths.is_empty();
-                primitives.push(RenderPrimitive::Box {
-                    id: format!("pbuilder_scope_{}_{}", proj.id, slot.harness),
-                    node_id: node_key.clone(),
-                    x: scope_x,
-                    y: scope_y,
-                    z: 0.50,
-                    w: scope_w,
-                    d: scope_d,
-                    h: if has_explicit_scope { 0.96 } else { 0.62 },
-                    palette: if has_explicit_scope {
-                        sig_pal
-                    } else {
-                        IsoPalette::Grey
-                    },
-                    opacity: if has_explicit_scope { 0.96 } else { 0.72 },
-                    dashed: !has_explicit_scope,
-                    struck: false,
-                    face_label: Some(shorten_wt_label(&role_face, 12)),
-                    anim: AnimHint::Static,
-                    inspect: Some(InspectInfo {
-                        title: format!("Builder Role & Scope — {}", slot.harness),
-                        badge: role_label
-                            .clone()
-                            .unwrap_or_else(|| "GENERAL".into()),
-                        accent: sig_accent.into(),
-                        subtitle: Some(owned_summary.clone()),
-                        body: Some(
-                            "Explicit file-scope ownership enforced by `broker_lease` so concurrent builders never clobber sibling edits."
-                                .into(),
-                        ),
-                        fields: vec![
-                            ("Harness".into(), slot.harness.clone()),
-                            ("Access".into(), slot.access.clone()),
-                            ("Context Policy".into(), slot.context_policy.clone()),
-                            (
-                                "Composed Skills".into(),
-                                if slot.skills.is_empty() {
-                                    "(none)".into()
-                                } else {
-                                    slot.skills.join(", ")
-                                },
-                            ),
-                            ("Owned Paths".into(), owned_summary),
-                            (
-                                "Worktree".into(),
-                                slot.worktree_path
-                                    .clone()
-                                    .unwrap_or_else(|| "(shared repo, disjoint paths)".into()),
-                            ),
-                        ],
-                    }),
-                });
-
-                // D1b. Composed Skills Cartridge stacked cleanly atop Scope Module when explicit skills are mounted
-                if !slot.skills.is_empty() {
-                    let skill_z = if has_explicit_scope { 1.48 } else { 1.14 };
-                    primitives.push(RenderPrimitive::Box {
-                        id: format!("pbuilder_skills_{}_{}", proj.id, slot.harness),
-                        node_id: node_key.clone(),
-                        x: scope_x + 0.35,
-                        y: scope_y + 0.22,
-                        z: skill_z,
-                        w: (scope_w - 0.7).max(1.8),
-                        d: (scope_d - 0.44).max(1.0),
-                        h: 0.44,
-                        palette: IsoPalette::Cyan,
-                        opacity: 0.98,
-                        dashed: false,
-                        struck: false,
-                        face_label: Some(format!("{}sk", slot.skills.len())),
-                        anim: AnimHint::DropIn,
-                        inspect: Some(InspectInfo {
-                            title: format!("Composed Skills — {}", slot.harness),
-                            badge: format!("{} SKILL(S)", slot.skills.len()),
-                            accent: "#0e7490".into(),
-                            subtitle: Some(format!("Context policy: {}", slot.context_policy)),
-                            body: Some(slot.skills.iter().map(|s| format!("• {s}")).collect::<Vec<_>>().join("\n")),
-                            fields: vec![
-                                ("Harness".into(), slot.harness.clone()),
-                                ("Access".into(), slot.access.clone()),
-                                ("Context Policy".into(), slot.context_policy.clone()),
-                            ],
-                        }),
-                    });
-                }
-
-                // D2. Git Workspace / Worktree Dock Module
-                let (ws_x, ws_y, ws_w, ws_d) = if multi_bay {
-                    (bay_x + 4.35, pcell.y + 28.0, 3.9, 1.65)
-                } else {
-                    (bay_x + 9.4, pcell.y + 26.15, 4.2, 2.65)
-                };
-                let ws_face = if !builder_bound {
-                    "unbound".to_string()
-                } else if let Some(ref wt_path) = slot.worktree_path {
-                    let leaf = wt_path
-                        .trim_end_matches(['/', '\\'])
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or("worktree");
-                    shorten_wt_label(leaf, 11)
-                } else {
-                    "git ws".to_string()
-                };
-                primitives.push(RenderPrimitive::Box {
-                    id: if idx == 0 {
-                        format!("pbuilder_ws_{}", proj.id)
-                    } else {
-                        format!("pbuilder_ws_{}_{}", proj.id, slot.harness)
-                    },
-                    node_id: node_key.clone(),
-                    x: ws_x,
-                    y: ws_y,
-                    z: 0.50,
-                    w: ws_w,
-                    d: ws_d,
-                    h: if builder_bound { 0.88 } else { 0.52 },
-                    palette: if builder_bound {
-                        IsoPalette::Green
-                    } else {
-                        IsoPalette::Grey
-                    },
-                    opacity: if builder_bound { 0.94 } else { 0.65 },
-                    dashed: !builder_bound,
-                    struck: false,
-                    face_label: Some(ws_face),
-                    anim: AnimHint::Static,
-                    inspect: Some(InspectInfo {
-                        title: format!("Builder Git Workspace ({}) — {}", slot.harness, proj.id),
-                        badge: if builder_bound { "BOUND" } else { "UNBOUND" }.into(),
-                        accent: if builder_bound { "#15803d" } else { "#64748b" }.into(),
-                        subtitle: Some(
-                            slot.worktree_path
-                                .as_deref()
-                                .or(proj.workspace_path.as_deref())
-                                .map(|p| format!("{slot_worker_display}:{p}"))
-                                .unwrap_or_else(|| "No workspace bound yet".into()),
-                        ),
-                        body: Some(
-                            "Inspected read-only by Stage 2 tools (`inspect_workspace_diff`, `consult_side_thread`) without disturbing the active builder."
-                                .into(),
-                        ),
-                        fields: {
-                            let mut ws_fields = vec![(
-                                "Verified Git".into(),
-                                if proj.verified_git { "yes" } else { "no" }.into(),
-                            )];
-                            let wts = effective_worktrees(proj);
-                            if !wts.is_empty() {
-                                ws_fields.push(("Worktrees".into(), wts.len().to_string()));
-                                if let Some(active_wt) = wts.iter().find(|w| w.is_active_workspace)
-                                    && let Some(ref br) = active_wt.branch
-                                {
-                                    ws_fields.push(("Active Branch".into(), br.clone()));
-                                }
-                            }
-                            ws_fields
-                        },
-                    }),
-                });
-
-                // E. Clean, Compact, Non-Overlapping ModelTag Pill per Builder Bay
-                let short_model = slot
-                    .model
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&slot.model);
-                let builder_tag_status = if slot_offline || slot_err {
-                    "failed"
-                } else if slot_busy {
-                    "calling"
-                } else if builder_bound {
-                    "completed"
-                } else {
-                    "idle"
-                };
-                let role_prefix = role_label
-                    .as_deref()
-                    .map(|r| format!("[{r}] "))
-                    .unwrap_or_default();
-                let builder_tag_detail = if slot_offline {
-                    Some(format!("{role_prefix}OFFLINE @ {slot_worker_display}"))
-                } else if !builder_bound {
-                    Some(format!("{role_prefix}unbound · cluster"))
-                } else if proj.builder_paused {
-                    Some(format!("{role_prefix}paused @ {slot_worker_display}"))
-                } else if let Some(ref tool) = slot.active_tool {
-                    Some(format!(
-                        "{role_prefix}{}… @ {slot_worker_display}",
-                        shorten_wt_label(tool, 12)
-                    ))
-                } else {
-                    Some(format!(
-                        "{role_prefix}{} @ {slot_worker_display}",
-                        slot.status
-                    ))
-                };
-                let tag_anchor = if multi_bay {
-                    IsoCoord::new(bay_x + bay_w * 0.5, pcell.y + 26.1, 4.15)
-                } else {
-                    pcell.add(10.8, 27.6, 2.85)
-                };
-                let builder_tag_id = if idx == 0 {
-                    format!("pbuilder_model_tag_{}", proj.id)
-                } else {
-                    format!("pbuilder_model_tag_{}_{}", proj.id, slot.harness)
-                };
-                primitives.push(RenderPrimitive::ModelTag {
-                    id: builder_tag_id.clone(),
-                    node_id: node_key.clone(),
-                    at: tag_anchor,
-                    model_label: format!("{} · {}", slot.harness, short_model),
-                    status: builder_tag_status.to_string(),
-                    detail: builder_tag_detail,
-                    inspect: Some(bay_inspect),
-                });
-                let default_h_model = default_model_for_harness(&slot.harness);
-                building_models.push(BuildingModelTarget {
-                    id: if idx == 0 {
-                        format!("builder:{}", proj.id)
-                    } else {
-                        format!("builder:{}:{}", proj.id, slot.harness)
-                    },
-                    kind: "builder".into(),
-                    label: format!(
-                        "Builder Bay · {} — {}",
-                        slot.harness.to_ascii_uppercase(),
-                        proj.name
-                    ),
-                    target_id: proj.id.clone(),
-                    harness: Some(slot.harness.clone()),
-                    current_model: slot.model.clone(),
-                    default_model: Some(default_h_model.clone()),
-                    is_override: slot.model != default_h_model,
-                    linked_prim_ids: vec![bay_pad_id, builder_tag_id],
+                    from: target_out,
+                    to: bridge_to,
+                    color: up_color.into(),
+                    dashed: true,
+                    animated: active_is_inspect,
                 });
             }
 
-            // Read-only External Threads badge on the Builder Station when external sessions exist
+            // Read-only External Threads badge on the Protocol Bridge shoulder when external sessions exist
             if !proj.external_threads.is_empty() {
                 primitives.push(RenderPrimitive::Box {
                     id: format!("pbuilder_ext_{}", proj.id),
                     node_id: node_key.clone(),
                     x: bridge_right - 2.9,
-                    y: pcell.y + 26.2,
+                    y: pcell.y + 20.9,
                     z: 1.55,
                     w: 2.7,
                     d: 2.1,
@@ -5318,18 +4682,8 @@ impl IsoSceneEngine {
                 });
             }
 
-            // JIT Multi-Node Replication badge on the Project Builder Station when replicated across peers
-            let latest_proj_rep = self
-                .recent_replications
-                .iter()
-                .rev()
-                .find(|r| r.project_id == proj.id);
-            if proj.replicas.len() > 1 || latest_proj_rep.is_some() {
-                let replica_labels: Vec<String> = proj
-                    .replicas
-                    .iter()
-                    .map(|r| resolve_display_worker_label(r, self.daemon_topology.as_ref()))
-                    .collect();
+            // JIT Multi-Node Replication badge on the Leader Protocol Bridge when replicated across peers
+            if node_count >= 2 || latest_proj_rep.is_some() {
                 let sync_fresh = latest_proj_rep
                     .is_some_and(|r| self.event_count.saturating_sub(r.tick) <= 4);
                 let badge_text = if let Some(rep) = latest_proj_rep {
@@ -5338,7 +4692,7 @@ impl IsoSceneEngine {
                         self.daemon_topology.as_ref(),
                     );
                     if rep.bytes_transferred == 0 {
-                        format!("⇄ SYNCED · {} NODES", proj.replicas.len().max(2))
+                        format!("⇄ SYNCED · {} NODES", node_count.max(2))
                     } else {
                         format!(
                             "⚡ JIT → {} ({})",
@@ -5347,7 +4701,7 @@ impl IsoSceneEngine {
                         )
                     }
                 } else {
-                    format!("⇄ {} NODES", proj.replicas.len())
+                    format!("⇄ {} NODES", node_count)
                 };
                 primitives.push(RenderPrimitive::IsoBadge {
                     id: format!("pbuilder_jit_sync_badge_{}", proj.id),
@@ -5359,9 +4713,9 @@ impl IsoSceneEngine {
                     pulse: sync_fresh,
                     inspect: Some(InspectInfo {
                         title: format!("JIT Project Replication — {}", proj.id),
-                        badge: format!("{} REPLICAS", proj.replicas.len().max(1)),
+                        badge: format!("{} NODE ISLANDS", node_count.max(1)),
                         accent: "#0d9488".into(),
-                        subtitle: Some(format!("Nodes: {}", replica_labels.join(" ⇄ "))),
+                        subtitle: Some(format!("Nodes: {}", node_labels.join(" ⇄ "))),
                         body: Some(
                             "Direct peer-to-peer git bundle replication with transparent dirty working-tree handoff (zero WIP commits, local build caches preserved).".into(),
                         ),
@@ -5393,19 +4747,6 @@ impl IsoSceneEngine {
                             .unwrap_or_default(),
                     }),
                 });
-            }
-
-            // -----------------------------------------------------------------
-            // ZONE 4: LIVE ISOMETRIC FILESYSTEM ISLAND (when folder/git bound & app toggle ON)
-            // -----------------------------------------------------------------
-            if self.show_fs_tree && builder_bound {
-                self.emit_project_fs_island(
-                    pidx,
-                    proj,
-                    pcell,
-                    &mut nodes,
-                    &mut primitives,
-                );
             }
 
             // Per-project agent side floors have been replaced by the Global Scheduler (`scheduler`)
@@ -5467,6 +4808,7 @@ impl IsoSceneEngine {
                 &agent_hall_ids,
                 agent_hall_cell,
                 lane_ops_cell,
+                &mounted_bay_coords,
                 &mut nodes,
                 &mut primitives,
             );
@@ -7612,15 +6954,26 @@ impl IsoSceneEngine {
                                 .and_then(extract_harness_hint_from_text)
                         })
                         .unwrap_or(&proj.builder_harness);
-                    (
-                        builder_bay_reactor_center(pcell, &slots, Some(h_hint)),
-                        format!("{} Builder Bay ({})", proj.id, h_hint),
-                    )
+                    let pos = mounted_bay_coords
+                        .get(&(proj.id.clone(), h_hint.to_string()))
+                        .or_else(|| {
+                            slots
+                                .first()
+                                .and_then(|s| mounted_bay_coords.get(&(proj.id.clone(), s.harness.clone())))
+                        })
+                        .map(|mc| mc.reactor_center)
+                        .unwrap_or_else(|| builder_bay_reactor_center(pcell, &slots, Some(h_hint)));
+                    (pos, format!("{} Builder Bay ({})", proj.id, h_hint))
                 }
-                ToolTarget::BuilderWorkspace => (
-                    pcell.add(8.3, 27.5, 1.5),
-                    format!("{} Builder Git Workspace", proj.id),
-                ),
+                ToolTarget::BuilderWorkspace => {
+                    let slots = effective_builder_slots(proj);
+                    let pos = slots
+                        .first()
+                        .and_then(|s| mounted_bay_coords.get(&(proj.id.clone(), s.harness.clone())))
+                        .map(|mc| mc.ws_center)
+                        .unwrap_or_else(|| pcell.add(8.3, 25.5, 1.5));
+                    (pos, format!("{} Builder Git Workspace", proj.id))
+                }
                 ToolTarget::OutboundBus => (
                     outbound_bus_cell.add(2.7, 4.0, 1.55),
                     "Outbound Chat Bus (in)".to_string(),
@@ -7719,7 +7072,13 @@ impl IsoSceneEngine {
             let (bay_x, bay_w) = builder_bay_layout(pcell, slots.len(), slot_idx);
             let ai_pos = pcell.add(2.95, 6.1, 4.0);
             let bridge_pos = builder_bay_lease_center(pcell, &slots, Some(&flow.harness));
-            let builder_pos = builder_bay_reactor_center(pcell, &slots, Some(&flow.harness));
+            let mounted = mounted_bay_coords.get(&(proj.id.clone(), flow.harness.clone()));
+            let builder_pos = mounted
+                .map(|mc| mc.reactor_center)
+                .unwrap_or_else(|| builder_bay_reactor_center(pcell, &slots, Some(&flow.harness)));
+            let builder_ws_pos = mounted
+                .map(|mc| mc.ws_center)
+                .unwrap_or_else(|| IsoCoord::new(bay_x + bay_w - 2.0, pcell.y + 25.5, 2.0));
             let worker_label =
                 resolve_display_worker_label(&flow.worker_id, self.daemon_topology.as_ref());
 
@@ -7750,7 +7109,7 @@ impl IsoSceneEngine {
                 )
             } else {
                 (
-                    IsoCoord::new(bay_x + bay_w - 2.0, pcell.y + 27.5, 2.0),
+                    builder_ws_pos,
                     ai_pos,
                     IsoPalette::Green,
                     "#15803d".to_string(),
@@ -8195,7 +7554,7 @@ impl IsoSceneEngine {
     }
 
     /// Summarize the active composed contexts currently applied to a target harness for `InspectInfo`.
-    fn format_applied_contexts_field(
+    pub(crate) fn format_applied_contexts_field(
         &self,
         project_id: Option<&str>,
         extra_attached: &[String],
@@ -8250,12 +7609,14 @@ impl IsoSceneEngine {
     /// plus truthful overhead [`RenderPrimitive::ContextWire`] lines pointing from each
     /// Context slab directly to every Project Manager, Builder Bay, Specialist Agent, and
     /// System Ops building where [`compose_contexts_for_target`] actively injects it.
+    #[allow(clippy::too_many_arguments)]
     fn emit_contexts_hub(
         &self,
         hub_cell: IsoCoord,
         agent_hall_ids: &[String],
         agent_hall_cell: IsoCoord,
         lane_ops_cell: IsoCoord,
+        mounted_bay_coords: &HashMap<(String, String), MountedBayCoords>,
         nodes: &mut Vec<DraggableNodeInfo>,
         primitives: &mut Vec<RenderPrimitive>,
     ) {
@@ -8437,6 +7798,15 @@ impl IsoSceneEngine {
             let slot_count = builder_slots.len().max(1);
             for (sidx, slot) in builder_slots.iter().enumerate() {
                 let (bay_x, bay_w) = builder_bay_layout(pcell, slot_count, sidx);
+                let (target_nid, target_pos) = mounted_bay_coords
+                    .get(&(proj.id.clone(), slot.harness.clone()))
+                    .map(|mc| (mc.node_id.clone(), mc.reactor_center))
+                    .unwrap_or_else(|| {
+                        (
+                            node_key.clone(),
+                            IsoCoord::new(bay_x + bay_w * 0.5, pcell.y + 26.8, 2.35),
+                        )
+                    });
                 let builder_bundle = compose_contexts_for_target(
                     &self.composable_contexts,
                     Some(&proj.id),
@@ -8451,14 +7821,14 @@ impl IsoSceneEngine {
                 push_bundle_wires(
                     builder_bundle,
                     &format!("builder_{}_{}", proj.id, slot.harness),
-                    &node_key,
+                    &target_nid,
                     "builder",
                     format!("{} · {}", slot.harness.to_ascii_uppercase(), proj.id),
                     format!(
                         "stack-contract.md via {} (clean isolated launch)",
                         contract_channel_label(&slot.harness)
                     ),
-                    IsoCoord::new(bay_x + bay_w * 0.5, pcell.y + 26.8, 2.35),
+                    target_pos,
                 );
             }
         }
@@ -9459,54 +8829,55 @@ impl IsoSceneEngine {
             });
         }
 
-        // J. Live Host Ownership & Execution conduits from Cluster Mesh Node Bays -> Bound Project Cards!
-        // Unbound cluster projects (`git_repo_state == "missing"`) intentionally draw NO host conduit
-        // until a checkout actually materializes on a machine.
+        // J. Live Machine-to-Node-Island conduits from Cluster Mesh Node Bays -> Matching Per-Node Platform Islands!
+        // Projects live on the Leader; each Node Platform Island belongs directly to its machine in the Cluster Mesh.
         for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
-            if proj.git_repo_state == "missing" {
+            let node_keys = self.sorted_project_node_keys(proj);
+            if node_keys.is_empty() {
                 continue;
             }
-            let slots = effective_builder_slots(proj);
-            let active_slot = slots
-                .iter()
-                .find(|s| is_remote_worker_id(&s.worker_id, Some(topo)))
-                .or_else(|| slots.first());
-            let Some(slot) = active_slot else {
-                continue;
-            };
-            let is_remote = is_remote_worker_id(&slot.worker_id, Some(topo));
-            let matched_bay = if is_remote {
-                bay_centers.iter().skip(1).find(|(nid, lbl, _, _)| {
-                    slot.worker_id.eq_ignore_ascii_case(nid)
-                        || slot.worker_id.eq_ignore_ascii_case(lbl)
-                })
-            } else {
-                bay_centers.first()
-            };
-            let Some((_, _, node_center, node_online)) = matched_bay else {
-                continue;
-            };
-            let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
-            let is_busy = slot.status == "busy";
-            let color = if !*node_online {
-                "#dc2626"
-            } else if is_remote {
-                "#0d9488"
-            } else {
-                "#0891b2"
-            };
-            primitives.push(RenderPrimitive::Connector {
-                id: if is_remote {
+            for (island_idx, wkey) in node_keys.iter().enumerate() {
+                let is_remote = is_remote_worker_id(wkey, Some(topo));
+                let matched_bay = if is_remote {
+                    bay_centers.iter().skip(1).find(|(nid, lbl, _, _)| {
+                        wkey.eq_ignore_ascii_case(nid) || wkey.eq_ignore_ascii_case(lbl)
+                    })
+                } else {
+                    bay_centers.first()
+                };
+                let Some((_, _, node_center, node_online)) = matched_bay else {
+                    continue;
+                };
+                let island_cell = self.node_fs_anchor_for(pidx, &proj.id, wkey, island_idx);
+                let node_slots = self.builder_slots_for_node(proj, wkey);
+                let is_busy = node_slots.iter().any(|s| s.status == "busy");
+                let color = if !*node_online {
+                    "#dc2626"
+                } else if is_remote {
+                    "#2563eb"
+                } else {
+                    "#0891b2"
+                };
+                let conn_id = if !is_remote {
+                    format!("conn_cluster_local_to_proj_{}", proj.id)
+                } else if island_idx <= 1 {
                     format!("conn_cluster_peer_to_proj_{}", proj.id)
                 } else {
-                    format!("conn_cluster_local_to_proj_{}", proj.id)
-                },
-                from: IsoCoord::new(node_center.x, mesh_cell.y + mesh_d, 1.4),
-                to: pcell.add(8.0, 24.75, 1.0),
-                color: color.into(),
-                dashed: !is_busy,
-                animated: *node_online && is_busy,
-            });
+                    format!(
+                        "conn_cluster_peer_to_proj_{}_{}",
+                        proj.id,
+                        sanitize_id_part(wkey)
+                    )
+                };
+                primitives.push(RenderPrimitive::Connector {
+                    id: conn_id,
+                    from: IsoCoord::new(node_center.x, mesh_cell.y + mesh_d, 1.4),
+                    to: IsoCoord::new(island_cell.x + 5.0, island_cell.y, 1.0),
+                    color: color.into(),
+                    dashed: !is_busy,
+                    animated: *node_online && is_busy,
+                });
+            }
         }
     }
 
@@ -11175,10 +10546,20 @@ Trigger: {trigger_summary}",
                     )
                 });
                 if self.show_fs_tree
-                    && proj.workspace_path.is_some()
+                    && !proj.node_workspaces.is_empty()
                     && (is_running || ws_tool_active || ws_tool_used)
                 {
-                    let fs_cell = self.fs_anchor_for(pidx, &proj.id);
+                    let sorted_nodes = self.sorted_project_node_keys(proj);
+                    let primary_wkey = self.canonical_worker_key(&proj.worker_id);
+                    let target_idx = sorted_nodes
+                        .iter()
+                        .position(|k| k == &primary_wkey)
+                        .unwrap_or(0);
+                    let target_wkey = sorted_nodes
+                        .get(target_idx)
+                        .map(String::as_str)
+                        .unwrap_or(primary_wkey.as_str());
+                    let fs_cell = self.node_fs_anchor_for(pidx, &proj.id, target_wkey, target_idx);
                     primitives.push(RenderPrimitive::Connector {
                         id: format!("conn_fs_to_global_agent_{}_{}", proj.id, profile_id),
                         from: fs_cell.add(4.5 + (bidx as f64) * 3.0, 0.3, 0.8),
@@ -11220,1066 +10601,9 @@ Trigger: {trigger_summary}",
         }
     }
 
-    /// Emit the draggable 3D Isometric Filesystem Island (`fs:<project_id>`) attached beside a project's
-    /// bound `git ws` station, complete with:
-    /// - A 3D Worktrees Board mounted on the west edge with clickable ▲ / ▼ arrows to navigate & stage worktrees
-    /// - A live staged 3D Filesystem Tree plinth with foldable folders, folded notification badges,
-    ///   on-iso `Unfold All` / `Fold All` controls, and animated `FileEditBeam`s on harness edits.
-    fn emit_project_fs_island(
-        &self,
-        pidx: usize,
-        proj: &ProjectVizState,
-        pcell: IsoCoord,
-        nodes: &mut Vec<DraggableNodeInfo>,
-        primitives: &mut Vec<RenderPrimitive>,
-    ) {
-        struct VisibleFsRow<'a> {
-            path: String,
-            parent_path: Option<String>,
-            name: String,
-            is_dir: bool,
-            depth: usize,
-            status: String,
-            added_lines: u32,
-            removed_lines: u32,
-            entry_ref: Option<&'a crate::events::FsTreeEntryViz>,
-        }
-
-        let fs_node_id = format!("fs:{}", proj.id);
-        let fs_cell = self.fs_anchor_for(pidx, &proj.id);
-        let empty_folded = BTreeSet::new();
-        let folded_set = self
-            .fs_folded_by_project
-            .get(&proj.id)
-            .unwrap_or(&empty_folded);
-        let root_folded = folded_set.contains("");
-
-        let worktrees = effective_worktrees(proj);
-        let has_wt_board = !worktrees.is_empty();
-        let staged_idx = effective_staged_worktree_index(proj, &worktrees);
-        let staged_wt = worktrees.get(staged_idx);
-        let staged_path = staged_wt
-            .map(|w| w.path.clone())
-            .or_else(|| proj.workspace_path.clone());
-        let staged_is_active = staged_wt.is_none_or(|w| w.is_active_workspace);
-        let staged_branch_label = staged_wt.map(|w| {
-            w.branch
-                .clone()
-                .or_else(|| w.head_commit.as_ref().map(|h| format!("@{h}")))
-                .unwrap_or_else(|| w.name.clone())
-        });
-
-        let (wt_board_w, wt_board_d) = worktree_board_dimensions(proj);
-        let (plinth_w, plinth_d) = fs_tree_plinth_dimensions(proj, folded_set);
-        let (total_w, total_d) = fs_island_dimensions(proj, folded_set);
-        let tree_origin_x = if has_wt_board {
-            fs_cell.x + wt_board_w + WT_BOARD_GAP
-        } else {
-            fs_cell.x
-        };
-        let row_pitch = 1.48;
-
-        // Count total files and changed files across the currently staged worktree
-        let total_files = proj.fs_entries.iter().filter(|e| !e.is_dir).count();
-        let total_changed_files = proj
-            .fs_entries
-            .iter()
-            .filter(|e| {
-                !e.is_dir
-                    && (e.status != "clean"
-                        || (staged_is_active && proj.fs_file_edit_seq.contains_key(&e.path)))
-            })
-            .count();
-
-        // Build visible hierarchical rows respecting folded directories
-        let mut visible: Vec<VisibleFsRow<'_>> = Vec::new();
-        visible.push(VisibleFsRow {
-            path: String::new(),
-            parent_path: None,
-            name: format!("{}/", proj.id),
-            is_dir: true,
-            depth: 0,
-            status: if total_changed_files > 0 {
-                "modified".to_string()
-            } else {
-                "clean".to_string()
-            },
-            added_lines: proj.fs_entries.iter().map(|e| e.added_lines).sum(),
-            removed_lines: proj.fs_entries.iter().map(|e| e.removed_lines).sum(),
-            entry_ref: None,
-        });
-
-        let mut overflow_hidden = 0usize;
-        const MAX_VISIBLE_ROWS: usize = 36;
-        if !root_folded {
-            for e in &proj.fs_entries {
-                let ancs = ancestor_dirs(&e.path);
-                if ancs.iter().any(|a| folded_set.contains(a)) {
-                    continue;
-                }
-                if visible.len() >= MAX_VISIBLE_ROWS {
-                    overflow_hidden += 1;
-                    continue;
-                }
-                let parent_path = ancs.last().cloned().or_else(|| Some(String::new()));
-                let depth = ancs.len() + 1;
-                let base_name = e.path.rsplit('/').next().unwrap_or(&e.path);
-                let display_name = if e.is_dir {
-                    format!("{base_name}/")
-                } else {
-                    base_name.to_string()
-                };
-                visible.push(VisibleFsRow {
-                    path: e.path.clone(),
-                    parent_path,
-                    name: display_name,
-                    is_dir: e.is_dir,
-                    depth,
-                    status: e.status.clone(),
-                    added_lines: e.added_lines,
-                    removed_lines: e.removed_lines,
-                    entry_ref: Some(e),
-                });
-            }
-        }
-
-        nodes.push(DraggableNodeInfo {
-            node_id: fs_node_id.clone(),
-            label: format!("FS · {}", proj.id),
-            anchor: fs_cell,
-            width: total_w,
-            depth: total_d,
-            bounds: IsoBounds::from_box(fs_cell.x, fs_cell.y, fs_cell.z, total_w, total_d, 0.5),
-            accent: "#0f766e".into(),
-        });
-
-        // Dashed bridge connector from the Builder `git ws` cube to this FS Island (landing on the Worktrees Board)
-        let recently_edited = proj.fs_last_edit_seq > 0
-            && self.event_count.saturating_sub(proj.fs_last_edit_seq) <= 3;
-        primitives.push(RenderPrimitive::Connector {
-            id: format!("conn_git_fs_{}", proj.id),
-            from: pcell.add(10.4, 27.6, 0.95),
-            to: fs_cell.add(0.2, 2.3, 0.45),
-            color: if recently_edited {
-                "#ea580c".into()
-            } else {
-                "#0f766e".into()
-            },
-            dashed: true,
-            animated: recently_edited,
-        });
-
-        // -----------------------------------------------------------------
-        // 3D WORKTREES BOARD (west wing of FS Island, with ▲ / ▼ navigation)
-        // -----------------------------------------------------------------
-        if has_wt_board {
-            let mut scroll = self
-                .worktree_scroll_by_project
-                .get(&proj.id)
-                .copied()
-                .unwrap_or(0);
-            keep_worktree_in_view(&mut scroll, staged_idx, worktrees.len(), MAX_VISIBLE_WORKTREES);
-            let visible_end = (scroll + MAX_VISIBLE_WORKTREES).min(worktrees.len());
-
-            // Physical coupler bridge linking the Worktrees Board to the staged FS Tree plinth
-            primitives.push(RenderPrimitive::Box {
-                id: format!("wt_bridge_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                x: fs_cell.x + wt_board_w - 0.1,
-                y: fs_cell.y + 1.1,
-                z: 0.0,
-                w: WT_BOARD_GAP + 0.2,
-                d: (wt_board_d.min(plinth_d) - 2.2).max(2.4),
-                h: 0.28,
-                palette: IsoPalette::Dark,
-                opacity: 0.84,
-                dashed: false,
-                struck: false,
-                face_label: None,
-                anim: AnimHint::Static,
-                inspect: None,
-            });
-
-            let desired_limit = proj.desired_worktree_limit.max(1) as usize;
-            let is_over_limit = worktrees.len() > desired_limit;
-
-            // Grounded Blue (or Orange when over soft limit) Worktrees Board Base Plinth
-            primitives.push(RenderPrimitive::Box {
-                id: format!("wt_board_base_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                x: fs_cell.x,
-                y: fs_cell.y,
-                z: 0.0,
-                w: wt_board_w,
-                d: wt_board_d,
-                h: 0.42,
-                palette: if is_over_limit {
-                    IsoPalette::Orange
-                } else {
-                    IsoPalette::Blue
-                },
-                opacity: 0.92,
-                dashed: false,
-                struck: false,
-                face_label: None,
-                anim: AnimHint::Static,
-                inspect: Some(InspectInfo {
-                    title: format!("Git Worktrees Board — {}", proj.id),
-                    badge: if is_over_limit {
-                        format!("{}/{} OVER", worktrees.len(), desired_limit)
-                    } else {
-                        format!(
-                            "{}/{} WT · CAP {}",
-                            staged_idx + 1,
-                            worktrees.len(),
-                            desired_limit
-                        )
-                    },
-                    accent: if is_over_limit { "#ea580c" } else { "#1d4ed8" }.into(),
-                    subtitle: staged_branch_label
-                        .as_ref()
-                        .map(|b| format!("Staged: {b}")),
-                    body: Some(if is_over_limit {
-                        "Over soft desired worktree limit — hover a linked worktree to Consolidate into main or Delete with confirmation."
-                            .into()
-                    } else {
-                        "Use ▲ / ▼ or click any worktree slab to change the FS Tree stage. Hover a worktree for Checkout, Consolidate, Open in Editor, or Delete."
-                            .into()
-                    }),
-                    fields: vec![
-                        ("Worktrees".into(), worktrees.len().to_string()),
-                        (
-                            "Soft Limit".into(),
-                            format!(
-                                "{} / {} desired{}",
-                                worktrees.len(),
-                                desired_limit,
-                                if is_over_limit {
-                                    " (OVER — consolidate)"
-                                } else {
-                                    ""
-                                }
-                            ),
-                        ),
-                        (
-                            "Staged".into(),
-                            staged_branch_label
-                                .clone()
-                                .unwrap_or_else(|| "default".into()),
-                        ),
-                        (
-                            "Active Builder WS".into(),
-                            proj.workspace_path
-                                .clone()
-                                .unwrap_or_else(|| "(unbound)".into()),
-                        ),
-                    ],
-                }),
-            });
-
-            // Sculpted dark backing deck recessed on the Worktrees Board
-            primitives.push(RenderPrimitive::Box {
-                id: format!("wt_board_frame_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                x: fs_cell.x + 0.28,
-                y: fs_cell.y + 0.28,
-                z: 0.42,
-                w: wt_board_w - 0.56,
-                d: wt_board_d - 0.56,
-                h: 0.20,
-                palette: IsoPalette::Dark,
-                opacity: 0.92,
-                dashed: false,
-                struck: false,
-                face_label: None,
-                anim: AnimHint::Static,
-                inspect: None,
-            });
-
-            // Header bezel displaying worktree counter + soft desired limit (`WT 1/2 · CAP 2` or `WT 3/2 OVER`)
-            primitives.push(RenderPrimitive::Box {
-                id: format!("wt_header_rail_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                x: fs_cell.x + 0.45,
-                y: fs_cell.y + 0.42,
-                z: 0.62,
-                w: wt_board_w - 0.90,
-                d: 1.75,
-                h: 0.44,
-                palette: if is_over_limit {
-                    IsoPalette::Orange
-                } else {
-                    IsoPalette::Dark
-                },
-                opacity: 0.98,
-                dashed: false,
-                struck: false,
-                face_label: Some(if is_over_limit {
-                    format!("WT {}/{} OVER", worktrees.len(), desired_limit)
-                } else {
-                    format!(
-                        "WT {}/{} · CAP {}",
-                        staged_idx + 1,
-                        worktrees.len(),
-                        desired_limit
-                    )
-                }),
-                anim: AnimHint::Static,
-                inspect: None,
-            });
-
-            // Dedicated right arrow track housing the clickable ▲ / ▼ 3D controls
-            primitives.push(RenderPrimitive::Box {
-                id: format!("wt_nav_rail_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                x: fs_cell.x + 8.55,
-                y: fs_cell.y + 3.05,
-                z: 0.62,
-                w: 1.72,
-                d: (wt_board_d - 3.55).max(4.4),
-                h: 0.16,
-                palette: IsoPalette::Grey,
-                opacity: 0.88,
-                dashed: false,
-                struck: false,
-                face_label: None,
-                anim: AnimHint::Static,
-                inspect: None,
-            });
-
-            // Clickable Up (▲) & Down (▼) 3D navigation arrows on the Worktrees Board
-            primitives.push(RenderPrimitive::IsoActionChip {
-                id: format!("wt_btn_up_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                at: fs_cell.add(9.42, 3.85, 1.08),
-                label: "▲".into(),
-                action: "wt_nav_up".into(),
-                project_id: proj.id.clone(),
-                target_path: None,
-                accent: "#1d4ed8".into(),
-                disabled: staged_idx == 0,
-            });
-            primitives.push(RenderPrimitive::IsoActionChip {
-                id: format!("wt_btn_down_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                at: fs_cell.add(9.42, wt_board_d - 1.25, 1.08),
-                label: "▼".into(),
-                action: "wt_nav_down".into(),
-                project_id: proj.id.clone(),
-                target_path: None,
-                accent: "#1d4ed8".into(),
-                disabled: staged_idx + 1 >= worktrees.len(),
-            });
-
-            // Worktree rows inside the visible window
-            let slot_pitch = 2.08;
-            let mut staged_connector_from: Option<(IsoCoord, f64)> = None;
-
-            for (vis_idx, wt) in worktrees[scroll..visible_end].iter().enumerate() {
-                let abs_idx = scroll + vis_idx;
-                let is_staged = abs_idx == staged_idx;
-                let row_y = fs_cell.y + 3.25 + (vis_idx as f64) * slot_pitch;
-                let slab_x = fs_cell.x + 0.62 + if is_staged { 0.30 } else { 0.0 };
-                let slab_w = 7.25;
-                let slab_d = 1.34;
-                let slab_z = 0.64;
-                let slab_h = if is_staged { 0.66 } else { 0.38 };
-
-                if is_staged {
-                    staged_connector_from = Some((
-                        IsoCoord::new(
-                            slab_x + slab_w,
-                            row_y + slab_d * 0.5,
-                            slab_z + 0.38,
-                        ),
-                        row_y + slab_d * 0.5,
-                    ));
-                }
-
-                let palette = if wt.is_prunable {
-                    IsoPalette::Red
-                } else if wt.is_active_workspace {
-                    IsoPalette::Green
-                } else if is_staged {
-                    IsoPalette::Cyan
-                } else if wt.dirty_count > 0 {
-                    IsoPalette::Orange
-                } else {
-                    IsoPalette::Grey
-                };
-
-                let raw_label = wt
-                    .branch
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| wt.head_commit.as_ref().map(|h| format!("@{h}")))
-                    .unwrap_or_else(|| wt.name.clone());
-                let short_label = shorten_wt_label(&raw_label, 14);
-
-                let status_badge = if wt.is_prunable {
-                    "PRUNABLE".to_string()
-                } else if wt.is_active_workspace && is_staged {
-                    "ACTIVE · STAGED".to_string()
-                } else if wt.is_active_workspace {
-                    "CHECKED OUT".to_string()
-                } else if is_staged {
-                    "STAGED".to_string()
-                } else if wt.is_locked {
-                    "LOCKED".to_string()
-                } else if wt.is_main {
-                    "MAIN".to_string()
-                } else {
-                    "LINKED".to_string()
-                };
-
-                let mut wt_fields = vec![
-                    (
-                        "Branch".into(),
-                        wt.branch
-                            .clone()
-                            .unwrap_or_else(|| {
-                                if wt.is_detached {
-                                    "detached HEAD".into()
-                                } else {
-                                    wt.name.clone()
-                                }
-                            }),
-                    ),
-                    (
-                        "Role".into(),
-                        if wt.is_main {
-                            "Primary (main) worktree".into()
-                        } else {
-                            "Linked git worktree".into()
-                        },
-                    ),
-                    (
-                        "Builder WS".into(),
-                        if wt.is_active_workspace {
-                            "Checked out (git ws)".into()
-                        } else {
-                            "Not checked out".into()
-                        },
-                    ),
-                    (
-                        "FS Stage".into(),
-                        if is_staged {
-                            "Staged on FS Tree".into()
-                        } else {
-                            "Click slab or ▲/▼ to stage".into()
-                        },
-                    ),
-                    (
-                        "Changes".into(),
-                        if wt.dirty_count > 0 {
-                            format!("{} dirty file(s)", wt.dirty_count)
-                        } else {
-                            "Clean".into()
-                        },
-                    ),
-                ];
-                if let Some(ref commit) = wt.head_commit {
-                    wt_fields.insert(1, ("HEAD".into(), commit.clone()));
-                }
-                if !wt.is_main && (wt.ahead_count > 0 || wt.behind_count > 0) {
-                    wt_fields.push((
-                        "vs Target".into(),
-                        format!("+{} / -{}", wt.ahead_count, wt.behind_count),
-                    ));
-                }
-                if !wt.touched_areas.is_empty() {
-                    wt_fields.push(("Touched Areas".into(), wt.touched_areas.join(", ")));
-                }
-                wt_fields.push((
-                    "Soft Limit".into(),
-                    format!("{} / {} desired", worktrees.len(), desired_limit),
-                ));
-                if wt.is_locked {
-                    wt_fields.push(("Lock".into(), "Locked".into()));
-                }
-                if wt.is_prunable {
-                    wt_fields.push(("Directory".into(), "Missing (prunable)".into()));
-                }
-
-                let body_text = if wt.is_prunable {
-                    "Worktree directory is missing on disk. Delete/prune to clean up git metadata."
-                } else if wt.is_main {
-                    "Primary repository checkout. Cannot be deleted via git worktree remove; click to stage or checkout."
-                } else if wt.is_active_workspace {
-                    "Currently checked out as the project's active git ws. Hover actions let you consolidate into main, open in editor, or delete with confirmation."
-                } else {
-                    "Linked git worktree. Click to stage its filesystem tree, or hover to Checkout, Consolidate into main, Open in Editor, or Delete."
-                };
-
-                primitives.push(RenderPrimitive::WorktreeNode {
-                    id: format!("wt_node_{}_{}", proj.id, abs_idx),
-                    node_id: fs_node_id.clone(),
-                    project_id: proj.id.clone(),
-                    path: wt.path.clone(),
-                    label: short_label,
-                    branch: wt.branch.clone(),
-                    head_commit: wt.head_commit.clone(),
-                    index: abs_idx,
-                    total_count: worktrees.len(),
-                    is_main: wt.is_main,
-                    is_detached: wt.is_detached,
-                    is_locked: wt.is_locked,
-                    is_prunable: wt.is_prunable,
-                    dirty_count: wt.dirty_count,
-                    ahead_count: wt.ahead_count,
-                    behind_count: wt.behind_count,
-                    touched_areas: wt.touched_areas.clone(),
-                    desired_worktree_limit: proj.desired_worktree_limit.max(1),
-                    is_staged,
-                    is_active_workspace: wt.is_active_workspace,
-                    x: slab_x,
-                    y: row_y,
-                    z: slab_z,
-                    w: slab_w,
-                    d: slab_d,
-                    h: slab_h,
-                    palette,
-                    inspect: Some(InspectInfo {
-                        title: format!("Worktree · {raw_label}"),
-                        badge: status_badge,
-                        accent: palette.colors().stroke.into(),
-                        subtitle: Some(wt.path.clone()),
-                        body: Some(body_text.into()),
-                        fields: wt_fields,
-                    }),
-                });
-
-                if wt.dirty_count > 0 {
-                    primitives.push(RenderPrimitive::IsoBadge {
-                        id: format!("wt_dirty_badge_{}_{}", proj.id, abs_idx),
-                        node_id: fs_node_id.clone(),
-                        at: IsoCoord::new(
-                            slab_x - 0.55,
-                            row_y + slab_d * 0.68,
-                            slab_z + 0.25,
-                        ),
-                        text: format!("{} Δ", wt.dirty_count),
-                        bg: "#ea580c".into(),
-                        fg: "#ffffff".into(),
-                        pulse: false,
-                        inspect: None,
-                    });
-                }
-            }
-
-            // Overflow scroll cues when > MAX_VISIBLE_WORKTREES exist
-            if scroll > 0 {
-                primitives.push(RenderPrimitive::IsoBadge {
-                    id: format!("wt_scroll_up_{}", proj.id),
-                    node_id: fs_node_id.clone(),
-                    at: fs_cell.add(4.3, 2.75, 1.05),
-                    text: format!("↑ {scroll}"),
-                    bg: "#334155".into(),
-                    fg: "#f8fafc".into(),
-                    pulse: false,
-                    inspect: None,
-                });
-            }
-            if visible_end < worktrees.len() {
-                primitives.push(RenderPrimitive::IsoBadge {
-                    id: format!("wt_scroll_down_{}", proj.id),
-                    node_id: fs_node_id.clone(),
-                    at: fs_cell.add(4.3, wt_board_d - 0.35, 1.02),
-                    text: format!("↓ {}", worktrees.len() - visible_end),
-                    bg: "#334155".into(),
-                    fg: "#f8fafc".into(),
-                    pulse: false,
-                    inspect: None,
-                });
-            }
-
-            // Animated conduit from the staged worktree slab straight across into the FS Tree Stage!
-            if let Some((from_pt, from_y)) = staged_connector_from {
-                let target_y = from_y.clamp(fs_cell.y + 2.2, fs_cell.y + plinth_d - 1.0);
-                primitives.push(RenderPrimitive::Connector {
-                    id: format!("conn_wt_stage_{}", proj.id),
-                    from: from_pt,
-                    to: IsoCoord::new(tree_origin_x + 0.22, target_y, 0.52),
-                    color: if staged_is_active {
-                        "#15803d".into()
-                    } else {
-                        "#0891b2".into()
-                    },
-                    dashed: false,
-                    animated: true,
-                });
-            }
-        }
-
-        // Grounded FS Tree Stage Plinth Floor + Top Control Rail
-        let stage_header_label = staged_branch_label
-            .as_deref()
-            .map(|b| format!("FS · {}", shorten_wt_label(b, 14)))
-            .unwrap_or_else(|| "FS TREE".to_string());
-
-        primitives.push(RenderPrimitive::Box {
-            id: format!("fs_plinth_{}", proj.id),
-            node_id: fs_node_id.clone(),
-            x: tree_origin_x,
-            y: fs_cell.y,
-            z: 0.0,
-            w: plinth_w,
-            d: plinth_d,
-            h: 0.42,
-            palette: IsoPalette::Cyan,
-            opacity: 0.90,
-            dashed: false,
-            struck: false,
-            face_label: None,
-            anim: AnimHint::Static,
-            inspect: Some(InspectInfo {
-                title: format!("Filesystem Island — {}/", proj.id),
-                badge: if total_changed_files > 0 {
-                    format!("{total_changed_files} Δ")
-                } else {
-                    format!("{total_files} FILES")
-                },
-                accent: "#0f766e".into(),
-                subtitle: staged_path.clone().or_else(|| proj.workspace_path.clone()),
-                body: Some(
-                    "Live isometric view of the staged git worktree. Use the Worktrees Board to switch stages, click folders to fold/unfold, or click files for Visual Diff."
-                        .into(),
-                ),
-                fields: vec![
-                    (
-                        "Staged Worktree".into(),
-                        staged_branch_label
-                            .clone()
-                            .unwrap_or_else(|| "default".into()),
-                    ),
-                    (
-                        "Stage Mode".into(),
-                        if staged_is_active {
-                            "Checked out (active git ws)".into()
-                        } else {
-                            "Preview stage (not checked out)".into()
-                        },
-                    ),
-                    ("Files".into(), total_files.to_string()),
-                    ("Changed".into(), total_changed_files.to_string()),
-                    ("Folded Dirs".into(), folded_set.len().to_string()),
-                ],
-            }),
-        });
-
-        primitives.push(RenderPrimitive::Box {
-            id: format!("fs_header_rail_{}", proj.id),
-            node_id: fs_node_id.clone(),
-            x: tree_origin_x + 0.35,
-            y: fs_cell.y + 0.35,
-            z: 0.42,
-            w: plinth_w - 0.7,
-            d: 1.5,
-            h: 0.16,
-            palette: IsoPalette::Dark,
-            opacity: 0.92,
-            dashed: false,
-            struck: false,
-            face_label: Some(stage_header_label),
-            anim: AnimHint::Static,
-            inspect: None,
-        });
-
-        // On-Iso UI Options directly mounted on the FS plinth: `Unfold All` & `Fold All`
-        let has_any_dir = proj.fs_entries.iter().any(|e| e.is_dir);
-        let any_folded = !folded_set.is_empty();
-        let any_unfolded_dir = !root_folded
-            && (!has_any_dir
-                || proj
-                    .fs_entries
-                    .iter()
-                    .any(|e| e.is_dir && !folded_set.contains(&e.path)));
-
-        primitives.push(RenderPrimitive::IsoActionChip {
-            id: format!("fs_btn_unfold_{}", proj.id),
-            node_id: fs_node_id.clone(),
-            at: IsoCoord::new(tree_origin_x + plinth_w - 5.4, fs_cell.y + 1.05, 0.82),
-            label: "Unfold All".into(),
-            action: "fs_unfold_all".into(),
-            project_id: proj.id.clone(),
-            target_path: None,
-            accent: "#0f766e".into(),
-            disabled: !any_folded,
-        });
-        primitives.push(RenderPrimitive::IsoActionChip {
-            id: format!("fs_btn_fold_{}", proj.id),
-            node_id: fs_node_id.clone(),
-            at: IsoCoord::new(tree_origin_x + plinth_w - 1.65, fs_cell.y + 1.05, 0.82),
-            label: "Fold All".into(),
-            action: "fs_fold_all".into(),
-            project_id: proj.id.clone(),
-            target_path: None,
-            accent: "#475569".into(),
-            disabled: !any_unfolded_dir,
-        });
-
-        // Floor caption below the FS Island
-        let mut metric_parts: Vec<String> = Vec::new();
-        if let Some(ref br) = staged_branch_label {
-            metric_parts.push(br.clone());
-        }
-        if total_files == 0 {
-            metric_parts.push("empty".to_string());
-        } else if total_changed_files > 0 {
-            metric_parts.push(format!("{total_files} files · {total_changed_files} Δ"));
-        } else {
-            metric_parts.push(format!("{total_files} files"));
-        }
-        if worktrees.len() > 1 {
-            metric_parts.push(format!("{} wt", worktrees.len()));
-        }
-        let metric = metric_parts.join(" · ");
-        primitives.push(RenderPrimitive::FloorCaption {
-            id: format!("cap_fs_{}", proj.id),
-            node_id: fs_node_id.clone(),
-            at: fs_cell.add(total_w * 0.5, total_d + 0.8, 0.0),
-            title: format!("FS · {}/", proj.id),
-            metric: Some(metric),
-            color: "#0f766e".into(),
-        });
-
-        // Render every visible folder prism and file slab + hierarchical connectors + notification badges
-        let mut node_centers: BTreeMap<String, IsoCoord> = BTreeMap::new();
-        let mut node_stems: BTreeMap<String, IsoCoord> = BTreeMap::new();
-        let mut file_status_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut file_stats_map: BTreeMap<String, (u32, u32)> = BTreeMap::new();
-        for e in &proj.fs_entries {
-            if !e.is_dir {
-                file_status_map.insert(e.path.clone(), e.status.clone());
-                file_stats_map.insert(e.path.clone(), (e.added_lines, e.removed_lines));
-            }
-        }
-
-        for (row_idx, row) in visible.iter().enumerate() {
-            let indent_x = tree_origin_x + 0.85 + (row.depth as f64) * 1.45;
-            let row_y = fs_cell.y + 2.35 + (row_idx as f64) * row_pitch;
-            let slab_w = (plinth_w - (indent_x - tree_origin_x) - 1.35).clamp(3.6, 8.6);
-            let slab_d = 1.04;
-            let slab_h = if row.is_dir { 0.64 } else { 0.42 };
-            let slab_z = 0.44;
-
-            let center = IsoCoord::new(
-                indent_x + slab_w * 0.5,
-                row_y + slab_d * 0.5,
-                slab_z + slab_h,
-            );
-            node_centers.insert(row.path.clone(), center);
-            node_stems.insert(
-                row.path.clone(),
-                IsoCoord::new(indent_x + 0.55, row_y + slab_d * 0.85, slab_z + 0.12),
-            );
-
-            // Hierarchy tree branch wire from parent folder down to this child
-            if let Some(parent_key) = &row.parent_path
-                && let Some(parent_stem) = node_stems.get(parent_key)
-            {
-                primitives.push(RenderPrimitive::Connector {
-                    id: format!("fs_edge_{}_{}", proj.id, row_idx),
-                    from: *parent_stem,
-                    to: IsoCoord::new(indent_x, row_y + slab_d * 0.5, slab_z + 0.14),
-                    color: "#64748b".into(),
-                    dashed: false,
-                    animated: false,
-                });
-            }
-
-            let is_folded = row.is_dir && folded_set.contains(&row.path);
-
-            // Compute folder descendant stats (for folded notification badges & tooltip!)
-            let (changed_descendants, dir_added, dir_removed, hidden_changed_list, last_edit_seq) =
-                if row.is_dir {
-                    let prefix = if row.path.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}/", row.path)
-                    };
-                    let mut changed = 0usize;
-                    let mut add_sum = 0u32;
-                    let mut rem_sum = 0u32;
-                    let mut max_seq = 0u64;
-                    let mut changed_names: Vec<String> = Vec::new();
-                    for e in &proj.fs_entries {
-                        if e.is_dir {
-                            continue;
-                        }
-                        if !prefix.is_empty() && !e.path.starts_with(&prefix) {
-                            continue;
-                        }
-                        let seq = if staged_is_active {
-                            proj.fs_file_edit_seq.get(&e.path).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        let is_changed = e.status != "clean" || seq > 0;
-                        if is_changed {
-                            changed += 1;
-                            add_sum = add_sum.saturating_add(e.added_lines);
-                            rem_sum = rem_sum.saturating_add(e.removed_lines);
-                            max_seq = max_seq.max(seq);
-                            if changed_names.len() < 8 {
-                                changed_names.push(format!("{} [{}]", e.path, e.status));
-                            }
-                        }
-                    }
-                    (changed, add_sum, rem_sum, changed_names, max_seq)
-                } else {
-                    let seq = if staged_is_active {
-                        proj.fs_file_edit_seq.get(&row.path).copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    (0, row.added_lines, row.removed_lines, Vec::new(), seq)
-                };
-
-            let palette = if row.is_dir {
-                if is_folded && changed_descendants > 0 {
-                    IsoPalette::Orange
-                } else {
-                    IsoPalette::Yellow
-                }
-            } else {
-                fs_file_palette(&row.path, &row.status)
-            };
-
-            let mut fields = vec![
-                (
-                    "Path".into(),
-                    if row.path.is_empty() {
-                        format!("{}/", proj.id)
-                    } else {
-                        row.path.clone()
-                    },
-                ),
-                (
-                    "Action".into(),
-                    if row.is_dir {
-                        if is_folded {
-                            "Click folder to unfold".into()
-                        } else {
-                            "Click folder to fold".into()
-                        }
-                    } else {
-                        "Click file for Visual Diff".into()
-                    },
-                ),
-            ];
-            if let Some(ref br) = staged_branch_label {
-                fields.push(("Worktree".into(), br.clone()));
-            }
-            if row.is_dir {
-                fields.push(("Changed Files Inside".into(), changed_descendants.to_string()));
-                if dir_added > 0 || dir_removed > 0 {
-                    fields.push(("Lines".into(), format!("+{dir_added} -{dir_removed}")));
-                }
-            } else {
-                fields.push(("Status".into(), row.status.to_uppercase()));
-                if row.added_lines > 0 || row.removed_lines > 0 {
-                    fields.push((
-                        "Diff".into(),
-                        format!("+{} -{}", row.added_lines, row.removed_lines),
-                    ));
-                }
-            }
-
-            let inspect_body = if row.is_dir && !hidden_changed_list.is_empty() {
-                Some(format!("Changed files:\n{}", hidden_changed_list.join("\n")))
-            } else if !row.is_dir && row.entry_ref.is_some() && staged_is_active {
-                proj.fs_diff_previews
-                    .get(&row.path)
-                    .map(|p| {
-                        let first_lines: Vec<&str> = p.unified_diff.lines().take(6).collect();
-                        first_lines.join("\n")
-                    })
-                    .filter(|s| !s.trim().is_empty())
-            } else {
-                None
-            };
-
-            primitives.push(RenderPrimitive::FsNode {
-                id: format!("fs_node_{}_{}", proj.id, row_idx),
-                node_id: fs_node_id.clone(),
-                project_id: proj.id.clone(),
-                worktree_path: staged_path.clone(),
-                path: row.path.clone(),
-                name: row.name.clone(),
-                is_dir: row.is_dir,
-                folded: is_folded,
-                status: row.status.clone(),
-                changed_descendants,
-                added_lines: dir_added,
-                removed_lines: dir_removed,
-                last_edit_seq,
-                x: indent_x,
-                y: row_y,
-                z: slab_z,
-                w: slab_w,
-                d: slab_d,
-                h: slab_h,
-                palette,
-                inspect: Some(InspectInfo {
-                    title: if row.is_dir {
-                        format!("Folder · {}", row.name)
-                    } else {
-                        format!("File · {}", row.name)
-                    },
-                    badge: if row.is_dir {
-                        if is_folded {
-                            if changed_descendants > 0 {
-                                format!("FOLDED · {changed_descendants} Δ")
-                            } else {
-                                "FOLDED".into()
-                            }
-                        } else {
-                            "OPEN".into()
-                        }
-                    } else {
-                        row.status.to_uppercase()
-                    },
-                    accent: palette.colors().stroke.into(),
-                    subtitle: Some(match &staged_branch_label {
-                        Some(br) => format!("{} [{}] · {}", proj.id, br, row.path),
-                        None => format!("{} · {}", proj.id, row.path),
-                    }),
-                    body: inspect_body,
-                    fields,
-                }),
-            });
-
-            // Folded folder notification badge!
-            if row.is_dir && is_folded && changed_descendants > 0 {
-                let pulsing = last_edit_seq > 0 && last_edit_seq == proj.fs_last_edit_seq;
-                primitives.push(RenderPrimitive::IsoBadge {
-                    id: format!("fs_fold_badge_{}_{}", proj.id, row_idx),
-                    node_id: fs_node_id.clone(),
-                    at: IsoCoord::new(
-                        indent_x + slab_w - 0.1,
-                        row_y + 0.25,
-                        slab_z + slab_h + 0.42,
-                    ),
-                    text: format!("{changed_descendants} Δ"),
-                    bg: if pulsing { "#dc2626".into() } else { "#ea580c".into() },
-                    fg: "#ffffff".into(),
-                    pulse: pulsing,
-                    inspect: None,
-                });
-            }
-
-            // File change status / line delta badge
-            if !row.is_dir && (row.status != "clean" || row.added_lines > 0 || row.removed_lines > 0)
-            {
-                let pulsing = last_edit_seq > 0 && last_edit_seq == proj.fs_last_edit_seq;
-                let badge_text = if row.added_lines > 0 && row.removed_lines > 0 {
-                    format!("+{} -{}", row.added_lines, row.removed_lines)
-                } else if row.added_lines > 0 {
-                    format!("+{}", row.added_lines)
-                } else if row.removed_lines > 0 {
-                    format!("-{}", row.removed_lines)
-                } else {
-                    match row.status.as_str() {
-                        "added" => "NEW".into(),
-                        "deleted" => "DEL".into(),
-                        _ => "MOD".into(),
-                    }
-                };
-                let badge_bg = match row.status.as_str() {
-                    "added" => "#15803d",
-                    "deleted" => "#dc2626",
-                    _ => "#ea580c",
-                };
-                primitives.push(RenderPrimitive::IsoBadge {
-                    id: format!("fs_file_badge_{}_{}", proj.id, row_idx),
-                    node_id: fs_node_id.clone(),
-                    at: IsoCoord::new(
-                        indent_x + slab_w + 0.22,
-                        row_y + 0.52,
-                        slab_z + slab_h + 0.28,
-                    ),
-                    text: badge_text,
-                    bg: badge_bg.into(),
-                    fg: "#ffffff".into(),
-                    pulse: pulsing,
-                    inspect: None,
-                });
-            }
-        }
-
-        if overflow_hidden > 0 {
-            primitives.push(RenderPrimitive::IsoBadge {
-                id: format!("fs_overflow_{}", proj.id),
-                node_id: fs_node_id.clone(),
-                at: IsoCoord::new(
-                    tree_origin_x + plinth_w * 0.5,
-                    fs_cell.y + plinth_d - 0.55,
-                    0.72,
-                ),
-                text: format!("+{overflow_hidden} more files"),
-                bg: "#334155".into(),
-                fg: "#f8fafc".into(),
-                pulse: false,
-                inspect: None,
-            });
-        }
-
-        // Animated 3D FileEditBeam(s) from the editing Builder Bay's Reactor Tower -> edited File slab!
-        if staged_is_active && proj.fs_last_edit_seq > 0 && !proj.fs_last_edit_paths.is_empty() {
-            let slots = effective_builder_slots(proj);
-            let builder_origin =
-                builder_bay_reactor_center(pcell, &slots, proj.fs_last_edit_harness.as_deref());
-            let builder_node_id = format!("project:{pidx}");
-            for (beam_idx, edited_path) in proj.fs_last_edit_paths.iter().take(4).enumerate() {
-                // Find the visible target: exact file if unfolded, else nearest visible folded ancestor folder!
-                let target = node_centers.get(edited_path).copied().or_else(|| {
-                    for anc in ancestor_dirs(edited_path).into_iter().rev() {
-                        if let Some(c) = node_centers.get(&anc) {
-                            return Some(*c);
-                        }
-                    }
-                    node_centers.get("").copied()
-                });
-                let Some(target_coord) = target else {
-                    continue;
-                };
-                let status = file_status_map
-                    .get(edited_path)
-                    .cloned()
-                    .unwrap_or_else(|| "modified".to_string());
-                let (add_l, rem_l) = file_stats_map.get(edited_path).copied().unwrap_or((0, 0));
-                let color = match status.as_str() {
-                    "added" => "#16a34a",
-                    "deleted" => "#dc2626",
-                    _ => "#ea580c",
-                };
-                let short_name = edited_path.rsplit('/').next().unwrap_or(edited_path);
-                let delta_str = if add_l > 0 || rem_l > 0 {
-                    format!(" (+{add_l} -{rem_l})")
-                } else {
-                    String::new()
-                };
-                primitives.push(RenderPrimitive::FileEditBeam {
-                    id: format!("fs_beam_{}_{}_{}", proj.id, proj.fs_last_edit_seq, beam_idx),
-                    project_id: proj.id.clone(),
-                    from_node_id: builder_node_id.clone(),
-                    to_node_id: fs_node_id.clone(),
-                    from: builder_origin,
-                    to: target_coord,
-                    color: color.into(),
-                    label: format!("{short_name}{delta_str}"),
-                    path: edited_path.clone(),
-                    status,
-                    event_seq: proj.fs_last_edit_seq,
-                });
-            }
-        }
-    }
 }
 
-fn shorten_wt_label(raw: &str, max_chars: usize) -> String {
+pub(crate) fn shorten_wt_label(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
@@ -12289,7 +10613,7 @@ fn shorten_wt_label(raw: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn fs_file_palette(path: &str, status: &str) -> IsoPalette {
+pub(crate) fn fs_file_palette(path: &str, status: &str) -> IsoPalette {
     match status {
         "added" => return IsoPalette::Green,
         "modified" => return IsoPalette::Orange,

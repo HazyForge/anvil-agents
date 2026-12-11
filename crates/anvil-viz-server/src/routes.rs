@@ -1603,6 +1603,10 @@ async fn run_queue_receipts_demo(State(bridge): State<LiveBridge>) -> impl IntoR
 struct FsTreeQuery {
     project_id: String,
     #[serde(default)]
+    worker_id: Option<String>,
+    #[serde(default)]
+    workspace_path: Option<String>,
+    #[serde(default)]
     worktree_path: Option<String>,
 }
 
@@ -1611,14 +1615,20 @@ async fn project_fs_tree(
     Query(q): Query<FsTreeQuery>,
 ) -> impl IntoResponse {
     match bridge
-        .refresh_project_fs_tree(&q.project_id, q.worktree_path.as_deref())
+        .refresh_project_fs_tree(
+            &q.project_id,
+            q.worker_id.as_deref(),
+            q.workspace_path.as_deref(),
+            q.worktree_path.as_deref(),
+        )
         .await
     {
-        Ok((workspace_path, entries, worktrees)) => (
+        Ok((resolved_worker_id, workspace_path, entries, worktrees)) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
                 "project_id": q.project_id,
+                "worker_id": resolved_worker_id,
                 "workspace_path": workspace_path,
                 "entries": entries,
                 "worktrees": worktrees,
@@ -1633,6 +1643,10 @@ struct FileDiffQuery {
     project_id: String,
     path: String,
     #[serde(default)]
+    worker_id: Option<String>,
+    #[serde(default)]
+    workspace_path: Option<String>,
+    #[serde(default)]
     worktree_path: Option<String>,
 }
 
@@ -1641,7 +1655,13 @@ async fn project_file_diff(
     Query(q): Query<FileDiffQuery>,
 ) -> impl IntoResponse {
     match bridge
-        .file_visual_diff(&q.project_id, &q.path, q.worktree_path.as_deref())
+        .file_visual_diff(
+            &q.project_id,
+            q.worker_id.as_deref(),
+            q.workspace_path.as_deref(),
+            &q.path,
+            q.worktree_path.as_deref(),
+        )
         .await
     {
         Ok(diff) => (StatusCode::OK, Json(json!({ "ok": true, "diff": diff }))),

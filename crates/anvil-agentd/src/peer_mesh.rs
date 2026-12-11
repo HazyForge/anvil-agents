@@ -15,7 +15,8 @@ use anvil_protocol::{
     ClientRequest, ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodeId,
     NodePlatform, OpsCodeExecRequest, OpsCodeNodeResult, PeerBrowserRpcRequest,
     PeerBrowserRpcResponse, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
-    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsExportRequest, PeerFsExportResponse,
+    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse,
+    PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse,
     PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteResponse, WireError,
@@ -1347,6 +1348,162 @@ impl PeerOpsPort for PeerMeshManager {
                 message: format!(
                     "failed calling peer '{target_node_label}' /v1/peer/browser/rpc: {err}"
                 ),
+            },
+        }
+    }
+
+    async fn inspect_peer_fs_tree(
+        &self,
+        target_node_id: &str,
+        target_node_label: &str,
+        request: PeerFsTreeRequest,
+    ) -> PeerFsTreeResponse {
+        let cluster = self.runtime.cluster_status().await;
+        let peer_info = cluster.peers.iter().find(|p| {
+            p.node_id.as_str().eq_ignore_ascii_case(target_node_id)
+                || p.label.eq_ignore_ascii_case(target_node_label)
+        });
+        let advertised = peer_info
+            .map(|p| p.advertise_addr.clone())
+            .unwrap_or_default();
+        let mut peer_base = self
+            .resolve_reachable_peer_addr(Some(target_node_id), &advertised)
+            .await;
+        if peer_base.is_empty()
+            && let Some(fallback) = self
+                .discover_fallback_peer_addr(Some(target_node_id), &advertised)
+                .await
+        {
+            peer_base = fallback;
+        }
+        if peer_base.is_empty() {
+            return PeerFsTreeResponse {
+                ok: false,
+                resolved_path: request.path.clone(),
+                active_workspace_path: request.path,
+                entries: Vec::new(),
+                worktrees: Vec::new(),
+                fingerprint: std::collections::BTreeMap::new(),
+                error: Some(format!(
+                    "no reachable HTTP endpoint resolved for peer '{target_node_label}' ({target_node_id})"
+                )),
+            };
+        }
+
+        let url = format!("{}/v1/peer/fs/tree", peer_base.trim_end_matches('/'));
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(12))
+            .json(&request);
+        if let Some(tok) = &self.cluster_token {
+            req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<PeerFsTreeResponse>().await {
+                Ok(parsed) => parsed,
+                Err(err) => PeerFsTreeResponse {
+                    ok: false,
+                    resolved_path: request.path.clone(),
+                    active_workspace_path: request.path,
+                    entries: Vec::new(),
+                    worktrees: Vec::new(),
+                    fingerprint: std::collections::BTreeMap::new(),
+                    error: Some(format!(
+                        "invalid JSON from peer '{target_node_label}' /v1/peer/fs/tree: {err}"
+                    )),
+                },
+            },
+            Ok(resp) => PeerFsTreeResponse {
+                ok: false,
+                resolved_path: request.path.clone(),
+                active_workspace_path: request.path,
+                entries: Vec::new(),
+                worktrees: Vec::new(),
+                fingerprint: std::collections::BTreeMap::new(),
+                error: Some(format!(
+                    "peer '{target_node_label}' returned HTTP {} for /v1/peer/fs/tree",
+                    resp.status()
+                )),
+            },
+            Err(err) => PeerFsTreeResponse {
+                ok: false,
+                resolved_path: request.path.clone(),
+                active_workspace_path: request.path,
+                entries: Vec::new(),
+                worktrees: Vec::new(),
+                fingerprint: std::collections::BTreeMap::new(),
+                error: Some(format!("POST {url} failed: {err}")),
+            },
+        }
+    }
+
+    async fn inspect_peer_fs_diff(
+        &self,
+        target_node_id: &str,
+        target_node_label: &str,
+        request: PeerFsDiffRequest,
+    ) -> PeerFsDiffResponse {
+        let cluster = self.runtime.cluster_status().await;
+        let peer_info = cluster.peers.iter().find(|p| {
+            p.node_id.as_str().eq_ignore_ascii_case(target_node_id)
+                || p.label.eq_ignore_ascii_case(target_node_label)
+        });
+        let advertised = peer_info
+            .map(|p| p.advertise_addr.clone())
+            .unwrap_or_default();
+        let mut peer_base = self
+            .resolve_reachable_peer_addr(Some(target_node_id), &advertised)
+            .await;
+        if peer_base.is_empty()
+            && let Some(fallback) = self
+                .discover_fallback_peer_addr(Some(target_node_id), &advertised)
+                .await
+        {
+            peer_base = fallback;
+        }
+        if peer_base.is_empty() {
+            return PeerFsDiffResponse {
+                ok: false,
+                diff: None,
+                error: Some(format!(
+                    "no reachable HTTP endpoint resolved for peer '{target_node_label}' ({target_node_id})"
+                )),
+            };
+        }
+
+        let url = format!("{}/v1/peer/fs/diff", peer_base.trim_end_matches('/'));
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(12))
+            .json(&request);
+        if let Some(tok) = &self.cluster_token {
+            req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<PeerFsDiffResponse>().await {
+                Ok(parsed) => parsed,
+                Err(err) => PeerFsDiffResponse {
+                    ok: false,
+                    diff: None,
+                    error: Some(format!(
+                        "invalid JSON from peer '{target_node_label}' /v1/peer/fs/diff: {err}"
+                    )),
+                },
+            },
+            Ok(resp) => PeerFsDiffResponse {
+                ok: false,
+                diff: None,
+                error: Some(format!(
+                    "peer '{target_node_label}' returned HTTP {} for /v1/peer/fs/diff",
+                    resp.status()
+                )),
+            },
+            Err(err) => PeerFsDiffResponse {
+                ok: false,
+                diff: None,
+                error: Some(format!("POST {url} failed: {err}")),
             },
         }
     }

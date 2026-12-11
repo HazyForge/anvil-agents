@@ -253,11 +253,14 @@ pub enum RenderPrimitive {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inspect: Option<InspectInfo>,
     },
-    /// Interactive 3D isometric folder prism or file slab inside a project's Filesystem Island.
+    /// Interactive 3D isometric folder prism or file slab inside a project's Node Platform Island.
     FsNode {
         id: String,
         node_id: String,
         project_id: String,
+        /// Canonical cluster node/worker ID hosting this filesystem island (e.g. `node-...` or `"local"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
         /// Canonical path of the staged worktree this file/folder belongs to (if known).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_path: Option<String>,
@@ -285,11 +288,14 @@ pub enum RenderPrimitive {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inspect: Option<InspectInfo>,
     },
-    /// Interactive 3D isometric worktree slab mounted on a project's FS Island Worktrees Board.
+    /// Interactive 3D isometric worktree slab mounted on a project's Node Platform Worktrees Board.
     WorktreeNode {
         id: String,
         node_id: String,
         project_id: String,
+        /// Canonical cluster node/worker ID hosting this worktree checkout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
         /// Canonical filesystem path of this git worktree checkout.
         path: String,
         /// Short display label stamped on the 3D slab (e.g. `"master"`, `"feat/auth"`).
@@ -339,6 +345,9 @@ pub enum RenderPrimitive {
         label: String,
         action: String,
         project_id: String,
+        /// Optional cluster node/worker ID when this chip targets a specific per-node island.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_path: Option<String>,
         accent: String,

@@ -41,12 +41,13 @@ pub use ops::{
     OpsCodeNodeResult, OpsPolicySummary, OpsStreamKind, PeerOpsWsClientFrame, PeerOpsWsServerFrame,
 };
 pub use peer::{
-    PeerChatActivity, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
-    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsExportRequest, PeerFsExportResponse,
-    PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRepoBundleApplyRequest,
-    PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
-    PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerVoteRequest,
-    PeerVoteResponse, ReplicatedKbDoc,
+    PeerChatActivity, PeerEventsResponse, PeerFileVisualDiff, PeerForwardRequest,
+    PeerForwardResponse, PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest,
+    PeerFsDiffResponse, PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeEntry,
+    PeerFsTreeRequest, PeerFsTreeResponse, PeerHeartbeatRequest, PeerHeartbeatResponse,
+    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
+    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot,
+    PeerVoteRequest, PeerVoteResponse, PeerWorktreeInfo, ReplicatedKbDoc,
 };
 pub use profiles::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,

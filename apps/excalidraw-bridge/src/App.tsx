@@ -2665,13 +2665,13 @@ export default function App() {
   };
 
   const openFileVisualDiff = useCallback(
-    async (projectId: string, path: string, worktreePath?: string) => {
+    async (projectId: string, path: string, worktreePath?: string, workerId?: string) => {
       const b = bridgeRef.current;
       let recordedPreview: FileDiffPreviewViz | null = null;
       if (b && !worktreePath) {
         try {
           recordedPreview = JSON.parse(
-            b.fs_diff_preview_json(projectId, path)
+            b.fs_diff_preview_json(projectId, path, workerId)
           ) as FileDiffPreviewViz | null;
         } catch {
           recordedPreview = null;
@@ -2730,7 +2730,7 @@ export default function App() {
       }
 
       try {
-        const res = await bridgeApi.getProjectFileDiff(projectId, path, worktreePath);
+        const res = await bridgeApi.getProjectFileDiff(projectId, path, worktreePath, workerId);
         setDiffModal({
           projectId,
           path,
@@ -2738,7 +2738,13 @@ export default function App() {
           diff: res.diff,
           loading: false,
           error: null,
-          sourceNote: worktreePath ? `Live git worktree (${worktreePath})` : "Live git workspace",
+          sourceNote: workerId
+            ? worktreePath
+              ? `Live node ${workerId} (${worktreePath})`
+              : `Live node ${workerId}`
+            : worktreePath
+              ? `Live git worktree (${worktreePath})`
+              : "Live git workspace",
         });
       } catch (err) {
         if (recordedPreview) {
@@ -2819,12 +2825,12 @@ export default function App() {
   );
 
   const stageProjectWorktree = useCallback(
-    (projectId: string, nextPath: string | undefined) => {
+    (projectId: string, nextPath: string | undefined, workerId?: string) => {
       if (!nextPath) return;
       const shortName = nextPath.split("/").filter(Boolean).pop() ?? nextPath;
-      showToast(`Staged worktree ${shortName} on ${projectId} FS Island`);
+      showToast(`Staged worktree ${shortName} on ${projectId} node platform`);
       if (connectedToRustServer && !activeRecordingRef.current) {
-        void bridgeApi.getProjectFsTree(projectId, nextPath).catch((err) => {
+        void bridgeApi.getProjectFsTree(projectId, nextPath, workerId).catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           setActionError(msg);
           showToast(`Failed to load worktree tree: ${msg}`);
@@ -2889,6 +2895,7 @@ export default function App() {
     (act: {
       action: string;
       projectId: string;
+      workerId?: string;
       path?: string;
       worktreePath?: string;
       editor?: string;
@@ -2899,32 +2906,40 @@ export default function App() {
       if (act.action === "belt_adopt_repo") {
         setAdoptModalOpen(true);
       } else if (act.action === "fs_toggle_folder") {
-        const nextSceneJson = b.toggle_fs_folder(act.projectId, act.path ?? "");
+        const nextSceneJson = b.toggle_fs_folder(act.projectId, act.path ?? "", act.workerId);
         setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
       } else if (act.action === "fs_unfold_all") {
-        const nextSceneJson = b.set_fs_fold_all(act.projectId, false);
+        const nextSceneJson = b.set_fs_fold_all(act.projectId, false, act.workerId);
         setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
         showToast(`Unfolded all folders in ${act.projectId}/`);
       } else if (act.action === "fs_fold_all") {
-        const nextSceneJson = b.set_fs_fold_all(act.projectId, true);
+        const nextSceneJson = b.set_fs_fold_all(act.projectId, true, act.workerId);
         setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
         showToast(`Folded folders in ${act.projectId}/`);
       } else if (act.action === "fs_open_diff" && act.path) {
-        void openFileVisualDiff(act.projectId, act.path, act.worktreePath);
+        void openFileVisualDiff(act.projectId, act.path, act.worktreePath, act.workerId);
       } else if (act.action === "fs_open_editor") {
         void openPathInEditor(act.projectId, act.path ?? "", act.editor, act.worktreePath);
       } else if (act.action === "wt_nav_up") {
-        const nextSceneJson = b.step_worktree(act.projectId, -1);
+        const nextSceneJson = b.step_worktree(act.projectId, -1, act.workerId);
         setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
-        stageProjectWorktree(act.projectId, b.staged_worktree_path(act.projectId) ?? undefined);
+        stageProjectWorktree(
+          act.projectId,
+          b.staged_worktree_path(act.projectId, act.workerId) ?? undefined,
+          act.workerId
+        );
       } else if (act.action === "wt_nav_down") {
-        const nextSceneJson = b.step_worktree(act.projectId, 1);
+        const nextSceneJson = b.step_worktree(act.projectId, 1, act.workerId);
         setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
-        stageProjectWorktree(act.projectId, b.staged_worktree_path(act.projectId) ?? undefined);
+        stageProjectWorktree(
+          act.projectId,
+          b.staged_worktree_path(act.projectId, act.workerId) ?? undefined,
+          act.workerId
+        );
       } else if (act.action === "wt_stage" && act.worktreePath) {
-        const nextSceneJson = b.select_worktree(act.projectId, act.worktreePath);
+        const nextSceneJson = b.select_worktree(act.projectId, act.worktreePath, act.workerId);
         setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
-        stageProjectWorktree(act.projectId, act.worktreePath);
+        stageProjectWorktree(act.projectId, act.worktreePath, act.workerId);
       } else if (act.action === "wt_checkout" && act.worktreePath) {
         void checkoutProjectWorktree(
           act.projectId,

@@ -842,6 +842,8 @@ pub enum VizEvent {
     /// Full or refreshed filesystem tree snapshot for a project's bound git/folder workspace.
     WorkspaceTreeSnapshot {
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
         workspace_path: String,
         #[serde(default)]
         entries: Vec<FsTreeEntryViz>,
@@ -849,6 +851,8 @@ pub enum VizEvent {
     /// A builder harness modified, created, or deleted one or more files inside a project's workspace.
     WorkspaceFileEdited {
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
         harness: String,
         tool_name: String,
         #[serde(default)]
@@ -865,6 +869,8 @@ pub enum VizEvent {
     /// Refreshed list of git worktrees discovered for a project's bound repository.
     WorkspaceWorktreesSnapshot {
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
         active_workspace_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         staged_worktree_path: Option<String>,

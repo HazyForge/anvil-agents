@@ -172,6 +172,7 @@ export type RenderPrimitive =
       id: string;
       node_id: string;
       project_id: string;
+      worker_id?: string;
       worktree_path?: string;
       path: string;
       name: string;
@@ -196,6 +197,7 @@ export type RenderPrimitive =
       id: string;
       node_id: string;
       project_id: string;
+      worker_id?: string;
       path: string;
       label: string;
       branch?: string;
@@ -230,6 +232,7 @@ export type RenderPrimitive =
       label: string;
       action: string;
       project_id: string;
+      worker_id?: string;
       target_path?: string;
       accent: string;
       disabled?: boolean;
@@ -460,6 +463,7 @@ export interface WorktreeViz {
 
 export interface WorktreeHoverMeta {
   projectId: string;
+  workerId?: string;
   path: string;
   label: string;
   branch?: string;

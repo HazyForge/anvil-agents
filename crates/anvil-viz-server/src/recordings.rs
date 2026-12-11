@@ -332,6 +332,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
         300,
         VizEvent::WorkspaceTreeSnapshot {
             project_id: "edge-telemetry".into(),
+            worker_id: Some(remote_worker.clone()),
             workspace_path: ws_remote.clone(),
             entries: vec![
                 FsTreeEntryViz { path: "Cargo.toml".into(), is_dir: false, status: "clean".into(), added_lines: 0, removed_lines: 0 },
@@ -601,6 +602,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
         650,
         VizEvent::WorkspaceFileEdited {
             project_id: "edge-telemetry".into(),
+            worker_id: Some(remote_worker.clone()),
             harness: "agy".into(),
             tool_name: "edit".into(),
             paths: vec!["src/metrics.rs".into()],

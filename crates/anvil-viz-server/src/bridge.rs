@@ -15,8 +15,9 @@ use anvil_categorizer::{
     normalize_building_model_slot,
 };
 use anvil_iso::{
-    BurstFlushReason, ChatWidgetViz, FsTreeEntryViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
-    PmInboxItemViz, ProjectQueueReceiptViz, QueueReceiptItemViz, VizEvent, WorktreeViz,
+    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz,
+    OutboundDeliveryTelemetryViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
+    QueueReceiptItemViz, VizEvent, WorktreeViz,
 };
 use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
@@ -732,9 +733,12 @@ impl LiveBridge {
         let initial_handoffs = client.list_browser_handoffs().await.unwrap_or_default();
         let browser_handoffs = Arc::new(RwLock::new(initial_handoffs));
 
-        let daemon_workspaces: Arc<Mutex<std::collections::HashMap<String, String>>> =
+        let self_node_id = health.node.node_id.to_string();
+        let daemon_workspaces: Arc<Mutex<std::collections::HashMap<(String, String), String>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let daemon_thread_harnesses: Arc<Mutex<std::collections::HashMap<String, String>>> =
+        let daemon_primary_worker: Arc<Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let daemon_thread_harnesses: Arc<Mutex<std::collections::HashMap<String, (String, String)>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         let fs_scan_inflight: Arc<Mutex<std::collections::HashSet<String>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
@@ -745,6 +749,7 @@ impl LiveBridge {
         let burst_seq_bg = Arc::clone(&burst_seq);
         let fs_fp_bg = Arc::clone(&fs_fingerprints);
         let ws_map_bg = Arc::clone(&daemon_workspaces);
+        let primary_wid_bg = Arc::clone(&daemon_primary_worker);
         let th_map_bg = Arc::clone(&daemon_thread_harnesses);
         let fs_inflight_bg = Arc::clone(&fs_scan_inflight);
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
@@ -756,6 +761,7 @@ impl LiveBridge {
         let tx_bg = wire_tx.clone();
         let client_bg = client.clone();
         let llm_status_bg = llm_status.clone();
+        let self_node_id_bg = self_node_id.clone();
         let pump = crate::daemon_attach::spawn_daemon_event_pump(client.clone(), move |update| {
             let inner = Arc::clone(&inner_bg);
             let log = Arc::clone(&log_bg);
@@ -763,6 +769,7 @@ impl LiveBridge {
             let bseq = Arc::clone(&burst_seq_bg);
             let fs_fp = Arc::clone(&fs_fp_bg);
             let ws_map = Arc::clone(&ws_map_bg);
+            let primary_wid_map = Arc::clone(&primary_wid_bg);
             let th_map = Arc::clone(&th_map_bg);
             let fs_inflight = Arc::clone(&fs_inflight_bg);
             let reset_notify = Arc::clone(&reset_notify_bg);
@@ -773,26 +780,35 @@ impl LiveBridge {
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
             let llm_st = llm_status_bg.clone();
+            let self_nid = self_node_id_bg.clone();
             async move {
                 match update {
                     crate::daemon_attach::DaemonPumpUpdate::Viz(viz) => {
                         let fs_scan_request = match &viz {
                             VizEvent::ProjectPropertiesUpdated {
                                 project_id,
+                                worker_id,
                                 workspace_path: Some(ws),
                                 ..
                             } if !ws.trim().is_empty() => {
+                                let wid = canonicalize_attached_worker_id(worker_id, &self_nid);
+                                let fp_key = format!("{project_id}@{wid}");
+                                primary_wid_map
+                                    .lock()
+                                    .await
+                                    .insert(project_id.clone(), wid.clone());
                                 let prev_ws = ws_map
                                     .lock()
                                     .await
-                                    .insert(project_id.clone(), ws.clone());
+                                    .insert((project_id.clone(), wid.clone()), ws.clone());
                                 let already_scanned_same_ws = prev_ws.as_deref() == Some(ws.as_str())
-                                    && fs_fp.lock().await.contains_key(project_id);
+                                    && fs_fp.lock().await.contains_key(&fp_key);
                                 if already_scanned_same_ws {
                                     None
                                 } else {
                                     Some((
                                         project_id.clone(),
+                                        wid,
                                         ws.clone(),
                                         String::new(),
                                         String::new(),
@@ -802,15 +818,39 @@ impl LiveBridge {
                                     ))
                                 }
                             }
+                            VizEvent::WorkspaceReplicated {
+                                project_id,
+                                target_worker_id,
+                                target_path,
+                                ..
+                            } if !target_path.trim().is_empty() => {
+                                let wid = canonicalize_attached_worker_id(target_worker_id, &self_nid);
+                                ws_map
+                                    .lock()
+                                    .await
+                                    .insert((project_id.clone(), wid.clone()), target_path.clone());
+                                Some((
+                                    project_id.clone(),
+                                    wid,
+                                    target_path.clone(),
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    false,
+                                    true,
+                                ))
+                            }
                             VizEvent::BuilderThreadUpdated {
                                 thread_id,
+                                worker_id,
                                 harness,
                                 ..
                             } if !thread_id.trim().is_empty() && !harness.trim().is_empty() => {
+                                let wid = canonicalize_attached_worker_id(worker_id, &self_nid);
                                 th_map
                                     .lock()
                                     .await
-                                    .insert(thread_id.clone(), harness.clone());
+                                    .insert(thread_id.clone(), (harness.clone(), wid));
                                 None
                             }
                             VizEvent::BuilderToolActivity {
@@ -825,12 +865,32 @@ impl LiveBridge {
                                 && !*is_error
                                 && crate::fs_tree::should_check_workspace_after_tool(tool_name) =>
                             {
-                                let ws = ws_map.lock().await.get(project_id).cloned();
-                                let harness = th_map
-                                    .lock()
-                                    .await
-                                    .get(thread_id)
-                                    .cloned()
+                                let th_entry = th_map.lock().await.get(thread_id).cloned();
+                                let wid = th_entry
+                                    .as_ref()
+                                    .map(|(_, w)| w.clone())
+                                    .or_else(|| None);
+                                let resolved_wid = match wid {
+                                    Some(w) => w,
+                                    None => primary_wid_map
+                                        .lock()
+                                        .await
+                                        .get(project_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| self_nid.clone()),
+                                };
+                                let ws = {
+                                    let wm = ws_map.lock().await;
+                                    wm.get(&(project_id.clone(), resolved_wid.clone()))
+                                        .cloned()
+                                        .or_else(|| {
+                                            wm.iter()
+                                                .find(|((p, _), _)| p == project_id)
+                                                .map(|(_, path)| path.clone())
+                                        })
+                                };
+                                let harness = th_entry
+                                    .map(|(h, _)| h)
                                     .unwrap_or_else(|| {
                                         let lower = thread_id.to_ascii_lowercase();
                                         for h in ["claude", "codex", "agy", "pi"] {
@@ -846,6 +906,7 @@ impl LiveBridge {
                                 ws.map(|w| {
                                     (
                                         project_id.clone(),
+                                        resolved_wid,
                                         w,
                                         harness,
                                         tool_name.clone(),
@@ -857,14 +918,35 @@ impl LiveBridge {
                             }
                             VizEvent::BuilderCheckpointReceived {
                                 project_id,
+                                worker_id,
                                 harness,
                                 delta_preview,
                                 ..
                             } => {
-                                let ws = ws_map.lock().await.get(project_id).cloned();
+                                let resolved_wid = if !worker_id.trim().is_empty() {
+                                    canonicalize_attached_worker_id(worker_id, &self_nid)
+                                } else {
+                                    primary_wid_map
+                                        .lock()
+                                        .await
+                                        .get(project_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| self_nid.clone())
+                                };
+                                let ws = {
+                                    let wm = ws_map.lock().await;
+                                    wm.get(&(project_id.clone(), resolved_wid.clone()))
+                                        .cloned()
+                                        .or_else(|| {
+                                            wm.iter()
+                                                .find(|((p, _), _)| p == project_id)
+                                                .map(|(_, path)| path.clone())
+                                        })
+                                };
                                 ws.map(|w| {
                                     (
                                         project_id.clone(),
+                                        resolved_wid,
                                         w,
                                         harness.clone(),
                                         "checkpoint".to_string(),
@@ -888,6 +970,7 @@ impl LiveBridge {
 
                         if let Some((
                             pid_str,
+                            wid_str,
                             ws_path,
                             harness,
                             tool_name,
@@ -896,97 +979,24 @@ impl LiveBridge {
                             is_initial_bind,
                         )) = fs_scan_request
                         {
-                            let ws_bg = PathBuf::from(&ws_path);
-                            // Run workspace tree/diff scans off the daemon event-pump critical path
-                            // (with per-project in-flight deduplication) so large repos NEVER stall
-                            // live Studio event streaming!
-                            if ws_bg.exists()
-                                && fs_inflight.lock().await.insert(pid_str.clone())
-                            {
-                                let fs_fp_task = Arc::clone(&fs_fp);
-                                let fs_inflight_task = Arc::clone(&fs_inflight);
-                                let log_task = Arc::clone(&log);
-                                let tx_task = tx.clone();
-                                let gc_prompt_task = global_context_prompt.clone();
-                                let gc_task = global_context.clone();
-                                tokio::spawn(async move {
-                                    let prev_fp = fs_fp_task.lock().await.get(&pid_str).cloned();
-                                    let ws_str_bg = ws_path.clone();
-                                    let sum_bg = summary.clone();
-                                    let scan_res = tokio::task::spawn_blocking(move || {
-                                        let delta = crate::fs_tree::scan_workspace_delta(
-                                            &ws_bg,
-                                            prev_fp.as_ref(),
-                                            if sum_bg.is_empty() {
-                                                None
-                                            } else {
-                                                Some(sum_bg.as_str())
-                                            },
-                                            explicit_edit,
-                                        );
-                                        let worktrees =
-                                            crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg);
-                                        (delta, worktrees)
-                                    })
-                                    .await;
-                                    fs_inflight_task.lock().await.remove(&pid_str);
-                                    if let Ok((delta, worktrees)) = scan_res {
-                                        fs_fp_task
-                                            .lock()
-                                            .await
-                                            .insert(pid_str.clone(), delta.fingerprint);
-                                        if is_initial_bind || !delta.changed_paths.is_empty() {
-                                            let snap_viz = VizEvent::WorkspaceTreeSnapshot {
-                                                project_id: pid_str.clone(),
-                                                workspace_path: ws_path.clone(),
-                                                entries: delta.entries,
-                                            };
-                                            log_task.write().await.push(snap_viz.clone());
-                                            let _ = tx_task.send(ServerWireMsg::Event {
-                                                event: snap_viz,
-                                                global_context_prompt: gc_prompt_task.clone(),
-                                                global_context: gc_task.clone(),
-                                            });
-
-                                            if !is_initial_bind && !delta.changed_paths.is_empty() {
-                                                let edit_viz = VizEvent::WorkspaceFileEdited {
-                                                    project_id: pid_str.clone(),
-                                                    harness,
-                                                    tool_name,
-                                                    paths: delta.changed_paths,
-                                                    statuses: delta.changed_statuses,
-                                                    added_lines: delta.total_added,
-                                                    removed_lines: delta.total_removed,
-                                                    diff_previews: delta.diff_previews,
-                                                };
-                                                log_task.write().await.push(edit_viz.clone());
-                                                let _ = tx_task.send(ServerWireMsg::Event {
-                                                    event: edit_viz,
-                                                    global_context_prompt: gc_prompt_task.clone(),
-                                                    global_context: gc_task.clone(),
-                                                });
-                                            }
-
-                                            if !worktrees.is_empty() {
-                                                let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
-                                                    project_id: pid_str,
-                                                    active_workspace_path: ws_path,
-                                                    staged_worktree_path: None,
-                                                    worktrees,
-                                                    desired_worktree_limit:
-                                                        anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
-                                                };
-                                                log_task.write().await.push(wt_viz.clone());
-                                                let _ = tx_task.send(ServerWireMsg::Event {
-                                                    event: wt_viz,
-                                                    global_context_prompt: gc_prompt_task,
-                                                    global_context: gc_task,
-                                                });
-                                            }
-                                        }
-                                    }
-                                });
-                            }
+                            spawn_attached_node_fs_scan(
+                                cli.clone(),
+                                Arc::clone(&fs_fp),
+                                Arc::clone(&fs_inflight),
+                                Arc::clone(&log),
+                                tx.clone(),
+                                global_context_prompt.clone(),
+                                global_context.clone(),
+                                pid_str,
+                                wid_str,
+                                ws_path,
+                                harness,
+                                tool_name,
+                                summary,
+                                explicit_edit,
+                                is_initial_bind,
+                            )
+                            .await;
                         }
                     }
                     crate::daemon_attach::DaemonPumpUpdate::OpsCode(ops_ev) => {
@@ -1019,6 +1029,7 @@ impl LiveBridge {
                         browser_handoffs_live.write().await.clear();
                         fs_fp.lock().await.clear();
                         ws_map.lock().await.clear();
+                        primary_wid_map.lock().await.clear();
                         th_map.lock().await.clear();
                         *trk.lock().await = OpenBurstTracker::default();
                         bseq.store(0, Ordering::SeqCst);
@@ -1043,40 +1054,82 @@ impl LiveBridge {
                             runs.clone()
                         };
                         fs_fp.lock().await.clear();
-                        let workspaces_to_scan: Vec<(String, String)> = {
+                        {
                             let mut wm = ws_map.lock().await;
                             wm.clear();
+                            let mut pw = primary_wid_map.lock().await;
+                            pw.clear();
                             let mut tm = th_map.lock().await;
                             tm.clear();
                             for ev in &events {
                                 match ev {
                                     VizEvent::ProjectPropertiesUpdated {
                                         project_id,
+                                        worker_id,
                                         workspace_path: Some(ws),
                                         ..
                                     } if !ws.trim().is_empty() => {
-                                        wm.insert(project_id.clone(), ws.clone());
+                                        let wid = canonicalize_attached_worker_id(worker_id, &self_nid);
+                                        pw.insert(project_id.clone(), wid.clone());
+                                        wm.insert((project_id.clone(), wid), ws.clone());
+                                    }
+                                    VizEvent::WorkspaceReplicated {
+                                        project_id,
+                                        target_worker_id,
+                                        target_path,
+                                        ..
+                                    } if !target_path.trim().is_empty() => {
+                                        let wid = canonicalize_attached_worker_id(target_worker_id, &self_nid);
+                                        wm.insert((project_id.clone(), wid), target_path.clone());
                                     }
                                     VizEvent::BuilderThreadUpdated {
                                         thread_id,
+                                        worker_id,
                                         harness,
                                         ..
                                     } if !thread_id.trim().is_empty()
                                         && !harness.trim().is_empty() =>
                                     {
-                                        tm.insert(thread_id.clone(), harness.clone());
+                                        let wid = canonicalize_attached_worker_id(worker_id, &self_nid);
+                                        tm.insert(thread_id.clone(), (harness.clone(), wid));
                                     }
                                     _ => {}
                                 }
                             }
-                            wm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                        };
+                        }
                         *trk.lock().await = OpenBurstTracker::default();
                         bseq.store(0, Ordering::SeqCst);
                         let fresh_handoffs = cli.list_browser_handoffs().await.unwrap_or_default();
                         *browser_handoffs_live.write().await = fresh_handoffs.clone();
                         let (global_context, global_context_prompt) =
                             crate::daemon_attach::fetch_daemon_global_context(&cli).await;
+                        // Also harvest any workspace_replicas from live daemon project overviews so
+                        // every node checkout/replica gets its real live FS tree & worktrees!
+                        let workspaces_to_scan: Vec<(String, String, String)> = {
+                            let mut wm = ws_map.lock().await;
+                            let mut pw = primary_wid_map.lock().await;
+                            if let Ok(overviews) = cli.list_projects().await {
+                                for ov in overviews {
+                                    if let Some(ws) = ov.workspace_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                                        let wid = canonicalize_attached_worker_id(
+                                            ov.workspace_host.as_ref().map(|h| h.as_str()).unwrap_or("local"),
+                                            &self_nid,
+                                        );
+                                        pw.insert(ov.project_id.clone(), wid.clone());
+                                        wm.insert((ov.project_id.clone(), wid), ws.to_string());
+                                    }
+                                    for rep in ov.replicas {
+                                        if !rep.path.trim().is_empty() {
+                                            let wid = canonicalize_attached_worker_id(&rep.worker_id, &self_nid);
+                                            wm.insert((ov.project_id.clone(), wid), rep.path);
+                                        }
+                                    }
+                                }
+                            }
+                            wm.iter()
+                                .map(|((pid, wid), path)| (pid.clone(), wid.clone(), path.clone()))
+                                .collect()
+                        };
                         let composable_contexts = match cli
                             .call(anvil_protocol::ClientRequest::ListComposableContexts, None)
                             .await
@@ -1125,63 +1178,26 @@ impl LiveBridge {
                         });
                         state_loaded_notify.notify_waiters();
 
-                        // Re-hydrate local 3D FS trees & worktrees asynchronously for restored workspaces.
-                        for (pid_str, ws_path) in workspaces_to_scan {
-                            let ws_bg = PathBuf::from(&ws_path);
-                            if ws_bg.exists() && fs_inflight.lock().await.insert(pid_str.clone()) {
-                                let fs_fp_task = Arc::clone(&fs_fp);
-                                let fs_inflight_task = Arc::clone(&fs_inflight);
-                                let log_task = Arc::clone(&log);
-                                let tx_task = tx.clone();
-                                let gc_prompt_task = global_context_prompt.clone();
-                                let gc_task = global_context.clone();
-                                tokio::spawn(async move {
-                                    let ws_str_bg = ws_path.clone();
-                                    let scan_res = tokio::task::spawn_blocking(move || {
-                                        let delta = crate::fs_tree::scan_workspace_delta(
-                                            &ws_bg, None, None, false,
-                                        );
-                                        let worktrees =
-                                            crate::fs_tree::list_git_worktrees(&ws_bg, &ws_str_bg);
-                                        (delta, worktrees)
-                                    })
-                                    .await;
-                                    fs_inflight_task.lock().await.remove(&pid_str);
-                                    if let Ok((delta, worktrees)) = scan_res {
-                                        fs_fp_task
-                                            .lock()
-                                            .await
-                                            .insert(pid_str.clone(), delta.fingerprint);
-                                        let snap_viz = VizEvent::WorkspaceTreeSnapshot {
-                                            project_id: pid_str.clone(),
-                                            workspace_path: ws_path.clone(),
-                                            entries: delta.entries,
-                                        };
-                                        log_task.write().await.push(snap_viz.clone());
-                                        let _ = tx_task.send(ServerWireMsg::Event {
-                                            event: snap_viz,
-                                            global_context_prompt: gc_prompt_task.clone(),
-                                            global_context: gc_task.clone(),
-                                        });
-                                        if !worktrees.is_empty() {
-                                            let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
-                                                project_id: pid_str,
-                                                active_workspace_path: ws_path,
-                                                staged_worktree_path: None,
-                                                worktrees,
-                                                desired_worktree_limit:
-                                                    anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
-                                            };
-                                            log_task.write().await.push(wt_viz.clone());
-                                            let _ = tx_task.send(ServerWireMsg::Event {
-                                                event: wt_viz,
-                                                global_context_prompt: gc_prompt_task,
-                                                global_context: gc_task,
-                                            });
-                                        }
-                                    }
-                                });
-                            }
+                        // Re-hydrate BOTH local and remote peer 3D FS trees & worktrees asynchronously!
+                        for (pid_str, wid_str, ws_path) in workspaces_to_scan {
+                            spawn_attached_node_fs_scan(
+                                cli.clone(),
+                                Arc::clone(&fs_fp),
+                                Arc::clone(&fs_inflight),
+                                Arc::clone(&log),
+                                tx.clone(),
+                                global_context_prompt.clone(),
+                                global_context.clone(),
+                                pid_str,
+                                wid_str,
+                                ws_path,
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                false,
+                                true,
+                            )
+                            .await;
                         }
                     }
                     crate::daemon_attach::DaemonPumpUpdate::ProfilesCatalogChanged => {
@@ -6033,14 +6049,89 @@ impl LiveBridge {
         }))
     }
 
-    /// Rescan a project's bound workspace (or an explicitly requested sibling git worktree),
-    /// emit `WorkspaceTreeSnapshot` + `WorkspaceWorktreesSnapshot`, and return
-    /// `(resolved_workspace_path, entries, worktrees)`.
+    /// Rescan a project's bound workspace on a specific node (or its primary node / requested git
+    /// worktree), emit `WorkspaceTreeSnapshot` + `WorkspaceWorktreesSnapshot`, and return
+    /// `(resolved_worker_id, resolved_workspace_path, entries, worktrees)`.
     pub async fn refresh_project_fs_tree(
         &self,
         project_id: &str,
+        worker_id: Option<&str>,
+        workspace_path: Option<&str>,
         worktree_path: Option<&str>,
-    ) -> Result<(String, Vec<FsTreeEntryViz>, Vec<WorktreeViz>), String> {
+    ) -> Result<(String, String, Vec<FsTreeEntryViz>, Vec<WorktreeViz>), String> {
+        let req_wid = worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let req_ws = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if let Some(cli) = &self.daemon_client {
+            let resp = cli
+                .inspect_workspace_fs_tree(
+                    project_id,
+                    req_wid.clone(),
+                    req_ws.clone(),
+                    worktree_path.map(ToString::to_string),
+                    true,
+                )
+                .await?;
+            if !resp.ok {
+                return Err(resp
+                    .error
+                    .unwrap_or_else(|| format!("failed to inspect workspace for '{project_id}'")));
+            }
+            let resolved_wid = req_wid.unwrap_or_else(|| "local".to_string());
+            let entries: Vec<FsTreeEntryViz> = resp
+                .entries
+                .into_iter()
+                .map(crate::fs_tree::peer_tree_entry_to_viz)
+                .collect();
+            let worktrees: Vec<WorktreeViz> = resp
+                .worktrees
+                .into_iter()
+                .map(crate::fs_tree::peer_worktree_to_viz)
+                .collect();
+            if worktree_path.is_none() || resp.resolved_path == resp.active_workspace_path {
+                self.fs_fingerprints
+                    .lock()
+                    .await
+                    .insert(format!("{project_id}@{resolved_wid}"), resp.fingerprint);
+            }
+            let (global_context, global_context_prompt) = self.current_global_context().await;
+            let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+                project_id: project_id.to_string(),
+                worker_id: Some(resolved_wid.clone()),
+                workspace_path: resp.resolved_path.clone(),
+                entries: entries.clone(),
+            };
+            self.event_log.write().await.push(snap_viz.clone());
+            let _ = self.wire_tx.send(ServerWireMsg::Event {
+                event: snap_viz,
+                global_context_prompt: global_context_prompt.clone(),
+                global_context: global_context.clone(),
+            });
+            if !worktrees.is_empty() {
+                let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                    project_id: project_id.to_string(),
+                    worker_id: Some(resolved_wid.clone()),
+                    active_workspace_path: resp.active_workspace_path,
+                    staged_worktree_path: worktree_path.map(|_| resp.resolved_path.clone()),
+                    worktrees: worktrees.clone(),
+                    desired_worktree_limit: anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
+                };
+                self.event_log.write().await.push(wt_viz.clone());
+                let _ = self.wire_tx.send(ServerWireMsg::Event {
+                    event: wt_viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            }
+            return Ok((resolved_wid, resp.resolved_path, entries, worktrees));
+        }
+
         let pid = ProjectId::new(project_id);
         let proj = self
             .get_project_live(&pid)
@@ -6051,7 +6142,8 @@ impl LiveBridge {
             .git_repo
             .as_acquired()
             .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
-        let active_ws = binding.path.clone();
+        let resolved_wid = req_wid.unwrap_or_else(|| binding.worker_id.to_string());
+        let active_ws = req_ws.unwrap_or_else(|| binding.path.clone());
         let active_ws_bg = PathBuf::from(&active_ws);
         let req_wt = worktree_path.map(str::to_string);
         let active_ws_str_bg = active_ws.clone();
@@ -6079,12 +6171,13 @@ impl LiveBridge {
             self.fs_fingerprints
                 .lock()
                 .await
-                .insert(project_id.to_string(), fp);
+                .insert(format!("{project_id}@{resolved_wid}"), fp);
         }
 
         let (global_context, global_context_prompt) = self.current_global_context().await;
         let snap_viz = VizEvent::WorkspaceTreeSnapshot {
             project_id: project_id.to_string(),
+            worker_id: Some(resolved_wid.clone()),
             workspace_path: resolved_str.clone(),
             entries: entries.clone(),
         };
@@ -6098,6 +6191,7 @@ impl LiveBridge {
         if !worktrees.is_empty() {
             let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
                 project_id: project_id.to_string(),
+                worker_id: Some(resolved_wid.clone()),
                 active_workspace_path: active_ws,
                 staged_worktree_path: worktree_path.map(|_| resolved_str.clone()),
                 worktrees: worktrees.clone(),
@@ -6111,7 +6205,7 @@ impl LiveBridge {
             });
         }
 
-        Ok((resolved_str, entries, worktrees))
+        Ok((resolved_wid, resolved_str, entries, worktrees))
     }
 
     /// List and broadcast all real git worktrees belonging to a project's bound repository.
@@ -6142,6 +6236,7 @@ impl LiveBridge {
         if !worktrees.is_empty() {
             let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
                 project_id: project_id.to_string(),
+                worker_id: Some(binding.worker_id.to_string()),
                 active_workspace_path: active_ws.clone(),
                 staged_worktree_path: None,
                 worktrees: worktrees.clone(),
@@ -6382,6 +6477,7 @@ impl LiveBridge {
         let (global_context, global_context_prompt) = read_global(&reg).await;
         let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
             project_id: project_id.to_string(),
+            worker_id: Some(new_binding.worker_id.to_string()),
             active_workspace_path: target_str.clone(),
             staged_worktree_path: Some(target_str.clone()),
             worktrees: worktrees.clone(),
@@ -6396,6 +6492,7 @@ impl LiveBridge {
 
         let snap_viz = VizEvent::WorkspaceTreeSnapshot {
             project_id: project_id.to_string(),
+            worker_id: Some(new_binding.worker_id.to_string()),
             workspace_path: target_str,
             entries: entries.clone(),
         };
@@ -6484,6 +6581,7 @@ impl LiveBridge {
         let (global_context, global_context_prompt) = read_global(&reg).await;
         let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
             project_id: project_id.to_string(),
+            worker_id: Some(current_binding.worker_id.to_string()),
             active_workspace_path: active_after.clone(),
             staged_worktree_path: Some(active_after.clone()),
             worktrees: worktrees.clone(),
@@ -6498,6 +6596,7 @@ impl LiveBridge {
 
         let snap_viz = VizEvent::WorkspaceTreeSnapshot {
             project_id: project_id.to_string(),
+            worker_id: Some(current_binding.worker_id.to_string()),
             workspace_path: active_after.clone(),
             entries: entries.clone(),
         };
@@ -6512,13 +6611,45 @@ impl LiveBridge {
     }
 
     /// Compute a real visual diff (`unified_diff`, `old_content`, `new_content`, line counts) for a file
-    /// inside a project's bound workspace (or an explicitly requested sibling git worktree).
+    /// inside a project's bound workspace on any cluster node (or an explicitly requested sibling git worktree).
     pub async fn file_visual_diff(
         &self,
         project_id: &str,
+        worker_id: Option<&str>,
+        workspace_path: Option<&str>,
         rel_path: &str,
         worktree_path: Option<&str>,
     ) -> Result<crate::fs_tree::FileVisualDiffDto, String> {
+        let req_wid = worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let req_ws = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if let Some(cli) = &self.daemon_client {
+            let resp = cli
+                .inspect_workspace_file_diff(
+                    project_id,
+                    req_wid,
+                    req_ws,
+                    worktree_path.map(ToString::to_string),
+                    rel_path,
+                )
+                .await?;
+            if !resp.ok {
+                return Err(resp
+                    .error
+                    .unwrap_or_else(|| format!("failed to compute visual diff for '{rel_path}'")));
+            }
+            let diff = resp
+                .diff
+                .ok_or_else(|| "daemon returned empty diff response".to_string())?;
+            return Ok(crate::fs_tree::peer_diff_to_dto(diff));
+        }
+
         let pid = ProjectId::new(project_id);
         let proj = self
             .get_project_live(&pid)
@@ -6529,7 +6660,7 @@ impl LiveBridge {
             .git_repo
             .as_acquired()
             .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
-        let ws_root = PathBuf::from(&binding.path);
+        let ws_root = PathBuf::from(req_ws.as_deref().unwrap_or(&binding.path));
         let req_wt = worktree_path.map(str::to_string);
         let pid_str = project_id.to_string();
         let rel = rel_path.to_string();
@@ -6986,10 +7117,12 @@ fn spawn_wiring_tasks(
                     .await
                     {
                         fps.lock().await.insert(pid_str.clone(), delta.fingerprint);
+                        let binding_wid = Some(binding.worker_id.to_string());
                         if !delta.changed_paths.is_empty() {
                             let (global_context, global_context_prompt) = read_global(&reg).await;
                             let snap_viz = VizEvent::WorkspaceTreeSnapshot {
                                 project_id: pid_str.clone(),
+                                worker_id: binding_wid.clone(),
                                 workspace_path: ws_path.clone(),
                                 entries: delta.entries,
                             };
@@ -7002,6 +7135,7 @@ fn spawn_wiring_tasks(
 
                             let edit_viz = VizEvent::WorkspaceFileEdited {
                                 project_id: pid_str.clone(),
+                                worker_id: binding_wid.clone(),
                                 harness,
                                 tool_name,
                                 paths: delta.changed_paths,
@@ -7020,6 +7154,7 @@ fn spawn_wiring_tasks(
                             if !worktrees.is_empty() {
                                 let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
                                     project_id: pid_str,
+                                    worker_id: binding_wid,
                                     active_workspace_path: ws_path,
                                     staged_worktree_path: None,
                                     worktrees,
@@ -7037,6 +7172,7 @@ fn spawn_wiring_tasks(
                             let (global_context, global_context_prompt) = read_global(&reg).await;
                             let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
                                 project_id: pid_str,
+                                worker_id: binding_wid,
                                 active_workspace_path: ws_path,
                                 staged_worktree_path: None,
                                 worktrees,
@@ -7728,6 +7864,7 @@ async fn handle_categorizer_event_viz(
                 && let Some(binding) = proj.properties.git_repo.as_acquired()
             {
                 let ws_path = binding.path.clone();
+                let binding_wid = Some(binding.worker_id.to_string());
                 let ws_bg = PathBuf::from(&ws_path);
                 let ws_str_bg = ws_path.clone();
                 let desired_limit = proj.properties.desired_worktree_limit;
@@ -7739,6 +7876,7 @@ async fn handle_categorizer_event_viz(
                 {
                     let _ = aux_bg.send(VizEvent::WorkspaceWorktreesSnapshot {
                         project_id: pid_str,
+                        worker_id: binding_wid,
                         active_workspace_path: ws_path,
                         staged_worktree_path: None,
                         worktrees,
@@ -7748,6 +7886,186 @@ async fn handle_categorizer_event_viz(
             }
         });
     }
+}
+
+fn canonicalize_attached_worker_id(raw: &str, self_node_id: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        self_node_id.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_attached_node_fs_scan(
+    cli: anvil_agentd::DaemonClient,
+    fs_fp: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
+    fs_inflight: Arc<Mutex<std::collections::HashSet<String>>>,
+    log: Arc<RwLock<EventRecorder>>,
+    tx: broadcast::Sender<ServerWireMsg>,
+    global_context_prompt: String,
+    global_context: GlobalProjectContext,
+    pid_str: String,
+    wid_str: String,
+    ws_path: String,
+    harness: String,
+    tool_name: String,
+    summary: String,
+    explicit_edit: bool,
+    is_initial_bind: bool,
+) {
+    let inflight_key = format!("{pid_str}@{wid_str}");
+    if !fs_inflight.lock().await.insert(inflight_key.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        let prev_fp = fs_fp.lock().await.get(&inflight_key).cloned();
+        let resp = cli
+            .inspect_workspace_fs_tree(
+                &pid_str,
+                Some(wid_str.clone()),
+                Some(ws_path.clone()),
+                None,
+                true,
+            )
+            .await;
+        fs_inflight.lock().await.remove(&inflight_key);
+        let Ok(resp) = resp else {
+            return;
+        };
+        if !resp.ok {
+            return;
+        }
+        let entries: Vec<FsTreeEntryViz> = resp
+            .entries
+            .into_iter()
+            .map(crate::fs_tree::peer_tree_entry_to_viz)
+            .collect();
+        let worktrees: Vec<WorktreeViz> = resp
+            .worktrees
+            .into_iter()
+            .map(crate::fs_tree::peer_worktree_to_viz)
+            .collect();
+        let resolved_ws = if resp.resolved_path.is_empty() {
+            ws_path.clone()
+        } else {
+            resp.resolved_path.clone()
+        };
+        let active_ws = if resp.active_workspace_path.is_empty() {
+            resolved_ws.clone()
+        } else {
+            resp.active_workspace_path.clone()
+        };
+        let (changed_paths, changed_statuses, mut total_added, mut total_removed) =
+            crate::fs_tree::compute_changed_paths_from_fingerprint(
+                &entries,
+                &resp.fingerprint,
+                prev_fp.as_ref(),
+                &resolved_ws,
+                if summary.is_empty() {
+                    None
+                } else {
+                    Some(summary.as_str())
+                },
+                explicit_edit,
+            );
+        fs_fp.lock().await.insert(inflight_key, resp.fingerprint);
+
+        if is_initial_bind || !changed_paths.is_empty() {
+            let snap_viz = VizEvent::WorkspaceTreeSnapshot {
+                project_id: pid_str.clone(),
+                worker_id: Some(wid_str.clone()),
+                workspace_path: resolved_ws.clone(),
+                entries,
+            };
+            log.write().await.push(snap_viz.clone());
+            let _ = tx.send(ServerWireMsg::Event {
+                event: snap_viz,
+                global_context_prompt: global_context_prompt.clone(),
+                global_context: global_context.clone(),
+            });
+
+            if !is_initial_bind && !changed_paths.is_empty() {
+                let mut diff_previews = Vec::new();
+                let mut fetched_added = 0u32;
+                let mut fetched_removed = 0u32;
+                for (idx, rel) in changed_paths.iter().take(4).enumerate() {
+                    let fallback_status = changed_statuses
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| "modified".to_string());
+                    if let Ok(diff_resp) = cli
+                        .inspect_workspace_file_diff(
+                            &pid_str,
+                            Some(wid_str.clone()),
+                            Some(resolved_ws.clone()),
+                            None,
+                            rel,
+                        )
+                        .await
+                        && diff_resp.ok
+                        && let Some(diff) = diff_resp.diff
+                    {
+                        fetched_added = fetched_added.saturating_add(diff.added_lines);
+                        fetched_removed = fetched_removed.saturating_add(diff.removed_lines);
+                        diff_previews.push(FileDiffPreviewViz {
+                            path: rel.clone(),
+                            status: if diff.status == "clean" {
+                                fallback_status
+                            } else {
+                                diff.status
+                            },
+                            added_lines: diff.added_lines,
+                            removed_lines: diff.removed_lines,
+                            unified_diff: anvil_workers::truncate_utf8(
+                                &diff.unified_diff,
+                                anvil_workers::MAX_DIFF_PREVIEW_BYTES,
+                            ),
+                        });
+                    }
+                }
+                if !diff_previews.is_empty() {
+                    total_added = total_added.max(fetched_added);
+                    total_removed = total_removed.max(fetched_removed);
+                }
+                let edit_viz = VizEvent::WorkspaceFileEdited {
+                    project_id: pid_str.clone(),
+                    worker_id: Some(wid_str.clone()),
+                    harness,
+                    tool_name,
+                    paths: changed_paths,
+                    statuses: changed_statuses,
+                    added_lines: total_added,
+                    removed_lines: total_removed,
+                    diff_previews,
+                };
+                log.write().await.push(edit_viz.clone());
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: edit_viz,
+                    global_context_prompt: global_context_prompt.clone(),
+                    global_context: global_context.clone(),
+                });
+            }
+
+            if !worktrees.is_empty() {
+                let wt_viz = VizEvent::WorkspaceWorktreesSnapshot {
+                    project_id: pid_str,
+                    worker_id: Some(wid_str),
+                    active_workspace_path: active_ws,
+                    staged_worktree_path: None,
+                    worktrees,
+                    desired_worktree_limit: anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
+                };
+                log.write().await.push(wt_viz.clone());
+                let _ = tx.send(ServerWireMsg::Event {
+                    event: wt_viz,
+                    global_context_prompt,
+                    global_context,
+                });
+            }
+        }
+    });
 }
 
 async fn handle_project_event_viz(
@@ -7765,18 +8083,22 @@ async fn handle_project_event_viz(
     let maybe_ws_scan = match &viz {
         VizEvent::ProjectPropertiesUpdated {
             project_id,
+            worker_id,
             git_repo_state,
             workspace_path: Some(ws_path),
             desired_worktree_limit,
             ..
-        } if git_repo_state == "acquired" => {
-            Some((project_id.clone(), ws_path.clone(), *desired_worktree_limit))
-        }
+        } if git_repo_state == "acquired" => Some((
+            project_id.clone(),
+            worker_id.clone(),
+            ws_path.clone(),
+            *desired_worktree_limit,
+        )),
         _ => None,
     };
     emit_viz_event(log, reg, tx, viz).await;
 
-    if let Some((pid_str, ws_path, desired_limit)) = maybe_ws_scan {
+    if let Some((pid_str, wid_str, ws_path, desired_limit)) = maybe_ws_scan {
         let fps_bg = Arc::clone(fps);
         let aux_bg = aux_tx.clone();
         tokio::spawn(async move {
@@ -7792,6 +8114,7 @@ async fn handle_project_event_viz(
                 fps_bg.lock().await.insert(pid_str.clone(), fp);
                 let _ = aux_bg.send(VizEvent::WorkspaceTreeSnapshot {
                     project_id: pid_str.clone(),
+                    worker_id: Some(wid_str.clone()),
                     workspace_path: ws_path.clone(),
                     entries,
                 });
@@ -7799,6 +8122,7 @@ async fn handle_project_event_viz(
                 if !worktrees.is_empty() {
                     let _ = aux_bg.send(VizEvent::WorkspaceWorktreesSnapshot {
                         project_id: pid_str,
+                        worker_id: Some(wid_str),
                         active_workspace_path: ws_path,
                         staged_worktree_path: None,
                         worktrees,

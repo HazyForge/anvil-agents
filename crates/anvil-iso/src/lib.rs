@@ -15,6 +15,7 @@ pub mod library;
 pub mod macros;
 pub mod parts;
 pub mod render_ir;
+pub(crate) mod render_node_island;
 pub mod render_scene;
 pub mod rules;
 pub mod scene;

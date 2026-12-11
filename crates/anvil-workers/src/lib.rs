@@ -12,6 +12,7 @@ pub mod claude_sessions;
 pub mod codex_local;
 pub mod codex_sessions;
 pub mod error;
+pub mod fs_inspect;
 pub mod pi_local;
 pub mod pi_sessions;
 pub mod ports;
@@ -48,6 +49,13 @@ pub use codex_sessions::{
     default_codex_sessions_root, discover_codex_external_sessions, summarize_codex_session_file,
 };
 pub use error::{Result, WorkerError};
+pub use fs_inspect::{
+    MAX_DIFF_PREVIEW_BYTES, MAX_FULL_DIFF_BYTES, MAX_SCAN_ENTRIES, WorkspaceFingerprint,
+    canonicalize_lossy, expand_tilde, inspect_local_fs_diff, inspect_local_fs_tree, is_ignored_dir,
+    list_local_git_worktrees, read_git_status_map, read_local_file_visual_diff,
+    resolve_jailed_path, resolve_jailed_path_or_root, resolve_local_project_worktree_path,
+    run_git_string, scan_local_workspace_tree, truncate_utf8,
+};
 pub use pi_local::{
     DEFAULT_PI_MODEL, PiLocalAdapter, extract_pi_message_usage, normalize_pi_model,
     parse_pi_rpc_event, split_provider_model, summarize_pi_raw_event,

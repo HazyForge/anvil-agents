@@ -418,24 +418,40 @@ export const bridgeApi = {
     getJson<{ ok: boolean; evidence: WorkspaceEvidenceSnapshot | null }>(
       `/api/projects/evidence?project_id=${encodeURIComponent(project_id)}`
     ),
-  getProjectFsTree: (project_id: string, worktree_path?: string) =>
-    getJson<{
+  getProjectFsTree: (
+    project_id: string,
+    worktree_path?: string,
+    worker_id?: string,
+    workspace_path?: string
+  ) => {
+    const params = new URLSearchParams({ project_id });
+    if (worker_id) params.set("worker_id", worker_id);
+    if (workspace_path) params.set("workspace_path", workspace_path);
+    if (worktree_path) params.set("worktree_path", worktree_path);
+    return getJson<{
       ok: boolean;
       project_id: string;
+      worker_id?: string;
       workspace_path: string;
       entries: FsTreeEntryViz[];
       worktrees?: WorktreeViz[];
-    }>(
-      worktree_path
-        ? `/api/projects/fs-tree?project_id=${encodeURIComponent(project_id)}&worktree_path=${encodeURIComponent(worktree_path)}`
-        : `/api/projects/fs-tree?project_id=${encodeURIComponent(project_id)}`
-    ),
-  getProjectFileDiff: (project_id: string, path: string, worktree_path?: string) =>
-    getJson<{ ok: boolean; diff: FileVisualDiff }>(
-      worktree_path
-        ? `/api/projects/file-diff?project_id=${encodeURIComponent(project_id)}&path=${encodeURIComponent(path)}&worktree_path=${encodeURIComponent(worktree_path)}`
-        : `/api/projects/file-diff?project_id=${encodeURIComponent(project_id)}&path=${encodeURIComponent(path)}`
-    ),
+    }>(`/api/projects/fs-tree?${params.toString()}`);
+  },
+  getProjectFileDiff: (
+    project_id: string,
+    path: string,
+    worktree_path?: string,
+    worker_id?: string,
+    workspace_path?: string
+  ) => {
+    const params = new URLSearchParams({ project_id, path });
+    if (worker_id) params.set("worker_id", worker_id);
+    if (workspace_path) params.set("workspace_path", workspace_path);
+    if (worktree_path) params.set("worktree_path", worktree_path);
+    return getJson<{ ok: boolean; diff: FileVisualDiff }>(
+      `/api/projects/file-diff?${params.toString()}`
+    );
+  },
   getProjectWorktrees: (project_id: string) =>
     getJson<{
       ok: boolean;

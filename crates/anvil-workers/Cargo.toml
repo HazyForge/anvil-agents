@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anvil-projects = { path = "../anvil-projects" }
+anvil-protocol = { path = "../anvil-protocol" }
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true

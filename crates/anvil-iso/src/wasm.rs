@@ -210,52 +210,80 @@ impl WasmIsoBridge {
         self.render_scene_json()
     }
 
-    /// Fold or unfold an individual directory inside a project's isometric filesystem tree.
+    /// Fold or unfold an individual directory inside a project's node filesystem tree.
     pub fn toggle_fs_folder(
         &mut self,
         project_id: &str,
         folder_path: &str,
+        worker_id: Option<String>,
     ) -> Result<String, JsValue> {
-        self.engine.toggle_fs_folder(project_id, folder_path);
+        self.engine
+            .toggle_fs_folder_for(project_id, worker_id.as_deref(), folder_path);
         self.render_scene_json()
     }
 
-    /// Fold or unfold all folders inside a project's isometric filesystem tree (`Fold All` / `Unfold All`).
-    pub fn set_fs_fold_all(&mut self, project_id: &str, folded: bool) -> Result<String, JsValue> {
-        self.engine.set_fs_fold_all(project_id, folded);
+    /// Fold or unfold all folders inside a project's node filesystem tree (`Fold All` / `Unfold All`).
+    pub fn set_fs_fold_all(
+        &mut self,
+        project_id: &str,
+        folded: bool,
+        worker_id: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.engine
+            .set_fs_fold_all_for(project_id, worker_id.as_deref(), folded);
         self.render_scene_json()
     }
 
-    /// Stage a specific git worktree onto the project's FS Island 3D stage and return updated scene JSON.
+    /// Stage a specific git worktree onto the project's node island 3D stage and return updated scene JSON.
     pub fn select_worktree(
         &mut self,
         project_id: &str,
         worktree_path: &str,
+        worker_id: Option<String>,
     ) -> Result<String, JsValue> {
-        let _ = self.engine.select_worktree(project_id, worktree_path);
+        let _ = self
+            .engine
+            .select_worktree_for(project_id, worker_id.as_deref(), worktree_path);
         self.render_scene_json()
     }
 
-    /// Step the project's 3D Worktrees Board selection up (`delta < 0`) or down (`delta > 0`),
-    /// changing the staged worktree on the FS Island, and return updated scene JSON.
-    pub fn step_worktree(&mut self, project_id: &str, delta: i32) -> Result<String, JsValue> {
-        let _ = self.engine.step_worktree(project_id, delta);
+    /// Step the project's node 3D Worktrees Board selection up (`delta < 0`) or down (`delta > 0`),
+    /// changing the staged worktree on that node island, and return updated scene JSON.
+    pub fn step_worktree(
+        &mut self,
+        project_id: &str,
+        delta: i32,
+        worker_id: Option<String>,
+    ) -> Result<String, JsValue> {
+        let _ = self
+            .engine
+            .step_worktree_for(project_id, worker_id.as_deref(), delta);
         self.render_scene_json()
     }
 
-    /// Return the currently staged git worktree path for `project_id` (or `undefined`).
-    pub fn staged_worktree_path(&self, project_id: &str) -> Option<String> {
-        self.engine.staged_worktree_path(project_id)
+    /// Return the currently staged git worktree path for `(project_id, worker_id)` (or `undefined`).
+    pub fn staged_worktree_path(
+        &self,
+        project_id: &str,
+        worker_id: Option<String>,
+    ) -> Option<String> {
+        self.engine
+            .staged_worktree_path_for(project_id, worker_id.as_deref())
     }
 
-    /// Return the latest recorded diff preview JSON (if any) for `(project_id, path)` for offline/replay Visual Diff.
+    /// Return the latest recorded diff preview JSON (if any) for `(project_id, path, worker_id)` for offline/replay Visual Diff.
     pub fn fs_diff_preview_json(
         &self,
         project_id: &str,
         path: &str,
+        worker_id: Option<String>,
     ) -> Result<String, JsValue> {
-        serde_json::to_string(&self.engine.fs_diff_preview(project_id, path))
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        serde_json::to_string(&self.engine.fs_diff_preview_for(
+            project_id,
+            worker_id.as_deref(),
+            path,
+        ))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Set the isometric drag-end snap increment in cells (fast Canvas2D path).

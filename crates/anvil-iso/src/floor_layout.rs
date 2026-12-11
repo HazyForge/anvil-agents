@@ -16,14 +16,31 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::grid::IsoCoord;
 use crate::render_ir::{DraggableNodeInfo, IsoBounds, RenderPrimitive};
-use crate::scene::{ProjectVizState, ancestor_dirs, effective_worktrees};
+use crate::scene::{
+    ProjectNodeWorkspaceViz, ProjectVizState, ancestor_dirs, effective_node_worktrees,
+    effective_worktrees,
+};
 
 /// Maximum number of worktree rows displayed simultaneously inside the 3D Worktrees Board window.
 pub const MAX_VISIBLE_WORKTREES: usize = 5;
-/// Isometric width (along `+x`) of the 3D Worktrees Board attached to the west edge of an FS Island.
+/// Isometric width (along `+x`) of the 3D Worktrees Board attached to the west edge of a Node Island.
 pub const WT_BOARD_W: f64 = 10.8;
 /// Bridge channel width between the 3D Worktrees Board and the staged FS Tree plinth.
 pub const WT_BOARD_GAP: f64 = 1.6;
+/// Header rail height (along `+y`) at the north edge of every Per-Node Platform Island.
+pub const NODE_ISLAND_HEADER_H: f64 = 2.45;
+/// Gap between the Node Platform header and the mounted Worker / Builder Bay strip.
+pub const NODE_ISLAND_WORKER_GAP: f64 = 0.35;
+/// Depth (along `+y`) of an active Builder Bay row mounted on a Node Platform Island.
+pub const NODE_ISLAND_ACTIVE_WORKER_D: f64 = 5.15;
+/// Depth (along `+y`) of a slim standby worker pad when a node has no active builder slots yet.
+pub const NODE_ISLAND_STANDBY_WORKER_D: f64 = 2.25;
+/// Gap between the mounted Worker strip and the Worktrees + Filesystem Tree wing below it.
+pub const NODE_ISLAND_FS_GAP: f64 = 0.85;
+/// Horizontal outer deck trim padding on left & right of a Node Platform Island.
+pub const NODE_ISLAND_PAD_X: f64 = 0.70;
+/// South edge outer deck trim padding of a Node Platform Island.
+pub const NODE_ISLAND_PAD_BOTTOM: f64 = 0.75;
 /// Isometric width (along `+x`) of one Shared Agent Mini LLM Factory bay on `agent_hall`.
 pub const AGENT_BAY_W: f64 = 10.6;
 /// Generous aisle gap between side-by-side Shared Agent Mini LLM Factory bays.
@@ -230,9 +247,9 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
 
 /// True aggregate local bounds (relative to `project:{idx}` anchor), including the protruding
 /// west conveyor input dock (`p_in_dock_*` at `x = -2.1`), north Courier Docking Pad (`y = -2.6`),
-/// project pad, tool deck, and builder bay.
+/// project pad, tool deck, and Leader 3-Party Protocol Bridge (workers live on Node Platform Islands).
 pub const fn project_group_local_bounds() -> IsoBounds {
-    IsoBounds::new(-2.1, -2.6, 0.0, 16.0, 30.6, 5.5)
+    IsoBounds::new(-2.1, -2.6, 0.0, 16.0, 27.0, 5.5)
 }
 
 /// Preferred default slot coordinate for project index `pidx` before collision resolution.
@@ -240,6 +257,124 @@ pub fn preferred_project_slot(pidx: usize) -> IsoCoord {
     let col = (pidx / 2) as f64;
     let row = (pidx % 2) as f64;
     IsoCoord::new(48.0 + col * 36.0, 2.0 + row * 35.0, 0.0)
+}
+
+/// Dimensions `(worker_w, worker_d)` of the Worker / Builder Bay strip on a Node Platform Island.
+pub fn node_worker_strip_dimensions(worker_slot_count: usize) -> (f64, f64) {
+    if worker_slot_count == 0 {
+        (14.4, NODE_ISLAND_STANDBY_WORKER_D)
+    } else if worker_slot_count == 1 {
+        (14.4, NODE_ISLAND_ACTIVE_WORKER_D)
+    } else {
+        let bay_w = 8.8;
+        let gap = 1.6;
+        let total_w =
+            (worker_slot_count as f64) * bay_w + ((worker_slot_count - 1) as f64) * gap;
+        (total_w, NODE_ISLAND_ACTIVE_WORKER_D)
+    }
+}
+
+/// Dimensions `(board_w, board_d)` of the 3D Worktrees Board for one node workspace.
+pub fn worktree_board_dimensions_for(
+    project_id: &str,
+    node_ws: &ProjectNodeWorkspaceViz,
+) -> (f64, f64) {
+    let list = effective_node_worktrees(project_id, node_ws);
+    if list.is_empty() {
+        return (0.0, 0.0);
+    }
+    let visible_rows = list.len().clamp(1, MAX_VISIBLE_WORKTREES);
+    let slot_pitch = 2.08;
+    let board_d = (4.05 + (visible_rows as f64) * slot_pitch).max(9.0);
+    (WT_BOARD_W, board_d)
+}
+
+/// Dimensions `(tree_w, tree_d)` of the staged Filesystem Tree plinth for one node workspace.
+pub fn fs_tree_plinth_dimensions_for(
+    node_ws: &ProjectNodeWorkspaceViz,
+    folded_set: &BTreeSet<String>,
+) -> (f64, f64) {
+    const MAX_VISIBLE_ROWS: usize = 36;
+    let root_folded = folded_set.contains("");
+    let mut visible_count = 1usize; // root directory row
+    let mut max_depth = 0usize;
+
+    if !root_folded {
+        for e in &node_ws.fs_entries {
+            let ancs = ancestor_dirs(&e.path);
+            if ancs.iter().any(|a| folded_set.contains(a)) {
+                continue;
+            }
+            if visible_count >= MAX_VISIBLE_ROWS {
+                continue;
+            }
+            let depth = ancs.len() + 1;
+            max_depth = max_depth.max(depth);
+            visible_count += 1;
+        }
+    }
+
+    let clamped_depth = max_depth.clamp(1, 5);
+    let plinth_w = (11.2 + (clamped_depth as f64) * 1.45).clamp(13.0, 19.0);
+    let row_pitch = 1.48;
+    let plinth_d = (3.4 + (visible_count as f64) * row_pitch).max(6.2);
+    (plinth_w, plinth_d)
+}
+
+/// Aggregate `(total_w, total_d, fs_origin_y)` for one Per-Node Platform Island
+/// (Machine Header + Mounted Workers + optional Worktrees Board & Staged FS Tree).
+pub fn node_island_dimensions(
+    project_id: &str,
+    node_ws: &ProjectNodeWorkspaceViz,
+    worker_slot_count: usize,
+    folded_set: &BTreeSet<String>,
+    show_fs_tree: bool,
+) -> (f64, f64, f64) {
+    let (worker_w, worker_d) = node_worker_strip_dimensions(worker_slot_count);
+    let worker_end_y = NODE_ISLAND_HEADER_H + NODE_ISLAND_WORKER_GAP + worker_d;
+    if !show_fs_tree {
+        let inner_w = worker_w.max(14.8);
+        return (
+            inner_w + 2.0 * NODE_ISLAND_PAD_X,
+            worker_end_y + NODE_ISLAND_PAD_BOTTOM,
+            worker_end_y,
+        );
+    }
+    let (wt_w, wt_d) = worktree_board_dimensions_for(project_id, node_ws);
+    let (tree_w, tree_d) = fs_tree_plinth_dimensions_for(node_ws, folded_set);
+    let fs_w = if wt_w > 0.0 {
+        wt_w + WT_BOARD_GAP + tree_w
+    } else {
+        tree_w
+    };
+    let fs_d = if wt_w > 0.0 {
+        wt_d.max(tree_d)
+    } else {
+        tree_d
+    };
+    let inner_w = worker_w.max(fs_w);
+    let fs_origin_y = worker_end_y + NODE_ISLAND_FS_GAP;
+    let total_w = inner_w + 2.0 * NODE_ISLAND_PAD_X;
+    let total_d = fs_origin_y + fs_d + NODE_ISLAND_PAD_BOTTOM;
+    (total_w, total_d, fs_origin_y)
+}
+
+/// Local bounds of one Per-Node Platform Island relative to its anchor (`min_x = 0, min_y = 0`).
+pub fn node_island_local_bounds(
+    project_id: &str,
+    node_ws: &ProjectNodeWorkspaceViz,
+    worker_slot_count: usize,
+    folded_set: &BTreeSet<String>,
+    show_fs_tree: bool,
+) -> IsoBounds {
+    let (w, d, fs_origin_y) =
+        node_island_dimensions(project_id, node_ws, worker_slot_count, folded_set, show_fs_tree);
+    let eff_d = if show_fs_tree && node_ws.fs_entries.is_empty() {
+        d.max(fs_origin_y + 11.0)
+    } else {
+        d
+    };
+    IsoBounds::new(0.0, 0.0, 0.0, w, eff_d, 4.6)
 }
 
 /// Dimensions `(board_w, board_d)` of the 3D Worktrees Board attached to a project's FS Island.

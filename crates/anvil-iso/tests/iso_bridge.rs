@@ -997,11 +997,11 @@ fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
         }
     );
 
-    // Before git_repo is bound, NO filesystem island should render.
+    // Before git_repo is bound, NO node platform island should render.
     let unbound = engine.render_scene();
     assert!(
-        !unbound.nodes.iter().any(|n| n.node_id == "fs:pulsecheck"),
-        "FS island must not appear until folder/git is bound"
+        !unbound.nodes.iter().any(|n| n.node_id.starts_with("fs:pulsecheck")),
+        "Node platform island must not appear until folder/git is bound"
     );
 
     // Bind git workspace + emit tree snapshot + harness file edit!
@@ -1023,6 +1023,7 @@ fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
         engine,
         WorkspaceTreeSnapshot {
             project_id: "pulsecheck".into(),
+            worker_id: Some("local".into()),
             workspace_path: "/tmp/anvil-agents-studio/workspaces/pulsecheck".into(),
             entries: vec![
                 anvil_iso::FsTreeEntryViz {
@@ -1053,6 +1054,7 @@ fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
         engine,
         WorkspaceFileEdited {
             project_id: "pulsecheck".into(),
+            worker_id: Some("local".into()),
             harness: "codex".into(),
             tool_name: "file_change".into(),
             paths: vec!["src/main.rs".into()],
@@ -1071,7 +1073,7 @@ fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
 
     let open_scene = engine.render_scene();
     assert!(open_scene.show_fs_tree);
-    assert!(open_scene.nodes.iter().any(|n| n.node_id == "fs:pulsecheck"));
+    assert!(open_scene.nodes.iter().any(|n| n.node_id == "fs:pulsecheck@local"));
     assert!(
         open_scene.primitives.iter().any(|p| matches!(
             p,
@@ -1140,11 +1142,26 @@ fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
         "Unfold All must expand src/main.rs again"
     );
 
-    // App-level toggle hides FS island completely
+    // App-level toggle hides FS tree & worktree rows while keeping Node Platform + mounted worker visible!
     engine.set_show_fs_tree(false);
     let hidden = engine.render_scene();
     assert!(!hidden.show_fs_tree);
-    assert!(!hidden.nodes.iter().any(|n| n.node_id == "fs:pulsecheck"));
+    assert!(hidden.nodes.iter().any(|n| n.node_id == "fs:pulsecheck@local"));
+    assert!(
+        !hidden.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::FsNode { .. } | anvil_iso::RenderPrimitive::WorktreeNode { .. }
+        )),
+        "toggling show_fs_tree OFF must hide FS tree and worktree rows"
+    );
+    assert!(
+        hidden.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+                if id == "pbuilder_pad_pulsecheck" && node_id == "fs:pulsecheck@local"
+        )),
+        "toggling show_fs_tree OFF must keep the mounted worker visible on its node platform"
+    );
 }
 
 #[test]
@@ -1516,6 +1533,7 @@ fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overla
         engine,
         WorkspaceTreeSnapshot {
             project_id: "alpha".into(),
+            worker_id: None,
             workspace_path: "/tmp/alpha".into(),
             entries: entries,
         }
@@ -1542,6 +1560,7 @@ fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overla
         engine,
         WorkspaceTreeSnapshot {
             project_id: "beta".into(),
+            worker_id: None,
             workspace_path: "/tmp/beta".into(),
             entries: (0..12)
                 .map(|i| anvil_iso::FsTreeEntryViz {
@@ -1776,6 +1795,7 @@ fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds
         engine,
         WorkspaceWorktreesSnapshot {
             project_id: "anvil".into(),
+            worker_id: None,
             active_workspace_path: "/repo/anvil".into(),
             staged_worktree_path: None,
             worktrees: worktrees.clone(),
@@ -1788,6 +1808,7 @@ fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds
         engine,
         WorkspaceTreeSnapshot {
             project_id: "anvil".into(),
+            worker_id: None,
             workspace_path: "/repo/anvil".into(),
             entries: vec![anvil_iso::FsTreeEntryViz {
                 path: "Cargo.toml".into(),
@@ -1802,6 +1823,7 @@ fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds
         engine,
         WorkspaceTreeSnapshot {
             project_id: "anvil".into(),
+            worker_id: None,
             workspace_path: "/repo/anvil-wt-ui".into(),
             entries: vec![anvil_iso::FsTreeEntryViz {
                 path: "src/worktree_board.rs".into(),
@@ -1892,18 +1914,22 @@ fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds
             if action == "wt_nav_down"
     )));
 
-    // Verify all structural primitives (including WorktreeNode!) fit inside fs:anvil aggregate bounds
-    let fs_node = s5.nodes.iter().find(|n| n.node_id == "fs:anvil").unwrap();
+    // Verify all structural primitives (including WorktreeNode!) fit inside fs:anvil@local aggregate bounds
+    let fs_node = s5
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "fs:anvil@local")
+        .unwrap();
     for prim in &s5.primitives {
         if let Some((nid, pb)) = anvil_iso::structural_primitive_bounds(prim)
-            && nid == "fs:anvil"
+            && nid == "fs:anvil@local"
         {
             assert!(
                 pb.min_x >= fs_node.bounds.min_x - 1e-4
                     && pb.max_x <= fs_node.bounds.max_x + 1e-4
                     && pb.min_y >= fs_node.bounds.min_y - 1e-4
                     && pb.max_y <= fs_node.bounds.max_y + 1e-4,
-                "fs:anvil bounds {:?} failed to enclose {:?}",
+                "fs:anvil@local bounds {:?} failed to enclose {:?}",
                 fs_node.bounds,
                 pb
             );
@@ -1915,6 +1941,7 @@ fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds
         engine,
         WorkspaceWorktreesSnapshot {
             project_id: "anvil".into(),
+            worker_id: None,
             active_workspace_path: "/repo/anvil".into(),
             staged_worktree_path: None,
             worktrees: worktrees[..5].to_vec(),
@@ -1948,6 +1975,7 @@ fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds
         engine,
         WorkspaceWorktreesSnapshot {
             project_id: "anvil".into(),
+            worker_id: None,
             active_workspace_path: "/repo/anvil".into(),
             staged_worktree_path: None,
             worktrees: worktrees[..5].to_vec(),
@@ -2475,23 +2503,37 @@ fn remote_machine_worker_renders_mesh_relay_perimeter_cable_and_host_offline_sta
     });
 
     let online_scene = engine.render_scene();
+    // Remote worker now mounts on its own equivalent Node Platform Island (`fs:edge-agent@archlinux-wsl`)
+    // instead of a special-case remote cable appendix on the Leader Project building!
+    assert!(
+        online_scene
+            .nodes
+            .iter()
+            .any(|n| n.node_id == "fs:edge-agent@archlinux-wsl"),
+        "expected dedicated Arch Linux node platform island"
+    );
     assert!(online_scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
-            if id == "pbuilder_mesh_relay_edge-agent" && lbl == "MESH RPC"
+        anvil_iso::RenderPrimitive::Box { id, node_id, face_label: Some(lbl), .. }
+            if id == "node_plat_header_edge-agent"
+                && node_id == "fs:edge-agent@archlinux-wsl"
+                && lbl.contains("ARCHLINUX-WSL")
     )));
     assert!(online_scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, dashed: true, .. }
-            if id == "pbuilder_remote_frame_edge-agent"
+        anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+            if id == "pbuilder_pad_edge-agent" && node_id == "fs:edge-agent@archlinux-wsl"
     )));
-    assert!(online_scene.primitives.iter().any(|p| matches!(
-        p,
-        anvil_iso::RenderPrimitive::ExternalCable { id, label, .. }
-            if id == "pbuilder_remote_cable_edge-agent" && label == "WORKER · ARCHLINUX-WSL"
-    )));
+    assert!(
+        !online_scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, .. }
+                if id.starts_with("pbuilder_mesh_relay_") || id.starts_with("pbuilder_remote_frame_")
+        )),
+        "special-case remote relay/frame wrappers must not appear on Leader project building"
+    );
 
-    // Transition remote machine to host_offline -> relay & builder cube reflect OFFLINE cleanly.
+    // Transition remote machine to host_offline -> node platform header & mounted builder cube reflect OFFLINE cleanly.
     engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
         project_id: "edge-agent".into(),
         git_repo_state: "host_offline".into(),
@@ -2507,13 +2549,15 @@ fn remote_machine_worker_renders_mesh_relay_perimeter_cable_and_host_offline_sta
     let offline_scene = engine.render_scene();
     assert!(offline_scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), struck: true, .. }
-            if id == "pbuilder_mesh_relay_edge-agent" && lbl == "OFFLINE"
+        anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
+            if id == "node_plat_badge_edge-agent" && text == "OFFLINE"
     )));
     assert!(offline_scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), struck: true, .. }
-            if id == "pbuilder_cube_edge-agent" && lbl == "OFFLINE"
+        anvil_iso::RenderPrimitive::Box { id, node_id, face_label: Some(lbl), struck: true, .. }
+            if id == "pbuilder_cube_edge-agent"
+                && node_id == "fs:edge-agent@archlinux-wsl"
+                && lbl == "OFFLINE"
     )));
 }
 
@@ -3120,6 +3164,7 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
     });
     engine.apply(anvil_iso::VizEvent::WorkspaceTreeSnapshot {
         project_id: "pulse-flags".into(),
+        worker_id: None,
         workspace_path: "/tmp/pulse-flags".into(),
         entries: vec![anvil_iso::FsTreeEntryViz {
             path: "backend/src/main.rs".into(),
@@ -3214,8 +3259,8 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
     let fs_node = scene
         .nodes
         .iter()
-        .find(|n| n.node_id == "fs:pulse-flags")
-        .expect("fs:pulse-flags node");
+        .find(|n| n.node_id == "fs:pulse-flags@local")
+        .expect("fs:pulse-flags@local node");
     assert!(
         !sched_node.bounds.intersects_xy(&hall_node.bounds, 0.2),
         "scheduler {:?} must not overlap agent_hall {:?}",
@@ -4116,14 +4161,22 @@ fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
 
     let scene = engine.render_scene();
 
-    // Unbound project: CLUSTER · UNBOUND pill, `unbound · cluster` builder tag, NO host wire!
+    // Projects always run on the Leader -> NO redundant host-ownership `phost_badge_*` pills on project buildings!
     assert!(
-        scene.primitives.iter().any(|p| matches!(
+        !scene.primitives.iter().any(|p| matches!(
             p,
-            anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
-                if id == "phost_badge_zeezeezaza" && text == "CLUSTER · UNBOUND"
+            anvil_iso::RenderPrimitive::IsoBadge { id, .. } if id.starts_with("phost_badge_")
         )),
-        "expected CLUSTER · UNBOUND pill on unbound project"
+        "Leader project buildings must not display redundant host-ownership pills"
+    );
+
+    // Unbound project: `unbound · cluster` builder tag, NO node platform island, NO cluster_mesh wire!
+    assert!(
+        !scene
+            .nodes
+            .iter()
+            .any(|n| n.node_id.starts_with("fs:zeezeezaza")),
+        "unbound project must not spawn a node platform island"
     );
     assert!(
         scene.primitives.iter().any(|p| matches!(
@@ -4142,14 +4195,13 @@ fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
         "unbound project must not draw a host ownership wire from cluster_mesh"
     );
 
-    // Local Leader-bound project: cyan UBUNTU-WSL pill + local host wire!
+    // Local Leader-bound project: cyan UBUNTU-WSL node platform island + local cluster wire!
     assert!(
-        scene.primitives.iter().any(|p| matches!(
-            p,
-            anvil_iso::RenderPrimitive::IsoBadge { id, text, bg, .. }
-                if id == "phost_badge_local-app" && text.contains("UBUNTU-WSL") && bg == "#0891b2"
-        )),
-        "expected cyan UBUNTU-WSL host pill on local-app"
+        scene
+            .nodes
+            .iter()
+            .any(|n| n.node_id == "fs:local-app@node-wsl" && n.accent == "#0891b2"),
+        "expected cyan UBUNTU-WSL node platform island for local-app"
     );
     assert!(
         scene.primitives.iter().any(|p| matches!(
@@ -4157,17 +4209,16 @@ fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
             anvil_iso::RenderPrimitive::Connector { id, .. }
                 if id == "conn_cluster_local_to_proj_local-app"
         )),
-        "expected cyan local host link from ubuntu-wsl bay on cluster_mesh to local-app"
+        "expected local cluster link from ubuntu-wsl bay on cluster_mesh to local-app node island"
     );
 
-    // Remote Peer-bound project: teal ARCHLINUX pill + remote peer wire!
+    // Remote Peer-bound project: blue ARCHLINUX node platform island + peer cluster wire!
     assert!(
-        scene.primitives.iter().any(|p| matches!(
-            p,
-            anvil_iso::RenderPrimitive::IsoBadge { id, text, bg, .. }
-                if id == "phost_badge_arch-app" && text.contains("ARCHLINUX") && bg == "#0d9488"
-        )),
-        "expected teal ARCHLINUX host pill on arch-app"
+        scene
+            .nodes
+            .iter()
+            .any(|n| n.node_id == "fs:arch-app@node-arch" && n.accent == "#2563eb"),
+        "expected blue ARCHLINUX node platform island for arch-app"
     );
     assert!(
         scene.primitives.iter().any(|p| matches!(
@@ -4175,7 +4226,7 @@ fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
             anvil_iso::RenderPrimitive::Connector { id, .. }
                 if id == "conn_cluster_peer_to_proj_arch-app"
         )),
-        "expected teal remote host link from archlinux bay on cluster_mesh to arch-app"
+        "expected peer cluster link from archlinux bay on cluster_mesh to arch-app node island"
     );
 }
 
@@ -4812,6 +4863,228 @@ fn building_model_targets_link_every_ai_building_and_update_model_tags_live() {
     assert_eq!(find_tag_label("pagent_model_tag_hazy-trade"), "o3");
     assert_eq!(find_tag_label("lane_ops_ai_model_tag"), "gpt-5.4");
     assert_eq!(find_tag_label("pbuilder_model_tag_hazy-trade"), "pi · gemini-4-neon");
+}
+
+#[test]
+fn multi_node_project_renders_equivalent_platform_islands_with_mounted_workers_and_clean_leader_project() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 2,
+        node_id: "node-ubuntu".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "static".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        self_harnesses: vec!["codex".into(), "pi".into(), "claude".into()],
+        peers: vec![anvil_iso::DaemonPeerViz {
+            node_id: "node-arch".into(),
+            label: "archlinux".into(),
+            role: "follower".into(),
+            online: true,
+            os: "linux".into(),
+            environment: "archlinux".into(),
+            harnesses: vec!["codex".into(), "pi".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "hazy-trade".into(),
+            name: "Hazy Trade".into(),
+            summary: "Multi-node quant engine".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    // Node 1: Ubuntu WSL checkout
+    iso_emit!(
+        engine,
+        ProjectPropertiesUpdated {
+            project_id: "hazy-trade".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "node-ubuntu".into(),
+            workspace_path: Some("/home/palehazy/CodingFiles/HAZYFORGE/hazy-trade".into()),
+            verified_git: true,
+            preferred_harness: "codex".into(),
+            preferred_model: "gpt-6.2-sol".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        }
+    );
+    // Node 2: Arch Linux checkout + active codex worker mounted on Arch!
+    iso_emit!(
+        engine,
+        ProjectPropertiesUpdated {
+            project_id: "hazy-trade".into(),
+            git_repo_state: "acquired".into(),
+            worker_id: "node-arch".into(),
+            workspace_path: Some("/var/lib/anvil-agentd/workspaces/hazy-trade".into()),
+            verified_git: true,
+            preferred_harness: "codex".into(),
+            preferred_model: "gpt-6.2-sol".into(),
+            builder_paused: false,
+            desired_worktree_limit: 3,
+        }
+    );
+    iso_emit!(
+        engine,
+        BuilderThreadUpdated {
+            project_id: "hazy-trade".into(),
+            thread_id: "codex-arch-1".into(),
+            worker_id: "node-arch".into(),
+            harness: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            ownership: "managed".into(),
+            status: "busy".into(),
+            active_tool: Some("edit".into()),
+            rolling_summary: "Editing engine on Arch".into(),
+        }
+    );
+    // Distinct live FS trees for Ubuntu vs Arch
+    iso_emit!(
+        engine,
+        WorkspaceTreeSnapshot {
+            project_id: "hazy-trade".into(),
+            worker_id: Some("node-ubuntu".into()),
+            workspace_path: "/home/palehazy/CodingFiles/HAZYFORGE/hazy-trade".into(),
+            entries: vec![
+                anvil_iso::FsTreeEntryViz {
+                    path: "src".into(),
+                    is_dir: true,
+                    status: "clean".into(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                },
+                anvil_iso::FsTreeEntryViz {
+                    path: "src/ubuntu_only.rs".into(),
+                    is_dir: false,
+                    status: "clean".into(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                },
+            ],
+        }
+    );
+    iso_emit!(
+        engine,
+        WorkspaceTreeSnapshot {
+            project_id: "hazy-trade".into(),
+            worker_id: Some("node-arch".into()),
+            workspace_path: "/var/lib/anvil-agentd/workspaces/hazy-trade".into(),
+            entries: vec![
+                anvil_iso::FsTreeEntryViz {
+                    path: "src".into(),
+                    is_dir: true,
+                    status: "clean".into(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                },
+                anvil_iso::FsTreeEntryViz {
+                    path: "src/arch_engine.rs".into(),
+                    is_dir: false,
+                    status: "modified".into(),
+                    added_lines: 12,
+                    removed_lines: 3,
+                },
+            ],
+        }
+    );
+
+    let scene = engine.render_scene();
+
+    // 1. Both equivalent node platform islands exist and DO NOT overlap each other or project:0!
+    let proj_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "project:0")
+        .expect("project:0");
+    let ubuntu_island = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "fs:hazy-trade@node-ubuntu")
+        .expect("UBUNTU-WSL node island must exist");
+    let arch_island = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "fs:hazy-trade@node-arch")
+        .expect("ARCHLINUX node island must exist");
+    assert!(
+        !ubuntu_island.bounds.intersects_xy(&arch_island.bounds, 0.2),
+        "UBUNTU-WSL island {:?} must not overlap ARCHLINUX island {:?}",
+        ubuntu_island.bounds,
+        arch_island.bounds
+    );
+    assert!(
+        !proj_node.bounds.intersects_xy(&ubuntu_island.bounds, 0.2)
+            && !proj_node.bounds.intersects_xy(&arch_island.bounds, 0.2),
+        "project:0 must not overlap either node island"
+    );
+
+    // 2. Leader project building has NO host ownership pill!
+    assert!(
+        !scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::IsoBadge { id, .. } if id.starts_with("phost_badge_")
+        ))
+    );
+
+    // 3. Codex worker is seated directly on the ARCHLINUX island; UBUNTU-WSL shows its equivalent standby worker deck!
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+                if id == "pbuilder_pad_hazy-trade" && node_id == "fs:hazy-trade@node-arch"
+        )),
+        "codex builder bay must mount on the ARCHLINUX node platform island"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, node_id, .. }
+                if id.starts_with("node_standby_pad_hazy-trade_") && node_id == "fs:hazy-trade@node-ubuntu"
+        )),
+        "UBUNTU-WSL island should show equivalent standby worker deck"
+    );
+
+    // 4. Both nodes render their OWN real FS entries simultaneously with explicit `worker_id`!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::FsNode { path, worker_id, node_id, .. }
+            if path == "src/ubuntu_only.rs"
+                && worker_id.as_deref() == Some("node-ubuntu")
+                && node_id == "fs:hazy-trade@node-ubuntu"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::FsNode { path, worker_id, node_id, .. }
+            if path == "src/arch_engine.rs"
+                && worker_id.as_deref() == Some("node-arch")
+                && node_id == "fs:hazy-trade@node-arch"
+    )));
+
+    // 5. Direct inter-island JIT sync conduit links both node islands!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, .. } if id == "conn_node_sync_hazy-trade_0"
+    )));
+
+    // 6. Folding `src` on UBUNTU-WSL ONLY folds UBUNTU-WSL's tree, leaving ARCHLINUX unfolded!
+    engine.toggle_fs_folder_for("hazy-trade", Some("node-ubuntu"), "src");
+    let folded_ubuntu = engine.render_scene();
+    assert!(!folded_ubuntu.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::FsNode { path, .. } if path == "src/ubuntu_only.rs"
+    )));
+    assert!(folded_ubuntu.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::FsNode { path, .. } if path == "src/arch_engine.rs"
+    )));
 }
 
 fn assert_unique_ids(elements: &[Value]) {

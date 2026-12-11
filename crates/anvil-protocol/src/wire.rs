@@ -18,6 +18,7 @@ use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodeP
 use crate::ops::{
     OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
 };
+use crate::peer::{PeerFsDiffResponse, PeerFsTreeResponse};
 use crate::profiles::{ProfileCatalogDto, ProfileSeedMode, RuntimeProfileDto, RuntimeSnapshotDto};
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
@@ -391,6 +392,29 @@ pub enum ClientRequest {
         #[serde(default)]
         promote_primary: bool,
     },
+    /// Read-only live inspection of a project's filesystem tree + git worktrees on any cluster node.
+    InspectWorkspaceFsTree {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
+        #[serde(default = "default_true")]
+        include_worktrees: bool,
+    },
+    /// Read-only visual diff inspection for one file inside a project's workspace on any cluster node.
+    InspectWorkspaceFileDiff {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
+        path: String,
+    },
     EnqueueWork {
         project_id: String,
         title: String,
@@ -553,6 +577,10 @@ fn default_pair_ttl_secs() -> u64 {
     300
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Typed response payload inside [`DaemonWireFrame::Response`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -611,6 +639,8 @@ pub enum ClientResponsePayload {
     ProfileCatalog(ProfileCatalogDto),
     RuntimeProfile(RuntimeProfileDto),
     RuntimeSnapshot(RuntimeSnapshotDto),
+    WorkspaceFsTree(PeerFsTreeResponse),
+    WorkspaceFileDiff(PeerFsDiffResponse),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

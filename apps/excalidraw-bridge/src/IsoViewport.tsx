@@ -158,6 +158,7 @@ interface HitRegion {
   isoAction?: {
     action: string;
     projectId: string;
+    workerId?: string;
     path?: string;
     worktreePath?: string;
     disabled?: boolean;
@@ -165,6 +166,7 @@ interface HitRegion {
   };
   fsMeta?: {
     projectId: string;
+    workerId?: string;
     path: string;
     worktreePath?: string;
     isDir: boolean;
@@ -284,6 +286,7 @@ interface IsoViewportProps {
   onIsoAction?: (action: {
     action: string;
     projectId: string;
+    workerId?: string;
     path?: string;
     worktreePath?: string;
     editor?: string;
@@ -300,6 +303,14 @@ interface IsoViewportProps {
   onChangePreferredEditor?: (editorId: string) => void;
   /** Always-on scrollable Live Iso mode: dragging anywhere pans, scroll wheel pans, pinch zooms. */
   panOnly?: boolean;
+}
+
+function findSceneNode(nodes: DraggableNodeInfo[], nodeId: string): DraggableNodeInfo | undefined {
+  return nodes.find(
+    (n) =>
+      n.node_id === nodeId ||
+      (nodeId.startsWith("fs:") && !nodeId.includes("@") && n.node_id.startsWith(`${nodeId}@`))
+  );
 }
 
 function pointInPoly(px: number, py: number, poly: Pt[]): boolean {
@@ -494,6 +505,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       anchorY?: number;
       fsMeta?: {
         projectId: string;
+        workerId?: string;
         path: string;
         worktreePath?: string;
         isDir: boolean;
@@ -665,7 +677,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const el = containerRef.current;
         const sc = sceneRef.current;
         if (!el || !sc) return null;
-        const target = sc.nodes.find((n) => n.node_id === nodeId);
+        const target = findSceneNode(sc.nodes, nodeId);
         if (!target) return null;
         const rect = el.getBoundingClientRect();
         const center = isoToWorld(
@@ -685,7 +697,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     const getNodeScreenRect = useCallback((nodeId: string): IsoScreenRect | null => {
       const sc = sceneRef.current;
       if (!sc) return null;
-      const n = sc.nodes.find((node) => node.node_id === nodeId);
+      const n = findSceneNode(sc.nodes, nodeId);
       if (!n) return null;
       const cam = cameraRef.current;
       const corners = [
@@ -745,7 +757,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const el = containerRef.current;
       const sc = sceneRef.current;
       if (!el || !sc) return;
-      const target = sc.nodes.find((n) => n.node_id === nodeId);
+      const target = findSceneNode(sc.nodes, nodeId);
       if (!target) return;
       const rect = el.getBoundingClientRect();
       const center = isoToWorld(
@@ -1536,11 +1548,13 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               isoAction: {
                 action: prim.is_dir ? "fs_toggle_folder" : "fs_open_diff",
                 projectId: prim.project_id,
+                workerId: prim.worker_id,
                 path: prim.path,
                 worktreePath: prim.worktree_path,
               },
               fsMeta: {
                 projectId: prim.project_id,
+                workerId: prim.worker_id,
                 path: prim.path,
                 worktreePath: prim.worktree_path,
                 isDir: prim.is_dir,
@@ -1568,11 +1582,13 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               isoAction: {
                 action: "wt_stage",
                 projectId: prim.project_id,
+                workerId: prim.worker_id,
                 worktreePath: prim.path,
                 disabled: prim.is_prunable,
               },
               wtMeta: {
                 projectId: prim.project_id,
+                workerId: prim.worker_id,
                 path: prim.path,
                 label: prim.label,
                 branch: prim.branch,
@@ -1802,6 +1818,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               isoAction: {
                 action: chip.action,
                 projectId: chip.project_id,
+                workerId: chip.worker_id,
                 path: chip.target_path,
                 disabled: chip.disabled,
                 noDrag: true,
@@ -2515,6 +2532,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           onIsoAction({
             action: hit.isoAction.action,
             projectId: hit.isoAction.projectId,
+            workerId: hit.isoAction.workerId,
             path: hit.isoAction.path,
             worktreePath: hit.isoAction.worktreePath,
             wtMeta: hit.wtMeta,
@@ -2721,6 +2739,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             onIsoAction({
               action: hit.isoAction.action,
               projectId: hit.isoAction.projectId,
+              workerId: hit.isoAction.workerId,
               path: hit.isoAction.path,
               worktreePath: hit.isoAction.worktreePath,
               wtMeta: hit.wtMeta,
@@ -2750,6 +2769,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           onIsoAction({
             action: hit.isoAction.action,
             projectId: hit.isoAction.projectId,
+            workerId: hit.isoAction.workerId,
             path: hit.isoAction.path,
             worktreePath: hit.isoAction.worktreePath,
             wtMeta: hit.wtMeta,
@@ -2954,6 +2974,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     onIsoAction({
                       action: "fs_open_editor",
                       projectId: hovered.fsMeta!.projectId,
+                      workerId: hovered.fsMeta!.workerId,
                       path: hovered.fsMeta!.path,
                       worktreePath: hovered.fsMeta!.worktreePath,
                       editor: preferredEditor,
@@ -2988,6 +3009,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                       onIsoAction({
                         action: "fs_toggle_folder",
                         projectId: hovered.fsMeta!.projectId,
+                        workerId: hovered.fsMeta!.workerId,
                         path: hovered.fsMeta!.path,
                         worktreePath: hovered.fsMeta!.worktreePath,
                       });
@@ -3004,6 +3026,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                       onIsoAction({
                         action: "fs_open_diff",
                         projectId: hovered.fsMeta!.projectId,
+                        workerId: hovered.fsMeta!.workerId,
                         path: hovered.fsMeta!.path,
                         worktreePath: hovered.fsMeta!.worktreePath,
                       });
@@ -3048,6 +3071,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                       onIsoAction({
                         action: "wt_stage",
                         projectId: hovered.wtMeta!.projectId,
+                        workerId: hovered.wtMeta!.workerId,
                         worktreePath: hovered.wtMeta!.path,
                         wtMeta: hovered.wtMeta,
                       });

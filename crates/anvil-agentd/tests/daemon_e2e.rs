@@ -2504,3 +2504,250 @@ async fn profile_switch_and_snapshot_restore_replicate_to_follower_via_state_epo
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+#[tokio::test]
+async fn leader_inspects_remote_follower_fs_tree_and_file_diff_over_peer_rpc() {
+    use anvil_projects::{ProjectId, WorkerId, WorkspaceBinding};
+
+    async fn git_cmd(repo: &std::path::Path, args: &[&str]) {
+        let out = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .await
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let dir_wsl = temp_dir("peer-fs-wsl");
+    let dir_arch = temp_dir("peer-fs-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+
+    // Seed distinct real git repositories on ubuntu-wsl (leader) and archlinux (follower).
+    let wsl_repo = dir_wsl.join("workspaces").join("multi-node-app");
+    let arch_repo = dir_arch.join("workspaces").join("multi-node-app");
+    std::fs::create_dir_all(wsl_repo.join("src")).unwrap();
+    std::fs::create_dir_all(arch_repo.join("src")).unwrap();
+
+    git_cmd(&wsl_repo, &["init"]).await;
+    git_cmd(&wsl_repo, &["config", "user.email", "test@anvil.local"]).await;
+    git_cmd(&wsl_repo, &["config", "user.name", "Anvil Test"]).await;
+    std::fs::write(
+        wsl_repo.join("src/ubuntu.rs"),
+        "pub fn host() -> &'static str { \"ubuntu\" }\n",
+    )
+    .unwrap();
+    git_cmd(&wsl_repo, &["add", "-A"]).await;
+    git_cmd(&wsl_repo, &["commit", "-m", "init ubuntu"]).await;
+
+    git_cmd(&arch_repo, &["init"]).await;
+    git_cmd(&arch_repo, &["config", "user.email", "test@anvil.local"]).await;
+    git_cmd(&arch_repo, &["config", "user.name", "Anvil Test"]).await;
+    std::fs::write(
+        arch_repo.join("src/arch.rs"),
+        "pub fn host() -> &'static str { \"arch-v1\" }\n",
+    )
+    .unwrap();
+    git_cmd(&arch_repo, &["add", "-A"]).await;
+    git_cmd(&arch_repo, &["commit", "-m", "init arch"]).await;
+    // Dirty tracked edit on archlinux so remote visual diff returns a real unified hunk!
+    std::fs::write(
+        arch_repo.join("src/arch.rs"),
+        "pub fn host() -> &'static str { \"arch-live\" }\n",
+    )
+    .unwrap();
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-wsl-fs",
+        port_wsl,
+        vec![addr_arch.clone()],
+        None,
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.advertise_addr = Some(addr_wsl.clone());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+    cfg_wsl.heartbeat_interval = Duration::from_millis(120);
+    cfg_wsl.replication_interval = Duration::from_millis(80);
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start leader");
+
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    let mut elected = false;
+    for _ in 0..50 {
+        if wsl_client.health().await.ok().is_some_and(|h| h.role.is_leader()) {
+            elected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(elected, "ubuntu-wsl should become leader");
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-fs",
+        port_arch,
+        vec![addr_wsl.clone()],
+        None,
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.advertise_addr = Some(addr_arch.clone());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.heartbeat_interval = Duration::from_millis(120);
+    cfg_arch.replication_interval = Duration::from_millis(80);
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start follower");
+
+    // Wait for leader to see archlinux follower online in the cluster mesh.
+    let mut peer_online = false;
+    for _ in 0..60 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        if cluster
+            .peers
+            .iter()
+            .any(|p| p.node_id.as_str() == "node-arch-fs" && p.online)
+        {
+            peer_online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(peer_online, "leader should discover online archlinux follower");
+
+    // Register project and bind Ubuntu workspace first, then Arch workspace -> verify BOTH replicas preserved!
+    let _ = wsl_client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "multi-node-app".into(),
+                name: Some("Multi Node App".into()),
+                summary: Some("Dual-node FS inspection test".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("register project");
+
+    let pid = ProjectId::new("multi-node-app");
+    daemon_wsl
+        .runtime
+        .registry()
+        .bind_workspace(
+            &pid,
+            WorkspaceBinding {
+                worker_id: WorkerId::new("node-wsl-fs"),
+                path: wsl_repo.to_string_lossy().to_string(),
+                verified_git: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            },
+        )
+        .await
+        .expect("bind ubuntu workspace");
+
+    daemon_wsl
+        .runtime
+        .registry()
+        .bind_workspace(
+            &pid,
+            WorkspaceBinding {
+                worker_id: WorkerId::new("node-arch-fs"),
+                path: arch_repo.to_string_lossy().to_string(),
+                verified_git: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            },
+        )
+        .await
+        .expect("bind arch workspace");
+
+    let proj = daemon_wsl
+        .runtime
+        .registry()
+        .get_project(&pid)
+        .await
+        .unwrap()
+        .expect("project exists");
+    assert_eq!(
+        proj.properties.workspace_replicas.len(),
+        2,
+        "re-binding workspace to arch must preserve prior ubuntu replica"
+    );
+
+    // 1. Leader inspects LOCAL ubuntu-wsl workspace tree.
+    let wsl_tree = wsl_client
+        .inspect_workspace_fs_tree(
+            "multi-node-app",
+            Some("node-wsl-fs".into()),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("inspect local ubuntu fs tree");
+    assert!(wsl_tree.ok, "ubuntu fs tree error: {:?}", wsl_tree.error);
+    assert!(
+        wsl_tree.entries.iter().any(|e| e.path == "src/ubuntu.rs"),
+        "ubuntu tree must include src/ubuntu.rs: {:?}",
+        wsl_tree.entries
+    );
+    assert!(
+        !wsl_tree.entries.iter().any(|e| e.path == "src/arch.rs"),
+        "ubuntu tree must NOT leak arch files"
+    );
+
+    // 2. Leader inspects REMOTE archlinux workspace tree via POST /v1/peer/fs/tree!
+    let arch_tree = wsl_client
+        .inspect_workspace_fs_tree(
+            "multi-node-app",
+            Some("node-arch-fs".into()),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("inspect remote arch fs tree over peer RPC");
+    assert!(arch_tree.ok, "arch fs tree error: {:?}", arch_tree.error);
+    assert!(!arch_tree.fingerprint.is_empty());
+    let arch_entry = arch_tree
+        .entries
+        .iter()
+        .find(|e| e.path == "src/arch.rs")
+        .expect("arch tree must include src/arch.rs");
+    assert_eq!(arch_entry.status.as_str(), "modified");
+    assert!(
+        !arch_tree.entries.iter().any(|e| e.path == "src/ubuntu.rs"),
+        "arch tree must NOT contain ubuntu files"
+    );
+
+    // 3. Leader fetches REMOTE archlinux file visual diff via POST /v1/peer/fs/diff!
+    let arch_diff = wsl_client
+        .inspect_workspace_file_diff(
+            "multi-node-app",
+            Some("node-arch-fs".into()),
+            None,
+            None,
+            "src/arch.rs",
+        )
+        .await
+        .expect("inspect remote arch file diff over peer RPC");
+    assert!(arch_diff.ok, "arch file diff error: {:?}", arch_diff.error);
+    let diff = arch_diff.diff.expect("remote file diff payload present");
+    assert_eq!(diff.path, "src/arch.rs");
+    assert!(
+        diff.unified_diff.contains("arch-live"),
+        "remote visual diff must contain the edited line on archlinux: {}",
+        diff.unified_diff
+    );
+
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}

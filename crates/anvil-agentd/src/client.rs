@@ -10,9 +10,9 @@ use anvil_protocol::{
     ChatStackSummaryDto, ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest,
     ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterStatus, DaemonEventEnvelope,
     DaemonHealthDto, DaemonWireFrame, EventCursor, OpsCodeBatchResult, OpsCodeExecRequest,
-    OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PendingReplyItem,
-    ProfileCatalogDto, ProfileSeedMode, ProjectOverviewDto, RuntimeProfileDto, RuntimeSnapshotDto,
-    SubscriptionTopic,
+    OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto, PeerFsDiffResponse,
+    PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto, ProfileSeedMode, ProjectOverviewDto,
+    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionTopic,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -604,6 +604,76 @@ impl DaemonClient {
                 ..
             } => Err(format!("{:?}: {}", err.code, err.message)),
             other => Err(format!("unexpected sync response: {other:?}")),
+        }
+    }
+
+    pub async fn inspect_workspace_fs_tree(
+        &self,
+        project_id: &str,
+        worker_id: Option<String>,
+        workspace_path: Option<String>,
+        worktree_path: Option<String>,
+        include_worktrees: bool,
+    ) -> Result<PeerFsTreeResponse, String> {
+        match self
+            .call(
+                ClientRequest::InspectWorkspaceFsTree {
+                    project_id: project_id.to_string(),
+                    worker_id,
+                    workspace_path,
+                    worktree_path,
+                    include_worktrees,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::WorkspaceFsTree(resp)),
+                ..
+            } => Ok(resp),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected fs tree response: {other:?}")),
+        }
+    }
+
+    pub async fn inspect_workspace_file_diff(
+        &self,
+        project_id: &str,
+        worker_id: Option<String>,
+        workspace_path: Option<String>,
+        worktree_path: Option<String>,
+        path: &str,
+    ) -> Result<PeerFsDiffResponse, String> {
+        match self
+            .call(
+                ClientRequest::InspectWorkspaceFileDiff {
+                    project_id: project_id.to_string(),
+                    worker_id,
+                    workspace_path,
+                    worktree_path,
+                    path: path.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::WorkspaceFileDiff(resp)),
+                ..
+            } => Ok(resp),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected fs diff response: {other:?}")),
         }
     }
 

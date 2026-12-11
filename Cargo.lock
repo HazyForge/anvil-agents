@@ -227,6 +227,7 @@ name = "anvil-workers"
 version = "0.1.0"
 dependencies = [
  "anvil-projects",
+ "anvil-protocol",
  "async-trait",
  "base64 0.22.1",
  "chrono",

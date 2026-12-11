@@ -200,6 +200,25 @@ impl ProjectRegistry {
             .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
         let mut props = project.properties;
         let sync_gen = props.next_sync_generation();
+        // Preserve any prior node's workspace binding in `workspace_replicas` when binding/switching
+        // to a different node so both cluster nodes remain tracked as equivalent workspace islands.
+        if let Some(prev) = props.git_repo.as_acquired().cloned()
+            && prev.worker_id != binding.worker_id
+            && props.replica_for_worker(prev.worker_id.as_str()).is_none()
+        {
+            let prev_gen = props
+                .workspace_replicas
+                .iter()
+                .map(|r| r.sync_generation)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            props.upsert_replica(crate::types::WorkspaceReplica::from_binding(
+                &prev,
+                String::new(),
+                prev_gen,
+            ));
+        }
         let existing_label = props
             .replica_for_worker(binding.worker_id.as_str())
             .map(|r| r.worker_label.clone())

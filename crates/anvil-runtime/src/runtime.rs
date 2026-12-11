@@ -50,7 +50,8 @@ use anvil_protocol::{
     EventCursor, FailoverPolicy, MeshProviderKind, NodeId, NodeIdentity, NodePlatform,
     OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult,
     OpsPolicySummary, PROTOCOL_VERSION, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
-    PeerChatActivity, PeerOpsWsServerFrame, PeerRuntimeSnapshot, PmInboxItemDto, ProfileCatalogDto,
+    PeerChatActivity, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse,
+    PeerOpsWsServerFrame, PeerRuntimeSnapshot, PmInboxItemDto, ProfileCatalogDto,
     ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto, ReplicatedKbDoc, RuntimeProfileDto,
     RuntimeSnapshotDto, WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
 };
@@ -1615,6 +1616,169 @@ impl AnvilRuntime {
             }
         };
         Ok((node_id, node_label, resp))
+    }
+
+    /// Inspect a project's live filesystem tree + git worktrees on either the local node or a
+    /// targeted online peer node (`POST /v1/peer/fs/tree`).
+    pub async fn inspect_workspace_fs_tree(
+        &self,
+        project_id: &ProjectId,
+        worker_id: Option<&str>,
+        workspace_path: Option<&str>,
+        worktree_path: Option<&str>,
+        include_worktrees: bool,
+    ) -> std::result::Result<PeerFsTreeResponse, WireError> {
+        let (target_wid, target_label, is_local, resolved_ws_path) = self
+            .resolve_workspace_inspect_target(project_id, worker_id, workspace_path)
+            .await?;
+        let req = PeerFsTreeRequest {
+            path: resolved_ws_path,
+            worktree_path: worktree_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            include_worktrees,
+        };
+        if is_local {
+            tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_tree(&req))
+                .await
+                .map_err(|e| WireError::new(WireErrorCode::Internal, format!("fs tree task failed: {e}")))
+        } else if let Some(ops) = self.peer_ops() {
+            Ok(ops
+                .inspect_peer_fs_tree(target_wid.as_str(), &target_label, req)
+                .await)
+        } else {
+            Ok(PeerFsTreeResponse {
+                ok: false,
+                resolved_path: req.path.clone(),
+                active_workspace_path: req.path,
+                entries: Vec::new(),
+                worktrees: Vec::new(),
+                fingerprint: BTreeMap::new(),
+                error: Some(format!(
+                    "peer mesh bridge unavailable for remote node '{target_label}'"
+                )),
+            })
+        }
+    }
+
+    /// Inspect one file's read-only visual diff inside a project's workspace on either the local
+    /// node or a targeted online peer node (`POST /v1/peer/fs/diff`).
+    pub async fn inspect_workspace_file_diff(
+        &self,
+        project_id: &ProjectId,
+        worker_id: Option<&str>,
+        workspace_path: Option<&str>,
+        worktree_path: Option<&str>,
+        rel_path: &str,
+    ) -> std::result::Result<PeerFsDiffResponse, WireError> {
+        let (target_wid, target_label, is_local, resolved_ws_path) = self
+            .resolve_workspace_inspect_target(project_id, worker_id, workspace_path)
+            .await?;
+        let req = PeerFsDiffRequest {
+            project_id: project_id.to_string(),
+            workspace_path: resolved_ws_path,
+            worktree_path: worktree_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            path: rel_path.to_string(),
+        };
+        if is_local {
+            tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_diff(&req))
+                .await
+                .map_err(|e| WireError::new(WireErrorCode::Internal, format!("fs diff task failed: {e}")))
+        } else if let Some(ops) = self.peer_ops() {
+            Ok(ops
+                .inspect_peer_fs_diff(target_wid.as_str(), &target_label, req)
+                .await)
+        } else {
+            Ok(PeerFsDiffResponse {
+                ok: false,
+                diff: None,
+                error: Some(format!(
+                    "peer mesh bridge unavailable for remote node '{target_label}'"
+                )),
+            })
+        }
+    }
+
+    async fn resolve_workspace_inspect_target(
+        &self,
+        project_id: &ProjectId,
+        worker_id: Option<&str>,
+        workspace_path: Option<&str>,
+    ) -> std::result::Result<(WorkerId, String, bool, String), WireError> {
+        let proj = self.registry().get_project(project_id).await.ok().flatten();
+        let requested_wid = worker_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let resolved_wid = if let Some(raw) = requested_wid {
+            self.leadership.resolve_worker_id(Some(raw))
+        } else if let Some(ref p) = proj
+            && let Some(b) = p.properties.git_repo.as_acquired()
+        {
+            self.leadership.resolve_worker_id(Some(b.worker_id.as_str()))
+        } else {
+            WorkerId::new(self.identity.node_id.as_str())
+        };
+
+        let is_local = self.workers().is_local_worker(&resolved_wid).await
+            || resolved_wid.is_local()
+            || resolved_wid.as_str().eq_ignore_ascii_case(self.identity.node_id.as_str())
+            || resolved_wid.as_str().eq_ignore_ascii_case(&self.identity.label);
+
+        let target_label = if is_local {
+            self.identity.label.clone()
+        } else {
+            let status = self.cluster_status().await;
+            status
+                .peers
+                .iter()
+                .find(|p| {
+                    p.node_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
+                        || p.label.eq_ignore_ascii_case(resolved_wid.as_str())
+                })
+                .map(|p| p.label.clone())
+                .unwrap_or_else(|| resolved_wid.as_str().to_string())
+        };
+
+        let resolved_path = if let Some(explicit) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
+            explicit.to_string()
+        } else if let Some(ref p) = proj {
+            let from_replica = p.properties.workspace_replicas.iter().find_map(|r| {
+                let matches = r.worker_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
+                    || (!r.worker_label.is_empty() && r.worker_label.eq_ignore_ascii_case(&target_label))
+                    || (is_local && r.worker_id.is_local())
+                    || requested_wid.is_some_and(|raw| {
+                        r.worker_id.as_str().eq_ignore_ascii_case(raw)
+                            || r.worker_label.eq_ignore_ascii_case(raw)
+                    });
+                matches.then(|| r.path.clone())
+            });
+            if let Some(rp) = from_replica {
+                rp
+            } else if let Some(b) = p.properties.git_repo.as_acquired()
+                && (b.worker_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
+                    || (is_local && b.worker_id.is_local())
+                    || requested_wid.is_none())
+            {
+                b.path.clone()
+            } else {
+                return Err(WireError::new(
+                    WireErrorCode::NotFound,
+                    format!(
+                        "project '{project_id}' has no workspace path recorded on node '{target_label}'"
+                    ),
+                ));
+            }
+        } else {
+            return Err(WireError::new(
+                WireErrorCode::NotFound,
+                format!("project '{project_id}' not found and no workspace_path supplied"),
+            ));
+        };
+
+        Ok((resolved_wid, target_label, is_local, resolved_path))
     }
 
     /// Idempotently install Chromium, Linux virtual display/AT-SPI (`Xvfb`), and `trycua/cua`
@@ -3794,6 +3958,54 @@ impl AnvilRuntime {
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
                     ),
+                }
+            }
+            ClientRequest::InspectWorkspaceFsTree {
+                project_id,
+                worker_id,
+                workspace_path,
+                worktree_path,
+                include_worktrees,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match self
+                    .inspect_workspace_fs_tree(
+                        &pid,
+                        worker_id.as_deref(),
+                        workspace_path.as_deref(),
+                        worktree_path.as_deref(),
+                        include_worktrees,
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::WorkspaceFsTree(resp))
+                    }
+                    Err(err) => DaemonWireFrame::err(req_id, err),
+                }
+            }
+            ClientRequest::InspectWorkspaceFileDiff {
+                project_id,
+                worker_id,
+                workspace_path,
+                worktree_path,
+                path,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match self
+                    .inspect_workspace_file_diff(
+                        &pid,
+                        worker_id.as_deref(),
+                        workspace_path.as_deref(),
+                        worktree_path.as_deref(),
+                        &path,
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::WorkspaceFileDiff(resp))
+                    }
+                    Err(err) => DaemonWireFrame::err(req_id, err),
                 }
             }
             ClientRequest::EnqueueWork {
@@ -7523,6 +7735,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::BindWorkspace { .. }
             | ClientRequest::InitScratchWorkspace { .. }
             | ClientRequest::SyncProjectWorkspace { .. }
+            | ClientRequest::InspectWorkspaceFsTree { .. }
+            | ClientRequest::InspectWorkspaceFileDiff { .. }
             | ClientRequest::EnqueueWork { .. }
             | ClientRequest::SteerWork { .. }
             | ClientRequest::CancelWork { .. }

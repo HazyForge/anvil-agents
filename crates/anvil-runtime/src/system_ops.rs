@@ -23,6 +23,7 @@ use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, BrowserHandoffSessionDto,
     BrowserStackInstallRequest, NodeId, NodePlatform, OpsCallerPrincipal, OpsCodeExecRequest,
     OpsCodeLanguage, OpsCodeNodeResult, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
+    PeerFsDiffRequest, PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse,
     PeerOpsWsServerFrame, RemoteMcpToolSpec,
 };
 use anvil_tools::{
@@ -219,6 +220,42 @@ pub trait PeerOpsPort: Send + Sync {
             message: format!(
                 "PeerOpsPort::call_peer_browser_rpc is not attached on this standalone runtime (target '{target_node_label}')"
             ),
+        }
+    }
+
+    /// Inspect a workspace's read-only file tree and git worktrees on a remote peer (`POST /v1/peer/fs/tree`).
+    async fn inspect_peer_fs_tree(
+        &self,
+        _target_node_id: &str,
+        target_node_label: &str,
+        request: PeerFsTreeRequest,
+    ) -> PeerFsTreeResponse {
+        PeerFsTreeResponse {
+            ok: false,
+            resolved_path: request.path.clone(),
+            active_workspace_path: request.path,
+            entries: Vec::new(),
+            worktrees: Vec::new(),
+            fingerprint: std::collections::BTreeMap::new(),
+            error: Some(format!(
+                "PeerOpsPort::inspect_peer_fs_tree is not attached on this standalone runtime (target '{target_node_label}')"
+            )),
+        }
+    }
+
+    /// Inspect a single file's read-only visual diff inside a workspace on a remote peer (`POST /v1/peer/fs/diff`).
+    async fn inspect_peer_fs_diff(
+        &self,
+        _target_node_id: &str,
+        target_node_label: &str,
+        _request: PeerFsDiffRequest,
+    ) -> PeerFsDiffResponse {
+        PeerFsDiffResponse {
+            ok: false,
+            diff: None,
+            error: Some(format!(
+                "PeerOpsPort::inspect_peer_fs_diff is not attached on this standalone runtime (target '{target_node_label}')"
+            )),
         }
     }
 }

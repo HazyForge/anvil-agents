@@ -7,8 +7,9 @@ use std::sync::Arc;
 use anvil_protocol::{
     BrowserHandoffInput, ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface,
     DaemonWireFrame, PeerBrowserRpcRequest, PeerEventsResponse, PeerForwardRequest,
-    PeerForwardResponse, PeerFsApplyRequest, PeerFsApplyResponse, PeerFsExportRequest,
-    PeerFsExportResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
+    PeerForwardResponse, PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest,
+    PeerFsDiffResponse, PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest,
+    PeerFsTreeResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerVoteRequest, SubscriptionTopic, WireError,
     WireErrorCode,
@@ -144,6 +145,9 @@ pub fn build_http_router(state: HttpState) -> Router {
             "/v1/peer/fs/apply",
             post(peer_fs_apply).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
+        // Peer-to-peer read-only workspace FS tree, git worktrees, and visual diff inspection
+        .route("/v1/peer/fs/tree", post(peer_fs_tree))
+        .route("/v1/peer/fs/diff", post(peer_fs_diff))
         .layer(cors)
         .with_state(Arc::new(state))
 }
@@ -1485,4 +1489,52 @@ async fn peer_fs_apply(
             )
         }
     }
+}
+
+async fn peer_fs_tree(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerFsTreeRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let body = match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_tree(&req)).await {
+        Ok(resp) => resp,
+        Err(err) => PeerFsTreeResponse {
+            ok: false,
+            resolved_path: String::new(),
+            active_workspace_path: String::new(),
+            entries: Vec::new(),
+            worktrees: Vec::new(),
+            fingerprint: std::collections::BTreeMap::new(),
+            error: Some(format!("fs tree inspection panicked: {err}")),
+        },
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn peer_fs_diff(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerFsDiffRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let body = match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_diff(&req)).await {
+        Ok(resp) => resp,
+        Err(err) => PeerFsDiffResponse {
+            ok: false,
+            diff: None,
+            error: Some(format!("fs diff inspection panicked: {err}")),
+        },
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+    )
 }

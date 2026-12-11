@@ -322,6 +322,66 @@ pub struct ProjectSignalViz {
     pub tick: u64,
 }
 
+/// Per-node workspace checkout, worktrees, and live filesystem tree state for one project on one cluster node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectNodeWorkspaceViz {
+    /// Canonical node/worker key (`node-...` when attached, or `"local"` in standalone mode).
+    pub worker_id: String,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub verified_git: bool,
+    #[serde(default)]
+    pub host_offline: bool,
+    #[serde(default)]
+    pub fs_entries: Vec<FsTreeEntryViz>,
+    #[serde(default)]
+    pub fs_file_edit_seq: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub fs_diff_previews: BTreeMap<String, FileDiffPreviewViz>,
+    #[serde(default)]
+    pub fs_last_edit_paths: Vec<String>,
+    #[serde(default)]
+    pub fs_last_edit_seq: u64,
+    #[serde(default)]
+    pub fs_last_edit_tool: Option<String>,
+    #[serde(default)]
+    pub fs_last_edit_harness: Option<String>,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeViz>,
+    #[serde(default)]
+    pub staged_worktree_path: Option<String>,
+    #[serde(default)]
+    pub fs_entries_by_worktree: BTreeMap<String, Vec<FsTreeEntryViz>>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub sync_generation: u64,
+}
+
+impl ProjectNodeWorkspaceViz {
+    pub fn new(worker_id: impl Into<String>) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            workspace_path: None,
+            verified_git: false,
+            host_offline: false,
+            fs_entries: Vec::new(),
+            fs_file_edit_seq: BTreeMap::new(),
+            fs_diff_previews: BTreeMap::new(),
+            fs_last_edit_paths: Vec::new(),
+            fs_last_edit_seq: 0,
+            fs_last_edit_tool: None,
+            fs_last_edit_harness: None,
+            worktrees: Vec::new(),
+            staged_worktree_path: None,
+            fs_entries_by_worktree: BTreeMap::new(),
+            branch: None,
+            sync_generation: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectVizState {
     pub id: String,
@@ -422,6 +482,9 @@ pub struct ProjectVizState {
     /// Cluster node IDs/labels that currently hold a JIT-replicated checkout of this project.
     #[serde(default)]
     pub replicas: Vec<String>,
+    /// Per-node workspace checkout, worktrees, and live filesystem state keyed by canonical `worker_id`.
+    #[serde(default)]
+    pub node_workspaces: BTreeMap<String, ProjectNodeWorkspaceViz>,
 }
 
 /// Recent Just-In-Time peer-to-peer git bundle replication event between two cluster nodes.
@@ -1163,6 +1226,238 @@ impl IsoSceneEngine {
 
     pub fn set_daemon_topology(&mut self, topology: Option<DaemonTopologyViz>) {
         self.daemon_topology = topology.filter(|t| t.attached);
+        self.reconcile_topology_node_workspaces();
+    }
+
+    /// Canonicalize any raw `worker_id` (`"local"`, node label, or node ID) against live topology.
+    pub(crate) fn canonical_worker_key(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached) {
+            if (trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("local")
+                || trimmed.eq_ignore_ascii_case(&topo.node_id)
+                || (!topo.node_label.trim().is_empty()
+                    && trimmed.eq_ignore_ascii_case(&topo.node_label)))
+                && !topo.node_id.trim().is_empty()
+            {
+                return topo.node_id.clone();
+            }
+            if let Some(peer) = topo.peers.iter().find(|p| {
+                p.node_id.eq_ignore_ascii_case(trimmed)
+                    || (!p.label.trim().is_empty() && p.label.eq_ignore_ascii_case(trimmed))
+            }) {
+                return peer.node_id.clone();
+            }
+        }
+        if trimmed.is_empty() {
+            "local".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub(crate) fn fs_island_node_id(project_id: &str, worker_key: &str) -> String {
+        format!("fs:{project_id}@{worker_key}")
+    }
+
+    pub(crate) fn is_local_worker_key(&self, worker_key: &str) -> bool {
+        let w = worker_key.trim();
+        if w.is_empty() || w.eq_ignore_ascii_case("local") {
+            return true;
+        }
+        self.daemon_topology
+            .as_ref()
+            .filter(|t| t.attached)
+            .is_some_and(|t| {
+                w.eq_ignore_ascii_case(&t.node_id)
+                    || (!t.node_label.trim().is_empty() && w.eq_ignore_ascii_case(&t.node_label))
+            })
+    }
+
+    pub(crate) fn worker_display_label(&self, worker_key: &str) -> String {
+        let trimmed = worker_key.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+            return self
+                .daemon_topology
+                .as_ref()
+                .filter(|t| t.attached)
+                .map(|t| t.node_label.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local")
+                .to_string();
+        }
+        if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached) {
+            if topo.node_id.eq_ignore_ascii_case(trimmed)
+                || topo.node_label.eq_ignore_ascii_case(trimmed)
+            {
+                return if topo.node_label.trim().is_empty() {
+                    "local".to_string()
+                } else {
+                    topo.node_label.clone()
+                };
+            }
+            if let Some(peer) = topo.peers.iter().find(|p| {
+                p.node_id.eq_ignore_ascii_case(trimmed) || p.label.eq_ignore_ascii_case(trimmed)
+            }) && !peer.label.trim().is_empty()
+            {
+                return peer.label.clone();
+            }
+        }
+        if trimmed.starts_with("node-") && trimmed.len() > 13 {
+            return format!("{}…", &trimmed[..10]);
+        }
+        trimmed.to_string()
+    }
+
+    /// Deterministically ordered canonical node keys for `proj`'s equivalent Node Platform Islands.
+    /// Local node always sits in slot 0, followed by peers alphabetically by display label, so
+    /// islands NEVER flip physical positions when primary switches across nodes!
+    pub(crate) fn sorted_project_node_keys(&self, proj: &ProjectVizState) -> Vec<String> {
+        let mut keys: Vec<String> = proj.node_workspaces.keys().cloned().collect();
+        keys.sort_by(|a, b| {
+            let a_local = self.is_local_worker_key(a);
+            let b_local = self.is_local_worker_key(b);
+            let a_lbl = self.worker_display_label(a).to_ascii_lowercase();
+            let b_lbl = self.worker_display_label(b).to_ascii_lowercase();
+            b_local
+                .cmp(&a_local)
+                .then_with(|| a_lbl.cmp(&b_lbl))
+                .then_with(|| a.cmp(b))
+        });
+        keys
+    }
+
+    /// Return builder slots assigned to `worker_key` on `proj` (matching canonical node keys).
+    pub(crate) fn builder_slots_for_node(
+        &self,
+        proj: &ProjectVizState,
+        worker_key: &str,
+    ) -> Vec<BuilderSlotViz> {
+        let all = effective_builder_slots(proj);
+        let primary_key = self.canonical_worker_key(&proj.worker_id);
+        let target_key = self.canonical_worker_key(worker_key);
+        let mut matched: Vec<BuilderSlotViz> = all
+            .into_iter()
+            .filter(|slot| {
+                let slot_key = self.canonical_worker_key(&slot.worker_id);
+                if slot_key.eq_ignore_ascii_case(&target_key) {
+                    true
+                } else {
+                    // Fallback: if slot's worker_id doesn't match ANY known node_workspace key,
+                    // attach it to the project's primary node so no worker is ever stranded.
+                    !proj.node_workspaces.contains_key(&slot_key)
+                        && target_key.eq_ignore_ascii_case(&primary_key)
+                }
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            harness_sort_rank(&a.harness)
+                .cmp(&harness_sort_rank(&b.harness))
+                .then_with(|| a.harness.cmp(&b.harness))
+        });
+        matched
+    }
+
+    fn resolve_target_node_key(&self, proj: &ProjectVizState, worker_id: Option<&str>) -> String {
+        if let Some(raw) = worker_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let canon = self.canonical_worker_key(raw);
+            if proj.node_workspaces.contains_key(&canon) {
+                return canon;
+            }
+            if proj.node_workspaces.contains_key(raw) {
+                return raw.to_string();
+            }
+            return canon;
+        }
+        let primary = self.canonical_worker_key(&proj.worker_id);
+        if proj.node_workspaces.contains_key(&primary) {
+            return primary;
+        }
+        self.sorted_project_node_keys(proj)
+            .into_iter()
+            .next()
+            .unwrap_or(primary)
+    }
+
+    fn reconcile_topology_node_workspaces(&mut self) {
+        let Some(topo) = self.daemon_topology.clone().filter(|t| t.attached) else {
+            return;
+        };
+        let self_nid = topo.node_id.trim().to_string();
+        if self_nid.is_empty() {
+            return;
+        }
+        let mut rekeyed_anchors: Vec<(String, String)> = Vec::new();
+        for proj in &mut self.projects {
+            if let Some(local_ws) = proj.node_workspaces.remove("local") {
+                let target = proj
+                    .node_workspaces
+                    .entry(self_nid.clone())
+                    .or_insert_with(|| ProjectNodeWorkspaceViz::new(self_nid.clone()));
+                if target.workspace_path.is_none() {
+                    target.workspace_path = local_ws.workspace_path;
+                }
+                if target.fs_entries.is_empty() {
+                    target.fs_entries = local_ws.fs_entries;
+                    target.fs_file_edit_seq = local_ws.fs_file_edit_seq;
+                    target.fs_diff_previews = local_ws.fs_diff_previews;
+                    target.fs_last_edit_paths = local_ws.fs_last_edit_paths;
+                    target.fs_last_edit_seq = local_ws.fs_last_edit_seq;
+                    target.fs_last_edit_tool = local_ws.fs_last_edit_tool;
+                    target.fs_last_edit_harness = local_ws.fs_last_edit_harness;
+                }
+                if target.worktrees.is_empty() {
+                    target.worktrees = local_ws.worktrees;
+                    target.staged_worktree_path = local_ws.staged_worktree_path;
+                    target.fs_entries_by_worktree = local_ws.fs_entries_by_worktree;
+                }
+                target.verified_git |= local_ws.verified_git;
+                rekeyed_anchors.push((
+                    Self::fs_island_node_id(&proj.id, "local"),
+                    Self::fs_island_node_id(&proj.id, &self_nid),
+                ));
+            }
+            if proj.worker_id.eq_ignore_ascii_case("local") {
+                proj.worker_id = self_nid.clone();
+            }
+            for slot in proj.builder_slots.values_mut() {
+                if slot.worker_id.eq_ignore_ascii_case("local") {
+                    slot.worker_id = self_nid.clone();
+                } else if let Some(peer) = topo
+                    .peers
+                    .iter()
+                    .find(|p| p.label.eq_ignore_ascii_case(&slot.worker_id))
+                {
+                    slot.worker_id = peer.node_id.clone();
+                }
+            }
+            // Refresh live online/offline status for known peer node islands
+            for (wkey, node_ws) in &mut proj.node_workspaces {
+                if wkey.eq_ignore_ascii_case(&self_nid) {
+                    node_ws.host_offline = false;
+                } else if let Some(peer) = topo
+                    .peers
+                    .iter()
+                    .find(|p| p.node_id.eq_ignore_ascii_case(wkey) || p.label.eq_ignore_ascii_case(wkey))
+                {
+                    node_ws.host_offline = !peer.online;
+                }
+            }
+        }
+        for (old_k, new_k) in rekeyed_anchors {
+            if let Some(pos) = self.node_anchors.remove(&old_k) {
+                self.node_anchors.entry(new_k.clone()).or_insert(pos);
+            }
+            if self.manually_dragged_nodes.remove(&old_k) {
+                self.manually_dragged_nodes.insert(new_k.clone());
+            }
+            if let Some(f) = self.fs_folded_by_project.remove(&old_k) {
+                self.fs_folded_by_project.entry(new_k.clone()).or_insert(f);
+            }
+            if let Some(s) = self.worktree_scroll_by_project.remove(&old_k) {
+                self.worktree_scroll_by_project.entry(new_k).or_insert(s);
+            }
+        }
     }
 
     /// Replace live per-building LLM model overrides and the control-plane default model.
@@ -1283,49 +1578,112 @@ impl IsoSceneEngine {
     }
 
     pub fn toggle_fs_folder(&mut self, project_id: &str, folder_path: &str) {
+        self.toggle_fs_folder_for(project_id, None, folder_path);
+    }
+
+    pub fn toggle_fs_folder_for(
+        &mut self,
+        project_id: &str,
+        worker_id: Option<&str>,
+        folder_path: &str,
+    ) {
         let norm = normalize_rel_path(folder_path, None).unwrap_or_default();
-        let set = self
-            .fs_folded_by_project
-            .entry(project_id.to_string())
-            .or_default();
+        let wkey = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| self.resolve_target_node_key(p, worker_id))
+            .unwrap_or_else(|| self.canonical_worker_key(worker_id.unwrap_or("local")));
+        let island_key = Self::fs_island_node_id(project_id, &wkey);
+        let set = self.fs_folded_by_project.entry(island_key).or_default();
         if !set.remove(&norm) {
             set.insert(norm);
         }
     }
 
     pub fn set_fs_fold_all(&mut self, project_id: &str, folded: bool) {
-        let set = self
-            .fs_folded_by_project
-            .entry(project_id.to_string())
-            .or_default();
+        self.set_fs_fold_all_for(project_id, None, folded);
+    }
+
+    pub fn set_fs_fold_all_for(
+        &mut self,
+        project_id: &str,
+        worker_id: Option<&str>,
+        folded: bool,
+    ) {
+        let (island_key, dir_paths) = if let Some(proj) = self.projects.iter().find(|p| p.id == project_id) {
+            let wkey = self.resolve_target_node_key(proj, worker_id);
+            let ik = Self::fs_island_node_id(project_id, &wkey);
+            let entries = proj
+                .node_workspaces
+                .get(&wkey)
+                .map(|nw| nw.fs_entries.as_slice())
+                .unwrap_or(proj.fs_entries.as_slice());
+            let dirs: Vec<String> = entries
+                .iter()
+                .filter(|e| e.is_dir && !e.path.is_empty())
+                .map(|e| e.path.clone())
+                .collect();
+            (ik, dirs)
+        } else {
+            let wkey = self.canonical_worker_key(worker_id.unwrap_or("local"));
+            (Self::fs_island_node_id(project_id, &wkey), Vec::new())
+        };
+        let set = self.fs_folded_by_project.entry(island_key).or_default();
         set.clear();
-        if folded
-            && let Some(proj) = self.projects.iter().find(|p| p.id == project_id)
-        {
-            let mut added_subdir = false;
-            for entry in &proj.fs_entries {
-                if entry.is_dir && !entry.path.is_empty() {
-                    set.insert(entry.path.clone());
-                    added_subdir = true;
-                }
-            }
-            if !added_subdir {
+        if folded {
+            if dir_paths.is_empty() {
                 set.insert(String::new());
+            } else {
+                for d in dir_paths {
+                    set.insert(d);
+                }
             }
         }
     }
 
     pub fn fs_diff_preview(&self, project_id: &str, path: &str) -> Option<&FileDiffPreviewViz> {
+        self.fs_diff_preview_for(project_id, None, path)
+    }
+
+    pub fn fs_diff_preview_for(
+        &self,
+        project_id: &str,
+        worker_id: Option<&str>,
+        path: &str,
+    ) -> Option<&FileDiffPreviewViz> {
         let norm = normalize_rel_path(path, None)?;
-        self.projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .and_then(|p| p.fs_diff_previews.get(&norm))
+        let proj = self.projects.iter().find(|p| p.id == project_id)?;
+        let wkey = self.resolve_target_node_key(proj, worker_id);
+        proj.node_workspaces
+            .get(&wkey)
+            .and_then(|nw| nw.fs_diff_previews.get(&norm))
+            .or_else(|| proj.fs_diff_previews.get(&norm))
     }
 
     /// Return the currently staged git worktree path for `project_id`, if any.
     pub fn staged_worktree_path(&self, project_id: &str) -> Option<String> {
+        self.staged_worktree_path_for(project_id, None)
+    }
+
+    pub fn staged_worktree_path_for(
+        &self,
+        project_id: &str,
+        worker_id: Option<&str>,
+    ) -> Option<String> {
         let proj = self.projects.iter().find(|p| p.id == project_id)?;
+        let wkey = self.resolve_target_node_key(proj, worker_id);
+        if let Some(node_ws) = proj.node_workspaces.get(&wkey) {
+            let list = effective_node_worktrees(&proj.id, node_ws);
+            if list.is_empty() {
+                return node_ws
+                    .staged_worktree_path
+                    .clone()
+                    .or_else(|| node_ws.workspace_path.clone());
+            }
+            let idx = effective_node_staged_worktree_index(node_ws, &list);
+            return Some(list[idx].path.clone());
+        }
         let list = effective_worktrees(proj);
         if list.is_empty() {
             return proj.staged_worktree_path.clone().or_else(|| proj.workspace_path.clone());
@@ -1334,31 +1692,63 @@ impl IsoSceneEngine {
         Some(list[idx].path.clone())
     }
 
-    /// Select and stage a specific git worktree onto `project_id`'s FS Island stage.
+    /// Select and stage a specific git worktree onto `project_id`'s node island stage.
     /// Returns the newly staged canonical worktree path if found.
     pub fn select_worktree(&mut self, project_id: &str, worktree_path: &str) -> Option<String> {
+        self.select_worktree_for(project_id, None, worktree_path)
+    }
+
+    pub fn select_worktree_for(
+        &mut self,
+        project_id: &str,
+        worker_id: Option<&str>,
+        worktree_path: &str,
+    ) -> Option<String> {
         let slot_idx = self.projects.iter().position(|p| p.id == project_id)?;
+        let wkey = self.resolve_target_node_key(&self.projects[slot_idx], worker_id);
+        let primary_key = self.canonical_worker_key(&self.projects[slot_idx].worker_id);
         let (target_path, target_idx, total) = {
             let proj = &self.projects[slot_idx];
-            let list = effective_worktrees(proj);
-            let idx = list.iter().position(|w| w.path == worktree_path)?;
-            (list[idx].path.clone(), idx, list.len())
+            if let Some(node_ws) = proj.node_workspaces.get(&wkey) {
+                let list = effective_node_worktrees(&proj.id, node_ws);
+                let idx = list.iter().position(|w| w.path == worktree_path)?;
+                (list[idx].path.clone(), idx, list.len())
+            } else {
+                let list = effective_worktrees(proj);
+                let idx = list.iter().position(|w| w.path == worktree_path)?;
+                (list[idx].path.clone(), idx, list.len())
+            }
         };
 
         {
             let proj = &mut self.projects[slot_idx];
-            let changed = proj.staged_worktree_path.as_deref() != Some(target_path.as_str());
-            proj.staged_worktree_path = Some(target_path.clone());
-            if let Some(cached) = proj.fs_entries_by_worktree.get(&target_path).cloned() {
-                proj.fs_entries = cached;
-            } else if changed && proj.workspace_path.as_deref() != Some(target_path.as_str()) {
-                proj.fs_entries.clear();
+            if let Some(node_ws) = proj.node_workspaces.get_mut(&wkey) {
+                let changed = node_ws.staged_worktree_path.as_deref() != Some(target_path.as_str());
+                node_ws.staged_worktree_path = Some(target_path.clone());
+                if let Some(cached) = node_ws.fs_entries_by_worktree.get(&target_path).cloned() {
+                    node_ws.fs_entries = cached;
+                } else if changed && node_ws.workspace_path.as_deref() != Some(target_path.as_str()) {
+                    node_ws.fs_entries.clear();
+                }
+                if wkey == primary_key {
+                    proj.staged_worktree_path = node_ws.staged_worktree_path.clone();
+                    proj.fs_entries = node_ws.fs_entries.clone();
+                }
+            } else {
+                let changed = proj.staged_worktree_path.as_deref() != Some(target_path.as_str());
+                proj.staged_worktree_path = Some(target_path.clone());
+                if let Some(cached) = proj.fs_entries_by_worktree.get(&target_path).cloned() {
+                    proj.fs_entries = cached;
+                } else if changed && proj.workspace_path.as_deref() != Some(target_path.as_str()) {
+                    proj.fs_entries.clear();
+                }
             }
         }
 
+        let island_key = Self::fs_island_node_id(project_id, &wkey);
         let scroll = self
             .worktree_scroll_by_project
-            .entry(project_id.to_string())
+            .entry(island_key)
             .or_insert(0);
         keep_worktree_in_view(
             scroll,
@@ -1366,25 +1756,44 @@ impl IsoSceneEngine {
             total,
             crate::floor_layout::MAX_VISIBLE_WORKTREES,
         );
-        self.ensure_fs_anchor(slot_idx, project_id);
+        self.ensure_node_fs_anchor(slot_idx, project_id, &wkey);
         Some(target_path)
     }
 
     /// Step the staged git worktree selection up (`delta < 0`) or down (`delta > 0`) on the 3D board.
-    /// Returns the newly staged worktree path.
     pub fn step_worktree(&mut self, project_id: &str, delta: i32) -> Option<String> {
+        self.step_worktree_for(project_id, None, delta)
+    }
+
+    pub fn step_worktree_for(
+        &mut self,
+        project_id: &str,
+        worker_id: Option<&str>,
+        delta: i32,
+    ) -> Option<String> {
         let slot_idx = self.projects.iter().position(|p| p.id == project_id)?;
+        let wkey = self.resolve_target_node_key(&self.projects[slot_idx], worker_id);
         let target_path = {
             let proj = &self.projects[slot_idx];
-            let list = effective_worktrees(proj);
-            if list.is_empty() {
-                return None;
+            if let Some(node_ws) = proj.node_workspaces.get(&wkey) {
+                let list = effective_node_worktrees(&proj.id, node_ws);
+                if list.is_empty() {
+                    return None;
+                }
+                let cur = effective_node_staged_worktree_index(node_ws, &list);
+                let next = (cur as i64 + delta as i64).clamp(0, (list.len() - 1) as i64) as usize;
+                list[next].path.clone()
+            } else {
+                let list = effective_worktrees(proj);
+                if list.is_empty() {
+                    return None;
+                }
+                let cur = effective_staged_worktree_index(proj, &list);
+                let next = (cur as i64 + delta as i64).clamp(0, (list.len() - 1) as i64) as usize;
+                list[next].path.clone()
             }
-            let cur = effective_staged_worktree_index(proj, &list);
-            let next = (cur as i64 + delta as i64).clamp(0, (list.len() - 1) as i64) as usize;
-            list[next].path.clone()
         };
-        self.select_worktree(project_id, &target_path)
+        self.select_worktree_for(project_id, Some(&wkey), &target_path)
     }
 
     /// Build a [`crate::FloorPlacer`] populated with the true aggregate [`crate::IsoBounds`] of
@@ -1483,26 +1892,34 @@ impl IsoSceneEngine {
             }
         }
 
-        // 3. Active Filesystem Islands (including their current unfolded row depth!)
+        // 3. Active Per-Node Platform Islands (each node gets its own equivalent island with
+        //    mounted workers + optional unfolded FS tree depth!)
         let empty_folded = BTreeSet::new();
         for (slot_idx, proj) in self.projects.iter().enumerate() {
-            let has_fs = proj.workspace_path.is_some()
-                || !proj.fs_entries.is_empty()
-                || proj.git_repo_state == "acquired";
-            if !has_fs {
-                continue;
+            let node_keys = self.sorted_project_node_keys(proj);
+            for (island_idx, wkey) in node_keys.iter().enumerate() {
+                let Some(node_ws) = proj.node_workspaces.get(wkey) else {
+                    continue;
+                };
+                let fs_key = Self::fs_island_node_id(&proj.id, wkey);
+                if exclude_node_id == Some(fs_key.as_str()) {
+                    continue;
+                }
+                let folded = self
+                    .fs_folded_by_project
+                    .get(&fs_key)
+                    .unwrap_or(&empty_folded);
+                let worker_count = self.builder_slots_for_node(proj, wkey).len();
+                let local = crate::floor_layout::node_island_local_bounds(
+                    &proj.id,
+                    node_ws,
+                    worker_count,
+                    folded,
+                    self.show_fs_tree,
+                );
+                let anchor = self.node_fs_anchor_for(slot_idx, &proj.id, wkey, island_idx);
+                placer.add_occupied(fs_key, local.at_anchor(anchor));
             }
-            let fs_key = format!("fs:{}", proj.id);
-            if exclude_node_id == Some(fs_key.as_str()) {
-                continue;
-            }
-            let folded = self
-                .fs_folded_by_project
-                .get(&proj.id)
-                .unwrap_or(&empty_folded);
-            let local = crate::floor_layout::fs_island_local_bounds(proj, folded);
-            let anchor = self.fs_anchor_for(slot_idx, &proj.id);
-            placer.add_occupied(fs_key, local.at_anchor(anchor));
         }
 
         placer
@@ -1544,31 +1961,84 @@ impl IsoSceneEngine {
         chosen
     }
 
-    /// Ensure `fs:{project_id}` has a persisted, non-overlapping anchor beside its parent project.
-    /// If the island was auto-placed (not manually dragged) and its newly loaded tree expands into
-    /// a neighboring group, automatically nudges it to the closest clear spot.
-    pub(crate) fn ensure_fs_anchor(&mut self, slot_idx: usize, project_id: &str) -> IsoCoord {
-        let fs_key = format!("fs:{project_id}");
+    /// Ensure `fs:{project_id}@{worker_key}` has a persisted, non-overlapping anchor beside its parent project.
+    /// Places sibling node islands cleanly side-by-side along `+x` so each node's FS tree can fold/unfold
+    /// independently downward along `+y` without crowding sibling node islands!
+    pub(crate) fn ensure_node_fs_anchor(
+        &mut self,
+        slot_idx: usize,
+        project_id: &str,
+        worker_key: &str,
+    ) -> IsoCoord {
+        let fs_key = Self::fs_island_node_id(project_id, worker_key);
         let parent_key = format!("project:{slot_idx}");
         let empty_folded = BTreeSet::new();
-        let local = self
-            .projects
-            .get(slot_idx)
-            .map(|proj| {
-                let folded = self
-                    .fs_folded_by_project
-                    .get(&proj.id)
-                    .unwrap_or(&empty_folded);
-                crate::floor_layout::fs_island_local_bounds(proj, folded)
-            })
-            .unwrap_or_else(|| crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, 14.5, 12.0, 3.0));
+        let (local, island_idx, sibling_right_edge) = if let Some(proj) = self.projects.get(slot_idx) {
+            let sorted_keys = self.sorted_project_node_keys(proj);
+            let idx = sorted_keys
+                .iter()
+                .position(|k| k == worker_key)
+                .unwrap_or(0);
+            let local_b = proj
+                .node_workspaces
+                .get(worker_key)
+                .map(|nw| {
+                    let folded = self
+                        .fs_folded_by_project
+                        .get(&fs_key)
+                        .unwrap_or(&empty_folded);
+                    let worker_count = self.builder_slots_for_node(proj, worker_key).len();
+                    crate::floor_layout::node_island_local_bounds(
+                        &proj.id,
+                        nw,
+                        worker_count,
+                        folded,
+                        self.show_fs_tree,
+                    )
+                })
+                .unwrap_or_else(|| crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, 22.0, 14.0, 4.6));
+            let prev_right = if idx > 0 {
+                let prev_wkey = &sorted_keys[idx - 1];
+                let prev_fs_key = Self::fs_island_node_id(project_id, prev_wkey);
+                self.node_anchors.get(&prev_fs_key).copied().map(|pa| {
+                    let prev_w = proj
+                        .node_workspaces
+                        .get(prev_wkey)
+                        .map(|pnw| {
+                            let pf = self
+                                .fs_folded_by_project
+                                .get(&prev_fs_key)
+                                .unwrap_or(&empty_folded);
+                            let pwc = self.builder_slots_for_node(proj, prev_wkey).len();
+                            let (pw, _, _) = crate::floor_layout::node_island_dimensions(
+                                &proj.id,
+                                pnw,
+                                pwc,
+                                pf,
+                                self.show_fs_tree,
+                            );
+                            pw
+                        })
+                        .unwrap_or(26.0);
+                    IsoCoord::new(pa.x + prev_w + 3.5, pa.y, 0.0)
+                })
+            } else {
+                None
+            };
+            (local_b, idx, prev_right)
+        } else {
+            (
+                crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, 22.0, 14.0, 4.6),
+                0,
+                None,
+            )
+        };
 
         if let Some(existing) = self.node_anchors.get(&fs_key).copied() {
             if self.manually_dragged_nodes.contains(&fs_key) {
                 return existing;
             }
             let placer = self.build_floor_placer(Some(&fs_key), Some(&parent_key));
-            // Keep existing auto-placed anchor stable unless growth actually collides with a neighbor.
             if placer.is_free(existing, local, 0.5) {
                 return existing;
             }
@@ -1587,7 +2057,13 @@ impl IsoSceneEngine {
             &parent_key,
             crate::floor_layout::preferred_project_slot(slot_idx),
         );
-        let preferred = IsoCoord::new(pcell.x + 18.0, pcell.y + 15.0, 0.0);
+        let preferred = sibling_right_edge.unwrap_or_else(|| {
+            IsoCoord::new(
+                pcell.x + 18.5 + (island_idx as f64) * 30.0,
+                pcell.y + 3.0,
+                0.0,
+            )
+        });
         let placer = self.build_floor_placer(Some(&fs_key), Some(&parent_key));
         let chosen = placer.place(
             preferred,
@@ -1600,8 +2076,14 @@ impl IsoSceneEngine {
         chosen
     }
 
-    pub(crate) fn fs_anchor_for(&self, slot_idx: usize, project_id: &str) -> IsoCoord {
-        let fs_node_key = format!("fs:{project_id}");
+    pub(crate) fn node_fs_anchor_for(
+        &self,
+        slot_idx: usize,
+        project_id: &str,
+        worker_key: &str,
+        island_idx: usize,
+    ) -> IsoCoord {
+        let fs_node_key = Self::fs_island_node_id(project_id, worker_key);
         if let Some(coord) = self.node_anchors.get(&fs_node_key) {
             return *coord;
         }
@@ -1610,7 +2092,11 @@ impl IsoSceneEngine {
             &proj_node_key,
             crate::floor_layout::preferred_project_slot(slot_idx),
         );
-        IsoCoord::new(pcell.x + 18.0, pcell.y + 15.0, 0.0)
+        IsoCoord::new(
+            pcell.x + 18.5 + (island_idx as f64) * 30.0,
+            pcell.y + 3.0,
+            0.0,
+        )
     }
 
     pub fn snap_step(&self) -> f64 {
@@ -1632,19 +2118,18 @@ impl IsoSceneEngine {
         for slot_idx in 0..total_slots {
             self.ensure_project_anchor(slot_idx);
         }
-        let fs_targets: Vec<(usize, String)> = self
+        let fs_targets: Vec<(usize, String, String)> = self
             .projects
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
-                p.workspace_path.is_some()
-                    || !p.fs_entries.is_empty()
-                    || p.git_repo_state == "acquired"
+            .flat_map(|(idx, p)| {
+                self.sorted_project_node_keys(p)
+                    .into_iter()
+                    .map(move |wkey| (idx, p.id.clone(), wkey))
             })
-            .map(|(idx, p)| (idx, p.id.clone()))
             .collect();
-        for (slot_idx, pid) in fs_targets {
-            self.ensure_fs_anchor(slot_idx, &pid);
+        for (slot_idx, pid, wkey) in fs_targets {
+            self.ensure_node_fs_anchor(slot_idx, &pid, &wkey);
         }
     }
 
@@ -1659,9 +2144,17 @@ impl IsoSceneEngine {
         let node_id = if node_id == "ingress" { "history" } else { node_id };
         let current = if let Some(c) = self.node_anchors.get(node_id).copied() {
             c
-        } else if let Some(pid) = node_id.strip_prefix("fs:") {
+        } else if let Some(rest) = node_id.strip_prefix("fs:") {
+            let (pid, wkey) = if let Some((p, w)) = rest.split_once('@') {
+                (p, w.to_string())
+            } else {
+                let p = self.projects.iter().find(|pr| pr.id == rest)?;
+                (rest, self.resolve_target_node_key(p, None))
+            };
             let slot_idx = self.projects.iter().position(|p| p.id == pid)?;
-            self.fs_anchor_for(slot_idx, pid)
+            let sorted = self.sorted_project_node_keys(&self.projects[slot_idx]);
+            let island_idx = sorted.iter().position(|k| k == &wkey).unwrap_or(0);
+            self.node_fs_anchor_for(slot_idx, pid, &wkey, island_idx)
         } else if let Some(idx_str) = node_id.strip_prefix("project:") {
             let slot_idx: usize = idx_str.parse().ok()?;
             crate::floor_layout::preferred_project_slot(slot_idx)
@@ -2632,6 +3125,7 @@ impl IsoSceneEngine {
                         fs_entries_by_worktree: BTreeMap::new(),
                         desired_worktree_limit: default_desired_worktree_limit(),
                         replicas: Vec::new(),
+                        node_workspaces: BTreeMap::new(),
                     });
                     let slot = self.projects.len() - 1;
                     self.ensure_project_anchor(slot);
@@ -2911,15 +3405,11 @@ impl IsoSceneEngine {
                 builder_paused,
                 desired_worktree_limit,
             } => {
-                let local_node_id = self
-                    .daemon_topology
-                    .as_ref()
-                    .filter(|t| t.attached && !t.node_id.is_empty())
-                    .map(|t| t.node_id.clone());
+                let canonical_wid = self.canonical_worker_key(&worker_id);
                 let proj = self.ensure_project(&project_id, tick);
                 let prev_ws = proj.workspace_path.clone();
                 proj.git_repo_state = git_repo_state.clone();
-                proj.worker_id = worker_id;
+                proj.worker_id = canonical_wid.clone();
                 proj.workspace_path = workspace_path.clone();
                 proj.verified_git = verified_git;
                 proj.builder_harness = preferred_harness;
@@ -2943,28 +3433,52 @@ impl IsoSceneEngine {
                         }
                     }
                 }
+                let node_has_workspace = git_repo_state == "acquired"
+                    || git_repo_state == "host_offline"
+                    || workspace_path.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if node_has_workspace {
+                    let node_ws = proj
+                        .node_workspaces
+                        .entry(canonical_wid.clone())
+                        .or_insert_with(|| ProjectNodeWorkspaceViz::new(canonical_wid.clone()));
+                    let prev_node_ws = node_ws.workspace_path.clone();
+                    if let Some(ref new_ws) = workspace_path
+                        && !new_ws.trim().is_empty()
+                    {
+                        node_ws.workspace_path = Some(new_ws.clone());
+                        for wt in &mut node_ws.worktrees {
+                            wt.is_active_workspace = wt.path == *new_ws;
+                        }
+                        if node_ws.staged_worktree_path.is_none()
+                            || node_ws.staged_worktree_path == prev_node_ws
+                        {
+                            node_ws.staged_worktree_path = Some(new_ws.clone());
+                            if let Some(cached) = node_ws.fs_entries_by_worktree.get(new_ws).cloned()
+                            {
+                                node_ws.fs_entries = cached;
+                            }
+                        }
+                    }
+                    node_ws.verified_git |= verified_git;
+                    node_ws.host_offline = git_repo_state == "host_offline";
+                }
                 if git_repo_state == "host_offline" {
                     proj.builder_status = "host_offline".to_string();
                     proj.builder_active_tool = None;
                     for slot in proj.builder_slots.values_mut() {
-                        if slot.worker_id == proj.worker_id || slot.worker_id == "local" {
+                        if slot.worker_id == canonical_wid || slot.worker_id == "local" {
                             slot.status = "host_offline".to_string();
                             slot.active_tool = None;
                         }
                     }
                 } else if git_repo_state == "acquired" {
-                    let canonical_wid = if proj.worker_id.trim().eq_ignore_ascii_case("local") {
-                        local_node_id.unwrap_or_else(|| proj.worker_id.clone())
-                    } else {
-                        proj.worker_id.clone()
-                    };
                     if !canonical_wid.trim().is_empty()
                         && !proj
                             .replicas
                             .iter()
                             .any(|r| r.eq_ignore_ascii_case(&canonical_wid))
                     {
-                        proj.replicas.push(canonical_wid);
+                        proj.replicas.push(canonical_wid.clone());
                     }
                     if matches!(proj.builder_status.as_str(), "unbound" | "host_offline") {
                         proj.builder_status = "idle".to_string();
@@ -2990,13 +3504,10 @@ impl IsoSceneEngine {
                     format!("git_repo={git_repo_state}")
                 });
                 proj.last_touched_tick = tick;
-                let has_fs = proj.workspace_path.is_some()
-                    || !proj.fs_entries.is_empty()
-                    || proj.git_repo_state == "acquired";
-                if has_fs
+                if node_has_workspace
                     && let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id)
                 {
-                    self.ensure_fs_anchor(slot_idx, &project_id);
+                    self.ensure_node_fs_anchor(slot_idx, &project_id, &canonical_wid);
                 }
             }
             VizEvent::BuilderThreadUpdated {
@@ -3010,6 +3521,8 @@ impl IsoSceneEngine {
                 active_tool,
                 rolling_summary,
             } => {
+                let canonical_wid = self.canonical_worker_key(&worker_id);
+                let mut ensure_anchor_wkey: Option<String> = None;
                 let proj = self.ensure_project(&project_id, tick);
                 if ownership == "external" {
                     if !proj.external_threads.iter().any(|t| t == &thread_id) {
@@ -3017,7 +3530,7 @@ impl IsoSceneEngine {
                     }
                 } else {
                     let slot_h = normalize_harness_key(&harness);
-                    proj.worker_id = worker_id.clone();
+                    proj.worker_id = canonical_wid.clone();
                     proj.builder_harness = slot_h.clone();
                     if !model.trim().is_empty() {
                         proj.builder_model = model.clone();
@@ -3029,7 +3542,7 @@ impl IsoSceneEngine {
                         proj.builder_summary = rolling_summary.clone();
                     }
                     let slot = ensure_builder_slot(proj, &slot_h, tick);
-                    slot.worker_id = worker_id;
+                    slot.worker_id = canonical_wid.clone();
                     if !model.trim().is_empty() {
                         slot.model = model;
                     }
@@ -3041,8 +3554,27 @@ impl IsoSceneEngine {
                     }
                     slot.last_active_tick = tick;
                     proj.last_event_note = Some(format!("{slot_h}: {status}"));
+                    if !proj.node_workspaces.is_empty()
+                        || proj.git_repo_state == "acquired"
+                        || proj.git_repo_state == "host_offline"
+                        || status != "unbound"
+                    {
+                        let nw = proj
+                            .node_workspaces
+                            .entry(canonical_wid.clone())
+                            .or_insert_with(|| ProjectNodeWorkspaceViz::new(canonical_wid.clone()));
+                        if status == "host_offline" {
+                            nw.host_offline = true;
+                        }
+                        ensure_anchor_wkey = Some(canonical_wid);
+                    }
                 }
                 proj.last_touched_tick = tick;
+                if let Some(wkey) = ensure_anchor_wkey
+                    && let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id)
+                {
+                    self.ensure_node_fs_anchor(slot_idx, &project_id, &wkey);
+                }
             }
             VizEvent::BuilderToolActivity {
                 project_id,
@@ -3113,6 +3645,22 @@ impl IsoSceneEngine {
                                 &[],
                                 tick,
                             );
+                            let slot_wkey = proj
+                                .builder_slots
+                                .get(&slot_h)
+                                .map(|s| s.worker_id.clone())
+                                .unwrap_or_else(|| proj.worker_id.clone());
+                            if let Some(node_ws) = proj.node_workspaces.get_mut(&slot_wkey) {
+                                apply_node_fs_file_edits(
+                                    node_ws,
+                                    &slot_h,
+                                    &tool_name,
+                                    &inferred,
+                                    &statuses,
+                                    &[],
+                                    tick,
+                                );
+                            }
                         }
                     }
                 }
@@ -3128,9 +3676,10 @@ impl IsoSceneEngine {
                 prompt_preview,
                 disposition,
             } => {
+                let canonical_wid = self.canonical_worker_key(&worker_id);
                 let proj = self.ensure_project(&project_id, tick);
                 let slot_h = normalize_harness_key(&harness);
-                proj.worker_id = worker_id.clone();
+                proj.worker_id = canonical_wid.clone();
                 proj.builder_harness = slot_h.clone();
                 if !model.trim().is_empty() {
                     proj.builder_model = model.clone();
@@ -3138,7 +3687,7 @@ impl IsoSceneEngine {
                 proj.builder_status = "busy".to_string();
                 {
                     let slot = ensure_builder_slot(proj, &slot_h, tick);
-                    slot.worker_id = worker_id.clone();
+                    slot.worker_id = canonical_wid.clone();
                     if !model.trim().is_empty() {
                         slot.model = model.clone();
                     }
@@ -3148,13 +3697,23 @@ impl IsoSceneEngine {
                     }
                     slot.last_active_tick = tick;
                 }
+                if !proj.node_workspaces.is_empty() || proj.git_repo_state == "acquired" {
+                    proj.node_workspaces
+                        .entry(canonical_wid.clone())
+                        .or_insert_with(|| ProjectNodeWorkspaceViz::new(canonical_wid.clone()));
+                }
                 proj.last_event_note = Some(format!("feed ({mode}) → {slot_h}"));
                 proj.last_touched_tick = tick;
+                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id)
+                    && self.projects[slot_idx].node_workspaces.contains_key(&canonical_wid)
+                {
+                    self.ensure_node_fs_anchor(slot_idx, &project_id, &canonical_wid);
+                }
                 self.feeder_flows.push(FeederFlowViz {
                     id: format!("feed_{project_id}_{tick}"),
                     project_id,
                     direction: "feed".to_string(),
-                    worker_id,
+                    worker_id: canonical_wid,
                     harness: slot_h,
                     model: Some(model),
                     mode_or_reason: format!("{mode} ({disposition})"),
@@ -3173,14 +3732,19 @@ impl IsoSceneEngine {
                 reason,
                 delta_preview,
             } => {
+                let canonical_wid = if worker_id.trim().is_empty() {
+                    String::new()
+                } else {
+                    self.canonical_worker_key(&worker_id)
+                };
                 let slot_h = normalize_harness_key(&harness);
                 let model = {
                     let proj = self.ensure_project(&project_id, tick);
                     let settled = reason.contains("settled") || reason.contains("idle");
                     let slot_model = {
                         let slot = ensure_builder_slot(proj, &slot_h, tick);
-                        if !worker_id.trim().is_empty() {
-                            slot.worker_id = worker_id.clone();
+                        if !canonical_wid.is_empty() {
+                            slot.worker_id = canonical_wid.clone();
                         }
                         if settled {
                             slot.status = "idle".to_string();
@@ -3208,7 +3772,11 @@ impl IsoSceneEngine {
                     id: format!("chk_{project_id}_{tick}"),
                     project_id,
                     direction: "checkpoint".to_string(),
-                    worker_id,
+                    worker_id: if canonical_wid.is_empty() {
+                        worker_id
+                    } else {
+                        canonical_wid
+                    },
                     harness: slot_h,
                     model: Some(model),
                     mode_or_reason: reason,
@@ -3238,6 +3806,11 @@ impl IsoSceneEngine {
                 context_policy,
                 note,
             } => {
+                let canonical_wid = if worker_id.trim().is_empty() {
+                    String::new()
+                } else {
+                    self.canonical_worker_key(&worker_id)
+                };
                 let proj = self.ensure_project(&project_id, tick);
                 proj.stack_revision = stack_revision;
                 proj.active_lease_id = Some(lease_id.clone());
@@ -3259,8 +3832,8 @@ impl IsoSceneEngine {
                 };
                 {
                     let slot = ensure_builder_slot(proj, &slot_h, tick);
-                    if !worker_id.trim().is_empty() {
-                        slot.worker_id = worker_id;
+                    if !canonical_wid.is_empty() {
+                        slot.worker_id = canonical_wid.clone();
                     }
                     if !thread_id.trim().is_empty() {
                         slot.thread_id = Some(thread_id);
@@ -3300,6 +3873,25 @@ impl IsoSceneEngine {
                         slot.status = "idle".to_string();
                     }
                 }
+                let lease_wkey = if !canonical_wid.is_empty() {
+                    canonical_wid
+                } else {
+                    proj.worker_id.clone()
+                };
+                if !lease_wkey.trim().is_empty() {
+                    let nw = proj
+                        .node_workspaces
+                        .entry(lease_wkey.clone())
+                        .or_insert_with(|| ProjectNodeWorkspaceViz::new(lease_wkey.clone()));
+                    if nw.workspace_path.is_none()
+                        && let Some(ref wt_p) = proj
+                            .builder_slots
+                            .get(&slot_h)
+                            .and_then(|s| s.worktree_path.clone())
+                    {
+                        nw.workspace_path = Some(wt_p.clone());
+                    }
+                }
                 if matches!(state.as_str(), "settled" | "released")
                     && !proj.builder_slots.values().any(|s| s.status == "busy")
                 {
@@ -3315,6 +3907,11 @@ impl IsoSceneEngine {
                     "{slot_h} lease {state} [{claimed_txt}] r{stack_revision}"
                 ));
                 proj.last_touched_tick = tick;
+                if !lease_wkey.trim().is_empty()
+                    && let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id)
+                {
+                    self.ensure_node_fs_anchor(slot_idx, &project_id, &lease_wkey);
+                }
             }
             VizEvent::SpecialistAgentUpdated {
                 project_id,
@@ -3680,79 +4277,141 @@ impl IsoSceneEngine {
             }
             VizEvent::WorkspaceTreeSnapshot {
                 project_id,
+                worker_id,
                 workspace_path,
                 entries,
             } => {
-                let proj = self.ensure_project(&project_id, tick);
+                let explicit_wkey = worker_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|w| self.canonical_worker_key(w));
                 let ws_key = workspace_path.trim().to_string();
-                if !ws_key.is_empty() {
-                    if proj.workspace_path.is_none() {
-                        proj.workspace_path = Some(ws_key.clone());
-                    }
-                    if proj.git_repo_state == "missing" {
-                        proj.git_repo_state = "acquired".to_string();
-                    }
-                }
-                let base_hint = if !ws_key.is_empty() {
-                    Some(ws_key.as_str())
-                } else {
-                    proj.workspace_path.as_deref()
-                };
-                let mut normalized: Vec<FsTreeEntryViz> = Vec::with_capacity(entries.len());
-                let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
-                for mut e in entries {
-                    let Some(norm) = normalize_rel_path(&e.path, base_hint) else {
-                        continue;
-                    };
-                    if norm.is_empty() {
-                        continue;
-                    }
-                    e.path = norm.clone();
-                    if e.is_dir {
-                        seen_dirs.insert(norm);
-                    } else {
-                        for anc in ancestor_dirs(&norm) {
-                            if !anc.is_empty() && seen_dirs.insert(anc.clone()) {
-                                normalized.push(FsTreeEntryViz {
-                                    path: anc,
-                                    is_dir: true,
-                                    status: "clean".to_string(),
-                                    added_lines: 0,
-                                    removed_lines: 0,
-                                });
+                let resolved_wkey = {
+                    let proj = self.ensure_project(&project_id, tick);
+                    let wkey = explicit_wkey
+                        .or_else(|| {
+                            if ws_key.is_empty() {
+                                None
+                            } else {
+                                proj.node_workspaces.iter().find_map(|(k, nw)| {
+                                    (nw.workspace_path.as_deref() == Some(ws_key.as_str())
+                                        || nw.worktrees.iter().any(|w| w.path == ws_key))
+                                    .then(|| k.clone())
+                                })
                             }
+                        })
+                        .unwrap_or_else(|| proj.worker_id.clone());
+                    wkey
+                };
+                let canonical_wkey = self.canonical_worker_key(&resolved_wkey);
+                let primary_wkey = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| self.canonical_worker_key(&p.worker_id))
+                    .unwrap_or_else(|| canonical_wkey.clone());
+
+                {
+                    let proj = self.ensure_project(&project_id, tick);
+                    if !ws_key.is_empty() {
+                        if proj.workspace_path.is_none() {
+                            proj.workspace_path = Some(ws_key.clone());
+                        }
+                        if proj.git_repo_state == "missing" {
+                            proj.git_repo_state = "acquired".to_string();
                         }
                     }
-                    normalized.push(e);
-                }
-                sort_fs_entries(&mut normalized);
-                let dirty_count = normalized
-                    .iter()
-                    .filter(|e| !e.is_dir && e.status != "clean")
-                    .count();
-                if !ws_key.is_empty() {
-                    proj.fs_entries_by_worktree
-                        .insert(ws_key.clone(), normalized.clone());
-                    if let Some(wt) = proj.worktrees.iter_mut().find(|w| w.path == ws_key) {
-                        wt.dirty_count = dirty_count;
+                    let node_ws = proj
+                        .node_workspaces
+                        .entry(canonical_wkey.clone())
+                        .or_insert_with(|| ProjectNodeWorkspaceViz::new(canonical_wkey.clone()));
+                    if !ws_key.is_empty() && node_ws.workspace_path.is_none() {
+                        node_ws.workspace_path = Some(ws_key.clone());
                     }
-                }
-                let matches_stage = proj.staged_worktree_path.is_none()
-                    || ws_key.is_empty()
-                    || proj.staged_worktree_path.as_deref() == Some(ws_key.as_str());
-                if matches_stage {
-                    if proj.staged_worktree_path.is_none() && !ws_key.is_empty() {
-                        proj.staged_worktree_path = Some(ws_key);
+                    let base_hint = if !ws_key.is_empty() {
+                        Some(ws_key.as_str())
+                    } else {
+                        node_ws.workspace_path.as_deref()
+                    };
+                    let mut normalized: Vec<FsTreeEntryViz> = Vec::with_capacity(entries.len());
+                    let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+                    for mut e in entries {
+                        let Some(norm) = normalize_rel_path(&e.path, base_hint) else {
+                            continue;
+                        };
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        e.path = norm.clone();
+                        if e.is_dir {
+                            seen_dirs.insert(norm);
+                        } else {
+                            for anc in ancestor_dirs(&norm) {
+                                if !anc.is_empty() && seen_dirs.insert(anc.clone()) {
+                                    normalized.push(FsTreeEntryViz {
+                                        path: anc,
+                                        is_dir: true,
+                                        status: "clean".to_string(),
+                                        added_lines: 0,
+                                        removed_lines: 0,
+                                    });
+                                }
+                            }
+                        }
+                        normalized.push(e);
                     }
-                    proj.fs_entries = normalized;
+                    sort_fs_entries(&mut normalized);
+                    let dirty_count = normalized
+                        .iter()
+                        .filter(|e| !e.is_dir && e.status != "clean")
+                        .count();
+                    if !ws_key.is_empty() {
+                        node_ws
+                            .fs_entries_by_worktree
+                            .insert(ws_key.clone(), normalized.clone());
+                        if let Some(wt) = node_ws.worktrees.iter_mut().find(|w| w.path == ws_key) {
+                            wt.dirty_count = dirty_count;
+                        }
+                    }
+                    let matches_node_stage = node_ws.staged_worktree_path.is_none()
+                        || ws_key.is_empty()
+                        || node_ws.staged_worktree_path.as_deref() == Some(ws_key.as_str());
+                    if matches_node_stage {
+                        if node_ws.staged_worktree_path.is_none() && !ws_key.is_empty() {
+                            node_ws.staged_worktree_path = Some(ws_key.clone());
+                        }
+                        node_ws.fs_entries = normalized.clone();
+                    }
+
+                    // Mirror primary node onto top-level ProjectVizState fields for legacy readers
+                    if canonical_wkey == primary_wkey {
+                        if !ws_key.is_empty() {
+                            proj.fs_entries_by_worktree
+                                .insert(ws_key.clone(), normalized.clone());
+                            if let Some(wt) = proj.worktrees.iter_mut().find(|w| w.path == ws_key) {
+                                wt.dirty_count = dirty_count;
+                            }
+                        }
+                        let matches_stage = proj.staged_worktree_path.is_none()
+                            || ws_key.is_empty()
+                            || proj.staged_worktree_path.as_deref() == Some(ws_key.as_str());
+                        if matches_stage {
+                            if proj.staged_worktree_path.is_none() && !ws_key.is_empty() {
+                                proj.staged_worktree_path = Some(ws_key);
+                            }
+                            proj.fs_entries = normalized;
+                        }
+                    }
+                    proj.last_touched_tick = tick;
                 }
-                proj.last_touched_tick = tick;
                 if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
-                    self.ensure_fs_anchor(slot_idx, &project_id);
+                    self.ensure_node_fs_anchor(slot_idx, &project_id, &canonical_wkey);
                 }
             }
             VizEvent::WorkspaceFileEdited {
                 project_id,
+                worker_id,
                 harness,
                 tool_name,
                 paths,
@@ -3761,15 +4420,48 @@ impl IsoSceneEngine {
                 removed_lines,
                 diff_previews,
             } => {
+                let explicit_wkey = worker_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|w| self.canonical_worker_key(w));
+                let slot_h = normalize_harness_key(&harness);
+                let resolved_raw_wkey = {
+                    let proj = self.ensure_project(&project_id, tick);
+                    explicit_wkey
+                        .or_else(|| {
+                            proj.builder_slots
+                                .get(&slot_h)
+                                .map(|s| s.worker_id.clone())
+                        })
+                        .unwrap_or_else(|| proj.worker_id.clone())
+                };
+                let canonical_wkey = self.canonical_worker_key(&resolved_raw_wkey);
+                let primary_wkey = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| self.canonical_worker_key(&p.worker_id))
+                    .unwrap_or_else(|| canonical_wkey.clone());
+
                 let proj = self.ensure_project(&project_id, tick);
+                let node_base = proj
+                    .node_workspaces
+                    .get(&canonical_wkey)
+                    .and_then(|nw| nw.workspace_path.as_deref())
+                    .or(proj.workspace_path.as_deref());
                 let normalized: Vec<String> = paths
                     .iter()
-                    .filter_map(|p| normalize_rel_path(p, proj.workspace_path.as_deref()))
+                    .filter_map(|p| normalize_rel_path(p, node_base))
                     .filter(|p| !p.is_empty())
                     .collect();
                 if !normalized.is_empty() {
-                    apply_fs_file_edits(
-                        proj,
+                    let node_ws = proj
+                        .node_workspaces
+                        .entry(canonical_wkey.clone())
+                        .or_insert_with(|| ProjectNodeWorkspaceViz::new(canonical_wkey.clone()));
+                    apply_node_fs_file_edits(
+                        node_ws,
                         &harness,
                         &tool_name,
                         &normalized,
@@ -3777,12 +4469,32 @@ impl IsoSceneEngine {
                         &diff_previews,
                         tick,
                     );
-                    if let Some(active_ws) = proj.workspace_path.clone()
-                        && (proj.staged_worktree_path.is_none()
-                            || proj.staged_worktree_path.as_deref() == Some(active_ws.as_str()))
+                    if let Some(active_ws) = node_ws.workspace_path.clone()
+                        && (node_ws.staged_worktree_path.is_none()
+                            || node_ws.staged_worktree_path.as_deref() == Some(active_ws.as_str()))
                     {
-                        proj.fs_entries_by_worktree
-                            .insert(active_ws, proj.fs_entries.clone());
+                        node_ws
+                            .fs_entries_by_worktree
+                            .insert(active_ws, node_ws.fs_entries.clone());
+                    }
+
+                    if canonical_wkey == primary_wkey {
+                        apply_fs_file_edits(
+                            proj,
+                            &harness,
+                            &tool_name,
+                            &normalized,
+                            &statuses,
+                            &diff_previews,
+                            tick,
+                        );
+                        if let Some(active_ws) = proj.workspace_path.clone()
+                            && (proj.staged_worktree_path.is_none()
+                                || proj.staged_worktree_path.as_deref() == Some(active_ws.as_str()))
+                        {
+                            proj.fs_entries_by_worktree
+                                .insert(active_ws, proj.fs_entries.clone());
+                        }
                     }
                     let delta = if added_lines > 0 || removed_lines > 0 {
                         format!(" (+{added_lines} -{removed_lines})")
@@ -3799,12 +4511,41 @@ impl IsoSceneEngine {
             }
             VizEvent::WorkspaceWorktreesSnapshot {
                 project_id,
+                worker_id,
                 active_workspace_path,
                 staged_worktree_path,
                 mut worktrees,
                 desired_worktree_limit,
             } => {
+                let explicit_wkey = worker_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|w| self.canonical_worker_key(w));
                 let active_key = active_workspace_path.trim().to_string();
+                let resolved_raw_wkey = {
+                    let proj = self.ensure_project(&project_id, tick);
+                    explicit_wkey
+                        .or_else(|| {
+                            if active_key.is_empty() {
+                                None
+                            } else {
+                                proj.node_workspaces.iter().find_map(|(k, nw)| {
+                                    (nw.workspace_path.as_deref() == Some(active_key.as_str()))
+                                        .then(|| k.clone())
+                                })
+                            }
+                        })
+                        .unwrap_or_else(|| proj.worker_id.clone())
+                };
+                let canonical_wkey = self.canonical_worker_key(&resolved_raw_wkey);
+                let primary_wkey = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| self.canonical_worker_key(&p.worker_id))
+                    .unwrap_or_else(|| canonical_wkey.clone());
+
                 let (selected_idx, total_wt) = {
                     let proj = self.ensure_project(&project_id, tick);
                     if desired_worktree_limit > 0 {
@@ -3821,49 +4562,67 @@ impl IsoSceneEngine {
                             wt.is_active_workspace = wt.path == active_key;
                         }
                     }
-                    // Retain cached FS trees only for surviving worktrees
+
+                    let node_ws = proj
+                        .node_workspaces
+                        .entry(canonical_wkey.clone())
+                        .or_insert_with(|| ProjectNodeWorkspaceViz::new(canonical_wkey.clone()));
+                    if !active_key.is_empty() && node_ws.workspace_path.is_none() {
+                        node_ws.workspace_path = Some(active_key.clone());
+                    }
                     let valid_paths: BTreeSet<&str> =
                         worktrees.iter().map(|w| w.path.as_str()).collect();
-                    proj.fs_entries_by_worktree
+                    node_ws
+                        .fs_entries_by_worktree
                         .retain(|k, _| valid_paths.contains(k.as_str()));
-
-                    proj.worktrees = worktrees;
+                    node_ws.worktrees = worktrees.clone();
                     if let Some(req_stage) = staged_worktree_path
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        && proj.worktrees.iter().any(|w| w.path == req_stage)
+                        && node_ws.worktrees.iter().any(|w| w.path == req_stage)
                     {
-                        proj.staged_worktree_path = Some(req_stage.to_string());
+                        node_ws.staged_worktree_path = Some(req_stage.to_string());
                     } else {
-                        let still_valid = proj
+                        let still_valid = node_ws
                             .staged_worktree_path
                             .as_deref()
-                            .is_some_and(|sp| proj.worktrees.iter().any(|w| w.path == sp));
+                            .is_some_and(|sp| node_ws.worktrees.iter().any(|w| w.path == sp));
                         if !still_valid {
-                            let next_stage = proj
+                            node_ws.staged_worktree_path = node_ws
                                 .worktrees
                                 .iter()
                                 .find(|w| w.is_active_workspace)
-                                .or_else(|| proj.worktrees.first())
+                                .or_else(|| node_ws.worktrees.first())
                                 .map(|w| w.path.clone());
-                            proj.staged_worktree_path = next_stage;
                         }
                     }
-
-                    if let Some(ref sp) = proj.staged_worktree_path
-                        && let Some(cached) = proj.fs_entries_by_worktree.get(sp).cloned()
+                    if let Some(ref sp) = node_ws.staged_worktree_path
+                        && let Some(cached) = node_ws.fs_entries_by_worktree.get(sp).cloned()
                     {
-                        proj.fs_entries = cached;
+                        node_ws.fs_entries = cached;
+                    }
+                    let list = effective_node_worktrees(&proj.id, node_ws);
+                    let idx = effective_node_staged_worktree_index(node_ws, &list);
+
+                    if canonical_wkey == primary_wkey {
+                        proj.fs_entries_by_worktree
+                            .retain(|k, _| valid_paths.contains(k.as_str()));
+                        proj.worktrees = worktrees;
+                        proj.staged_worktree_path = node_ws.staged_worktree_path.clone();
+                        if let Some(ref sp) = proj.staged_worktree_path
+                            && let Some(cached) = proj.fs_entries_by_worktree.get(sp).cloned()
+                        {
+                            proj.fs_entries = cached;
+                        }
                     }
                     proj.last_touched_tick = tick;
-                    let list = effective_worktrees(proj);
-                    let idx = effective_staged_worktree_index(proj, &list);
                     (idx, list.len())
                 };
+                let island_key = Self::fs_island_node_id(&project_id, &canonical_wkey);
                 let scroll = self
                     .worktree_scroll_by_project
-                    .entry(project_id.clone())
+                    .entry(island_key)
                     .or_insert(0);
                 keep_worktree_in_view(
                     scroll,
@@ -3872,7 +4631,7 @@ impl IsoSceneEngine {
                     crate::floor_layout::MAX_VISIBLE_WORKTREES,
                 );
                 if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
-                    self.ensure_fs_anchor(slot_idx, &project_id);
+                    self.ensure_node_fs_anchor(slot_idx, &project_id, &canonical_wkey);
                 }
             }
             VizEvent::WorkspaceReplicated {
@@ -3886,30 +4645,61 @@ impl IsoSceneEngine {
                 bytes_transferred,
                 sync_generation,
             } => {
-                let proj = self.ensure_project(&project_id, tick);
-                let src_clean = source_worker_id.trim().to_string();
-                let dst_clean = target_worker_id.trim().to_string();
-                if !src_clean.is_empty() && !proj.replicas.iter().any(|r| r == &src_clean) {
-                    proj.replicas.push(src_clean.clone());
+                let src_clean = self.canonical_worker_key(&source_worker_id);
+                let dst_clean = self.canonical_worker_key(&target_worker_id);
+                {
+                    let proj = self.ensure_project(&project_id, tick);
+                    if !src_clean.is_empty() && !proj.replicas.iter().any(|r| r == &src_clean) {
+                        proj.replicas.push(src_clean.clone());
+                    }
+                    if !dst_clean.is_empty() && !proj.replicas.iter().any(|r| r == &dst_clean) {
+                        proj.replicas.push(dst_clean.clone());
+                    }
+                    if !src_clean.is_empty() {
+                        proj.node_workspaces
+                            .entry(src_clean.clone())
+                            .or_insert_with(|| ProjectNodeWorkspaceViz::new(src_clean.clone()));
+                    }
+                    if !dst_clean.is_empty() {
+                        let dst_ws = proj
+                            .node_workspaces
+                            .entry(dst_clean.clone())
+                            .or_insert_with(|| ProjectNodeWorkspaceViz::new(dst_clean.clone()));
+                        if !target_path.trim().is_empty() {
+                            dst_ws.workspace_path = Some(target_path.clone());
+                            if dst_ws.staged_worktree_path.is_none() {
+                                dst_ws.staged_worktree_path = Some(target_path.clone());
+                            }
+                        }
+                        dst_ws.verified_git = true;
+                        dst_ws.host_offline = false;
+                        if branch.is_some() {
+                            dst_ws.branch = branch.clone();
+                        }
+                        dst_ws.sync_generation = sync_generation;
+                        proj.worker_id = dst_clean.clone();
+                    }
+                    if !target_path.trim().is_empty() {
+                        proj.workspace_path = Some(target_path.clone());
+                        if proj.git_repo_state == "missing" {
+                            proj.git_repo_state = "acquired".to_string();
+                        }
+                    }
+                    proj.last_event_note = Some(format!(
+                        "JIT sync g{sync_generation}: {src_clean} → {dst_clean} ({} B{})",
+                        bytes_transferred,
+                        if dirty_snapshot { ", dirty" } else { "" }
+                    ));
+                    proj.last_touched_tick = tick;
                 }
-                if !dst_clean.is_empty() && !proj.replicas.iter().any(|r| r == &dst_clean) {
-                    proj.replicas.push(dst_clean.clone());
-                }
-                if !dst_clean.is_empty() {
-                    proj.worker_id = dst_clean.clone();
-                }
-                if !target_path.trim().is_empty() {
-                    proj.workspace_path = Some(target_path.clone());
-                    if proj.git_repo_state == "missing" {
-                        proj.git_repo_state = "acquired".to_string();
+                if let Some(slot_idx) = self.projects.iter().position(|p| p.id == project_id) {
+                    if !src_clean.is_empty() {
+                        self.ensure_node_fs_anchor(slot_idx, &project_id, &src_clean);
+                    }
+                    if !dst_clean.is_empty() {
+                        self.ensure_node_fs_anchor(slot_idx, &project_id, &dst_clean);
                     }
                 }
-                proj.last_event_note = Some(format!(
-                    "JIT sync g{sync_generation}: {src_clean} → {dst_clean} ({} B{})",
-                    bytes_transferred,
-                    if dirty_snapshot { ", dirty" } else { "" }
-                ));
-                proj.last_touched_tick = tick;
                 self.recent_replications.push(WorkspaceReplicationViz {
                     project_id,
                     source_worker_id: src_clean,
@@ -5426,6 +6216,7 @@ impl IsoSceneEngine {
                 fs_entries_by_worktree: BTreeMap::new(),
                 desired_worktree_limit: default_desired_worktree_limit(),
                 replicas: Vec::new(),
+                node_workspaces: BTreeMap::new(),
             });
             let idx = self.projects.len() - 1;
             self.ensure_project_anchor(idx);
@@ -5564,6 +6355,68 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
             .then_with(|| a.harness.cmp(&b.harness))
     });
     slots
+}
+
+pub(crate) fn effective_node_worktrees(
+    project_id: &str,
+    node_ws: &ProjectNodeWorkspaceViz,
+) -> Vec<WorktreeViz> {
+    if !node_ws.worktrees.is_empty() {
+        return node_ws.worktrees.clone();
+    }
+    if let Some(ws) = node_ws
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let name = ws
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(project_id)
+            .to_string();
+        let dirty_count = node_ws
+            .fs_entries
+            .iter()
+            .filter(|e| !e.is_dir && e.status != "clean")
+            .count();
+        return vec![WorktreeViz {
+            path: ws.to_string(),
+            name,
+            branch: node_ws.branch.clone(),
+            head_commit: None,
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_count,
+            is_active_workspace: true,
+            ahead_count: 0,
+            behind_count: 0,
+            touched_areas: Vec::new(),
+        }];
+    }
+    Vec::new()
+}
+
+pub(crate) fn effective_node_staged_worktree_index(
+    node_ws: &ProjectNodeWorkspaceViz,
+    list: &[WorktreeViz],
+) -> usize {
+    if list.is_empty() {
+        return 0;
+    }
+    if let Some(sp) = node_ws.staged_worktree_path.as_deref()
+        && let Some(idx) = list.iter().position(|w| w.path == sp)
+    {
+        return idx;
+    }
+    if let Some(idx) = list.iter().position(|w| w.is_active_workspace) {
+        return idx;
+    }
+    0
 }
 
 pub(crate) fn effective_worktrees(proj: &ProjectVizState) -> Vec<WorktreeViz> {
@@ -5926,4 +6779,80 @@ fn apply_fs_file_edits(
     proj.fs_last_edit_seq = tick;
     proj.fs_last_edit_tool = Some(tool_name.to_string());
     proj.fs_last_edit_harness = Some(harness.to_string());
+}
+
+fn apply_node_fs_file_edits(
+    node_ws: &mut ProjectNodeWorkspaceViz,
+    harness: &str,
+    tool_name: &str,
+    paths: &[String],
+    statuses: &[String],
+    diff_previews: &[FileDiffPreviewViz],
+    tick: u64,
+) {
+    let mut existing_dirs: BTreeSet<String> = node_ws
+        .fs_entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| e.path.clone())
+        .collect();
+    let preview_map: BTreeMap<String, &FileDiffPreviewViz> = diff_previews
+        .iter()
+        .filter_map(|p| {
+            normalize_rel_path(&p.path, node_ws.workspace_path.as_deref()).map(|k| (k, p))
+        })
+        .collect();
+
+    for (idx, rel) in paths.iter().enumerate() {
+        for anc in ancestor_dirs(rel) {
+            if !anc.is_empty() && existing_dirs.insert(anc.clone()) {
+                node_ws.fs_entries.push(FsTreeEntryViz {
+                    path: anc,
+                    is_dir: true,
+                    status: "clean".to_string(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                });
+            }
+        }
+        let preview = preview_map.get(rel).copied();
+        let status = preview
+            .map(|p| p.status.clone())
+            .or_else(|| statuses.get(idx).cloned())
+            .unwrap_or_else(|| "modified".to_string());
+        let added = preview.map(|p| p.added_lines).unwrap_or(0);
+        let removed = preview.map(|p| p.removed_lines).unwrap_or(0);
+
+        if let Some(existing) = node_ws
+            .fs_entries
+            .iter_mut()
+            .find(|e| !e.is_dir && e.path == *rel)
+        {
+            existing.status = status;
+            if added > 0 || removed > 0 {
+                existing.added_lines = added;
+                existing.removed_lines = removed;
+            }
+        } else {
+            node_ws.fs_entries.push(FsTreeEntryViz {
+                path: rel.clone(),
+                is_dir: false,
+                status,
+                added_lines: added,
+                removed_lines: removed,
+            });
+        }
+        node_ws.fs_file_edit_seq.insert(rel.clone(), tick);
+        if let Some(prev) = preview {
+            let mut stored = prev.clone();
+            stored.path = rel.clone();
+            node_ws.fs_diff_previews.insert(rel.clone(), stored);
+        }
+    }
+
+    sort_fs_entries(&mut node_ws.fs_entries);
+    node_ws.fs_last_edit_paths = paths.to_vec();
+    node_ws.fs_last_edit_seq = tick;
+    node_ws.fs_last_edit_tool = Some(tool_name.to_string());
+    node_ws.fs_last_edit_harness = Some(harness.to_string());
 }

@@ -329,6 +329,117 @@ pub struct PeerFsApplyResponse {
     pub error: Option<String>,
 }
 
+/// One file or directory entry returned by read-only workspace tree inspection (`POST /v1/peer/fs/tree`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsTreeEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub status: String,
+    #[serde(default)]
+    pub added_lines: u32,
+    #[serde(default)]
+    pub removed_lines: u32,
+}
+
+/// One git worktree entry belonging to a workspace repository (`POST /v1/peer/fs/tree`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWorktreeInfo {
+    pub path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub is_detached: bool,
+    #[serde(default)]
+    pub is_locked: bool,
+    #[serde(default)]
+    pub is_prunable: bool,
+    #[serde(default)]
+    pub dirty_count: usize,
+    #[serde(default)]
+    pub is_active_workspace: bool,
+    #[serde(default)]
+    pub ahead_count: usize,
+    #[serde(default)]
+    pub behind_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_areas: Vec<String>,
+}
+
+/// Full read-only visual diff payload for one file in a workspace (`POST /v1/peer/fs/diff`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFileVisualDiff {
+    pub project_id: String,
+    pub path: String,
+    pub status: String,
+    #[serde(default)]
+    pub added_lines: u32,
+    #[serde(default)]
+    pub removed_lines: u32,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub unified_diff: String,
+    #[serde(default)]
+    pub old_content: String,
+    #[serde(default)]
+    pub new_content: String,
+}
+
+/// Request sent to `POST /v1/peer/fs/tree` to inspect a workspace's files, git status, and worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsTreeRequest {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_worktrees: bool,
+}
+
+/// Response from `POST /v1/peer/fs/tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsTreeResponse {
+    pub ok: bool,
+    pub resolved_path: String,
+    #[serde(default)]
+    pub active_workspace_path: String,
+    #[serde(default)]
+    pub entries: Vec<PeerFsTreeEntry>,
+    #[serde(default)]
+    pub worktrees: Vec<PeerWorktreeInfo>,
+    /// Compact per-file `(status, len, mtime_ms)` map for live delta/edit detection.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fingerprint: BTreeMap<String, (String, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request sent to `POST /v1/peer/fs/diff` to read a file's visual diff inside a workspace or worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsDiffRequest {
+    pub project_id: String,
+    pub workspace_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    pub path: String,
+}
+
+/// Response from `POST /v1/peer/fs/diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFsDiffResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<PeerFileVisualDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Transparent Follower -> Leader request forwarding envelope so mobile/TUI clients connected
 /// to any peer work seamlessly without knowing which peer currently holds leadership.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
