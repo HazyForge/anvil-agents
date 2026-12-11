@@ -626,9 +626,9 @@ impl IsoSceneEngine {
 
         // E. Clean, Compact, Non-Overlapping ModelTag Pill per Builder Bay
         let tag_anchor = if multi_bay {
-            IsoCoord::new(bay_x + bay_w * 0.5, bay_y + 0.5, base_z + 4.15)
+            IsoCoord::new(bay_x + bay_w * 0.52, bay_y + 2.35, base_z + 3.65)
         } else {
-            IsoCoord::new(bay_x + 10.0, bay_y + 2.0, base_z + 2.85)
+            IsoCoord::new(bay_x + 10.0, bay_y + 2.2, base_z + 2.95)
         };
         primitives.push(RenderPrimitive::ModelTag {
             id: builder_tag_id.clone(),

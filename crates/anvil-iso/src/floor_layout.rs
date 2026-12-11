@@ -28,9 +28,9 @@ pub const WT_BOARD_W: f64 = 10.8;
 /// Bridge channel width between the 3D Worktrees Board and the staged FS Tree plinth.
 pub const WT_BOARD_GAP: f64 = 1.6;
 /// Header rail height (along `+y`) at the north edge of every Per-Node Platform Island.
-pub const NODE_ISLAND_HEADER_H: f64 = 2.45;
+pub const NODE_ISLAND_HEADER_H: f64 = 2.85;
 /// Gap between the Node Platform header and the mounted Worker / Builder Bay strip.
-pub const NODE_ISLAND_WORKER_GAP: f64 = 0.35;
+pub const NODE_ISLAND_WORKER_GAP: f64 = 0.85;
 /// Depth (along `+y`) of an active Builder Bay row mounted on a Node Platform Island.
 pub const NODE_ISLAND_ACTIVE_WORKER_D: f64 = 5.15;
 /// Depth (along `+y`) of a slim standby worker pad when a node has no active builder slots yet.

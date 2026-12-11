@@ -1886,7 +1886,7 @@ impl IsoSceneEngine {
                 .unwrap_or_else(|| crate::floor_layout::preferred_project_slot(slot_idx));
             let bounds = proj_local.at_anchor(anchor);
             if tight_parent_id == Some(key.as_str()) {
-                placer.add_occupied_with_gap(key, bounds, 1.5);
+                placer.add_occupied_with_gap(key, bounds, 4.5);
             } else {
                 placer.add_occupied(key, bounds);
             }
@@ -2020,7 +2020,7 @@ impl IsoSceneEngine {
                             pw
                         })
                         .unwrap_or(26.0);
-                    IsoCoord::new(pa.x + prev_w + 3.5, pa.y, 0.0)
+                    IsoCoord::new(pa.x + prev_w + 6.0, pa.y, 0.0)
                 })
             } else {
                 None
@@ -2039,13 +2039,13 @@ impl IsoSceneEngine {
                 return existing;
             }
             let placer = self.build_floor_placer(Some(&fs_key), Some(&parent_key));
-            if placer.is_free(existing, local, 0.5) {
+            if placer.is_free(existing, local, 3.5) {
                 return existing;
             }
             let chosen = placer.place(
                 existing,
                 local,
-                2.0,
+                5.5,
                 self.snap_step,
                 crate::floor_layout::PlacementBias::NearestRadial,
             );
@@ -2059,7 +2059,7 @@ impl IsoSceneEngine {
         );
         let preferred = sibling_right_edge.unwrap_or_else(|| {
             IsoCoord::new(
-                pcell.x + 18.5 + (island_idx as f64) * 30.0,
+                pcell.x + 20.5 + (island_idx as f64) * 34.0,
                 pcell.y + 3.0,
                 0.0,
             )
@@ -2068,7 +2068,7 @@ impl IsoSceneEngine {
         let chosen = placer.place(
             preferred,
             local,
-            2.0,
+            5.5,
             self.snap_step,
             crate::floor_layout::PlacementBias::NearestRadial,
         );
