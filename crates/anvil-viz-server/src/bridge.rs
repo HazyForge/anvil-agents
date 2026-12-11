@@ -844,7 +844,7 @@ impl LiveBridge {
                                     true,
                                 ))
                             }
-                            VizEvent::BuilderThreadUpdated {
+                            VizEvent::LeaseUpdated {
                                 thread_id,
                                 worker_id,
                                 harness,
@@ -855,6 +855,21 @@ impl LiveBridge {
                                     .lock()
                                     .await
                                     .insert(thread_id.clone(), (harness.clone(), wid));
+                                None
+                            }
+                            VizEvent::BuilderThreadUpdated {
+                                thread_id,
+                                worker_id,
+                                harness,
+                                ..
+                            } if !thread_id.trim().is_empty() && !harness.trim().is_empty() => {
+                                let wid = canonicalize_attached_worker_id(worker_id, &self_nid);
+                                let mut tm = th_map.lock().await;
+                                let raw_local = worker_id.trim().is_empty()
+                                    || worker_id.trim().eq_ignore_ascii_case("local");
+                                if !(raw_local && tm.contains_key(thread_id)) {
+                                    tm.insert(thread_id.clone(), (harness.clone(), wid));
+                                }
                                 None
                             }
                             VizEvent::BuilderToolActivity {
@@ -1086,7 +1101,7 @@ impl LiveBridge {
                                         let wid = canonicalize_attached_worker_id(target_worker_id, &self_nid);
                                         wm.insert((project_id.clone(), wid), target_path.clone());
                                     }
-                                    VizEvent::BuilderThreadUpdated {
+                                    VizEvent::LeaseUpdated {
                                         thread_id,
                                         worker_id,
                                         harness,
@@ -1096,6 +1111,21 @@ impl LiveBridge {
                                     {
                                         let wid = canonicalize_attached_worker_id(worker_id, &self_nid);
                                         tm.insert(thread_id.clone(), (harness.clone(), wid));
+                                    }
+                                    VizEvent::BuilderThreadUpdated {
+                                        thread_id,
+                                        worker_id,
+                                        harness,
+                                        ..
+                                    } if !thread_id.trim().is_empty()
+                                        && !harness.trim().is_empty() =>
+                                    {
+                                        let wid = canonicalize_attached_worker_id(worker_id, &self_nid);
+                                        let raw_local = worker_id.trim().is_empty()
+                                            || worker_id.trim().eq_ignore_ascii_case("local");
+                                        if !(raw_local && tm.contains_key(thread_id)) {
+                                            tm.insert(thread_id.clone(), (harness.clone(), wid));
+                                        }
                                     }
                                     _ => {}
                                 }

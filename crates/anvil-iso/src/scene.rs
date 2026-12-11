@@ -3521,9 +3521,26 @@ impl IsoSceneEngine {
                 active_tool,
                 rolling_summary,
             } => {
-                let canonical_wid = self.canonical_worker_key(&worker_id);
+                let raw_is_local = worker_id.trim().is_empty()
+                    || worker_id.trim().eq_ignore_ascii_case("local");
+                let mut canonical_wid = self.canonical_worker_key(&worker_id);
                 let mut ensure_anchor_wkey: Option<String> = None;
                 let proj = self.ensure_project(&project_id, tick);
+                if raw_is_local {
+                    let slot_h_hint = normalize_harness_key(&harness);
+                    if let Some(existing_wid) = proj
+                        .builder_slots
+                        .values()
+                        .find(|s| {
+                            s.thread_id.as_deref() == Some(thread_id.as_str())
+                                || s.harness == slot_h_hint
+                        })
+                        .map(|s| s.worker_id.trim())
+                        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("local"))
+                    {
+                        canonical_wid = existing_wid.to_string();
+                    }
+                }
                 if ownership == "external" {
                     if !proj.external_threads.iter().any(|t| t == &thread_id) {
                         proj.external_threads.push(thread_id);

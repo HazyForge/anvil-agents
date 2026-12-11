@@ -2887,7 +2887,37 @@ impl AnvilRuntime {
     }
 
     /// Persist a durable event (strictly when Leader) or broadcast a local/ephemeral event onto the stream.
-    pub fn emit_event(&self, event: DaemonEvent) -> Result<DaemonEventEnvelope> {
+    pub fn emit_event(&self, mut event: DaemonEvent) -> Result<DaemonEventEnvelope> {
+        // Canonicalize ambiguous `"local"` / empty `worker_id` fields to this node's persistent
+        // `NodeId` BEFORE persisting or streaming across the cluster, so Followers and Studio never
+        // misattribute a Leader-local builder thread to a Follower node.
+        let self_nid = self.identity.node_id.as_str();
+        let norm_wid = |wid: &mut String| {
+            let t = wid.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("local") {
+                *wid = self_nid.to_string();
+            }
+        };
+        match &mut event {
+            DaemonEvent::BuilderThreadChanged { worker_id, .. }
+            | DaemonEvent::LeaseChanged { worker_id, .. }
+            | DaemonEvent::BuilderTokenUsage { worker_id, .. } => norm_wid(worker_id),
+            DaemonEvent::WorkspaceReplicated {
+                source_worker,
+                target_worker,
+                ..
+            } => {
+                norm_wid(source_worker);
+                norm_wid(target_worker);
+            }
+            DaemonEvent::ProjectUpserted {
+                workspace_host: Some(host),
+                ..
+            } if host.is_local_alias() => {
+                *host = self.identity.node_id.clone();
+            }
+            _ => {}
+        }
         if let DaemonEvent::ChatActivityChanged {
             ref destination,
             ref project_id,

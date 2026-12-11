@@ -138,6 +138,15 @@ pub async fn fetch_daemon_global_context(
 
 /// Translate one canonical [`DaemonEventEnvelope`] into zero or more [`VizEvent`]s for Iso Studio.
 pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
+    let origin_nid = env.origin_node.to_string();
+    let resolve_wid = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("local") {
+            origin_nid.clone()
+        } else {
+            t.to_string()
+        }
+    };
     match &env.event {
         DaemonEvent::UserMessageAccepted {
             message_id,
@@ -301,7 +310,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 git_repo_state,
                 worker_id: workspace_host
                     .as_ref()
-                    .map(|h| h.to_string())
+                    .map(|h| resolve_wid(h.as_str()))
                     .unwrap_or_else(|| "local".to_string()),
                 workspace_path: workspace_path.clone(),
                 verified_git: workspace_path.is_some(),
@@ -390,7 +399,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             project_id: project_id.clone(),
             lease_id: lease_id.clone(),
             harness: harness.clone(),
-            worker_id: worker_id.clone(),
+            worker_id: resolve_wid(worker_id),
             thread_id: thread_id.clone(),
             stack_revision: *stack_revision,
             claimed_work_ids: claimed_work_ids.clone(),
@@ -608,7 +617,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
         } => vec![VizEvent::BuilderThreadUpdated {
             project_id: project_id.clone(),
             thread_id: thread_id.clone(),
-            worker_id: worker_id.clone(),
+            worker_id: resolve_wid(worker_id),
             harness: harness.clone(),
             model: model.clone(),
             ownership: "managed".to_string(),
@@ -658,7 +667,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
         } => vec![VizEvent::BuilderTokenUsage {
             project_id: project_id.clone(),
             thread_id: thread_id.clone(),
-            worker_id: worker_id.clone(),
+            worker_id: resolve_wid(worker_id),
             harness: harness.clone(),
             model: model.clone(),
             input_tokens: *input_tokens,
@@ -696,8 +705,8 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             ..
         } => vec![VizEvent::WorkspaceReplicated {
             project_id: project_id.clone(),
-            source_worker_id: source_worker.to_string(),
-            target_worker_id: target_worker.to_string(),
+            source_worker_id: resolve_wid(source_worker.as_str()),
+            target_worker_id: resolve_wid(target_worker.as_str()),
             target_path: target_path.clone(),
             branch: branch.clone(),
             commit_sha: head_commit.clone(),
