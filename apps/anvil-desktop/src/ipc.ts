@@ -1,0 +1,154 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  BrowserHandoffFrameDto,
+  BrowserHandoffInput,
+  ChatArchiveSearchHitDto,
+  ChatStackSummaryDto,
+  ConnectionKind,
+  ConnectionProbeResult,
+  DesktopPreferences,
+  DesktopSnapshot,
+  DiscoveredMeshPeer,
+  PeerFsDiffResponse,
+  PeerFsTreeResponse,
+} from "./types";
+
+export const desktopApi = {
+  getSnapshot: () => invoke<DesktopSnapshot>("get_snapshot"),
+
+  selectChat: (destination: string) =>
+    invoke<DesktopSnapshot>("select_chat", { destination }),
+
+  createChat: (title?: string) =>
+    invoke<ChatStackSummaryDto>("create_chat", { title: title ?? null }),
+
+  loadOlderHistory: () => invoke<DesktopSnapshot>("load_older_history"),
+
+  sendMessage: (content: string, destination?: string | null, targetWorker?: string | null) =>
+    invoke<DesktopSnapshot>("send_message", {
+      content,
+      destination: destination ?? null,
+      targetWorker: targetWorker ?? null,
+    }),
+
+  retryMessage: (messageId: string) =>
+    invoke<DesktopSnapshot>("retry_message", { messageId }),
+
+  flushBurst: () => invoke<void>("flush_burst"),
+
+  setSelectedWorker: (worker: string | null) =>
+    invoke<DesktopSnapshot>("set_selected_worker", { worker }),
+
+  resolvePendingReply: (messageId: string) =>
+    invoke<DesktopSnapshot>("resolve_pending_reply", { messageId }),
+
+  searchChatArchive: (query: string) =>
+    invoke<ChatArchiveSearchHitDto[]>("search_chat_archive", { query }),
+
+  setBuilderPaused: (projectId: string, paused: boolean) =>
+    invoke<DesktopSnapshot>("set_builder_paused", { projectId, paused }),
+
+  abortBuilder: (projectId: string) =>
+    invoke<void>("abort_builder", { projectId }),
+
+  triggerFeeder: (projectId: string) =>
+    invoke<void>("trigger_feeder", { projectId }),
+
+  steerWork: (projectId: string, workItemId: string, note: string) =>
+    invoke<void>("steer_work", { projectId, workItemId, note }),
+
+  cancelWork: (projectId: string, workItemId: string, reason: string) =>
+    invoke<void>("cancel_work", { projectId, workItemId, reason }),
+
+  cancelOpsCode: (execId: string) =>
+    invoke<void>("cancel_ops_code", { execId }),
+
+  switchConnectionProfile: (profileId: string) =>
+    invoke<DesktopSnapshot>("switch_connection_profile", { profileId }),
+
+  upsertConnectionProfile: (args: {
+    id?: string | null;
+    name: string;
+    baseUrl: string;
+    kind: ConnectionKind;
+    bearerToken?: string | null;
+    switchImmediately: boolean;
+  }) =>
+    invoke<DesktopSnapshot>("upsert_connection_profile", {
+      id: args.id ?? null,
+      name: args.name,
+      baseUrl: args.baseUrl,
+      kind: args.kind,
+      bearerToken: args.bearerToken ?? null,
+      switchImmediately: args.switchImmediately,
+    }),
+
+  deleteConnectionProfile: (profileId: string) =>
+    invoke<DesktopSnapshot>("delete_connection_profile", { profileId }),
+
+  pairConnection: (args: {
+    baseUrl: string;
+    code: string;
+    profileName?: string | null;
+    deviceLabel?: string | null;
+  }) =>
+    invoke<DesktopSnapshot>("pair_connection", {
+      baseUrl: args.baseUrl,
+      code: args.code,
+      profileName: args.profileName ?? null,
+      deviceLabel: args.deviceLabel ?? null,
+    }),
+
+  probeConnection: (baseUrl: string, profileId?: string | null) =>
+    invoke<ConnectionProbeResult>("probe_connection", {
+      baseUrl,
+      profileId: profileId ?? null,
+    }),
+
+  reconnectNow: () => invoke<void>("reconnect_now"),
+
+  updatePreferences: (preferences: DesktopPreferences) =>
+    invoke<DesktopSnapshot>("update_preferences", { preferences }),
+
+  testNotification: () => invoke<void>("test_notification"),
+
+  switchRuntimeProfile: (profileId: string) =>
+    invoke<DesktopSnapshot>("switch_runtime_profile", { profileId }),
+
+  refreshTelemetry: (refreshQuotas: boolean) =>
+    invoke<DesktopSnapshot>("refresh_telemetry", { refreshQuotas }),
+
+  discoverMeshPeers: () => invoke<DiscoveredMeshPeer[]>("discover_mesh_peers"),
+
+  captureHandoffFrame: (sessionId: string) =>
+    invoke<BrowserHandoffFrameDto>("capture_handoff_frame", { sessionId }),
+
+  dispatchHandoffInput: (sessionId: string, input: BrowserHandoffInput) =>
+    invoke<BrowserHandoffFrameDto>("dispatch_handoff_input", { sessionId, input }),
+
+  relayHandoffOauth: (sessionId: string, callbackUrl: string) =>
+    invoke<void>("relay_handoff_oauth", { sessionId, callbackUrl }),
+
+  completeHandoff: (sessionId: string, note?: string | null) =>
+    invoke<DesktopSnapshot>("complete_handoff", { sessionId, note: note ?? null }),
+
+  closeHandoff: (sessionId: string) =>
+    invoke<DesktopSnapshot>("close_handoff", { sessionId }),
+
+  inspectWorkspaceTree: (projectId: string) =>
+    invoke<PeerFsTreeResponse>("inspect_workspace_tree", { projectId }),
+
+  inspectWorkspaceFileDiff: (projectId: string, path: string) =>
+    invoke<PeerFsDiffResponse>("inspect_workspace_file_diff", { projectId, path }),
+
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  quitApp: () => invoke<void>("quit_app"),
+
+  onSnapshot: (cb: (snap: DesktopSnapshot) => void): Promise<UnlistenFn> =>
+    listen<DesktopSnapshot>("desktop:snapshot", (ev) => cb(ev.payload)),
+
+  onNavigate: (cb: (payload: { view: string }) => void): Promise<UnlistenFn> =>
+    listen<{ view: string }>("desktop:navigate", (ev) => cb(ev.payload)),
+};

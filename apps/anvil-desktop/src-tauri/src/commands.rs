@@ -1,0 +1,362 @@
+//! Typed Tauri IPC commands bridging the React WebView to the Rust `DesktopEngine`.
+
+use std::sync::Arc;
+
+use anvil_protocol::{
+    BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
+    DiscoveredMeshPeer, PeerFsDiffResponse, PeerFsTreeResponse,
+};
+use tauri::{AppHandle, State};
+
+use crate::config::{ConnectionKind, DesktopPreferences};
+use crate::engine::DesktopEngine;
+use crate::notify;
+use crate::state::DesktopSnapshot;
+use crate::transport::ConnectionProbeResult;
+
+#[tauri::command]
+pub fn get_snapshot(engine: State<'_, Arc<DesktopEngine>>) -> DesktopSnapshot {
+    engine.snapshot()
+}
+
+#[tauri::command]
+pub async fn select_chat(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    destination: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.select_chat(&app, destination).await
+}
+
+#[tauri::command]
+pub async fn create_chat(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    title: Option<String>,
+) -> Result<ChatStackSummaryDto, String> {
+    engine.create_chat(&app, title).await
+}
+
+#[tauri::command]
+pub async fn load_older_history(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+) -> Result<DesktopSnapshot, String> {
+    engine.load_older_history(&app).await
+}
+
+#[tauri::command]
+pub async fn send_message(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    content: String,
+    destination: Option<String>,
+    target_worker: Option<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .send_message(&app, content, destination, target_worker)
+        .await
+}
+
+#[tauri::command]
+pub async fn retry_message(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    message_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.retry_message(&app, message_id).await
+}
+
+#[tauri::command]
+pub async fn flush_burst(engine: State<'_, Arc<DesktopEngine>>) -> Result<(), String> {
+    engine.flush_burst().await
+}
+
+#[tauri::command]
+pub fn set_selected_worker(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    worker: Option<String>,
+) -> DesktopSnapshot {
+    engine.store.lock().unwrap().set_selected_worker(worker);
+    engine.emit_and_sync_tray(&app);
+    engine.snapshot()
+}
+
+#[tauri::command]
+pub async fn resolve_pending_reply(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    message_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.resolve_pending_reply(&app, message_id).await
+}
+
+#[tauri::command]
+pub async fn search_chat_archive(
+    engine: State<'_, Arc<DesktopEngine>>,
+    query: String,
+) -> Result<Vec<ChatArchiveSearchHitDto>, String> {
+    engine.search_archive(query).await
+}
+
+#[tauri::command]
+pub async fn set_builder_paused(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    paused: bool,
+) -> Result<DesktopSnapshot, String> {
+    engine.set_builder_paused(&app, project_id, paused).await
+}
+
+#[tauri::command]
+pub async fn abort_builder(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+) -> Result<(), String> {
+    engine.abort_builder(project_id).await
+}
+
+#[tauri::command]
+pub async fn trigger_feeder(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+) -> Result<(), String> {
+    engine.trigger_feeder(project_id).await
+}
+
+#[tauri::command]
+pub async fn steer_work(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    work_item_id: String,
+    note: String,
+) -> Result<(), String> {
+    engine.steer_work(project_id, work_item_id, note).await
+}
+
+#[tauri::command]
+pub async fn cancel_work(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    work_item_id: String,
+    reason: String,
+) -> Result<(), String> {
+    engine.cancel_work(project_id, work_item_id, reason).await
+}
+
+#[tauri::command]
+pub async fn cancel_ops_code(
+    engine: State<'_, Arc<DesktopEngine>>,
+    exec_id: String,
+) -> Result<(), String> {
+    engine.cancel_ops_code(exec_id).await
+}
+
+#[tauri::command]
+pub fn switch_connection_profile(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    profile_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.switch_connection_profile(&app, &profile_id)
+}
+
+#[tauri::command]
+pub fn upsert_connection_profile(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    id: Option<String>,
+    name: String,
+    base_url: String,
+    kind: ConnectionKind,
+    bearer_token: Option<String>,
+    switch_immediately: bool,
+) -> Result<DesktopSnapshot, String> {
+    engine.upsert_connection_profile(
+        &app,
+        id,
+        name,
+        base_url,
+        kind,
+        bearer_token,
+        switch_immediately,
+    )
+}
+
+#[tauri::command]
+pub fn delete_connection_profile(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    profile_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.delete_connection_profile(&app, &profile_id)
+}
+
+#[tauri::command]
+pub async fn pair_connection(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    base_url: String,
+    code: String,
+    profile_name: Option<String>,
+    device_label: Option<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .pair_connection(&app, base_url, code, profile_name, device_label)
+        .await
+}
+
+#[tauri::command]
+pub async fn probe_connection(
+    engine: State<'_, Arc<DesktopEngine>>,
+    base_url: String,
+    profile_id: Option<String>,
+) -> Result<ConnectionProbeResult, String> {
+    Ok(engine.probe_endpoint(base_url, profile_id).await)
+}
+
+#[tauri::command]
+pub fn reconnect_now(engine: State<'_, Arc<DesktopEngine>>) {
+    engine.trigger_reconnect();
+}
+
+#[tauri::command]
+pub fn update_preferences(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    preferences: DesktopPreferences,
+) -> Result<DesktopSnapshot, String> {
+    engine.update_preferences(&app, preferences)
+}
+
+#[tauri::command]
+pub fn test_notification(app: AppHandle) -> Result<(), String> {
+    notify::send_test_notification(&app)
+}
+
+#[tauri::command]
+pub async fn switch_runtime_profile(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    profile_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.switch_runtime_profile(&app, profile_id).await
+}
+
+#[tauri::command]
+pub async fn refresh_telemetry(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    refresh_quotas: bool,
+) -> Result<DesktopSnapshot, String> {
+    engine.refresh_telemetry(&app, refresh_quotas).await
+}
+
+#[tauri::command]
+pub async fn discover_mesh_peers(
+    engine: State<'_, Arc<DesktopEngine>>,
+) -> Result<Vec<DiscoveredMeshPeer>, String> {
+    engine.discover_mesh_peers().await
+}
+
+#[tauri::command]
+pub async fn capture_handoff_frame(
+    engine: State<'_, Arc<DesktopEngine>>,
+    session_id: String,
+) -> Result<BrowserHandoffFrameDto, String> {
+    engine.capture_handoff_frame(session_id).await
+}
+
+#[tauri::command]
+pub async fn dispatch_handoff_input(
+    engine: State<'_, Arc<DesktopEngine>>,
+    session_id: String,
+    input: BrowserHandoffInput,
+) -> Result<BrowserHandoffFrameDto, String> {
+    engine.dispatch_handoff_input(session_id, input).await
+}
+
+#[tauri::command]
+pub async fn relay_handoff_oauth(
+    engine: State<'_, Arc<DesktopEngine>>,
+    session_id: String,
+    callback_url: String,
+) -> Result<(), String> {
+    engine.relay_handoff_oauth(session_id, callback_url).await
+}
+
+#[tauri::command]
+pub async fn complete_handoff(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    session_id: String,
+    note: Option<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine.complete_handoff(&app, session_id, note).await
+}
+
+#[tauri::command]
+pub async fn close_handoff(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    session_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.close_handoff(&app, session_id).await
+}
+
+#[tauri::command]
+pub async fn inspect_workspace_tree(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+) -> Result<PeerFsTreeResponse, String> {
+    engine.inspect_workspace_tree(project_id).await
+}
+
+#[tauri::command]
+pub async fn inspect_workspace_file_diff(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    path: String,
+) -> Result<PeerFsDiffResponse, String> {
+    engine.inspect_workspace_file_diff(project_id, path).await
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Only http:// and https:// URLs can be opened externally.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("failed to launch browser: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("failed to launch browser via xdg-open: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("failed to launch browser: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle, engine: State<'_, Arc<DesktopEngine>>) {
+    engine.mark_quitting();
+    app.exit(0);
+}

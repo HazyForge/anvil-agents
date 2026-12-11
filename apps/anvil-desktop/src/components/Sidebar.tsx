@@ -1,0 +1,303 @@
+import React from "react";
+import type { DesktopSnapshot, SubscriptionQuotasSnapshot } from "../types";
+import {
+  AnvilBrandMark,
+  ChevronDownIcon,
+  PanelLeftIcon,
+  PlusIcon,
+  SearchIcon,
+  SettingsIcon,
+} from "./AnvilIcon";
+
+interface SidebarProps {
+  snapshot: DesktopSnapshot;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  onSelectChat: (destination: string) => void;
+  onNewChat: () => void;
+  onOpenSearch: () => void;
+  onOpenConnections: (tab?: "connections" | "pair" | "preferences") => void;
+  onOpenInbox: () => void;
+  onOpenQuotas: () => void;
+  onSelectProject: (projectId: string) => void;
+  onSwitchRuntimeProfile: (profileId: string) => void;
+}
+
+function formatCompactQuota(quotas?: SubscriptionQuotasSnapshot | null): string {
+  if (!quotas || quotas.subscriptions.length === 0) return "Quotas & Nodes";
+  const parts: string[] = [];
+  for (const sub of quotas.subscriptions) {
+    if (sub.status !== "ok" || sub.windows.length === 0) continue;
+    const minRem = sub.windows.reduce((acc, w) => Math.min(acc, w.remaining_percent), 100);
+    const short =
+      sub.provider === "google-ai-ultra"
+        ? "G"
+        : sub.provider === "openai-codex"
+          ? "O"
+          : sub.provider === "anthropic-claude"
+            ? "C"
+            : sub.provider.slice(0, 1).toUpperCase();
+    parts.push(`${short} ${Math.round(minRem)}%`);
+  }
+  return parts.length > 0 ? `Quota · ${parts.join(" · ")}` : "Quotas & Nodes";
+}
+
+function formatRelativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  snapshot,
+  collapsed,
+  onToggleCollapse,
+  onSelectChat,
+  onNewChat,
+  onOpenSearch,
+  onOpenConnections,
+  onOpenInbox,
+  onOpenQuotas,
+  onSelectProject,
+  onSwitchRuntimeProfile,
+}) => {
+  if (collapsed) return null;
+
+  const activeProfile = snapshot.profiles.find((p) => p.id === snapshot.active_profile_id);
+  const nodeLabel = snapshot.health?.node.label || activeProfile?.name || "Local Daemon";
+  const roleLabel =
+    snapshot.health?.role.role === "leader"
+      ? "Leader"
+      : snapshot.health?.role.role === "follower"
+        ? "Follower"
+        : snapshot.connection_phase === "connected"
+          ? "Online"
+          : snapshot.connection_phase === "auth_failed"
+            ? "Pair Needed"
+            : snapshot.connection_phase === "reconnecting" ||
+                snapshot.connection_phase === "connecting"
+              ? "Connecting"
+              : "Offline";
+
+  const connTone =
+    snapshot.connection_phase === "connected"
+      ? "online"
+      : snapshot.connection_phase === "auth_failed"
+        ? "attention"
+        : snapshot.connection_phase === "reconnecting" ||
+            snapshot.connection_phase === "connecting"
+          ? "connecting"
+          : "offline";
+
+  const needsCount = snapshot.attention.total_attention_count;
+  const activeRunProjectIds = new Set(
+    snapshot.active_runs.filter((r) => r.is_active).map((r) => r.project_id)
+  );
+  const runtimeProfiles = snapshot.profile_catalog?.profiles ?? [];
+  const activeRuntimeProfileName =
+    snapshot.health?.active_profile_name ||
+    runtimeProfiles.find((p) => p.profile_id === snapshot.profile_catalog?.active_profile_id)
+      ?.name ||
+    "Main";
+
+  return (
+    <aside className="sidebar" aria-label="Navigation sidebar">
+      <div className="sidebar-top">
+        <div className="brand-row">
+          <div className="brand-lockup">
+            <AnvilBrandMark size={26} />
+            <span className="brand-name">Anvil Agents</span>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onToggleCollapse}
+            title="Collapse sidebar (Ctrl+B)"
+            aria-label="Collapse sidebar"
+          >
+            <PanelLeftIcon size={15} />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className={`conn-switcher-pill tone-${connTone}`}
+          onClick={() => onOpenConnections("connections")}
+          title={`Connected target: ${activeProfile?.base_url ?? ""}\nClick to switch peer or pair`}
+        >
+          <span className={`conn-dot tone-${connTone}`} />
+          <span className="conn-pill-text">
+            {nodeLabel} · {roleLabel}
+          </span>
+          <ChevronDownIcon size={13} className="conn-chevron" />
+        </button>
+
+        <div className="sidebar-action-row">
+          <button
+            type="button"
+            className="new-chat-btn"
+            onClick={onNewChat}
+            title="Start a fresh chat stack (Ctrl+N)"
+          >
+            <PlusIcon size={14} />
+            <span>New Chat</span>
+          </button>
+          <button
+            type="button"
+            className="search-trigger-btn"
+            onClick={onOpenSearch}
+            title="Search chat archive & jump (Ctrl+K)"
+            aria-label="Search archive"
+          >
+            <SearchIcon size={14} />
+          </button>
+        </div>
+      </div>
+
+      {needsCount > 0 && (
+        <button
+          type="button"
+          className="needs-you-banner"
+          onClick={onOpenInbox}
+          title="Open pending replies and browser handoffs"
+        >
+          <span className="needs-you-dot" />
+          <span className="needs-you-label">Needs You ({needsCount})</span>
+        </button>
+      )}
+
+      <div className="sidebar-scroll">
+        <div className="sidebar-section">
+          <div className="sidebar-section-title">Chats</div>
+          {snapshot.chats.length === 0 ? (
+            <div className="sidebar-empty">
+              {snapshot.connection_phase === "connected"
+                ? "No chats yet — send a message."
+                : "Connect to a daemon to load chats."}
+            </div>
+          ) : (
+            <ul className="chat-list">
+              {snapshot.chats.map((chat) => {
+                const isActive = chat.destination === snapshot.active_destination;
+                const unread = snapshot.unread_by_destination[chat.destination] ?? 0;
+                const pendingInChat = snapshot.pending_replies.filter(
+                  (p) => p.destination === chat.destination
+                ).length;
+
+                return (
+                  <li key={chat.destination}>
+                    <button
+                      type="button"
+                      className={`chat-list-item ${isActive ? "active" : ""}`}
+                      onClick={() => onSelectChat(chat.destination)}
+                    >
+                      <div className="chat-list-row-top">
+                        <span className="chat-list-title-wrap">
+                          {isActive && <span className="chat-active-dot" />}
+                          <span className="chat-list-title">{chat.title}</span>
+                        </span>
+                        <span className="chat-list-time">
+                          {formatRelativeTime(chat.updated_at)}
+                        </span>
+                      </div>
+                      {(chat.last_preview || pendingInChat > 0 || unread > 0) && (
+                        <div className="chat-list-row-sub">
+                          <span className="chat-list-preview">
+                            {chat.last_preview || "Empty chat"}
+                          </span>
+                          {pendingInChat > 0 ? (
+                            <span className="badge-pill amber">{pendingInChat}</span>
+                          ) : unread > 0 ? (
+                            <span className="badge-pill emerald">{unread}</span>
+                          ) : null}
+                        </div>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {snapshot.projects.length > 0 && (
+          <div className="sidebar-section">
+            <div className="sidebar-section-title">Projects</div>
+            <ul className="sidebar-project-list">
+              {snapshot.projects.map((p) => {
+                const isRunning = activeRunProjectIds.has(p.project_id);
+                const online = p.host_status.status !== "host_offline";
+                return (
+                  <li key={p.project_id}>
+                    <button
+                      type="button"
+                      className="sidebar-project-item"
+                      onClick={() => onSelectProject(p.project_id)}
+                      title={p.summary || p.project_id}
+                    >
+                      <span
+                        className={`proj-dot ${
+                          !online ? "offline" : isRunning ? "running" : "online"
+                        }`}
+                      />
+                      <span className="sidebar-project-name">{p.name}</span>
+                      {p.queued_count > 0 && (
+                        <span className="sidebar-project-meta">{p.queued_count}q</span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      <div className="sidebar-footer">
+        <button
+          type="button"
+          className="footer-telemetry-btn"
+          onClick={onOpenQuotas}
+          title="Inspect subscription quotas & cluster node resources"
+        >
+          <div className="footer-profile-row">
+            <span className="footer-profile-name">{activeRuntimeProfileName}</span>
+            {runtimeProfiles.length > 1 && (
+              <select
+                className="inline-profile-select"
+                value={snapshot.profile_catalog?.active_profile_id ?? ""}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  e.stopPropagation();
+                  onSwitchRuntimeProfile(e.target.value);
+                }}
+                aria-label="Switch runtime profile"
+              >
+                {runtimeProfiles.map((rp) => (
+                  <option key={rp.profile_id} value={rp.profile_id}>
+                    {rp.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <div className="footer-quota-line">{formatCompactQuota(snapshot.quotas)}</div>
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn footer-settings-btn"
+          onClick={() => onOpenConnections("preferences")}
+          title="Connections, Pairing & Preferences (Ctrl+,)"
+          aria-label="Settings and connections"
+        >
+          <SettingsIcon size={15} />
+        </button>
+      </div>
+    </aside>
+  );
+};

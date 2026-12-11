@@ -1,0 +1,556 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type { BrowserHandoffSessionDto, DesktopSnapshot, PendingReplyItem } from "../types";
+import { AnvilBrandMark, PanelLeftIcon, PanelRightIcon } from "./AnvilIcon";
+import { ChatMarkdown } from "./ChatMarkdown";
+import { OpsInlineCard } from "./OpsInlineCard";
+import { QueueReceiptCard } from "./QueueReceiptCard";
+
+interface ChatPaneProps {
+  snapshot: DesktopSnapshot;
+  sidebarCollapsed: boolean;
+  drawerOpen: boolean;
+  onExpandSidebar: () => void;
+  onToggleDrawer: (tab?: "runs" | "projects" | "inbox") => void;
+  onSendMessage: (content: string) => Promise<void>;
+  onRetryMessage: (messageId: string) => Promise<void>;
+  onFlushBurst: () => Promise<void>;
+  onLoadOlder: () => Promise<void>;
+  onSelectWorker: (worker: string | null) => void;
+  onResolvePending: (messageId: string) => Promise<void>;
+  onReplyPending: (item: PendingReplyItem, choice: string) => Promise<void>;
+  onOpenHandoff: (session: BrowserHandoffSessionDto) => void;
+  onCompleteHandoff: (sessionId: string) => Promise<void>;
+  onCancelOps: (execId: string) => Promise<void>;
+  onOpenConnections: (tab?: "connections" | "pair" | "preferences") => void;
+  onReconnect: () => void;
+  onSelectProject: (projectId: string) => void;
+}
+
+const STARTER_PROMPTS = [
+  "Give me a status overview of all active projects and cluster nodes.",
+  "What tasks are currently queued or waiting on me?",
+  "Check subscription quotas and available cluster capacity.",
+];
+
+function formatMsgTime(ms: number): string {
+  const d = new Date(ms);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export const ChatPane: React.FC<ChatPaneProps> = ({
+  snapshot,
+  sidebarCollapsed,
+  drawerOpen,
+  onExpandSidebar,
+  onToggleDrawer,
+  onSendMessage,
+  onRetryMessage,
+  onFlushBurst,
+  onLoadOlder,
+  onSelectWorker,
+  onResolvePending,
+  onReplyPending,
+  onOpenHandoff,
+  onCompleteHandoff,
+  onCancelOps,
+  onOpenConnections,
+  onReconnect,
+  onSelectProject,
+}) => {
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevMsgCountRef = useRef(0);
+
+  const activeChat = snapshot.chats.find((c) => c.destination === snapshot.active_destination);
+  const chatTitle = activeChat?.title || (snapshot.active_destination === "local_chat" ? "Main Chat" : snapshot.active_destination);
+
+  const waitingHandoffs = useMemo(
+    () => snapshot.browser_handoffs.filter((h) => h.status === "waiting_for_user"),
+    [snapshot.browser_handoffs]
+  );
+
+  const pendingForActiveChat = useMemo(
+    () =>
+      snapshot.pending_replies.filter(
+        (p) => p.destination === snapshot.active_destination
+      ),
+    [snapshot.pending_replies, snapshot.active_destination]
+  );
+
+  const liveOpsRuns = useMemo(
+    () =>
+      snapshot.ops_runs.filter(
+        (r) =>
+          r.status === "running" ||
+          (r.finished_at_ms != null && Date.now() - r.finished_at_ms < 120_000)
+      ),
+    [snapshot.ops_runs]
+  );
+
+  const workerOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: "", label: "Auto (Leader)" },
+    ];
+    if (snapshot.cluster) {
+      opts.push({
+        value: snapshot.cluster.self_node.node_id,
+        label: `${snapshot.cluster.self_node.label} (this daemon)`,
+      });
+      for (const peer of snapshot.cluster.peers) {
+        opts.push({
+          value: peer.node_id,
+          label: `${peer.label}${peer.online ? "" : " (offline)"}`,
+        });
+      }
+    }
+    return opts;
+  }, [snapshot.cluster]);
+
+  // Auto-scroll to bottom when new messages arrive in current chat
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const prev = prevMsgCountRef.current;
+    const cur = snapshot.messages.length;
+    prevMsgCountRef.current = cur;
+    if (cur > prev || prev === 0) {
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 260;
+      if (prev === 0 || nearBottom) {
+        requestAnimationFrame(() => {
+          el.scrollTop = el.scrollHeight;
+        });
+      }
+    }
+  }, [snapshot.messages.length, snapshot.active_destination]);
+
+  // Reset scroll tracker when switching chats
+  useEffect(() => {
+    prevMsgCountRef.current = 0;
+    textareaRef.current?.focus();
+  }, [snapshot.active_destination]);
+
+  // Auto-grow composer textarea
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(200, Math.max(44, ta.scrollHeight))}px`;
+  }, [draft]);
+
+  const submitDraft = async (overrideText?: string) => {
+    const text = (overrideText ?? draft).trim();
+    if (!text || sending) return;
+    setSending(true);
+    setSendError(null);
+    if (overrideText === undefined) setDraft("");
+    try {
+      await onSendMessage(text);
+    } catch (err) {
+      setSendError(String(err));
+    } finally {
+      setSending(false);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (snapshot.preferences.send_on_enter && e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void submitDraft();
+    } else if (!snapshot.preferences.send_on_enter && e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void submitDraft();
+    }
+  };
+
+  const handleLoadOlder = async () => {
+    setLoadingOlder(true);
+    try {
+      await onLoadOlder();
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  const activityPill = (() => {
+    switch (snapshot.activity.state) {
+      case "buffering":
+        return {
+          tone: "amber",
+          text: `Buffering ${snapshot.activity.count} msg${snapshot.activity.count === 1 ? "" : "s"}`,
+        };
+      case "thinking":
+        return {
+          tone: "emerald",
+          text: snapshot.activity.summary || "Thinking…",
+        };
+      case "composing":
+        return { tone: "emerald", text: "Composing reply…" };
+      default:
+        if (snapshot.attention.active_run_count > 0) {
+          return {
+            tone: "emerald",
+            text: `${snapshot.attention.active_run_count} active ${
+              snapshot.attention.active_run_count === 1 ? "run" : "runs"
+            }`,
+          };
+        }
+        return null;
+    }
+  })();
+
+  return (
+    <main className="chat-pane">
+      <header className="chat-header">
+        <div className="chat-header-left">
+          {sidebarCollapsed && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onExpandSidebar}
+              title="Show sidebar (Ctrl+B)"
+              aria-label="Show sidebar"
+            >
+              <PanelLeftIcon size={16} />
+            </button>
+          )}
+          <h1 className="chat-title">{chatTitle}</h1>
+          {snapshot.health?.llm_model && (
+            <span className="chat-model-tag" title={`Provider: ${snapshot.health.llm_provider}`}>
+              {snapshot.health.llm_model}
+            </span>
+          )}
+        </div>
+
+        <div className="chat-header-right">
+          {activityPill && (
+            <button
+              type="button"
+              className={`header-activity-pill tone-${activityPill.tone}`}
+              onClick={() => onToggleDrawer("runs")}
+            >
+              <span className={`pulse-dot tone-${activityPill.tone}`} />
+              <span>{activityPill.text}</span>
+            </button>
+          )}
+
+          <select
+            className="worker-select"
+            value={snapshot.selected_worker ?? ""}
+            onChange={(e) => onSelectWorker(e.target.value || null)}
+            title="Target execution node for new messages"
+            aria-label="Target execution node"
+          >
+            {workerOptions.map((opt) => (
+              <option key={opt.value || "auto"} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            className={`drawer-toggle-btn ${drawerOpen ? "active" : ""}`}
+            onClick={() => onToggleDrawer()}
+            title="Toggle Runs & Projects drawer (Ctrl+.)"
+          >
+            <PanelRightIcon size={15} />
+            {snapshot.attention.total_attention_count > 0 && (
+              <span className="drawer-badge amber">
+                {snapshot.attention.total_attention_count}
+              </span>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {snapshot.connection_phase !== "connected" && (
+        <div className={`connection-banner phase-${snapshot.connection_phase}`}>
+          <div className="connection-banner-text">
+            {snapshot.connection_phase === "auth_failed" ? (
+              <>
+                <strong>Pairing required.</strong>{" "}
+                {snapshot.last_error || "This daemon requires a paired device token."}
+              </>
+            ) : snapshot.connection_phase === "connecting" ? (
+              <span>Connecting to Anvil daemon…</span>
+            ) : (
+              <>
+                <strong>Daemon offline.</strong>{" "}
+                {snapshot.last_error || "Retrying connection automatically…"}
+              </>
+            )}
+          </div>
+          <div className="connection-banner-actions">
+            {snapshot.connection_phase === "auth_failed" ? (
+              <button
+                type="button"
+                className="btn-primary-xs"
+                onClick={() => onOpenConnections("pair")}
+              >
+                Pair Device…
+              </button>
+            ) : (
+              <button type="button" className="btn-ghost-xs" onClick={onReconnect}>
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-ghost-xs"
+              onClick={() => onOpenConnections("connections")}
+            >
+              Switch Daemon
+            </button>
+          </div>
+        </div>
+      )}
+
+      {waitingHandoffs.length > 0 && (
+        <div className="handoff-banner-wrap">
+          <div className="chat-column">
+            {waitingHandoffs.map((h) => (
+              <div key={h.session_id} className="handoff-banner">
+                <div className="handoff-banner-info">
+                  <div className="handoff-banner-title-row">
+                    <span className="needs-you-dot" />
+                    <span className="handoff-banner-title">{h.title}</span>
+                    <span className="mono-chip">{h.node_label}</span>
+                  </div>
+                  <div className="handoff-banner-reason">{h.reason}</div>
+                </div>
+                <div className="handoff-banner-actions">
+                  <button
+                    type="button"
+                    className="btn-amber-sm"
+                    onClick={() => onOpenHandoff(h)}
+                  >
+                    Open Live Browser
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={() => void onCompleteHandoff(h.session_id)}
+                  >
+                    Done — Resume
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div ref={scrollRef} className="chat-scroll-area">
+        <div className="chat-column">
+          {snapshot.has_more_history && (
+            <div className="load-older-row">
+              <button
+                type="button"
+                className="btn-ghost-sm"
+                disabled={loadingOlder}
+                onClick={() => void handleLoadOlder()}
+              >
+                {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
+              </button>
+            </div>
+          )}
+
+          {snapshot.messages.length === 0 ? (
+            <div className="empty-chat-hero">
+              <AnvilBrandMark size={44} />
+              <h2 className="empty-chat-heading">Ready when you are.</h2>
+              <p className="empty-chat-sub">
+                Direct your projects, steer builders across nodes, or inspect what needs your
+                attention.
+              </p>
+              <div className="starter-grid">
+                {STARTER_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="starter-card"
+                    onClick={() => void submitDraft(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="message-stream">
+              {snapshot.messages.map((msg) => {
+                const isUser = msg.sender_kind === "user";
+                return (
+                  <article
+                    key={msg.id}
+                    className={`msg-row ${isUser ? "is-user" : "is-assistant"} delivery-${msg.delivery_state}`}
+                  >
+                    {isUser ? (
+                      <div className="user-bubble-wrap">
+                        <div className="user-bubble">{msg.content}</div>
+                        <div className="msg-meta-row user">
+                          {msg.delivery_state === "sending" && <span>Sending…</span>}
+                          {msg.delivery_state === "failed" && (
+                            <button
+                              type="button"
+                              className="retry-link"
+                              onClick={() => void onRetryMessage(msg.id)}
+                            >
+                              Failed · Retry
+                            </button>
+                          )}
+                          {msg.delivery_state === "sent" && (
+                            <span>{formatMsgTime(msg.created_at_ms)}</span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="assistant-block">
+                        <div className="assistant-body">
+                          <ChatMarkdown content={msg.content} />
+                        </div>
+
+                        {msg.widgets.length > 0 && (
+                          <div className="assistant-widgets">
+                            {msg.widgets.map((w) =>
+                              w.widget === "queue_receipt" ? (
+                                <QueueReceiptCard
+                                  key={w.receipt_key}
+                                  receipt={w}
+                                  onSelectProject={onSelectProject}
+                                />
+                              ) : null
+                            )}
+                          </div>
+                        )}
+
+                        <div className="msg-meta-row assistant">
+                          {msg.project_id && (
+                            <button
+                              type="button"
+                              className="meta-project-chip"
+                              onClick={() => onSelectProject(msg.project_id!)}
+                            >
+                              {msg.project_id}
+                            </button>
+                          )}
+                          {msg.lane && <span className="meta-lane">{msg.lane}</span>}
+                          <span>{formatMsgTime(msg.created_at_ms)}</span>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+
+              {liveOpsRuns.length > 0 && (
+                <div className="inline-ops-stack">
+                  {liveOpsRuns.map((run) => (
+                    <OpsInlineCard
+                      key={run.key}
+                      run={run}
+                      onCancel={(id) => void onCancelOps(id)}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="composer-region">
+        <div className="chat-column">
+          {pendingForActiveChat.length > 0 && (
+            <div className="pending-strip-stack">
+              {pendingForActiveChat.map((item) => (
+                <div key={item.message_id} className="pending-banner">
+                  <div className="pending-banner-copy">
+                    <span className="pending-label">
+                      {item.title || "Pending Reply"}:
+                    </span>{" "}
+                    <span className="pending-question">
+                      {item.question || item.content}
+                    </span>
+                  </div>
+                  <div className="pending-banner-actions">
+                    {item.choices.slice(0, 4).map((choice, idx) => (
+                      <button
+                        key={choice}
+                        type="button"
+                        className={idx === 0 ? "btn-amber-sm" : "btn-ghost-sm"}
+                        onClick={() => void onReplyPending(item, choice)}
+                      >
+                        {choice}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => void onResolvePending(item.message_id)}
+                      title="Dismiss this pending prompt"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {sendError && (
+            <div className="composer-error">
+              <span>{sendError}</span>
+              <button type="button" className="btn-ghost-xs" onClick={() => setSendError(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          <div className="composer-dock">
+            <textarea
+              ref={textareaRef}
+              className="composer-textarea"
+              placeholder="Message Anvil Agents…"
+              value={draft}
+              rows={1}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={handleKeyDown}
+            />
+            <div className="composer-footer">
+              <div className="composer-hints">
+                <span className="composer-hint">
+                  {snapshot.preferences.send_on_enter
+                    ? "Enter to send · Shift+Enter newline"
+                    : "Ctrl+Enter to send"}
+                </span>
+                {snapshot.activity.state === "buffering" && (
+                  <button
+                    type="button"
+                    className="btn-ghost-xs amber"
+                    onClick={() => void onFlushBurst()}
+                  >
+                    Flush now
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="send-btn"
+                disabled={sending || draft.trim().length === 0}
+                onClick={() => void submitDraft()}
+              >
+                {sending ? "Sending…" : "Send"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+};

@@ -1,0 +1,313 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { desktopApi } from "./ipc";
+import type { BrowserHandoffSessionDto, DesktopSnapshot, PendingReplyItem } from "./types";
+import { Sidebar } from "./components/Sidebar";
+import { ChatPane } from "./components/ChatPane";
+import { RunsProjectsDrawer, type DrawerTab } from "./components/RunsProjectsDrawer";
+import { ConnectionsModal, type ConnectionsModalTab } from "./components/ConnectionsModal";
+import { BrowserHandoffModal } from "./components/BrowserHandoffModal";
+import { QuotasModal } from "./components/QuotasModal";
+import { SearchPalette } from "./components/SearchPalette";
+import { FileDiffModal } from "./components/FileDiffModal";
+
+const EMPTY_SNAPSHOT: DesktopSnapshot = {
+  connection_phase: "connecting",
+  active_profile_id: "local-wsl",
+  profiles: [],
+  preferences: {
+    close_to_tray: true,
+    theme: "dark",
+    send_on_enter: true,
+    notifications: {
+      enabled: true,
+      pending_replies: true,
+      browser_handoffs: true,
+      finished_runs: true,
+      only_when_unfocused: true,
+    },
+  },
+  active_destination: "local_chat",
+  chats: [],
+  unread_by_destination: {},
+  messages: [],
+  has_more_history: false,
+  activity: { state: "idle" },
+  pending_replies: [],
+  browser_handoffs: [],
+  projects: [],
+  work_items_by_project: {},
+  active_runs: [],
+  pm_inboxes: {},
+  ops_runs: [],
+  attention: {
+    pending_reply_count: 0,
+    waiting_handoff_count: 0,
+    active_run_count: 0,
+    unread_chat_count: 0,
+    total_attention_count: 0,
+    tray_mood: "offline",
+    status_line: "Connecting…",
+  },
+};
+
+export const App: React.FC = () => {
+  const [snapshot, setSnapshot] = useState<DesktopSnapshot>(EMPTY_SNAPSHOT);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>("runs");
+  const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [connectionsTab, setConnectionsTab] = useState<ConnectionsModalTab>("connections");
+  const [quotasOpen, setQuotasOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeHandoff, setActiveHandoff] = useState<BrowserHandoffSessionDto | null>(null);
+  const [diffProject, setDiffProject] = useState<{ id: string; name: string } | null>(null);
+
+  const openConnections = useCallback((tab: ConnectionsModalTab = "connections") => {
+    setConnectionsTab(tab);
+    setConnectionsOpen(true);
+  }, []);
+
+  const handleNewChat = useCallback(async () => {
+    try {
+      await desktopApi.createChat();
+    } catch (e) {
+      console.error("createChat failed:", e);
+    }
+  }, []);
+
+  useEffect(() => {
+    let unlistenSnap: (() => void) | undefined;
+    let unlistenNav: (() => void) | undefined;
+
+    void desktopApi
+      .getSnapshot()
+      .then((snap) => setSnapshot(snap))
+      .catch((err) => console.error("getSnapshot failed:", err));
+
+    void desktopApi
+      .onSnapshot((snap) => {
+        setSnapshot(snap);
+      })
+      .then((fn) => {
+        unlistenSnap = fn;
+      });
+
+    void desktopApi
+      .onNavigate(({ view }) => {
+        if (view === "inbox") {
+          setDrawerTab("inbox");
+          setDrawerOpen(true);
+        } else if (view === "new_chat") {
+          void handleNewChat();
+        } else if (view === "connections") {
+          openConnections("connections");
+        }
+      })
+      .then((fn) => {
+        unlistenNav = fn;
+      });
+
+    return () => {
+      unlistenSnap?.();
+      unlistenNav?.();
+    };
+  }, [handleNewChat, openConnections]);
+
+  // Apply light/dark theme attribute to root
+  useEffect(() => {
+    document.documentElement.dataset.theme = snapshot.preferences.theme || "dark";
+  }, [snapshot.preferences.theme]);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      } else if (key === "n") {
+        e.preventDefault();
+        void handleNewChat();
+      } else if (key === ".") {
+        e.preventDefault();
+        setDrawerOpen((v) => !v);
+      } else if (key === "b") {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
+      } else if (key === ",") {
+        e.preventDefault();
+        openConnections("connections");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleNewChat, openConnections]);
+
+  const handleSelectProject = (projectId: string) => {
+    setFocusedProjectId(projectId);
+    setDrawerTab("projects");
+    setDrawerOpen(true);
+  };
+
+  const handleToggleDrawer = (tab?: DrawerTab) => {
+    if (tab) {
+      if (drawerOpen && drawerTab === tab) {
+        setDrawerOpen(false);
+      } else {
+        setDrawerTab(tab);
+        setDrawerOpen(true);
+      }
+    } else {
+      setDrawerOpen((v) => !v);
+    }
+  };
+
+  const handleReplyPending = async (item: PendingReplyItem, choice: string) => {
+    if (item.destination !== snapshot.active_destination) {
+      await desktopApi.selectChat(item.destination);
+    }
+    await desktopApi.sendMessage(choice, item.destination, null);
+    await desktopApi.resolvePendingReply(item.message_id);
+  };
+
+  return (
+    <div className="desktop-shell">
+      <Sidebar
+        snapshot={snapshot}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed(true)}
+        onSelectChat={(dest) => void desktopApi.selectChat(dest)}
+        onNewChat={() => void handleNewChat()}
+        onOpenSearch={() => setSearchOpen(true)}
+        onOpenConnections={openConnections}
+        onOpenInbox={() => {
+          setDrawerTab("inbox");
+          setDrawerOpen(true);
+        }}
+        onOpenQuotas={() => {
+          setQuotasOpen(true);
+          void desktopApi.refreshTelemetry(false);
+        }}
+        onSelectProject={handleSelectProject}
+        onSwitchRuntimeProfile={(id) => void desktopApi.switchRuntimeProfile(id)}
+      />
+
+      <ChatPane
+        snapshot={snapshot}
+        sidebarCollapsed={sidebarCollapsed}
+        drawerOpen={drawerOpen}
+        onExpandSidebar={() => setSidebarCollapsed(false)}
+        onToggleDrawer={handleToggleDrawer}
+        onSendMessage={async (content) => {
+          const next = await desktopApi.sendMessage(content);
+          setSnapshot(next);
+        }}
+        onRetryMessage={async (id) => {
+          const next = await desktopApi.retryMessage(id);
+          setSnapshot(next);
+        }}
+        onFlushBurst={() => desktopApi.flushBurst()}
+        onLoadOlder={async () => {
+          const next = await desktopApi.loadOlderHistory();
+          setSnapshot(next);
+        }}
+        onSelectWorker={(w) => void desktopApi.setSelectedWorker(w).then(setSnapshot)}
+        onResolvePending={async (id) => {
+          const next = await desktopApi.resolvePendingReply(id);
+          setSnapshot(next);
+        }}
+        onReplyPending={handleReplyPending}
+        onOpenHandoff={(session) => setActiveHandoff(session)}
+        onCompleteHandoff={async (sessionId) => {
+          const next = await desktopApi.completeHandoff(sessionId);
+          setSnapshot(next);
+        }}
+        onCancelOps={(execId) => desktopApi.cancelOpsCode(execId)}
+        onOpenConnections={openConnections}
+        onReconnect={() => void desktopApi.reconnectNow()}
+        onSelectProject={handleSelectProject}
+      />
+
+      <RunsProjectsDrawer
+        open={drawerOpen}
+        tab={drawerTab}
+        focusedProjectId={focusedProjectId}
+        snapshot={snapshot}
+        onChangeTab={setDrawerTab}
+        onClose={() => setDrawerOpen(false)}
+        onPauseBuilder={async (pid, paused) => {
+          const next = await desktopApi.setBuilderPaused(pid, paused);
+          setSnapshot(next);
+        }}
+        onAbortBuilder={(pid) => desktopApi.abortBuilder(pid)}
+        onTriggerFeeder={(pid) => desktopApi.triggerFeeder(pid)}
+        onSteerWork={(pid, wid, note) => desktopApi.steerWork(pid, wid, note)}
+        onCancelWork={(pid, wid, reason) => desktopApi.cancelWork(pid, wid, reason)}
+        onCancelOps={(execId) => desktopApi.cancelOpsCode(execId)}
+        onReplyPending={handleReplyPending}
+        onResolvePending={async (id) => {
+          const next = await desktopApi.resolvePendingReply(id);
+          setSnapshot(next);
+        }}
+        onJumpToChat={(dest) => void desktopApi.selectChat(dest)}
+        onOpenHandoff={(session) => setActiveHandoff(session)}
+        onCompleteHandoff={async (sessionId) => {
+          const next = await desktopApi.completeHandoff(sessionId);
+          setSnapshot(next);
+        }}
+        onCloseHandoff={async (sessionId) => {
+          const next = await desktopApi.closeHandoff(sessionId);
+          setSnapshot(next);
+        }}
+        onInspectDiff={(id, name) => setDiffProject({ id, name })}
+      />
+
+      <ConnectionsModal
+        open={connectionsOpen}
+        initialTab={connectionsTab}
+        snapshot={snapshot}
+        onClose={() => setConnectionsOpen(false)}
+        onSnapshot={setSnapshot}
+      />
+
+      <BrowserHandoffModal
+        session={activeHandoff}
+        onClose={() => setActiveHandoff(null)}
+        onComplete={async (id) => {
+          const next = await desktopApi.completeHandoff(id);
+          setSnapshot(next);
+        }}
+        onDismissSession={async (id) => {
+          const next = await desktopApi.closeHandoff(id);
+          setSnapshot(next);
+        }}
+      />
+
+      <QuotasModal
+        open={quotasOpen}
+        quotas={snapshot.quotas}
+        resources={snapshot.resources}
+        onRefresh={async () => {
+          const next = await desktopApi.refreshTelemetry(true);
+          setSnapshot(next);
+        }}
+        onClose={() => setQuotasOpen(false)}
+      />
+
+      <SearchPalette
+        open={searchOpen}
+        snapshot={snapshot}
+        onClose={() => setSearchOpen(false)}
+        onSelectChat={(dest) => void desktopApi.selectChat(dest)}
+        onSelectProject={handleSelectProject}
+        onNewChat={() => void handleNewChat()}
+        onOpenConnections={() => openConnections("connections")}
+      />
+
+      <FileDiffModal project={diffProject} onClose={() => setDiffProject(null)} />
+    </div>
+  );
+};
