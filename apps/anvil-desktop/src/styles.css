@@ -500,12 +500,20 @@ button {
 }
 
 .inline-profile-select {
-  background: var(--bg-canvas);
-  border: 1px solid var(--border-hairline);
-  border-radius: 5px;
-  font-size: 10.5px;
-  padding: 1px 4px;
-  color: var(--text-secondary);
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  outline: none;
+  cursor: pointer;
+}
+
+.inline-profile-select option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
 }
 
 .footer-quota-line {
@@ -1617,12 +1625,16 @@ button {
 
 .ops-node-tag {
   font-weight: 650;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ops-lang-tag {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--teal);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ops-preview {

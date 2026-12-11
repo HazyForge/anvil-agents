@@ -265,8 +265,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           title="Inspect subscription quotas & cluster node resources"
         >
           <div className="footer-profile-row">
-            <span className="footer-profile-name">{activeRuntimeProfileName}</span>
-            {runtimeProfiles.length > 1 && (
+            {runtimeProfiles.length > 1 ? (
               <select
                 className="inline-profile-select"
                 value={snapshot.profile_catalog?.active_profile_id ?? ""}
@@ -279,10 +278,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               >
                 {runtimeProfiles.map((rp) => (
                   <option key={rp.profile_id} value={rp.profile_id}>
-                    {rp.name}
+                    Profile: {rp.name}
                   </option>
                 ))}
               </select>
+            ) : (
+              <span className="footer-profile-name">{activeRuntimeProfileName}</span>
             )}
           </div>
           <div className="footer-quota-line">{formatCompactQuota(snapshot.quotas)}</div>

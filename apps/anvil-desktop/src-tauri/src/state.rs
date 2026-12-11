@@ -800,10 +800,25 @@ impl DesktopStateStore {
                 worktree_path,
                 ..
             } => {
+                let lease_key = format!("{project_id}:{lease_id}");
                 let run_key = if !thread_id.trim().is_empty() {
-                    format!("{project_id}:{}", thread_id.trim())
+                    let thread_key = format!("{project_id}:{}", thread_id.trim());
+                    // Merge earlier lease-only card into the thread-keyed card once thread_id is assigned
+                    if lease_key != thread_key {
+                        if let Some(prev) = self.runs.remove(&lease_key) {
+                            self.runs.entry(thread_key.clone()).or_insert(prev);
+                        }
+                    }
+                    thread_key
+                } else if let Some(existing_key) = self
+                    .runs
+                    .iter()
+                    .find(|(_, r)| r.project_id == project_id && r.lease_id.as_deref() == Some(lease_id.as_str()))
+                    .map(|(k, _)| k.clone())
+                {
+                    existing_key
                 } else {
-                    format!("{project_id}:{lease_id}")
+                    lease_key
                 };
                 let resolved_worker = resolve_worker_id(&worker_id, &origin_node);
                 let was_active = self.runs.get(&run_key).is_some_and(|r| r.is_active);
@@ -1538,6 +1553,7 @@ fn is_run_status_terminal(status: &str) -> bool {
         "completed"
             | "complete"
             | "succeeded"
+            | "settled"
             | "done"
             | "released"
             | "failed"
