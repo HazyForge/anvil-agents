@@ -8,6 +8,11 @@ import { FileDiffModal } from "./FileDiffModal";
 import { AdoptRepoModal } from "./AdoptRepoModal";
 import { ProfilesModal } from "./ProfilesModal";
 import { QuotasResourcesModal, formatCompactQuotaPill } from "./QuotasResourcesModal";
+import {
+  ClusterDoctorModal,
+  CommandPalette,
+  type CommandPaletteItem,
+} from "./CommandPalette";
 import { DeleteWorktreeModal } from "./DeleteWorktreeModal";
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
@@ -35,6 +40,7 @@ import type {
   ChatArchiveSearchHit,
   ChatMessageItem,
   ChatStackSummary,
+  ClusterDoctorReport,
   ClusterResourcesSnapshot,
   ComposableContext,
   DaemonClusterSnapshot,
@@ -1666,6 +1672,11 @@ export default function App() {
   const [archiveSearchLoading, setArchiveSearchLoading] = useState(false);
   const [archiveSearchSubmitted, setArchiveSearchSubmitted] = useState<string | null>(null);
   const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [doctorModalOpen, setDoctorModalOpen] = useState(false);
+  const [doctorReport, setDoctorReport] = useState<ClusterDoctorReport | null>(null);
+  const [doctorLoading, setDoctorLoading] = useState(false);
+  const [doctorError, setDoctorError] = useState<string | null>(null);
   const [quotasModalOpen, setQuotasModalOpen] = useState(false);
   const [quotasSnapshot, setQuotasSnapshot] = useState<SubscriptionQuotasSnapshot | null>(null);
   const [resourcesSnapshot, setResourcesSnapshot] = useState<ClusterResourcesSnapshot | null>(null);
@@ -1744,6 +1755,19 @@ export default function App() {
       setQuotasError(err instanceof Error ? err.message : String(err));
     } finally {
       setQuotasLoading(false);
+    }
+  }, []);
+
+  const loadClusterDoctor = useCallback(async () => {
+    setDoctorLoading(true);
+    setDoctorError(null);
+    try {
+      const res = await bridgeApi.getClusterDoctor();
+      setDoctorReport(res.report);
+    } catch (err) {
+      setDoctorError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDoctorLoading(false);
     }
   }, []);
 
@@ -2550,9 +2574,23 @@ export default function App() {
     }
   }, [playbackSpeed, renderAtCursor]);
 
+  // Global Cmd/Ctrl+K shortcut for Studio Command Palette
+  useEffect(() => {
+    if (showcaseMode) return;
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [showcaseMode]);
+
   // Keyboard shortcuts for effortless timeline scrubbing (← / → to step, P to play/pause)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (commandPaletteOpen || doctorModalOpen) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "ArrowLeft") {
@@ -2568,7 +2606,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stepBack, stepForward, togglePlayPause]);
+  }, [stepBack, stepForward, togglePlayPause, commandPaletteOpen, doctorModalOpen]);
 
   // Auto-scroll Chat Window & collapse quick prompts once conversation begins
   useEffect(() => {
@@ -4111,6 +4149,322 @@ export default function App() {
     });
   }, [exitRecordingReplay, renderAtCursor]);
 
+  const isMacPlatform = useMemo(() => {
+    if (typeof navigator === "undefined") return false;
+    return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  }, []);
+  const commandShortcutLabel = isMacPlatform ? "⌘K" : "Ctrl+K";
+
+  const openClusterDoctor = useCallback(() => {
+    setDoctorModalOpen(true);
+    void loadClusterDoctor();
+  }, [loadClusterDoctor]);
+
+  const commandPaletteItems = useMemo<CommandPaletteItem[]>(() => {
+    const openStudioTab = (targetTab: StudioTab) => {
+      setStudioOpen(true);
+      setTab(targetTab);
+      if (targetTab === "contexts") setContextsRefreshNonce((n) => n + 1);
+      if (targetTab === "schedules") setSchedulesRefreshNonce((n) => n + 1);
+      if (targetTab === "goals") setGoalsRefreshNonce((n) => n + 1);
+      if (targetTab === "recordings") void refreshSavedRecordings();
+    };
+
+    const navItems: CommandPaletteItem[] = [
+      {
+        id: "nav:chat",
+        group: "Navigation",
+        label: "Chat",
+        subtitle: "Open live Chat window and active chat stacks",
+        badge: `${chatMessages.length}`,
+        keywords: ["tab", "messages", "conversation", "prompt"],
+        onSelect: () => openChatWindow(),
+      },
+      {
+        id: "nav:ops",
+        group: "Navigation",
+        label: "Ops",
+        subtitle: "Inspect live Ops code execution streams",
+        badge: `${opsRuns.length}`,
+        keywords: ["tab", "code", "stream", "execution", "shell"],
+        onSelect: () => openStudioTab("ops"),
+      },
+      {
+        id: "nav:stacks",
+        group: "Navigation",
+        label: "Stacks",
+        subtitle: "View project todo stacks and queued work items",
+        badge: `${totalOpenTodos} open`,
+        keywords: ["tab", "todos", "queue", "work", "backlog"],
+        onSelect: () => openStudioTab("stacks"),
+      },
+      {
+        id: "nav:builders",
+        group: "Navigation",
+        label: "Builders",
+        subtitle: "Inspect coding builders, leases, and workspaces",
+        badge: `${builderEventCountAtCursor}`,
+        keywords: ["tab", "agents", "pi", "codex", "claude", "worktree"],
+        onSelect: () => openStudioTab("builder"),
+      },
+      {
+        id: "nav:contexts",
+        group: "Navigation",
+        label: "Contexts",
+        subtitle: "Manage composable contexts, guardrails, and laws",
+        badge: composableContextsCount > 0 ? `${composableContextsCount}` : undefined,
+        keywords: ["tab", "guardrails", "laws", "sop", "skills"],
+        onSelect: () => openStudioTab("contexts"),
+      },
+      {
+        id: "nav:schedules",
+        group: "Navigation",
+        label: "Schedules",
+        subtitle: "Manage scheduled tasks and recurring runs",
+        badge: armedSchedulesCount > 0 ? `${armedSchedulesCount} armed` : undefined,
+        keywords: ["tab", "cron", "timers", "recurring", "scheduler"],
+        onSelect: () => openStudioTab("schedules"),
+      },
+      {
+        id: "nav:goals",
+        group: "Navigation",
+        label: "Goals",
+        subtitle: "Open Goal Director overview, goals, and dispatches",
+        badge:
+          pendingGoalVetosCount > 0
+            ? `⏱ ${pendingGoalVetosCount}`
+            : activeGoalsCount > 0
+              ? `${activeGoalsCount} active`
+              : undefined,
+        keywords: ["tab", "director", "autonomy", "dispatches", "veto"],
+        onSelect: () => openStudioTab("goals"),
+      },
+      {
+        id: "nav:rules",
+        group: "Navigation",
+        label: "Rules",
+        subtitle: "Inspect isometric behavior rules and event bindings",
+        badge: `${rules.length}`,
+        keywords: ["tab", "behaviors", "triggers", "mapping"],
+        onSelect: () => openStudioTab("behaviors"),
+      },
+      {
+        id: "nav:events",
+        group: "Navigation",
+        label: "Events",
+        subtitle: "Browse the live timeline event stream",
+        badge: `${timelineEvents.length}`,
+        keywords: ["tab", "timeline", "log", "trace"],
+        onSelect: () => openStudioTab("events"),
+      },
+      {
+        id: "nav:recordings",
+        group: "Navigation",
+        label: "Recordings",
+        subtitle: "Browse and replay saved simulation recordings",
+        badge: `${savedRecordings.length}`,
+        keywords: ["tab", "recs", "replay", "snapshots", "library"],
+        onSelect: () => openStudioTab("recordings"),
+      },
+    ];
+
+    const projectItems: CommandPaletteItem[] = globalContext.projects.map(({ project, stack }) => {
+      const openCount = (stack.active ? 1 : 0) + stack.queued.length;
+      const harness = project.properties?.preferred_harness ?? project.default_agent;
+      return {
+        id: `project:${project.id}`,
+        group: "Projects",
+        label: `Inspect ${project.name}`,
+        subtitle: [
+          project.id,
+          harness ? `harness:${harness}` : null,
+          project.summary ? project.summary.slice(0, 72) : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        badge: openCount > 0 ? `${openCount} open` : "idle",
+        keywords: [
+          "project",
+          "inspect",
+          project.id,
+          project.name,
+          ...(project.aliases ?? []),
+          project.summary ?? "",
+        ],
+        onSelect: () => {
+          setPiSelectedProject(project.id);
+          setStudioOpen(true);
+          setTab("builder");
+          setBuilderRefreshNonce((n) => n + 1);
+        },
+      };
+    });
+
+    const profileItems: CommandPaletteItem[] = [
+      ...(profilesCatalog?.profiles ?? []).map((profile) => {
+        const isCurrent = profile.id === activeProfileId;
+        return {
+          id: `profile:switch:${profile.id}`,
+          group: "Profiles" as const,
+          label: `Switch Profile: ${profile.name}`,
+          subtitle: `${profile.description || profile.id} · ${profile.summary.project_count} proj · ${profile.summary.open_work_item_count} open`,
+          badge: isCurrent ? "Active" : profile.is_default ? "Default" : undefined,
+          keywords: ["profile", "switch", profile.id, profile.name, ...(profile.tags ?? [])],
+          disabled: !connectedToRustServer && !isCurrent,
+          onSelect: () => {
+            if (isCurrent) {
+              setProfilesModalOpen(true);
+              return;
+            }
+            if (activeRecordingRef.current) {
+              activeRecordingRef.current = null;
+              setActiveRecording(null);
+            }
+            void runServerAction(async () => {
+              const res = await bridgeApi.switchProfile(profile.id);
+              setProfilesCatalog(res.catalog);
+              showToast(`Switched to profile "${profile.name}"`);
+            });
+          },
+        };
+      }),
+      {
+        id: "profile:manage-modal",
+        group: "Profiles",
+        label: "Open Profiles & Snapshots Modal",
+        subtitle: `Active: ${activeProfileName} · ${savedSnapshotsCount} snapshot${savedSnapshotsCount === 1 ? "" : "s"}`,
+        badge: "Modal",
+        keywords: ["profile", "snapshot", "manage", "create", "restore"],
+        disabled: !connectedToRustServer,
+        onSelect: () => setProfilesModalOpen(true),
+      },
+    ];
+
+    const clusterItems: CommandPaletteItem[] = [
+      {
+        id: "cluster:quotas-resources",
+        group: "Cluster & Diagnostics",
+        label: "Quotas & Resources",
+        subtitle: "Inspect subscription quotas (% left) and live cluster node CPU/RAM/disk",
+        badge: formatCompactQuotaPill(quotasSnapshot),
+        keywords: ["quotas", "resources", "cpu", "ram", "disk", "nodes", "telemetry"],
+        onSelect: () => {
+          setQuotasModalOpen(true);
+          void loadQuotasAndResources(false);
+        },
+      },
+      {
+        id: "cluster:doctor",
+        group: "Cluster & Diagnostics",
+        label: "Run Cluster Doctor",
+        subtitle: "Evaluate daemon, mesh, harness, and node health via GET /api/doctor",
+        badge: doctorReport
+          ? (doctorReport.overall_status ?? doctorReport.status ?? "ready").toUpperCase()
+          : "Doctor",
+        keywords: ["doctor", "diagnostics", "health", "check", "cluster", "mesh", "remediation"],
+        onSelect: () => openClusterDoctor(),
+      },
+      {
+        id: "cluster:goal-sweep",
+        group: "Cluster & Diagnostics",
+        label: "Goal Director Sweep",
+        subtitle: "Trigger an immediate Goal Director evaluation sweep",
+        badge: connectedToRustServer ? "Run" : "Offline",
+        keywords: ["goal", "director", "sweep", "evaluate", "dispatch", "autonomy"],
+        disabled: !connectedToRustServer,
+        onSelect: () => {
+          void runServerAction(async () => {
+            const res = await bridgeApi.triggerGoalDirectorSweep("command_palette_sweep", false);
+            const summary =
+              typeof res?.result?.summary === "string"
+                ? res.result.summary
+                : typeof res?.result?.reason === "string"
+                  ? res.result.reason
+                  : "Goal Director sweep completed";
+            showToast(summary.slice(0, 140));
+            setGoalsRefreshNonce((n) => n + 1);
+          });
+        },
+      },
+      {
+        id: "cluster:new-chat-stack",
+        group: "Cluster & Diagnostics",
+        label: "New Chat Stack",
+        subtitle: "Start a fresh chat stack while preserving searchable archive history",
+        badge: creatingChat ? "Starting…" : "+ Chat",
+        keywords: ["new", "chat", "stack", "thread", "conversation"],
+        disabled: !connectedToRustServer || creatingChat,
+        onSelect: () => {
+          void handleCreateNewChat();
+        },
+      },
+      {
+        id: "cluster:toggle-grid",
+        group: "Cluster & Diagnostics",
+        label: "Toggle Isometric Grid",
+        subtitle: "Show or hide the isometric canvas reference grid",
+        badge: showGrid ? "ON" : "OFF",
+        keywords: ["grid", "toggle", "canvas", "iso", "view"],
+        onSelect: () => toggleGrid(),
+      },
+      {
+        id: "cluster:toggle-fs-tree",
+        group: "Cluster & Diagnostics",
+        label: "Toggle FS Tree",
+        subtitle: "Show or hide isometric filesystem trees and live file edit animations",
+        badge: showFsTree ? "ON" : "OFF",
+        keywords: ["fs", "tree", "filesystem", "files", "toggle", "iso"],
+        onSelect: () => toggleFsTree(),
+      },
+      {
+        id: "cluster:toggle-belt",
+        group: "Cluster & Diagnostics",
+        label: "Cycle Belt Motion",
+        subtitle: "Cycle live conveyor belt parcel animation (On → Fast → Off)",
+        badge: conveyorMotion.toUpperCase(),
+        keywords: ["belt", "conveyor", "motion", "animation", "toggle"],
+        onSelect: () => {
+          setConveyorMotion((m) => (m === "on" ? "fast" : m === "fast" ? "off" : "on"));
+        },
+      },
+    ];
+
+    return [...navItems, ...projectItems, ...profileItems, ...clusterItems];
+  }, [
+    chatMessages.length,
+    opsRuns.length,
+    totalOpenTodos,
+    builderEventCountAtCursor,
+    composableContextsCount,
+    armedSchedulesCount,
+    pendingGoalVetosCount,
+    activeGoalsCount,
+    rules.length,
+    timelineEvents.length,
+    savedRecordings.length,
+    globalContext.projects,
+    profilesCatalog,
+    activeProfileId,
+    activeProfileName,
+    savedSnapshotsCount,
+    connectedToRustServer,
+    quotasSnapshot,
+    doctorReport,
+    creatingChat,
+    showGrid,
+    showFsTree,
+    conveyorMotion,
+    openChatWindow,
+    refreshSavedRecordings,
+    runServerAction,
+    showToast,
+    loadQuotasAndResources,
+    openClusterDoctor,
+    handleCreateNewChat,
+    toggleGrid,
+    toggleFsTree,
+  ]);
+
   return (
     <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""} ${liveIsoMode ? "live-iso-mode" : ""}`}>
       {liveIsoMode ? (
@@ -4172,6 +4526,16 @@ export default function App() {
             )}
           </div>
           <div className="live-iso-hud-group">
+            {!showcaseMode && (
+              <button
+                className={`pill-btn cmd-topbar-btn ${commandPaletteOpen ? "active" : ""}`}
+                onClick={() => setCommandPaletteOpen(true)}
+                title={`Open Studio Command Palette (${commandShortcutLabel})`}
+              >
+                <span>Commands</span>
+                <kbd className="cmd-topbar-kbd">{commandShortcutLabel}</kbd>
+              </button>
+            )}
             <button
               className="pill-btn"
               onClick={() => viewportRef.current?.fitView()}
@@ -4321,6 +4685,16 @@ export default function App() {
         </div>
 
         <div className="top-bar-group">
+          {!showcaseMode && (
+            <button
+              className={`pill-btn cmd-topbar-btn ${commandPaletteOpen ? "active" : ""}`}
+              onClick={() => setCommandPaletteOpen(true)}
+              title={`Open Studio Command Palette (${commandShortcutLabel})`}
+            >
+              <span>Commands</span>
+              <kbd className="cmd-topbar-kbd">{commandShortcutLabel}</kbd>
+            </button>
+          )}
           {!showcaseMode && (
             <button
               className="pill-btn"
@@ -8546,6 +8920,21 @@ export default function App() {
         error={quotasError}
         onRefresh={() => void loadQuotasAndResources(true)}
         onClose={() => setQuotasModalOpen(false)}
+      />
+      <CommandPalette
+        open={commandPaletteOpen}
+        items={commandPaletteItems}
+        shortcutHint={commandShortcutLabel}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
+      <ClusterDoctorModal
+        open={doctorModalOpen}
+        connected={connectedToRustServer}
+        report={doctorReport}
+        loading={doctorLoading}
+        error={doctorError}
+        onRefresh={() => void loadClusterDoctor()}
+        onClose={() => setDoctorModalOpen(false)}
       />
       {tokenPopoverOpen && (() => {
         const rt = telemetry?.run_tokens;

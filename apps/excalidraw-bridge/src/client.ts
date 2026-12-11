@@ -7,6 +7,7 @@ import type {
   BurstConfigDto,
   ChatArchiveSearchHit,
   ChatStackSummary,
+  ClusterDoctorReport,
   ClusterResourcesSnapshot,
   ComposableContext,
   ComposedContextsPreviewResponse,
@@ -620,6 +621,42 @@ export const bridgeApi = {
   getResources: (node?: string) => {
     const qs = node ? `?node=${encodeURIComponent(node)}` : "";
     return getJson<{ ok: boolean; resources: ClusterResourcesSnapshot }>(`/api/resources${qs}`);
+  },
+  getClusterDoctor: async (): Promise<{ ok: boolean; report: ClusterDoctorReport }> => {
+    let res: Response;
+    try {
+      res = await fetch(`${SERVER_HTTP_BASE}/api/doctor`);
+    } catch (err) {
+      throw new Error(
+        `Unable to reach /api/doctor (server offline or unreachable): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+    const data = (await res.json().catch(() => null)) as
+      | ({
+          ok?: boolean;
+          error?: string;
+          report?: ClusterDoctorReport;
+          doctor?: ClusterDoctorReport;
+        } & Partial<ClusterDoctorReport>)
+      | null;
+    if (!res.ok) {
+      if (res.status === 404) {
+        throw new Error(
+          "HTTP 404: /api/doctor is not available on this server yet (upgrade or attach a daemon with Cluster Doctor enabled)."
+        );
+      }
+      throw new Error(data?.error ?? `HTTP ${res.status}`);
+    }
+    const report: ClusterDoctorReport | undefined =
+      data?.report ??
+      data?.doctor ??
+      (data && Array.isArray(data.checks) ? (data as ClusterDoctorReport) : undefined);
+    if (!report) {
+      throw new Error("Invalid Cluster Doctor payload returned by /api/doctor");
+    }
+    return { ok: data?.ok ?? true, report };
   },
   getGoalsOverview: (days = 7) =>
     getJson<{ ok: boolean; overview: GoalDirectorOverviewDto }>(`/api/goals?days=${days}`),

@@ -1727,3 +1727,35 @@ export interface GoalDirectorOverviewDto {
   idle_secs: number;
   active_builders_count: number;
 }
+
+export type DoctorSeverity = "pass" | "warn" | "fail";
+
+export type DoctorOverallStatus = "healthy" | "degraded" | "unhealthy" | "critical";
+
+export interface DoctorCheckDto {
+  id: string;
+  title?: string;
+  name?: string;
+  category?: string;
+  severity: DoctorSeverity;
+  summary: string;
+  node_id?: string | null;
+  node_label?: string | null;
+  remediation?: string | null;
+  detail?: string | null;
+  details?: Record<string, unknown> | string | null;
+}
+
+export interface ClusterDoctorReport {
+  overall_status?: DoctorOverallStatus;
+  status?: DoctorOverallStatus;
+  generated_at?: string;
+  checked_at?: string;
+  summary?: string;
+  node_id?: string | null;
+  node_label?: string | null;
+  pass_count?: number;
+  warn_count?: number;
+  fail_count?: number;
+  checks: DoctorCheckDto[];
+}
