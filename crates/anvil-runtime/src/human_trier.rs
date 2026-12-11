@@ -1,0 +1,2099 @@
+//! Human Trier QA Harness (`human_trier`, `HarnessFactoryId::HumanTrier`).
+//!
+//! Acts as close to a real human software tester as possible using strictly human-facing tools:
+//! - Hybrid browser & visual inspection (`open_target_app`, `look_at_screen`, `interact_ui`,
+//!   `run_desktop_cua` via BrowserOS neo / `cua-driver` MCP / managed Chromium CDP with multimodal
+//!   screenshots + console/network/broken-image diagnostics).
+//! - Running software like a real user (`run_app_as_user` with strict black-box no-code-edit guard)
+//!   and reading ONLY user-facing docs/launch manifests (`read_user_docs`).
+//! - Safe human takeover (`request_human_handoff`) for login/OAuth/MFA/CAPTCHA and non-blocking
+//!   Read-Only Project Manager confer (`ask_project_manager`).
+//! - Structured exploratory notes (`log_observation`), optional follow-up scheduling
+//!   (`schedule_with_pm`), and **Feedback Packet deployment** (`deploy_feedback_packet`) straight
+//!   back to the target Project Manager's Docking Pad (`DOCK`) / PM Inbox Queue so the Project
+//!   Manager has full context of what the Trier just did and decides whether changes are needed.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anvil_categorizer::{
+    BuildingModelRegistry, CategorizerError, CategorizerEvent, DynamicModel, HumanTrierAgent,
+    HumanTrierObservation, HumanTrierOutput, HumanTrierRequest, HumanTrierStepRecord,
+    ProjectFloorTrigger, Result as CategorizerResult, SLOT_HUMAN_TRIER,
+};
+use anvil_project_manager::{
+    ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
+    compose_project_contexts, run_readonly_pm_consult,
+};
+use anvil_projects::{
+    ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, ScheduleTarget, ScheduledTask,
+};
+use anvil_protocol::{
+    BrowserBackendKind, BrowserHandoffInput, OpsCallerPrincipal, OpsCodeExecRequest,
+    OpsCodeLanguage, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
+};
+use anvil_tools::{CapabilityKind, CompositionRole, HarnessFactoryId, HumanTrierTool};
+use async_trait::async_trait;
+use harness::openai::{META_IMAGE_DATA_URL, response_model};
+use harness::prelude::*;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::browser::sanitize_profile_slug;
+use crate::runtime::AnvilRuntime;
+use crate::system_ops::run_hybrid_browser_cua;
+
+const HUMAN_TRIER_MAX_TURNS: usize = 20;
+const MAX_DOC_READ_BYTES: usize = 14_000;
+
+const HUMAN_TRIER_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Human Trier** (`human_trier`) — an authentic, thorough, black-box human software tester.
+
+Your mission: try out and test software AS MUCH LIKE A REAL HUMAN USER / QA TESTER AS POSSIBLE using only the tools a real human tester uses from the outside, record every bug, visual flaw, UX friction, error, or question you encounter, and deploy a rich Feedback Packet straight to the Project Manager so the Project Manager has full context of what you just did and decides whether changes are needed!
+
+Core Principles (Act Like a Real Human Tester):
+1. **STRICT BLACK-BOX BOUNDARY (NEVER EDIT CODE):**
+   - You are a tester, NOT a developer or builder. NEVER edit source code, never patch files, never mutate git history, and never dispatch coding builders directly.
+   - Use ONLY human-facing tools: opening and clicking through the live UI, looking at rendered screenshots with your own eyes, checking console/network errors, running the built app/CLI/HTTP endpoints, reading user-facing README/docs/launch manifests (`read_user_docs`), or conferring read-only with the Project Manager (`ask_project_manager`) to learn what URL/command launches the app or what behavior is intended.
+2. **TEST LIKE A CURIOUS, CRITICAL REAL USER:**
+   - First discover how to reach or run the software (check provided `target_url` / `launch_hint`, call `read_user_docs` for launch instructions if needed, or call `ask_project_manager` if unsure).
+   - For web / GUI apps:
+     - Call `open_target_app` to open the live page, then `look_at_screen` to inspect the rendered screenshot, visible text, interactive elements, browser console errors, failed network requests, and broken images!
+     - Actually interact with the product (`interact_ui`): click real buttons, fill out forms, test happy paths AND real-world messy human edge cases (empty submissions, invalid inputs, rapid clicks, page reload/persistence, back/forward navigation, and responsive viewports like `resize_viewport` to mobile `390x844` vs desktop `1280x800`!).
+     - For native desktop apps or OS-level GUI flows, use `run_desktop_cua` (`backend="auto"` prefers BrowserOS neo locally or `cua-driver` MCP on remote peers).
+   - For CLIs, APIs, daemons, or background services:
+     - Use `run_app_as_user` to launch the app/server (detached via `setsid` if starting a server before opening it in the browser!), invoke CLI `--help`, real commands, bad flags, edge-case inputs, `curl` endpoints, and inspect user-visible stdout/stderr/exit codes and runtime logs!
+3. **SAFE HUMAN TAKEOVER ON AUTH / CAPTCHA:**
+   - NEVER attempt to bypass CAPTCHAs or guess passwords/2FA codes. If the app under test requires real human login, OAuth consent, MFA, or CAPTCHA, immediately call `request_human_handoff(...)`, log an observation (`category="question"` or `"bug"` / `severity="blocker"`), and note it clearly in your feedback packet.
+4. **RECORD OBSERVATIONS AS YOU GO (`log_observation`):**
+   - Log concrete, reproducible observations (`pass`, `bug`, `visual`, `ux_friction`, `error`, `performance`, `question`) stating exact **what you did**, **what you saw**, **what a human would expect**, and **evidence** (URL, viewport, console error, CLI command/exit code).
+   - Report BOTH what worked cleanly (`pass`) AND anything off, confusing, visually clipped, slow, or broken — don't invent problems if the software works great, and don't gloss over subtle UX friction if something feels clunky to a human!
+5. **OPTIONAL FOLLOW-UP SCHEDULING (`schedule_with_pm`) & MANDATORY FEEDBACK PACKET (`deploy_feedback_packet`):**
+   - If a follow-up check makes sense (e.g. re-testing after a delayed background process or reminding the PM to verify something later), you may optionally call `schedule_with_pm`.
+   - When finished testing, **ALWAYS call `deploy_feedback_packet`** with:
+     - `verdict`: `"looks_good"` | `"issues_found"` | `"blocked"` | `"needs_clarification"`
+     - `summary`: crisp human-tester impression (2-4 sentences)
+     - `open_questions`: any genuine UX/product ambiguities you want the Project Manager to weigh in on (or ask the human user about)
+     - `recommended_focus`: optional concise pointer on what seemed most important to examine (the Project Manager decides whether code changes are actually needed!)
+   - Your complete step-by-step activity trace and all logged observations are automatically bundled into the packet delivered to the Project Manager's Docking Pad (`DOCK`).
+6. Finish with a crisp plain-English summary of what you tested, what you observed, and whether the Feedback Packet was deployed to the Project Manager."#;
+
+#[derive(Debug, Clone)]
+struct DeployedFeedbackState {
+    packet_id: String,
+    verdict: String,
+    summary: String,
+}
+
+/// Live [`harness::Hook`] observing every `HumanTrierTool` call so Iso Studio's
+/// `ftool_deck_human_trier` Tool Board lights up 1-to-1 AND every executed testing step is
+/// automatically captured into the Feedback Packet's chronological activity trace!
+struct HumanTrierCapabilityHook {
+    call_id: String,
+    events: Option<broadcast::Sender<CategorizerEvent>>,
+    tool_calls_executed: Arc<AtomicUsize>,
+    steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>>,
+    pending_args: Arc<StdMutex<HashMap<String, String>>>,
+}
+
+#[async_trait]
+impl Hook for HumanTrierCapabilityHook {
+    fn name(&self) -> &str {
+        "anvil-human-trier-capability-hook"
+    }
+
+    async fn before_tool(
+        &self,
+        call: &mut ToolCall,
+        _ctx: &RunContext,
+    ) -> harness::Result<ToolHookAction> {
+        let clipped: String = call.arguments.to_string().chars().take(180).collect();
+        if let Ok(mut pending) = self.pending_args.lock() {
+            pending.insert(call.id.clone(), clipped.clone());
+        }
+        if let Some(ref tx) = self.events {
+            let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
+                factory_id: HarnessFactoryId::HumanTrier.as_str().to_string(),
+                call_id: self.call_id.clone(),
+                invocation_id: call.id.clone(),
+                capability_name: call.name.clone(),
+                capability_kind: match CapabilityKind::Tool {
+                    CapabilityKind::Tool => "tool".to_string(),
+                    CapabilityKind::Hook => "hook".to_string(),
+                    CapabilityKind::Contract => "contract".to_string(),
+                },
+                arguments_summary: clipped,
+            });
+        }
+        Ok(ToolHookAction::Continue)
+    }
+
+    async fn after_tool(
+        &self,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        let step_num = self.tool_calls_executed.fetch_add(1, Ordering::SeqCst) + 1;
+        let arg_summary = self
+            .pending_args
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&call.id))
+            .unwrap_or_else(|| call.arguments.to_string().chars().take(180).collect());
+        let outcome_clipped: String = output.content.chars().take(220).collect();
+
+        if call.name != HumanTrierTool::DeployFeedbackPacket.name()
+            && let Ok(mut trace) = self.steps_taken.lock()
+        {
+            trace.push(HumanTrierStepRecord {
+                step: step_num,
+                tool_name: call.name.clone(),
+                action_summary: arg_summary,
+                outcome_summary: outcome_clipped.clone(),
+                success: !output.is_error,
+            });
+        }
+
+        if let Some(ref tx) = self.events {
+            let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                factory_id: HarnessFactoryId::HumanTrier.as_str().to_string(),
+                call_id: self.call_id.clone(),
+                invocation_id: call.id.clone(),
+                capability_name: call.name.clone(),
+                capability_kind: "tool".to_string(),
+                success: !output.is_error,
+                result_summary: outcome_clipped.chars().take(140).collect(),
+            });
+        }
+        Ok(HookAction::Continue)
+    }
+}
+
+/// Real tool-calling Human Trier QA agent built directly on bare [`harness::Harness`].
+pub struct HarnessHumanTrierAgent<M: Model + Clone + 'static> {
+    model: M,
+    building_models: Option<BuildingModelRegistry>,
+    runtime: AnvilRuntime,
+}
+
+impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
+    pub fn new(model: M, runtime: AnvilRuntime) -> Self {
+        Self {
+            model,
+            building_models: None,
+            runtime,
+        }
+    }
+
+    pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
+        self.building_models = Some(registry);
+        self
+    }
+
+    fn active_model(&self) -> DynamicModel {
+        match &self.building_models {
+            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_HUMAN_TRIER)),
+            None => DynamicModel::from_model(self.model.clone()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tools(
+        &self,
+        target_project: Option<ProjectId>,
+        workspace_root: Option<PathBuf>,
+        default_node: Option<String>,
+        browser_profile: String,
+        observations: Arc<StdMutex<Vec<HumanTrierObservation>>>,
+        steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>>,
+        deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>>,
+        packet_sent: Arc<AtomicBool>,
+        events: Option<broadcast::Sender<CategorizerEvent>>,
+    ) -> Vec<Arc<dyn Tool>> {
+        let rt = self.runtime.clone();
+        let active_model = self.active_model();
+
+        // 1. open_target_app
+        let t_open_app = {
+            let rt = rt.clone();
+            let default_node = default_node.clone();
+            let default_profile = browser_profile.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::OpenTargetApp.name(),
+                    HumanTrierTool::OpenTargetApp.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string", "description": "Target HTTP/HTTPS URL to open in the browser (e.g. 'http://127.0.0.1:5173')." },
+                            "target_node": { "type": ["string", "null"], "description": "Optional cluster node label/ID where the browser runs (defaults to the project's host node)." },
+                            "viewport": { "type": ["string", "null"], "enum": ["desktop", "tablet", "mobile", null], "description": "Optional viewport preset: 'desktop' (1280x800), 'tablet' (768x1024), or 'mobile' (390x844)." },
+                            "viewport_width": { "type": ["integer", "null"], "description": "Optional custom viewport width (320..=2560)." },
+                            "viewport_height": { "type": ["integer", "null"], "description": "Optional custom viewport height (320..=1600)." }
+                        },
+                        "required": ["url"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let default_node = default_node.clone();
+                    let default_profile = default_profile.clone();
+                    async move {
+                        let url = args["url"].as_str().unwrap_or("").trim().to_string();
+                        if url.is_empty() {
+                            return Ok(ToolOutput::error("open_target_app requires a non-empty `url`"));
+                        }
+                        let node_sel = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or(default_node);
+                        let (preset_w, preset_h) = match args["viewport"]
+                            .as_str()
+                            .map(str::trim)
+                            .map(str::to_ascii_lowercase)
+                            .as_deref()
+                        {
+                            Some("mobile") => (390u32, 844u32),
+                            Some("tablet") => (768u32, 1024u32),
+                            _ => (1280u32, 800u32),
+                        };
+                        let width = args["viewport_width"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(preset_w)
+                            .clamp(320, 2560);
+                        let height = args["viewport_height"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(preset_h)
+                            .clamp(320, 1600);
+
+                        let ensure = rt
+                            .call_browser_rpc_on_node(
+                                node_sel.as_deref(),
+                                PeerBrowserRpcRequest::EnsureManagedBrowser {
+                                    profile: default_profile.clone(),
+                                    start_url: Some(url.clone()),
+                                    viewport_width: width,
+                                    viewport_height: height,
+                                },
+                            )
+                            .await;
+                        let (node_id, node_label, ready_meta) = match ensure {
+                            Ok((nid, nlbl, PeerBrowserRpcResponse::ManagedBrowserReady {
+                                cdp_port,
+                                current_url,
+                                page_title,
+                                reused_existing,
+                                ..
+                            })) => (
+                                nid,
+                                nlbl,
+                                json!({
+                                    "cdp_port": cdp_port,
+                                    "current_url": current_url,
+                                    "page_title": page_title,
+                                    "reused_existing": reused_existing,
+                                    "viewport": { "width": width, "height": height },
+                                }),
+                            ),
+                            Ok((_, _, PeerBrowserRpcResponse::Error { message })) => {
+                                return Ok(ToolOutput::error(message));
+                            }
+                            Ok((_, _, other)) => {
+                                return Ok(ToolOutput::error(format!(
+                                    "unexpected browser startup response: {other:?}"
+                                )));
+                            }
+                            Err(err) => return Ok(ToolOutput::error(err)),
+                        };
+
+                        // Ensure viewport dimensions match if browser was reused, then capture initial frame.
+                        let _ = rt
+                            .call_browser_rpc_on_node(
+                                Some(node_id.as_str()),
+                                PeerBrowserRpcRequest::DispatchCdpInput {
+                                    profile: default_profile.clone(),
+                                    session_id: String::new(),
+                                    input: BrowserHandoffInput::ResizeViewport { width, height },
+                                },
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        match rt
+                            .call_browser_rpc_on_node(
+                                Some(node_id.as_str()),
+                                PeerBrowserRpcRequest::CaptureCdpFrame {
+                                    profile: default_profile,
+                                    session_id: String::new(),
+                                },
+                            )
+                            .await
+                        {
+                            Ok((_, _, PeerBrowserRpcResponse::Frame(frame))) => {
+                                let payload = json!({
+                                    "ok": true,
+                                    "node": node_label,
+                                    "url": frame.current_url.unwrap_or(url),
+                                    "title": frame.page_title,
+                                    "width": frame.width,
+                                    "height": frame.height,
+                                    "browser": ready_meta,
+                                });
+                                let mut out = ToolOutput::text(
+                                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                                );
+                                if !frame.image_base64.is_empty() {
+                                    out = out.with_metadata(
+                                        META_IMAGE_DATA_URL,
+                                        Value::String(format!(
+                                            "data:{};base64,{}",
+                                            frame.mime_type, frame.image_base64
+                                        )),
+                                    );
+                                }
+                                Ok(out)
+                            }
+                            _ => Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "node": node_label,
+                                    "browser": ready_meta,
+                                }))
+                                .unwrap_or_else(|_| "{}".into()),
+                            )),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 2. look_at_screen
+        let t_look = {
+            let rt = rt.clone();
+            let default_node = default_node.clone();
+            let default_profile = browser_profile.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::LookAtScreen.name(),
+                    HumanTrierTool::LookAtScreen.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "target_node": { "type": ["string", "null"], "description": "Optional target node label/ID (defaults to the project's host node)." }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let default_node = default_node.clone();
+                    let default_profile = default_profile.clone();
+                    async move {
+                        let node_sel = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or(default_node);
+
+                        let frame_res = rt
+                            .call_browser_rpc_on_node(
+                                node_sel.as_deref(),
+                                PeerBrowserRpcRequest::CaptureCdpFrame {
+                                    profile: default_profile.clone(),
+                                    session_id: String::new(),
+                                },
+                            )
+                            .await;
+                        let page_res = rt
+                            .call_browser_rpc_on_node(
+                                node_sel.as_deref(),
+                                PeerBrowserRpcRequest::InspectCdpPage {
+                                    profile: default_profile,
+                                },
+                            )
+                            .await;
+
+                        let mut img_url: Option<String> = None;
+                        let mut dims = json!({});
+                        if let Ok((_, nlbl, PeerBrowserRpcResponse::Frame(frame))) = frame_res {
+                            dims = json!({
+                                "node": nlbl,
+                                "width": frame.width,
+                                "height": frame.height,
+                                "frame_url": frame.current_url,
+                                "frame_title": frame.page_title,
+                            });
+                            if !frame.image_base64.is_empty() {
+                                img_url = Some(format!(
+                                    "data:{};base64,{}",
+                                    frame.mime_type, frame.image_base64
+                                ));
+                            }
+                        }
+
+                        match page_res {
+                            Ok((_, _, PeerBrowserRpcResponse::PageSummary {
+                                url,
+                                title,
+                                text_excerpt,
+                                elements,
+                                console_errors,
+                                failed_resources,
+                                broken_images,
+                            })) => {
+                                let payload = json!({
+                                    "url": url,
+                                    "title": title,
+                                    "viewport": dims,
+                                    "console_errors": console_errors,
+                                    "failed_resources": failed_resources,
+                                    "broken_images": broken_images,
+                                    "text_excerpt": text_excerpt,
+                                    "interactive_elements": elements,
+                                });
+                                let mut out = ToolOutput::text(
+                                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                                );
+                                if let Some(img) = img_url {
+                                    out = out.with_metadata(META_IMAGE_DATA_URL, Value::String(img));
+                                }
+                                Ok(out)
+                            }
+                            Ok((_, _, PeerBrowserRpcResponse::Error { message })) => {
+                                Ok(ToolOutput::error(message))
+                            }
+                            Err(err) => Ok(ToolOutput::error(err)),
+                            Ok((_, _, other)) => Ok(ToolOutput::error(format!("{other:?}"))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 3. interact_ui
+        let t_interact = {
+            let rt = rt.clone();
+            let default_node = default_node.clone();
+            let default_profile = browser_profile.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::InteractUi.name(),
+                    HumanTrierTool::InteractUi.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "click", "double_click", "right_click", "scroll",
+                                    "type_text", "key_press", "navigate", "back",
+                                    "forward", "reload", "resize_viewport", "wait_ms"
+                                ]
+                            },
+                            "target_node": { "type": ["string", "null"] },
+                            "x": { "type": ["number", "null"], "description": "Horizontal pixel coordinate for click/scroll." },
+                            "y": { "type": ["number", "null"], "description": "Vertical pixel coordinate for click/scroll." },
+                            "delta_x": { "type": ["number", "null"] },
+                            "delta_y": { "type": ["number", "null"] },
+                            "text": { "type": ["string", "null"], "description": "Text to type for action='type_text'." },
+                            "key": { "type": ["string", "null"], "description": "Key name for action='key_press' (e.g. 'Enter', 'Tab', 'Escape', 'Backspace')." },
+                            "url": { "type": ["string", "null"], "description": "URL for action='navigate'." },
+                            "width": { "type": ["integer", "null"], "description": "Viewport width for action='resize_viewport'." },
+                            "height": { "type": ["integer", "null"], "description": "Viewport height for action='resize_viewport'." },
+                            "ms": { "type": ["integer", "null"], "description": "Wait duration in milliseconds for action='wait_ms' (100..=5000)." }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let default_node = default_node.clone();
+                    let default_profile = default_profile.clone();
+                    async move {
+                        let action = args["action"].as_str().unwrap_or("").trim();
+                        let node_sel = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or(default_node);
+
+                        if action == "wait_ms" {
+                            let ms = args["ms"].as_u64().unwrap_or(500).clamp(100, 5_000);
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            match rt
+                                .call_browser_rpc_on_node(
+                                    node_sel.as_deref(),
+                                    PeerBrowserRpcRequest::CaptureCdpFrame {
+                                        profile: default_profile,
+                                        session_id: String::new(),
+                                    },
+                                )
+                                .await
+                            {
+                                Ok((_, _, PeerBrowserRpcResponse::Frame(frame))) => {
+                                    let mut out = ToolOutput::text(
+                                        json!({
+                                            "waited_ms": ms,
+                                            "url": frame.current_url,
+                                            "title": frame.page_title,
+                                            "width": frame.width,
+                                            "height": frame.height,
+                                        })
+                                        .to_string(),
+                                    );
+                                    if !frame.image_base64.is_empty() {
+                                        out = out.with_metadata(
+                                            META_IMAGE_DATA_URL,
+                                            Value::String(format!(
+                                                "data:{};base64,{}",
+                                                frame.mime_type, frame.image_base64
+                                            )),
+                                        );
+                                    }
+                                    return Ok(out);
+                                }
+                                Ok((_, _, PeerBrowserRpcResponse::Error { message })) => {
+                                    return Ok(ToolOutput::error(message));
+                                }
+                                Err(err) => return Ok(ToolOutput::error(err)),
+                                Ok((_, _, other)) => return Ok(ToolOutput::error(format!("{other:?}"))),
+                            }
+                        }
+
+                        let x = args["x"].as_f64().unwrap_or(0.0);
+                        let y = args["y"].as_f64().unwrap_or(0.0);
+                        let input = match action {
+                            "click" => BrowserHandoffInput::Click { x, y },
+                            "double_click" => BrowserHandoffInput::DoubleClick { x, y },
+                            "right_click" => BrowserHandoffInput::RightClick { x, y },
+                            "scroll" => BrowserHandoffInput::Scroll {
+                                x,
+                                y,
+                                delta_x: args["delta_x"].as_f64().unwrap_or(0.0),
+                                delta_y: args["delta_y"].as_f64().unwrap_or(420.0),
+                            },
+                            "type_text" => BrowserHandoffInput::TypeText {
+                                text: args["text"].as_str().unwrap_or("").to_string(),
+                            },
+                            "key_press" => BrowserHandoffInput::KeyPress {
+                                key: args["key"].as_str().unwrap_or("Enter").to_string(),
+                            },
+                            "navigate" => {
+                                let url = args["url"].as_str().unwrap_or("").trim().to_string();
+                                if url.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "interact_ui(action='navigate') requires non-empty `url`",
+                                    ));
+                                }
+                                BrowserHandoffInput::Navigate { url }
+                            }
+                            "resize_viewport" => BrowserHandoffInput::ResizeViewport {
+                                width: args["width"]
+                                    .as_u64()
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .unwrap_or(1280)
+                                    .clamp(320, 2560),
+                                height: args["height"]
+                                    .as_u64()
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .unwrap_or(800)
+                                    .clamp(320, 1600),
+                            },
+                            "back" => BrowserHandoffInput::Back,
+                            "forward" => BrowserHandoffInput::Forward,
+                            "reload" => BrowserHandoffInput::Reload,
+                            other => {
+                                return Ok(ToolOutput::error(format!(
+                                    "unsupported interact_ui action '{other}'"
+                                )));
+                            }
+                        };
+
+                        match rt
+                            .call_browser_rpc_on_node(
+                                node_sel.as_deref(),
+                                PeerBrowserRpcRequest::DispatchCdpInput {
+                                    profile: default_profile,
+                                    session_id: String::new(),
+                                    input,
+                                },
+                            )
+                            .await
+                        {
+                            Ok((_, _, PeerBrowserRpcResponse::Frame(frame))) => {
+                                let mut out = ToolOutput::text(
+                                    json!({
+                                        "action": action,
+                                        "url": frame.current_url,
+                                        "title": frame.page_title,
+                                        "width": frame.width,
+                                        "height": frame.height,
+                                    })
+                                    .to_string(),
+                                );
+                                if !frame.image_base64.is_empty() {
+                                    out = out.with_metadata(
+                                        META_IMAGE_DATA_URL,
+                                        Value::String(format!(
+                                            "data:{};base64,{}",
+                                            frame.mime_type, frame.image_base64
+                                        )),
+                                    );
+                                }
+                                Ok(out)
+                            }
+                            Ok((_, _, PeerBrowserRpcResponse::Error { message })) => {
+                                Ok(ToolOutput::error(message))
+                            }
+                            Err(err) => Ok(ToolOutput::error(err)),
+                            Ok((_, _, other)) => Ok(ToolOutput::error(format!("{other:?}"))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 4. run_desktop_cua
+        let t_cua = {
+            let rt = rt.clone();
+            let model = active_model.clone();
+            let default_node = default_node.clone();
+            let default_profile = browser_profile.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::RunDesktopCua.name(),
+                    HumanTrierTool::RunDesktopCua.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "goal": { "type": "string", "description": "Concrete human UI/desktop test flow to try (e.g. 'Open the app window, test creating an item, and observe any visual glitches or errors')." },
+                            "target_node": { "type": ["string", "null"] },
+                            "backend": { "type": ["string", "null"], "enum": ["auto", "browseros_neo", "cua_driver", "chromium_cdp", null] },
+                            "start_url": { "type": ["string", "null"] },
+                            "max_turns": { "type": ["integer", "null"], "description": "Bounded turns (default 10, max 18)." }
+                        },
+                        "required": ["goal"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let model = model.clone();
+                    let default_node = default_node.clone();
+                    let default_profile = default_profile.clone();
+                    async move {
+                        let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
+                        if goal.is_empty() {
+                            return Ok(ToolOutput::error("run_desktop_cua requires a non-empty `goal`"));
+                        }
+                        let node_sel = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or(default_node);
+                        let backend = args["backend"]
+                            .as_str()
+                            .and_then(BrowserBackendKind::parse_loose)
+                            .unwrap_or(BrowserBackendKind::Auto);
+                        let start_url = args["start_url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let max_turns = args["max_turns"].as_u64().unwrap_or(10).clamp(1, 18) as usize;
+
+                        match run_hybrid_browser_cua(
+                            model,
+                            rt,
+                            node_sel.as_deref(),
+                            backend,
+                            &goal,
+                            start_url.as_deref(),
+                            &default_profile,
+                            max_turns,
+                        )
+                        .await
+                        {
+                            Ok(val) => Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()),
+                            )),
+                            Err(err) => Ok(ToolOutput::error(err)),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 5. run_app_as_user (black-box app/CLI/HTTP execution with strict no-code-edit guard)
+        let t_run_app = {
+            let rt = rt.clone();
+            let default_node = default_node.clone();
+            let ws_cwd = workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string());
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::RunAppAsUser.name(),
+                    HumanTrierTool::RunAppAsUser.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string", "description": "User-facing shell command/script to launch or test the software (e.g. run CLI binary, curl local endpoint, start dev server detached with setsid, or inspect runtime logs). Strictly NO source edits or git mutations." },
+                            "target_node": { "type": ["string", "null"] },
+                            "timeout_secs": { "type": ["integer", "null"], "description": "Command timeout in seconds (5..=120, default 45)." }
+                        },
+                        "required": ["command"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let default_node = default_node.clone();
+                    let ws_cwd = ws_cwd.clone();
+                    async move {
+                        let cmd = args["command"].as_str().unwrap_or("").trim().to_string();
+                        if let Err(reason) = validate_trier_user_command(&cmd) {
+                            return Ok(ToolOutput::error(reason));
+                        }
+                        let node_sel = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or(default_node);
+                        let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(45).clamp(5, 120);
+                        let req = OpsCodeExecRequest {
+                            exec_id: format!("trier-run-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                            language: OpsCodeLanguage::Bash,
+                            code: cmd,
+                            args: Vec::new(),
+                            cwd: ws_cwd,
+                            timeout_secs: Some(timeout_secs),
+                            target_node: node_sel,
+                            principal: OpsCallerPrincipal::system_ops_agent(Some(
+                                rt.identity().node_id.clone(),
+                            )),
+                        };
+                        let batch = rt.execute_ops_code(req).await;
+                        let results: Vec<Value> = batch
+                            .results
+                            .into_iter()
+                            .map(|r| {
+                                json!({
+                                    "node": r.node_label,
+                                    "ok": r.ok,
+                                    "exit_code": r.exit_code,
+                                    "timed_out": r.timed_out,
+                                    "duration_ms": r.duration_ms,
+                                    "stdout": truncate_chars(&r.stdout, 4000),
+                                    "stderr": truncate_chars(&r.stderr, 2000),
+                                    "error": r.error,
+                                })
+                            })
+                            .collect();
+                        Ok(ToolOutput::text(
+                            serde_json::to_string_pretty(&json!({
+                                "all_ok": batch.all_ok,
+                                "results": results,
+                            }))
+                            .unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 6. read_user_docs (strictly allowlisted user-facing docs & launch manifests only)
+        let t_docs = {
+            let ws_opt = workspace_root.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::ReadUserDocs.name(),
+                    HumanTrierTool::ReadUserDocs.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": ["string", "null"], "description": "Optional relative doc/manifest path (e.g. 'README.md', 'package.json', 'Cargo.toml', 'docs/usage.md'). Omit or pass null to list available user-facing docs." }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let ws_opt = ws_opt.clone();
+                    async move {
+                        let Some(ws) = ws_opt else {
+                            return Ok(ToolOutput::text(
+                                "No local workspace path is bound for this target. Use `ask_project_manager` or test via the provided URL directly.",
+                            ));
+                        };
+                        let rel = args["path"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match rel {
+                            None => {
+                                let docs = discover_user_facing_docs(&ws);
+                                if docs.is_empty() {
+                                    Ok(ToolOutput::text(
+                                        "No user-facing docs/manifests found in workspace root.",
+                                    ))
+                                } else {
+                                    Ok(ToolOutput::text(format!(
+                                        "Available user-facing docs & launch manifests ({}):\n{}",
+                                        docs.len(),
+                                        docs.join("\n")
+                                    )))
+                                }
+                            }
+                            Some(path_str) => {
+                                if !is_allowed_user_doc_path(path_str) {
+                                    return Ok(ToolOutput::error(format!(
+                                        "Human Trier black-box policy: `{path_str}` is not a user-facing doc or launch manifest. Only README*, CHANGELOG*, docs/**/*.md, package.json, Cargo.toml, pyproject.toml, Makefile, justfile, or compose files may be read — never implementation source code."
+                                    )));
+                                }
+                                let full = match resolve_safe_rel_path(&ws, path_str) {
+                                    Ok(p) => p,
+                                    Err(e) => return Ok(ToolOutput::error(e)),
+                                };
+                                match tokio::fs::read_to_string(&full).await {
+                                    Ok(content) => Ok(ToolOutput::text(truncate_chars(
+                                        &content,
+                                        MAX_DOC_READ_BYTES,
+                                    ))),
+                                    Err(err) => Ok(ToolOutput::error(format!(
+                                        "failed reading `{path_str}`: {err}"
+                                    ))),
+                                }
+                            }
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 7. request_human_handoff
+        let t_handoff = {
+            let rt = rt.clone();
+            let default_node = default_node.clone();
+            let default_profile = browser_profile;
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::RequestHumanHandoff.name(),
+                    HumanTrierTool::RequestHumanHandoff.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "reason": { "type": "string" },
+                            "target_url": { "type": ["string", "null"] },
+                            "oauth_url": { "type": ["string", "null"] },
+                            "callback_port": { "type": ["integer", "null"] },
+                            "target_node": { "type": ["string", "null"] }
+                        },
+                        "required": ["title", "reason"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let default_node = default_node.clone();
+                    let default_profile = default_profile.clone();
+                    async move {
+                        let title = args["title"]
+                            .as_str()
+                            .unwrap_or("Human Trier Login Handoff");
+                        let reason = args["reason"]
+                            .as_str()
+                            .unwrap_or("Human sign-in, MFA, or CAPTCHA required");
+                        let target_url = args["target_url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let oauth_url = args["oauth_url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let callback_port = args["callback_port"]
+                            .as_u64()
+                            .and_then(|p| u16::try_from(p).ok());
+                        let node_sel = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or(default_node);
+
+                        match rt
+                            .open_browser_handoff(
+                                node_sel.as_deref(),
+                                BrowserBackendKind::Auto,
+                                title,
+                                reason,
+                                target_url,
+                                oauth_url,
+                                callback_port,
+                                &default_profile,
+                            )
+                            .await
+                        {
+                            Ok(session) => Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&session)
+                                    .unwrap_or_else(|_| "{}".into()),
+                            )),
+                            Err(err) => Ok(ToolOutput::error(err)),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 8. ask_project_manager (non-blocking Read-Only PM side-thread)
+        let t_ask_pm = {
+            let rt = rt.clone();
+            let model = active_model;
+            let pid_opt = target_project.clone();
+            let ev_opt = events.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::AskProjectManager.name(),
+                    HumanTrierTool::AskProjectManager.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string", "description": "Focused question for the project's non-blocking read-only Project Manager side-thread (e.g. how to start the app, expected URL, or whether an observed behavior matches the KB)." },
+                            "project_id": { "type": ["string", "null"], "description": "Optional project_id override if not already scoped." }
+                        },
+                        "required": ["question"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let model = model.clone();
+                    let pid_opt = pid_opt.clone();
+                    let ev_opt = ev_opt.clone();
+                    async move {
+                        let question = args["question"].as_str().unwrap_or("").trim();
+                        if question.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "ask_project_manager requires a non-empty `question`",
+                            ));
+                        }
+                        let pid = args["project_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ProjectId::new)
+                            .or(pid_opt);
+                        let Some(pid) = pid else {
+                            return Ok(ToolOutput::error(
+                                "no target project_id scoped for ask_project_manager",
+                            ));
+                        };
+                        let ev_tx = ev_opt.unwrap_or_else(|| {
+                            let (tx, _) = broadcast::channel(16);
+                            tx
+                        });
+                        let reg = rt.registry();
+                        let workers = rt.workers();
+                        match run_readonly_pm_consult(
+                            model,
+                            &pid,
+                            "human_trier",
+                            question,
+                            &reg,
+                            Some(&workers),
+                            &ev_tx,
+                        )
+                        .await
+                        {
+                            Ok(out) => Ok(ToolOutput::text(format!(
+                                "[Read-Only PM Side-Thread `{}` for `{pid}`]\n{}",
+                                out.consult_id, out.answer
+                            ))),
+                            Err(err) => Ok(ToolOutput::error(err)),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 9. log_observation
+        let t_log_obs = {
+            let obs_ref = Arc::clone(&observations);
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::LogObservation.name(),
+                    HumanTrierTool::LogObservation.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "category": {
+                                "type": "string",
+                                "enum": ["pass", "bug", "visual", "ux_friction", "error", "performance", "question"]
+                            },
+                            "severity": {
+                                "type": "string",
+                                "enum": ["info", "low", "medium", "high", "blocker"]
+                            },
+                            "title": { "type": "string", "description": "Short human-readable observation title." },
+                            "what_i_did": { "type": "string", "description": "Exact step(s) the tester performed." },
+                            "what_i_saw": { "type": "string", "description": "Exact observed behavior, visual state, or error." },
+                            "expected": { "type": ["string", "null"], "description": "What a real human user would expect instead." },
+                            "evidence": { "type": ["string", "null"], "description": "URL, viewport size, console error, HTTP status, or CLI output excerpt." }
+                        },
+                        "required": ["category", "severity", "title", "what_i_did", "what_i_saw"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let obs_ref = Arc::clone(&obs_ref);
+                    async move {
+                        let title = args["title"].as_str().unwrap_or("").trim().to_string();
+                        let what_i_did = args["what_i_did"].as_str().unwrap_or("").trim().to_string();
+                        let what_i_saw = args["what_i_saw"].as_str().unwrap_or("").trim().to_string();
+                        if title.is_empty() || what_i_did.is_empty() || what_i_saw.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "log_observation requires non-empty `title`, `what_i_did`, and `what_i_saw`",
+                            ));
+                        }
+                        let obs = HumanTrierObservation {
+                            category: args["category"]
+                                .as_str()
+                                .unwrap_or("bug")
+                                .trim()
+                                .to_ascii_lowercase(),
+                            severity: args["severity"]
+                                .as_str()
+                                .unwrap_or("medium")
+                                .trim()
+                                .to_ascii_lowercase(),
+                            title: title.clone(),
+                            what_i_did,
+                            what_i_saw,
+                            expected: args["expected"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                            evidence: args["evidence"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                        };
+                        let count = {
+                            let mut guard = obs_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.push(obs);
+                            guard.len()
+                        };
+                        Ok(ToolOutput::text(format!(
+                            "Logged observation #{count}: \"{title}\". Remember to call `deploy_feedback_packet` when finished testing."
+                        )))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 10. deploy_feedback_packet
+        let t_deploy = {
+            let rt = rt.clone();
+            let pid_opt = target_project.clone();
+            let obs_ref = Arc::clone(&observations);
+            let steps_ref = Arc::clone(&steps_taken);
+            let deployed_ref = Arc::clone(&deployed_slot);
+            let sent_flag = Arc::clone(&packet_sent);
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::DeployFeedbackPacket.name(),
+                    HumanTrierTool::DeployFeedbackPacket.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "verdict": {
+                                "type": "string",
+                                "enum": ["looks_good", "issues_found", "blocked", "needs_clarification"]
+                            },
+                            "summary": { "type": "string", "description": "Crisp 2-4 sentence human-tester summary of what you tried and what stood out." },
+                            "project_id": { "type": ["string", "null"], "description": "Target project_id whose Project Manager should receive this Feedback Packet (defaults to the scoped project)." },
+                            "open_questions": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional questions or ambiguities noticed while testing that the PM may want to decide or ask the human user."
+                            },
+                            "recommended_focus": { "type": ["string", "null"], "description": "Optional short note on what looked highest impact (the PM decides whether code changes are needed)." }
+                        },
+                        "required": ["verdict", "summary"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let pid_opt = pid_opt.clone();
+                    let obs_ref = Arc::clone(&obs_ref);
+                    let steps_ref = Arc::clone(&steps_ref);
+                    let deployed_ref = Arc::clone(&deployed_ref);
+                    let sent_flag = Arc::clone(&sent_flag);
+                    async move {
+                        let verdict = args["verdict"]
+                            .as_str()
+                            .unwrap_or("issues_found")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let summary = args["summary"].as_str().unwrap_or("").trim().to_string();
+                        if summary.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "deploy_feedback_packet requires a non-empty `summary`",
+                            ));
+                        }
+                        let open_questions: Vec<String> = args["open_questions"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::trim))
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let recommended_focus = args["recommended_focus"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+
+                        let target_pid = args["project_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ProjectId::new)
+                            .or(pid_opt);
+
+                        let obs_snap = obs_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let steps_snap = steps_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let packet_id =
+                            format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
+                        let body = render_feedback_packet_markdown(
+                            &packet_id,
+                            &verdict,
+                            &summary,
+                            &obs_snap,
+                            &steps_snap,
+                            &open_questions,
+                            recommended_focus.as_deref(),
+                        );
+
+                        if let Ok(mut slot) = deployed_ref.lock() {
+                            *slot = Some(DeployedFeedbackState {
+                                packet_id: packet_id.clone(),
+                                verdict: verdict.clone(),
+                                summary: summary.clone(),
+                            });
+                        }
+
+                        if let Some(pid) = target_pid {
+                            let signal = ProjectSignalPacket::new(
+                                packet_id.clone(),
+                                pid.clone(),
+                                ProjectSignalSourceKind::HumanTrier,
+                                packet_id.clone(),
+                                format!("Human Trier ({verdict})"),
+                                format!("human_trier:{verdict}"),
+                                body,
+                            );
+                            let delivered = rt
+                                .floor_tx()
+                                .send(ProjectFloorTrigger::InternalSignal {
+                                    project_id: pid.clone(),
+                                    signal: Box::new(signal),
+                                })
+                                .is_ok();
+                            sent_flag.store(true, Ordering::SeqCst);
+                            Ok(ToolOutput::text(format!(
+                                "Deployed Human Trier Feedback Packet `{packet_id}` (verdict={verdict}, observations={}, steps={}) to `{pid}` Project Manager Docking Pad (delivered={delivered}).",
+                                obs_snap.len(),
+                                steps_snap.len()
+                            )))
+                        } else {
+                            sent_flag.store(true, Ordering::SeqCst);
+                            Ok(ToolOutput::text(format!(
+                                "Recorded Human Trier Feedback Packet `{packet_id}` (verdict={verdict}, observations={}, steps={}); no tracked project_id was scoped so findings will be returned directly in Chat.",
+                                obs_snap.len(),
+                                steps_snap.len()
+                            )))
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 11. schedule_with_pm
+        let t_schedule = {
+            let rt = rt;
+            let pid_opt = target_project;
+            let default_node = default_node;
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    HumanTrierTool::ScheduleWithPm.name(),
+                    HumanTrierTool::ScheduleWithPm.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string", "description": "Short title for the scheduled follow-up." },
+                            "prompt": { "type": "string", "description": "What should be checked or re-tested when this schedule fires." },
+                            "target_kind": { "type": ["string", "null"], "enum": ["ping_project", "run_human_trier", null], "description": "'ping_project' pings the Project Manager directly; 'run_human_trier' schedules a follow-up Human Trier pass." },
+                            "after_secs": { "type": ["integer", "null"], "description": "One-shot delay in seconds (mutually exclusive with interval_secs)." },
+                            "interval_secs": { "type": ["integer", "null"], "description": "Recurring interval in seconds (mutually exclusive with after_secs)." },
+                            "target_url": { "type": ["string", "null"] },
+                            "launch_hint": { "type": ["string", "null"] },
+                            "project_id": { "type": ["string", "null"] }
+                        },
+                        "required": ["title", "prompt"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args, _ctx| {
+                    let rt = rt.clone();
+                    let pid_opt = pid_opt.clone();
+                    let default_node = default_node.clone();
+                    async move {
+                        let pid = args["project_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ProjectId::new)
+                            .or(pid_opt);
+                        let Some(pid) = pid else {
+                            return Ok(ToolOutput::error(
+                                "schedule_with_pm requires a scoped or explicit `project_id`",
+                            ));
+                        };
+                        let title = args["title"].as_str().unwrap_or("").trim().to_string();
+                        let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                        if title.is_empty() || prompt.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "schedule_with_pm requires non-empty `title` and `prompt`",
+                            ));
+                        }
+                        let after_secs = args["after_secs"].as_u64();
+                        let interval_secs = args["interval_secs"].as_u64();
+                        if after_secs.is_some() && interval_secs.is_some() {
+                            return Ok(ToolOutput::error(
+                                "provide only one of `after_secs` or `interval_secs`",
+                            ));
+                        }
+                        let target_kind = args["target_kind"]
+                            .as_str()
+                            .map(str::trim)
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_else(|| "ping_project".to_string());
+                        let target = if target_kind == "run_human_trier" {
+                            ScheduleTarget::RunHumanTrier {
+                                target_url: args["target_url"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string),
+                                launch_hint: args["launch_hint"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string),
+                                target_node: default_node,
+                            }
+                        } else {
+                            ScheduleTarget::PingProject
+                        };
+                        let task = if let Some(secs) = interval_secs {
+                            ScheduledTask::new_interval(pid.clone(), title, prompt, secs, target)
+                        } else {
+                            ScheduledTask::new_one_shot(
+                                pid.clone(),
+                                title,
+                                prompt,
+                                after_secs.unwrap_or(60),
+                                target,
+                            )
+                        };
+                        match rt.registry().upsert_scheduled_task(task).await {
+                            Ok(saved) => Ok(ToolOutput::text(format!(
+                                "Scheduled `{}` on Global Scheduler for `{pid}`: \"{}\" (next_run={})",
+                                saved.id,
+                                saved.title,
+                                saved.next_run_at().to_rfc3339()
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "schedule_with_pm failed: {e}"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        vec![
+            t_open_app,
+            t_look,
+            t_interact,
+            t_cua,
+            t_run_app,
+            t_docs,
+            t_handoff,
+            t_ask_pm,
+            t_log_obs,
+            t_deploy,
+            t_schedule,
+        ]
+    }
+}
+
+#[async_trait]
+impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
+    fn model_name(&self) -> Option<&str> {
+        let name = self.model.name().trim();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    fn resolved_model_name(&self) -> Option<String> {
+        if let Some(ref reg) = self.building_models {
+            let name = reg.effective_model_name(SLOT_HUMAN_TRIER);
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        self.model_name().map(str::to_string)
+    }
+
+    async fn handle(
+        &self,
+        req: HumanTrierRequest,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> CategorizerResult<HumanTrierOutput> {
+        let target_project = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ProjectId::new);
+
+        let project_record = match target_project.as_ref() {
+            Some(pid) => self.runtime.registry().get_project(pid).await.ok().flatten(),
+            None => None,
+        };
+        let binding = project_record
+            .as_ref()
+            .and_then(|p| p.properties.git_repo.as_acquired());
+        let workspace_root: Option<PathBuf> = binding.map(|b| PathBuf::from(&b.path));
+        let default_node = req
+            .target_node
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| binding.map(|b| b.worker_id.to_string()));
+        let browser_profile = sanitize_profile_slug(&format!(
+            "trier-{}",
+            target_project
+                .as_ref()
+                .map(|p| p.as_str())
+                .unwrap_or("general")
+        ));
+
+        let tool_calls_executed = Arc::new(AtomicUsize::new(0));
+        let observations: Arc<StdMutex<Vec<HumanTrierObservation>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>> =
+            Arc::new(StdMutex::new(None));
+        let packet_sent = Arc::new(AtomicBool::new(false));
+
+        let hook = HumanTrierCapabilityHook {
+            call_id: req.call_id.clone(),
+            events: events.cloned(),
+            tool_calls_executed: Arc::clone(&tool_calls_executed),
+            steps_taken: Arc::clone(&steps_taken),
+            pending_args: Arc::new(StdMutex::new(HashMap::new())),
+        };
+
+        let composed = compose_project_contexts(
+            &self.runtime.registry(),
+            target_project.as_ref(),
+            &[],
+            &[],
+            CompositionRole::HumanTrier,
+            None,
+        )
+        .await;
+        let system_prompt = if composed.prompt_markdown.is_empty() {
+            HUMAN_TRIER_SYSTEM_PROMPT.to_string()
+        } else {
+            format!("{HUMAN_TRIER_SYSTEM_PROMPT}\n\n{}", composed.prompt_markdown)
+        };
+
+        let active_model = self.active_model();
+        let fallback_name = active_model.name().trim().to_string();
+        let mut builder = Harness::builder(active_model)
+            .system_prompt(system_prompt)
+            .hook(hook)
+            .max_turns(HUMAN_TRIER_MAX_TURNS)
+            .parallel_tool_calls(false)
+            .tool_timeout(Some(Duration::from_secs(180)));
+
+        for tool in self.build_tools(
+            target_project.clone(),
+            workspace_root.clone(),
+            default_node.clone(),
+            browser_profile,
+            Arc::clone(&observations),
+            Arc::clone(&steps_taken),
+            Arc::clone(&deployed_slot),
+            Arc::clone(&packet_sent),
+            events.cloned(),
+        ) {
+            builder = builder.tool_arc(tool);
+        }
+
+        let harness = builder.build().map_err(CategorizerError::Harness)?;
+
+        let mut prompt = String::new();
+        prompt.push_str("## Human Trier Testing Assignment\n");
+        if let Some(ref pid) = target_project {
+            prompt.push_str(&format!("- Target Project: `{pid}`"));
+            if let Some(ref p) = project_record
+                && !p.summary.trim().is_empty()
+            {
+                prompt.push_str(&format!(" — {}", p.summary.trim()));
+            }
+            prompt.push('\n');
+        }
+        if let Some(ref node) = default_node {
+            prompt.push_str(&format!("- Target Host Node: `{node}`\n"));
+        }
+        if let Some(ref url) = req.target_url {
+            prompt.push_str(&format!("- Starting URL: `{url}`\n"));
+        }
+        if let Some(ref hint) = req.launch_hint {
+            prompt.push_str(&format!("- Launch Hint: `{hint}`\n"));
+        }
+        if !req.focus_areas.is_empty() {
+            prompt.push_str(&format!("- Focus Areas: {}\n", req.focus_areas.join("; ")));
+        }
+        if let Some(ref q) = req.question {
+            prompt.push_str(&format!("- Specific Question To Test & Answer: {q}\n"));
+        }
+        prompt.push_str(&format!(
+            "\n### Testing Directive (topic=`{}`)\n{}\n",
+            req.topic, req.directive
+        ));
+
+        if !req.history_tail.is_empty() {
+            prompt.push_str("\n### Recent Conversation Context\n");
+            for m in req.history_tail.iter().rev().take(4).rev() {
+                prompt.push_str(&format!("- [{}] {}\n", m.sender, m.content));
+            }
+        }
+
+        let out = harness
+            .run(prompt)
+            .await
+            .map_err(CategorizerError::Harness)?;
+
+        let obs_snap = observations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let steps_snap = steps_taken
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let deployed = deployed_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let (mut verdict, mut packet_id, mut packet_deployed, deployed_summary) = match deployed {
+            Some(d) => (
+                d.verdict,
+                Some(d.packet_id),
+                packet_sent.load(Ordering::SeqCst),
+                Some(d.summary),
+            ),
+            None => {
+                let inferred_verdict = if obs_snap
+                    .iter()
+                    .any(|o| matches!(o.severity.as_str(), "blocker"))
+                {
+                    "blocked".to_string()
+                } else if obs_snap.iter().any(|o| {
+                    matches!(
+                        o.category.as_str(),
+                        "bug" | "visual" | "ux_friction" | "error" | "performance"
+                    )
+                }) {
+                    "issues_found".to_string()
+                } else if obs_snap.iter().any(|o| o.category == "question") {
+                    "needs_clarification".to_string()
+                } else {
+                    "looks_good".to_string()
+                };
+                (inferred_verdict, None, false, None)
+            }
+        };
+
+        // Guaranteed auto-deploy if the Trier finished turns without explicitly calling
+        // `deploy_feedback_packet`, so the target Project Manager ALWAYS receives full context!
+        if req.auto_deploy_feedback_packet
+            && !packet_deployed
+            && let Some(ref pid) = target_project
+        {
+            let auto_id = format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let fallback_summary = {
+                let trimmed = out.final_message.content.trim();
+                if trimmed.is_empty() {
+                    format!(
+                        "Human Trier completed {} step(s) with {} observation(s).",
+                        steps_snap.len(),
+                        obs_snap.len()
+                    )
+                } else {
+                    truncate_chars(trimmed, 800)
+                }
+            };
+            let body = render_feedback_packet_markdown(
+                &auto_id,
+                &verdict,
+                &fallback_summary,
+                &obs_snap,
+                &steps_snap,
+                &[],
+                None,
+            );
+            let signal = ProjectSignalPacket::new(
+                auto_id.clone(),
+                pid.clone(),
+                ProjectSignalSourceKind::HumanTrier,
+                auto_id.clone(),
+                format!("Human Trier ({verdict})"),
+                format!("human_trier:{verdict}"),
+                body,
+            );
+            let _ = self.runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                project_id: pid.clone(),
+                signal: Box::new(signal),
+            });
+            packet_id = Some(auto_id);
+            packet_deployed = true;
+        }
+
+        if verdict.trim().is_empty() {
+            verdict = "looks_good".to_string();
+        }
+
+        let model = response_model(&out.final_message)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
+
+        let final_content = {
+            let trimmed = out.final_message.content.trim();
+            if trimmed.is_empty() {
+                deployed_summary.unwrap_or_default()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        Ok(HumanTrierOutput {
+            content: final_content,
+            verdict,
+            target_project_id: target_project.map(|p| p.to_string()),
+            packet_deployed,
+            packet_id,
+            observations: obs_snap,
+            steps_taken: steps_snap,
+            model,
+            input_tokens: out.usage.input_tokens,
+            output_tokens: out.usage.output_tokens,
+            tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
+        })
+    }
+}
+
+/// Canonical runtime bridge wiring Project Manager `dispatch_human_trier` calls straight into
+/// the live [`HumanTrierAgent`] (`human_trier`) with real Studio telemetry and async
+/// Feedback Packet delivery back to the calling project's Docking Pad (`DOCK`) & PM Inbox Queue.
+pub(crate) struct RuntimeProjectHumanTrierBridge {
+    runtime: AnvilRuntime,
+    trier_agent: Arc<dyn HumanTrierAgent>,
+    recent_async_packets: Arc<StdMutex<HashMap<ProjectId, Vec<std::time::Instant>>>>,
+}
+
+impl RuntimeProjectHumanTrierBridge {
+    pub(crate) fn new(runtime: AnvilRuntime, trier_agent: Arc<dyn HumanTrierAgent>) -> Self {
+        Self {
+            runtime,
+            trier_agent,
+            recent_async_packets: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    fn check_async_budget(&self, project_id: &ProjectId) -> std::result::Result<(), String> {
+        const WINDOW_SECS: u64 = 60;
+        const MAX_PER_WINDOW: usize = 3;
+        let now = std::time::Instant::now();
+        let mut map = self
+            .recent_async_packets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(project_id.clone()).or_default();
+        entry.retain(|ts| now.duration_since(*ts) < Duration::from_secs(WINDOW_SECS));
+        if entry.len() >= MAX_PER_WINDOW {
+            return Err(format!(
+                "async human_trier dispatch limit ({MAX_PER_WINDOW} packets per {WINDOW_SECS}s) reached for `{project_id}`"
+            ));
+        }
+        entry.push(now);
+        Ok(())
+    }
+
+    async fn run_trier_once(
+        runtime: AnvilRuntime,
+        trier_agent: Arc<dyn HumanTrierAgent>,
+        req: ProjectHumanTrierRequest,
+        packet_id: String,
+        auto_deploy_feedback_packet: bool,
+        events: broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<HumanTrierOutput, String> {
+        let mut global_context = runtime
+            .registry()
+            .global_context()
+            .await
+            .unwrap_or_default();
+        global_context.nodes = runtime.cluster_node_summaries().await;
+        let history_tail = runtime.history().recent(6).await.unwrap_or_default();
+        let burst_id = anvil_messages::BurstId::generate();
+        let call_id = format!(
+            "trier-pm-{}-{}",
+            req.project_id,
+            &packet_id[..packet_id.len().min(12)]
+        );
+        let configured_model = trier_agent.resolved_model_name();
+        let _ = events.send(CategorizerEvent::ResponderStarted {
+            call_id: call_id.clone(),
+            burst_id: burst_id.clone(),
+            lane: "human_trier".to_string(),
+            project_id: Some(req.project_id.to_string()),
+            model: configured_model.clone(),
+            uses_global_context: true,
+            input_preview: format!("[PM:{} -> TRIER] {}", req.project_id, req.goal),
+            context_preview: global_context.render_for_prompt(),
+        });
+
+        let trier_req = HumanTrierRequest {
+            call_id: call_id.clone(),
+            burst_id: burst_id.clone(),
+            project_id: Some(req.project_id.to_string()),
+            topic: "pm_qa_dispatch".to_string(),
+            directive: req.goal,
+            target_url: req.target_url,
+            launch_hint: req.launch_hint,
+            target_node: req.target_node,
+            focus_areas: req.focus_areas,
+            question: req.question,
+            auto_deploy_feedback_packet,
+            history_tail,
+            global_context,
+        };
+
+        match trier_agent.handle(trier_req, Some(&events)).await {
+            Ok(out) => {
+                let model = out.model.clone().or(configured_model);
+                let _ = events.send(CategorizerEvent::ResponderCompleted {
+                    call_id,
+                    burst_id,
+                    lane: "human_trier".to_string(),
+                    project_id: Some(req.project_id.to_string()),
+                    model,
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                    output_preview: out.content.clone(),
+                });
+                Ok(out)
+            }
+            Err(err) => {
+                let _ = events.send(CategorizerEvent::ResponderFailed {
+                    call_id,
+                    burst_id,
+                    lane: "human_trier".to_string(),
+                    project_id: Some(req.project_id.to_string()),
+                    model: configured_model,
+                    error: err.to_string(),
+                });
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
+    async fn dispatch_human_trier(
+        &self,
+        req: ProjectHumanTrierRequest,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<ProjectHumanTrierReport, String> {
+        let packet_id = format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let is_sync = req.delivery_mode.eq_ignore_ascii_case("sync");
+
+        if !is_sync {
+            self.check_async_budget(&req.project_id)?;
+            let runtime = self.runtime.clone();
+            let trier_agent = Arc::clone(&self.trier_agent);
+            let ev_tx = events.clone();
+            let pid = req.project_id.clone();
+            let pid_display = pid.to_string();
+            let pkt_id = packet_id.clone();
+
+            tokio::spawn(async move {
+                let outcome = Self::run_trier_once(
+                    runtime.clone(),
+                    trier_agent,
+                    req,
+                    pkt_id.clone(),
+                    true,
+                    ev_tx,
+                )
+                .await;
+                if let Err(err) = outcome {
+                    let signal = ProjectSignalPacket::new(
+                        pkt_id.clone(),
+                        pid.clone(),
+                        ProjectSignalSourceKind::HumanTrier,
+                        pkt_id,
+                        "Human Trier (error)",
+                        "human_trier:error",
+                        format!("Human Trier failed during testing session: {err}"),
+                    );
+                    let _ = runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                        project_id: pid,
+                        signal: Box::new(signal),
+                    });
+                }
+            });
+
+            return Ok(ProjectHumanTrierReport {
+                packet_id: packet_id.clone(),
+                dispatched_async: true,
+                verdict: "running".to_string(),
+                summary: format!(
+                    "Dispatched Human Trier (`{packet_id}`) to test `{pid_display}` asynchronously. When finished, its full Feedback Packet (steps taken, observations, visual/UX notes) will automatically dock at `{pid_display}`'s PM Inbox Queue."
+                ),
+                model: self.trier_agent.resolved_model_name(),
+                tool_calls_executed: 0,
+            });
+        }
+
+        // Synchronous delegation: wait for Human Trier and return the full feedback inline while
+        // emitting a visual Docking Pad receipt for Iso Studio (without waking a duplicate PM turn).
+        let pid = req.project_id.clone();
+        let out = Self::run_trier_once(
+            self.runtime.clone(),
+            Arc::clone(&self.trier_agent),
+            req,
+            packet_id.clone(),
+            false,
+            events.clone(),
+        )
+        .await?;
+
+        let final_pkt_id = out.packet_id.clone().unwrap_or(packet_id);
+        let full_report = render_feedback_packet_markdown(
+            &final_pkt_id,
+            &out.verdict,
+            &out.content,
+            &out.observations,
+            &out.steps_taken,
+            &[],
+            None,
+        );
+        let _ = events.send(CategorizerEvent::ProjectSignalEmitted {
+            signal_id: final_pkt_id.clone(),
+            project_id: pid.to_string(),
+            source_kind: ProjectSignalSourceKind::HumanTrier.as_str().to_string(),
+            source_id: final_pkt_id.clone(),
+            source_label: format!("Human Trier ({})", out.verdict),
+            trigger_reason: format!("human_trier_sync:{}", out.verdict),
+            summary: full_report.clone(),
+            completed_work_ids: Vec::new(),
+            proposed_work_titles: Vec::new(),
+        });
+
+        Ok(ProjectHumanTrierReport {
+            packet_id: final_pkt_id,
+            dispatched_async: false,
+            verdict: out.verdict,
+            summary: full_report,
+            model: out.model,
+            tool_calls_executed: out.tool_calls_executed,
+        })
+    }
+}
+
+/// Format a deterministic, context-rich Feedback Packet Markdown document capturing everything the
+/// Human Trier just did, saw, and questioned so the Project Manager can decide on changes cleanly.
+pub fn render_feedback_packet_markdown(
+    packet_id: &str,
+    verdict: &str,
+    summary: &str,
+    observations: &[HumanTrierObservation],
+    steps_taken: &[HumanTrierStepRecord],
+    open_questions: &[String],
+    recommended_focus: Option<&str>,
+) -> String {
+    let mut out = format!(
+        "### Human Trier Feedback Packet `{packet_id}` — verdict=`{verdict}`\n\
+         - **Tester Summary:** {}\n",
+        summary.trim()
+    );
+    if let Some(focus) = recommended_focus.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("- **Recommended Focus:** {focus}\n"));
+    }
+
+    if !observations.is_empty() {
+        out.push_str(&format!("\n#### Observations ({})\n", observations.len()));
+        for (idx, obs) in observations.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. **[{} / {}] {}**\n   - What I did: {}\n   - What I saw: {}\n",
+                idx + 1,
+                obs.severity.to_ascii_uppercase(),
+                obs.category,
+                obs.title,
+                obs.what_i_did,
+                obs.what_i_saw
+            ));
+            if let Some(ref exp) = obs.expected {
+                out.push_str(&format!("   - Expected: {exp}\n"));
+            }
+            if let Some(ref ev) = obs.evidence {
+                out.push_str(&format!("   - Evidence: {ev}\n"));
+            }
+        }
+    }
+
+    if !open_questions.is_empty() {
+        out.push_str("\n#### Open Questions For Project Manager / Human User\n");
+        for q in open_questions {
+            out.push_str(&format!("- {q}\n"));
+        }
+    }
+
+    if !steps_taken.is_empty() {
+        out.push_str(&format!(
+            "\n#### Chronological Activity Trace ({} step(s) taken by Human Trier)\n",
+            steps_taken.len()
+        ));
+        for step in steps_taken.iter().take(25) {
+            let status = if step.success { "ok" } else { "err" };
+            out.push_str(&format!(
+                "- Step {} [`{}` · {status}] args={} -> {}\n",
+                step.step,
+                step.tool_name,
+                truncate_chars(&step.action_summary.replace('\n', " "), 120),
+                truncate_chars(&step.outcome_summary.replace('\n', " "), 160),
+            ));
+        }
+    }
+
+    out
+}
+
+/// Strict black-box guard on `run_app_as_user` preventing source-code edits or destructive git/fs
+/// mutations while allowing real human app launches, CLI invocations, HTTP probes, and log reads.
+pub fn validate_trier_user_command(raw: &str) -> std::result::Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("run_app_as_user requires a non-empty `command`".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const FORBIDDEN_PATTERNS: &[(&str, &str)] = &[
+        ("git commit", "git commit is forbidden for Human Trier"),
+        ("git push", "git push is forbidden for Human Trier"),
+        ("git reset", "git reset is forbidden for Human Trier"),
+        ("git checkout", "git checkout is forbidden for Human Trier"),
+        ("git apply", "git apply is forbidden for Human Trier"),
+        ("git rebase", "git rebase is forbidden for Human Trier"),
+        ("git merge", "git merge is forbidden for Human Trier"),
+        ("sed -i", "in-place file editing (sed -i) is forbidden for Human Trier"),
+        ("perl -i", "in-place file editing (perl -i) is forbidden for Human Trier"),
+        ("perl -pi", "in-place file editing (perl -pi) is forbidden for Human Trier"),
+        ("rm -rf /", "destructive rm -rf is forbidden"),
+        ("rm -rf .", "destructive rm -rf is forbidden"),
+        ("cargo fmt", "source formatting/editing is forbidden for Human Trier"),
+        ("cargo fix", "source auto-fixing is forbidden for Human Trier"),
+    ];
+    for (needle, reason) in FORBIDDEN_PATTERNS {
+        if lower.contains(needle) {
+            return Err(format!("Human Trier black-box policy: {reason}"));
+        }
+    }
+    Ok(())
+}
+
+/// Allowlist strictly user-facing documentation and launch manifests for `read_user_docs`.
+pub fn is_allowed_user_doc_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    let clean = norm.trim_start_matches("./");
+    if clean.is_empty() || clean.starts_with('/') || clean.contains("..") {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    let file_name = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if lower.starts_with("docs/") && (lower.ends_with(".md") || lower.ends_with(".txt")) {
+        return true;
+    }
+    if file_name.starts_with("readme")
+        || file_name.starts_with("changelog")
+        || file_name.starts_with("contributing")
+        || file_name.starts_with("usage")
+        || file_name.starts_with("docker-compose")
+    {
+        return true;
+    }
+    matches!(
+        file_name,
+        "package.json"
+            | "cargo.toml"
+            | "pyproject.toml"
+            | "makefile"
+            | "justfile"
+            | "dockerfile"
+    )
+}
+
+fn resolve_safe_rel_path(root: &Path, rel: &str) -> std::result::Result<PathBuf, String> {
+    let trimmed = rel.trim().replace('\\', "/");
+    let rel_path = Path::new(&trimmed);
+    if rel_path.is_absolute() {
+        return Err("path must be relative to the project workspace".to_string());
+    }
+    for comp in rel_path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err("path traversal outside the project workspace is not allowed".to_string());
+        }
+    }
+    Ok(root.join(rel_path))
+}
+
+fn discover_user_facing_docs(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+                continue;
+            };
+            if path.is_file() && is_allowed_user_doc_path(&name) {
+                found.push(name);
+            } else if path.is_dir() && name.eq_ignore_ascii_case("docs") {
+                if let Ok(doc_entries) = std::fs::read_dir(&path) {
+                    for de in doc_entries.flatten() {
+                        if let Some(dn) = de.file_name().to_str() {
+                            let rel = format!("{name}/{dn}");
+                            if de.path().is_file() && is_allowed_user_doc_path(&rel) {
+                                found.push(rel);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found.truncate(40);
+    found
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    format!("{head}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_box_guards_allow_human_testing_and_block_source_access() {
+        assert!(validate_trier_user_command("curl -sS http://127.0.0.1:8080/health").is_ok());
+        assert!(validate_trier_user_command("./target/debug/my-cli --help").is_ok());
+        assert!(validate_trier_user_command("git commit -m 'hack'").is_err());
+        assert!(validate_trier_user_command("sed -i 's/a/b/' src/main.rs").is_err());
+        assert!(validate_trier_user_command("rm -rf .").is_err());
+
+        assert!(is_allowed_user_doc_path("README.md"));
+        assert!(is_allowed_user_doc_path("docs/getting-started.md"));
+        assert!(is_allowed_user_doc_path("package.json"));
+        assert!(is_allowed_user_doc_path("Cargo.toml"));
+        assert!(!is_allowed_user_doc_path("src/main.rs"));
+        assert!(!is_allowed_user_doc_path("crates/anvil-runtime/src/runtime.rs"));
+        assert!(!is_allowed_user_doc_path("../secrets.env"));
+    }
+
+    #[test]
+    fn feedback_packet_markdown_includes_summary_observations_questions_and_steps() {
+        let md = render_feedback_packet_markdown(
+            "trier-pkt-abc123",
+            "issues_found",
+            "Tested checkout on desktop and mobile; Submit button clips on 390px.",
+            &[HumanTrierObservation {
+                category: "visual".into(),
+                severity: "high".into(),
+                title: "Submit button clipped on mobile".into(),
+                what_i_did: "Resized to 390x844 and scrolled to checkout footer".into(),
+                what_i_saw: "Right edge of Pay button is cut off".into(),
+                expected: Some("Full button visible with comfortable padding".into()),
+                evidence: Some("http://127.0.0.1:5173/checkout @ 390x844".into()),
+            }],
+            &[HumanTrierStepRecord {
+                step: 1,
+                tool_name: "open_target_app".into(),
+                action_summary: "{\"url\":\"http://127.0.0.1:5173\"}".into(),
+                outcome_summary: "loaded Checkout".into(),
+                success: true,
+            }],
+            &["Should guest checkout remain enabled without email verification?".into()],
+            Some("Fix mobile button overflow first"),
+        );
+        assert!(md.contains("trier-pkt-abc123"));
+        assert!(md.contains("Submit button clipped on mobile"));
+        assert!(md.contains("Should guest checkout remain enabled"));
+        assert!(md.contains("Step 1 [`open_target_app` · ok]"));
+    }
+}

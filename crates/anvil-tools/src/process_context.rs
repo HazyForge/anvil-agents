@@ -333,6 +333,8 @@ pub enum ContextTarget {
     Specialists,
     /// System Ops & Cluster Agent (`lane_ops`).
     SystemOps,
+    /// Human Trier exploratory QA tester (`human_trier`).
+    HumanTrier,
 }
 
 impl ContextTarget {
@@ -347,6 +349,7 @@ impl ContextTarget {
             Self::Agy => "agy",
             Self::Specialists => "specialists",
             Self::SystemOps => "system_ops",
+            Self::HumanTrier => "human_trier",
         }
     }
 
@@ -361,6 +364,7 @@ impl ContextTarget {
             "agy" | "antigravity" => Some(Self::Agy),
             "specialists" | "specialist" | "agents" => Some(Self::Specialists),
             "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
+            "human_trier" | "human-trier" | "trier" | "qa" | "tester" => Some(Self::HumanTrier),
             _ => None,
         }
     }
@@ -374,6 +378,7 @@ pub enum CompositionRole {
     Builder,
     Specialist,
     SystemOps,
+    HumanTrier,
 }
 
 impl CompositionRole {
@@ -384,6 +389,7 @@ impl CompositionRole {
             Self::Builder => "builders",
             Self::Specialist => "specialists",
             Self::SystemOps => "system_ops",
+            Self::HumanTrier => "human_trier",
         }
     }
 
@@ -396,6 +402,7 @@ impl CompositionRole {
             }
             "specialist" | "specialists" | "agent" => Some(Self::Specialist),
             "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
+            "human_trier" | "human-trier" | "trier" | "qa" | "tester" => Some(Self::HumanTrier),
             _ => None,
         }
     }
@@ -715,6 +722,7 @@ impl ComposableContext {
             }
             CompositionRole::Specialist => resolved.contains(&ContextTarget::Specialists),
             CompositionRole::SystemOps => resolved.contains(&ContextTarget::SystemOps),
+            CompositionRole::HumanTrier => resolved.contains(&ContextTarget::HumanTrier),
         }
     }
 }
@@ -751,6 +759,7 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
             ContextTarget::ProjectManager,
             ContextTarget::Builders,
             ContextTarget::Specialists,
+            ContextTarget::HumanTrier,
         ],
         ContextResponsibility::ArchitectureAndCode => {
             vec![ContextTarget::Builders, ContextTarget::Specialists]
@@ -759,6 +768,7 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
             ContextTarget::ProjectManager,
             ContextTarget::Builders,
             ContextTarget::Specialists,
+            ContextTarget::HumanTrier,
         ],
         ContextResponsibility::OpsAndCluster => {
             vec![ContextTarget::SystemOps, ContextTarget::ProjectManager]
@@ -1170,6 +1180,9 @@ fn render_composed_prompt_markdown(
         }
         CompositionRole::SystemOps => {
             "Role mandate (`system_ops`): Apply these operator-composed operational contexts when diagnosing or updating cluster nodes and daemon settings."
+        }
+        CompositionRole::HumanTrier => {
+            "Role mandate (`human_trier`): Test the running software from an authentic human user perspective while respecting these operator-composed guardrails and verification criteria, then deploy your full feedback packet back to the Project Manager."
         }
     };
     out.push_str("- ");

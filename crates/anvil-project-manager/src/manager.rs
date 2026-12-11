@@ -36,6 +36,47 @@ const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
 const MAX_INSPECT_CALLS_PER_RUN: usize = 2;
 const MAX_SYSTEM_OPS_CONSULTS_PER_RUN: usize = 2;
+const MAX_HUMAN_TRIER_DISPATCHES_PER_RUN: usize = 2;
+
+/// Structured request delegated from a Project Manager (`HarnessProjectOrganizer`) to the
+/// Human Trier QA harness (`human_trier`) so the Trier tests the project's running software like
+/// a real human tester (zero source editing) and deploys a full Feedback Packet back to this
+/// project's Docking Pad (`DOCK`) / PM Inbox Queue.
+#[derive(Debug, Clone)]
+pub struct ProjectHumanTrierRequest {
+    pub project_id: ProjectId,
+    pub goal: String,
+    pub target_url: Option<String>,
+    pub launch_hint: Option<String>,
+    pub target_node: Option<String>,
+    pub focus_areas: Vec<String>,
+    pub question: Option<String>,
+    /// `"async_packet"` (default & recommended — runs in background and docks its Feedback Packet
+    /// back into this project's PM Inbox Queue as `ProjectSignalSourceKind::HumanTrier`) or `"sync"`.
+    pub delivery_mode: String,
+}
+
+/// Result returned from [`ProjectHumanTrierPort::dispatch_human_trier`] back to the Project Manager.
+#[derive(Debug, Clone)]
+pub struct ProjectHumanTrierReport {
+    pub packet_id: String,
+    pub dispatched_async: bool,
+    pub verdict: String,
+    pub summary: String,
+    pub model: Option<String>,
+    pub tool_calls_executed: usize,
+}
+
+/// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to the live
+/// Human Trier QA harness (`human_trier`, wired by `anvil-runtime`).
+#[async_trait]
+pub trait ProjectHumanTrierPort: Send + Sync {
+    async fn dispatch_human_trier(
+        &self,
+        req: ProjectHumanTrierRequest,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<ProjectHumanTrierReport, String>;
+}
 
 /// Structured request delegated from a Project Manager (`HarnessProjectOrganizer`) to the
 /// System Ops & Cluster Gate (`lane_ops`) so fixable host, environment, toolchain, or peer-node
@@ -169,6 +210,18 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
       - `delivery_mode="sync"`: best for quick (<30s) probes/checks where System Ops returns its verified report straight back to you in this same turn.
     - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms `MANUAL_BLOCKER:` (for example: an already-started device-code login awaiting user entry, an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval). When publishing such a blocker, **preserve every exact device code, clickable verification/OAuth URL, harness name (`pi` vs `codex`), and Live Browser Handoff instruction verbatim** so the user can finish in one click!
     - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if `READY:` (and no builder is `Busy`), immediately call `feed_builder` (explicitly passing the live-verified `harness` noted by System Ops, e.g. `harness="codex"`, and switching the project default with `set_builder_harness` if helpful!) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
+
+11. Human Trier QA Harness (`dispatch_human_trier`), Feedback Packets & Scheduled Asking Questions (`schedule_task`):
+    - You have a dedicated **Human Trier** QA harness (`human_trier`) that acts like a real human software tester using strictly human-facing tools (browser, visual screenshots, desktop/GUI CUA, console/network inspection, running the built app/CLI/HTTP flows — NEVER editing source code).
+    - Use `dispatch_human_trier(goal, target_url?, launch_hint?, target_node?, focus_areas?, question?, delivery_mode="async_packet")` whenever a feature/UI/CLI is ready to be tried like a real human user (or the user asks to test it as a human). Prefer `delivery_mode="async_packet"` so your turn finishes immediately; when the Trier finishes, it deploys a full **Feedback Packet** (`source_kind="human_trier"`) containing every step it took, all observations/bugs/UX friction, and open questions straight back to your Docking Pad (`DOCK`)!
+    - When a Human Trier Feedback Packet docks at your Docking Pad, YOU have the complete context of what the Trier just did and YOU decide whether changes are needed:
+      (a) Enqueue & dispatch targeted builder fixes (`add_todo(..., origin="internal:human_trier")` + `feed_builder`) referencing the Trier's exact repro steps & evidence,
+      (b) Schedule a follow-up Human Trier pass (`schedule_task(action="schedule_trier", ...)`) after fixes land,
+      (c) Ask the human user a clarifying product/design question if something observed by the Trier needs human judgment, OR
+      (d) Accept clean results (`keep_stack_unchanged` + optional concise `publish_update(kind="result")`).
+    - **Scheduled Asking Questions With Deterministic PM Re-Routing (`schedule_task(action="ask_question", ...)`):**
+      - Whenever you want to schedule an asking question to the human user (now via `after_secs=1` or deferred after `after_secs=N`), call `schedule_task(action="ask_question", title=..., question=..., context_summary=..., choices?, after_secs?)`!
+      - When it fires, Chat receives the question stamped with deterministic `asking_project_id` provenance for YOUR project, so the user's reply automatically re-routes straight back to YOU with the original question & context attached!
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -385,6 +438,7 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     workers: Option<WorkerRegistry>,
     outbound: Option<Arc<dyn OutboundPublisher>>,
     system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
+    human_trier: Option<Arc<dyn ProjectHumanTrierPort>>,
     history: Option<Arc<dyn HistoryStore>>,
     last_chat_destination: Mutex<HashMap<ProjectId, String>>,
     pm_inboxes: Mutex<HashMap<ProjectId, Arc<PmInboxState>>>,
@@ -398,6 +452,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             workers: None,
             outbound: None,
             system_ops: None,
+            human_trier: None,
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
             pm_inboxes: Mutex::new(HashMap::new()),
@@ -546,6 +601,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         self
     }
 
+    pub fn with_human_trier(mut self, human_trier: Arc<dyn ProjectHumanTrierPort>) -> Self {
+        self.human_trier = Some(human_trier);
+        self
+    }
+
     /// Attach the durable [`HistoryStore`] so Specialist Agents with the `"chat-archive"` Process
     /// Context can search archived past chat stacks on demand via `search_past_chats`.
     pub fn with_history(mut self, history: Arc<dyn HistoryStore>) -> Self {
@@ -574,11 +634,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let dispatched_in_run = Arc::new(AtomicBool::new(false));
         let inspect_calls_in_run = Arc::new(AtomicUsize::new(0));
         let ops_consults_in_run = Arc::new(AtomicUsize::new(0));
+        let trier_dispatches_in_run = Arc::new(AtomicUsize::new(0));
         let last_action_summary = Arc::new(Mutex::new(None));
         let accumulated_input_tokens = Arc::new(AtomicU64::new(0));
         let accumulated_output_tokens = Arc::new(AtomicU64::new(0));
         let accepted_mutations: Arc<Mutex<Vec<(String, ReceiptActionKind)>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let completed_work_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let active_chat_dest = self.active_destination_for(&project_id);
 
         let hook = ProjectAgentVizHook {
@@ -858,6 +920,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let reg = registry.clone();
             let pid = project_id.clone();
             let completed_flag = Arc::clone(&completed_work_in_run);
+            let completed_ids = Arc::clone(&completed_work_ids);
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::SyncWorkStatus,
@@ -876,6 +939,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let reg = reg.clone();
                     let pid = pid.clone();
                     let completed_flag = Arc::clone(&completed_flag);
+                    let completed_ids = Arc::clone(&completed_ids);
                     async move {
                         let wid = args["work_id"].as_str().unwrap_or("").trim().to_string();
                         let status = match args["status"].as_str().unwrap_or("") {
@@ -903,6 +967,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             Ok(item) => {
                                 if was_open_before && item.status == WorkItemStatus::Completed {
                                     completed_flag.store(true, Ordering::SeqCst);
+                                    if let Ok(mut guard) = completed_ids.lock() {
+                                        let id_str = item.id.to_string();
+                                        if !guard.contains(&id_str) {
+                                            guard.push(id_str);
+                                        }
+                                    }
                                 }
                                 Ok(ToolOutput::text(format!(
                                     "Synced {} on {} -> {}",
@@ -1681,8 +1751,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["create", "list", "cancel"],
-                                "description": "Create a one-shot or recurring task on the Global Scheduler, list scheduled tasks for this project, or cancel one by task_id."
+                                "enum": ["create", "list", "cancel", "ask_question", "schedule_trier"],
+                                "description": "Create a one-shot or recurring task on the Global Scheduler, list scheduled tasks for this project, cancel one by task_id, schedule a user-facing asking question (`ask_question`) whose reply deterministically re-routes back to this PM, or schedule a Human Trier QA run (`schedule_trier`)."
                             },
                             "task_id": {
                                 "type": ["string", "null"],
@@ -1690,15 +1760,20 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "title": {
                                 "type": ["string", "null"],
-                                "description": "Concise title for the scheduled task (required when action='create')."
+                                "description": "Concise title for the scheduled task (required when action='create', 'ask_question', or 'schedule_trier')."
                             },
                             "prompt": {
                                 "type": ["string", "null"],
-                                "description": "Full self-contained instruction delivered when the schedule fires (required when action='create')."
+                                "description": "Full self-contained instruction delivered when the schedule fires (required when action='create' or 'schedule_trier'; optional for 'ask_question' if `question` is set)."
+                            },
+                            "target_kind": {
+                                "type": ["string", "null"],
+                                "enum": ["ping_project", "run_agent", "run_human_trier", "ask_question", null],
+                                "description": "Optional explicit target kind when action='create' (defaults to 'run_agent' if target_agent_id is set, else 'ping_project')."
                             },
                             "after_secs": {
                                 "type": ["integer", "null"],
-                                "description": "One-shot delay in seconds from now (mutually exclusive with interval_secs)."
+                                "description": "One-shot delay in seconds from now (mutually exclusive with interval_secs; defaults to 1s for action='ask_question' if omitted)."
                             },
                             "interval_secs": {
                                 "type": ["integer", "null"],
@@ -1706,7 +1781,32 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "target_agent_id": {
                                 "type": ["string", "null"],
-                                "description": "Shared Read-Only Agent Hall profile_id (e.g. 'drift-watch') that the Global Scheduler should ping to wake directly with your context & references. ALWAYS set this when a matching shared agent exists; only omit for direct PingProject pings."
+                                "description": "Shared Read-Only Agent Hall profile_id (e.g. 'drift-watch') that the Global Scheduler should ping to wake directly with your context & references. ALWAYS set this when a matching shared agent exists; only omit for direct PingProject / Human Trier / AskQuestion schedules."
+                            },
+                            "question": {
+                                "type": ["string", "null"],
+                                "description": "Concrete question to ask the user in Chat when action='ask_question' or target_kind='ask_question'. Replies deterministically re-route back to this Project Manager."
+                            },
+                            "context_summary": {
+                                "type": ["string", "null"],
+                                "description": "Compact context summary carried on a scheduled asking question (e.g. what the Human Trier just observed) so both Chat and your follow-up turn have full context."
+                            },
+                            "choices": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional concise choices presented with a scheduled asking question."
+                            },
+                            "target_url": {
+                                "type": ["string", "null"],
+                                "description": "Optional URL for a scheduled Human Trier run (`action='schedule_trier'` or `target_kind='run_human_trier'`)."
+                            },
+                            "launch_hint": {
+                                "type": ["string", "null"],
+                                "description": "Optional launch/run command hint for a scheduled Human Trier run."
+                            },
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Optional target cluster node label/ID for a scheduled Human Trier run."
                             },
                             "required_harness": {
                                 "type": ["string", "null"],
@@ -1763,6 +1863,15 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                 ScheduleTarget::RunAgent { profile_id } => {
                                                     format!("agent:{profile_id}")
                                                 }
+                                                ScheduleTarget::RunHumanTrier { target_url, .. } => {
+                                                    match target_url.as_deref() {
+                                                        Some(u) if !u.is_empty() => format!("human_trier:{u}"),
+                                                        _ => "human_trier".to_string(),
+                                                    }
+                                                }
+                                                ScheduleTarget::AskProjectQuestion { question, .. } => {
+                                                    format!("ask_question:{}", truncate_str(question, 42))
+                                                }
                                             };
                                             let scope_tag = if t.is_global() {
                                                 " [GLOBAL *]"
@@ -1814,32 +1923,123 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     ))),
                                 }
                             }
-                            "create" => {
-                                let title = args["title"].as_str().unwrap_or("").trim().to_string();
-                                let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
+                            "create" | "ask_question" | "schedule_trier" => {
+                                let target_kind = args["target_kind"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .map(str::to_ascii_lowercase)
+                                    .unwrap_or_default();
+                                let is_ask_question = action == "ask_question"
+                                    || target_kind == "ask_question";
+                                let is_trier = action == "schedule_trier"
+                                    || target_kind == "run_human_trier";
+
+                                let raw_question = args["question"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                let raw_prompt = args["prompt"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                let prompt = raw_prompt
+                                    .clone()
+                                    .or_else(|| raw_question.clone())
+                                    .unwrap_or_default();
+                                let title = args["title"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| {
+                                        if is_ask_question {
+                                            format!("Question for {}", pid)
+                                        } else if is_trier {
+                                            format!("Human Trier check ({})", pid)
+                                        } else {
+                                            String::new()
+                                        }
+                                    });
                                 if title.is_empty() || prompt.is_empty() {
                                     return Ok(ToolOutput::error(
-                                        "schedule_task(action='create') requires non-empty `title` and `prompt`",
+                                        "schedule_task requires non-empty `title` and `prompt` (or `question` for action='ask_question')",
                                     ));
                                 }
+
                                 let after_secs = args["after_secs"].as_u64();
                                 let interval_secs = args["interval_secs"].as_u64();
-                                if after_secs.is_some() == interval_secs.is_some() {
+                                let (effective_after, effective_interval) =
+                                    if is_ask_question && after_secs.is_none() && interval_secs.is_none() {
+                                        // Allow immediate/1s scheduled asking question when delay omitted.
+                                        (Some(1), None)
+                                    } else {
+                                        (after_secs, interval_secs)
+                                    };
+                                if effective_after.is_some() == effective_interval.is_some() {
                                     return Ok(ToolOutput::error(
                                         "provide EXACTLY ONE of `after_secs` (one-shot) or `interval_secs` (recurring)",
                                     ));
                                 }
-                                let target = match args["target_agent_id"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    Some(aid) => ScheduleTarget::RunAgent {
-                                        profile_id: aid.to_string(),
-                                    },
-                                    None => ScheduleTarget::PingProject,
+
+                                let target = if is_ask_question {
+                                    let q_text = raw_question.unwrap_or_else(|| prompt.clone());
+                                    let context_summary = args["context_summary"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    let choices: Vec<String> = args["choices"]
+                                        .as_array()
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|v| v.as_str().map(str::trim))
+                                                .filter(|s| !s.is_empty())
+                                                .map(ToString::to_string)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    ScheduleTarget::AskProjectQuestion {
+                                        question: q_text,
+                                        context_summary,
+                                        choices,
+                                    }
+                                } else if is_trier {
+                                    let target_url = args["target_url"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    let launch_hint = args["launch_hint"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    let target_node = args["target_node"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    ScheduleTarget::RunHumanTrier {
+                                        target_url,
+                                        launch_hint,
+                                        target_node,
+                                    }
+                                } else {
+                                    match args["target_agent_id"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        Some(aid) => ScheduleTarget::RunAgent {
+                                            profile_id: aid.to_string(),
+                                        },
+                                        None => ScheduleTarget::PingProject,
+                                    }
                                 };
-                                let mut task = if let Some(secs) = after_secs {
+
+                                let mut task = if let Some(secs) = effective_after {
                                     ScheduledTask::new_one_shot(
                                         pid.clone(),
                                         title,
@@ -1852,7 +2052,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         pid.clone(),
                                         title,
                                         prompt,
-                                        interval_secs.unwrap_or(60),
+                                        effective_interval.unwrap_or(60),
                                         target,
                                     )
                                 };
@@ -1882,10 +2082,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
                                 match reg.upsert_scheduled_task(task).await {
                                     Ok(saved) => Ok(ToolOutput::text(format!(
-                                        "Scheduled `{}` on Global Scheduler for `{pid}`: \"{}\" (next_run={}, harness={}, model={})",
+                                        "Scheduled `{}` on Global Scheduler for `{pid}`: \"{}\" (next_run={}, target={}, harness={}, model={})",
                                         saved.id,
                                         saved.title,
                                         saved.next_run_at().to_rfc3339(),
+                                        match &saved.target {
+                                            ScheduleTarget::PingProject => "ping_project",
+                                            ScheduleTarget::RunAgent { .. } => "run_agent",
+                                            ScheduleTarget::RunHumanTrier { .. } => "run_human_trier",
+                                            ScheduleTarget::AskProjectQuestion { .. } => "ask_question",
+                                        },
                                         saved.required_harness.as_deref().unwrap_or("any"),
                                         saved.required_model.as_deref().unwrap_or("default"),
                                     ))),
@@ -1895,7 +2101,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 }
                             }
                             other => Ok(ToolOutput::error(format!(
-                                "unsupported schedule_task action '{other}' (expected create|list|cancel)"
+                                "unsupported schedule_task action '{other}' (expected create|list|cancel|ask_question|schedule_trier)"
                             ))),
                         }
                     }
@@ -2003,6 +2209,149 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             )),
                             Err(err) => Ok(ToolOutput::error(format!(
                                 "consult_system_ops failed: {err}"
+                            ))),
+                        }
+                    }
+                },
+            );
+        }
+
+        {
+            let pid = project_id.clone();
+            let trier_port = self.human_trier.clone();
+            let ev_tx = events.clone();
+            let trier_count = Arc::clone(&trier_dispatches_in_run);
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::DispatchHumanTrier,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "goal": {
+                                "type": "string",
+                                "description": "What you want the Human Trier to try/test as a real human user (user journeys, flows, visual checks, CLI usage, or recent changes to verify)."
+                            },
+                            "target_url": {
+                                "type": ["string", "null"],
+                                "description": "Optional starting URL to open (e.g. 'http://127.0.0.1:5173')."
+                            },
+                            "launch_hint": {
+                                "type": ["string", "null"],
+                                "description": "Optional hint explaining how a human launches the app/CLI/server under test (e.g. 'npm run dev' or './target/debug/my-cli')."
+                            },
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Optional target cluster node label or ID (defaults to this project's workspace host)."
+                            },
+                            "focus_areas": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional list of specific user flows, UI views, or edge cases to focus on."
+                            },
+                            "question": {
+                                "type": ["string", "null"],
+                                "description": "Optional concrete question you want the Human Trier to answer by actually trying the software."
+                            },
+                            "delivery_mode": {
+                                "type": ["string", "null"],
+                                "enum": ["async_packet", "packet", "sync", null],
+                                "description": "'async_packet' (DEFAULT & RECOMMENDED) runs the Human Trier in the background and automatically deploys its full Feedback Packet back to this project's Docking Pad (`DOCK`) / PM Inbox Queue; 'sync' waits for the report in this turn."
+                            }
+                        },
+                        "required": ["goal"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let pid = pid.clone();
+                    let trier_port = trier_port.clone();
+                    let ev_tx = ev_tx.clone();
+                    let trier_count = Arc::clone(&trier_count);
+                    async move {
+                        let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
+                        if goal.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "missing required non-empty argument 'goal'",
+                            ));
+                        }
+                        let prior = trier_count.fetch_add(1, Ordering::SeqCst);
+                        if prior >= MAX_HUMAN_TRIER_DISPATCHES_PER_RUN {
+                            return Ok(ToolOutput::error(format!(
+                                "dispatch_human_trier call limit ({MAX_HUMAN_TRIER_DISPATCHES_PER_RUN} per PM run) reached"
+                            )));
+                        }
+                        let Some(port) = trier_port else {
+                            return Ok(ToolOutput::error(
+                                "Human Trier delegation bridge is not attached on this standalone organizer",
+                            ));
+                        };
+                        let target_url = args["target_url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let launch_hint = args["launch_hint"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let target_node = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let focus_areas: Vec<String> = args["focus_areas"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::trim))
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let question = args["question"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let raw_mode = args["delivery_mode"]
+                            .as_str()
+                            .map(str::trim)
+                            .unwrap_or("async_packet")
+                            .to_ascii_lowercase();
+                        let delivery_mode = if raw_mode == "sync" {
+                            "sync".to_string()
+                        } else {
+                            "async_packet".to_string()
+                        };
+
+                        let req = ProjectHumanTrierRequest {
+                            project_id: pid.clone(),
+                            goal,
+                            target_url,
+                            launch_hint,
+                            target_node: target_node.clone(),
+                            focus_areas,
+                            question,
+                            delivery_mode,
+                        };
+                        match port.dispatch_human_trier(req, &ev_tx).await {
+                            Ok(report) => Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "packet_id": report.packet_id,
+                                    "dispatched_async": report.dispatched_async,
+                                    "verdict": report.verdict,
+                                    "target_node": target_node,
+                                    "model": report.model,
+                                    "tool_calls_executed": report.tool_calls_executed,
+                                    "summary": report.summary,
+                                }))
+                                .unwrap_or(report.summary),
+                            )),
+                            Err(err) => Ok(ToolOutput::error(format!(
+                                "dispatch_human_trier failed: {err}"
                             ))),
                         }
                     }
@@ -3335,6 +3684,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let bid = burst_id.to_string();
             let accepted = Arc::clone(&accepted_mutations);
             let completed_flag = Arc::clone(&completed_work_in_run);
+            let completed_ids = Arc::clone(&completed_work_ids);
             let pub_dest = OutboundDestination::from_key(&active_chat_dest);
             builder = builder.tool_fn(
                 spec_for(
@@ -3356,6 +3706,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let bid = bid.clone();
                     let accepted = Arc::clone(&accepted);
                     let completed_flag = Arc::clone(&completed_flag);
+                    let completed_ids = Arc::clone(&completed_ids);
                     let pub_dest = pub_dest.clone();
                     async move {
                         let kind = args["kind"].as_str().unwrap_or("progress_report");
@@ -3396,7 +3747,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         .with_facts(facts)
                         .with_requires_reply(requires_reply)
                         .with_title(format!("Project Floor ({pid})"));
-                        if is_user_directive
+                        if kind == "result"
+                            && let Some(hint) =
+                                snapshot_completed_receipt_hint(&pid, &completed_ids)
+                        {
+                            item = item.with_receipt_hint(hint);
+                        } else if is_user_directive
                             && let Some(hint) = snapshot_receipt_hint(&pid, &accepted)
                         {
                             item = item.with_receipt_hint(hint);
@@ -3469,8 +3825,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
                     accepted_receipt_hint: if is_user_directive {
                         snapshot_receipt_hint(&project_id, &accepted_mutations)
+                            .or_else(|| snapshot_completed_receipt_hint(&project_id, &completed_work_ids))
                     } else {
-                        None
+                        snapshot_completed_receipt_hint(&project_id, &completed_work_ids)
                     },
                 });
             }
@@ -3505,8 +3862,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
             accepted_receipt_hint: if is_user_directive {
                 snapshot_receipt_hint(&project_id, &accepted_mutations)
+                    .or_else(|| snapshot_completed_receipt_hint(&project_id, &completed_work_ids))
             } else {
-                None
+                snapshot_completed_receipt_hint(&project_id, &completed_work_ids)
             },
         })
     }
@@ -3875,6 +4233,15 @@ pub(crate) async fn render_builder_context_snapshot(
                 let tgt = match &t.target {
                     ScheduleTarget::PingProject => "ping_project".to_string(),
                     ScheduleTarget::RunAgent { profile_id } => format!("agent:{profile_id}"),
+                    ScheduleTarget::RunHumanTrier { target_url, .. } => {
+                        match target_url.as_deref() {
+                            Some(u) if !u.is_empty() => format!("human_trier:{u}"),
+                            _ => "human_trier".to_string(),
+                        }
+                    }
+                    ScheduleTarget::AskProjectQuestion { question, .. } => {
+                        format!("ask_question:{}", truncate_str(question, 42))
+                    }
                 };
                 let scope_note = if t.is_global() {
                     " | scope=GLOBAL * (fleet-wide; do not cancel from a single project)"
@@ -4628,6 +4995,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
 
                 let is_system_ops_return =
                     signal.source_kind == ProjectSignalSourceKind::SystemOps;
+                let is_human_trier_return =
+                    signal.source_kind == ProjectSignalSourceKind::HumanTrier;
                 let prompt = if is_system_ops_return {
                     format!(
                         "## Trigger: System Ops Agent Return Packet (`lane_ops` -> `{project_id}` DOCK · {} · source=`{}`)\n\
@@ -4640,6 +5009,28 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          3. If System Ops confirmed the target environment/node is now `READY:` (with a live-verified harness), IMMEDIATELY proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user! If System Ops noted that a specific harness (e.g. `codex`) passed live verification on that node while the project's default harness (`pi`) is unauthenticated, explicitly pass `harness=\"codex\"` (the live-verified harness) to `feed_builder` (unless a work item has a conflicting hard `required_harness`).\n\
                          4. If System Ops reported `MANUAL_BLOCKER:` (or failed before the target environment was ready and no builder is running), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` — **MUST preserve verbatim any exact device code, clickable verification/OAuth URL, detached login status, and Live Browser Handoff session/instructions** from the System Ops report so the user can complete sign-in in one click (never drop the code or tell the user to SSH in manually when System Ops already started the login flow or opened a Live Browser Handoff!).\n\
                          5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host/auth issue emerged.\n\n\
+                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## GlobalProjectContext\n{}\n",
+                        signal.trigger_reason,
+                        signal.source_id,
+                        signal.source_label,
+                        signal.summary,
+                        live_global.render_for_prompt()
+                    )
+                } else if is_human_trier_return {
+                    format!(
+                        "## Trigger: Human Trier QA Feedback Packet (`human_trier` -> `{project_id}` DOCK · {} · source=`{}`)\n\
+                         The **Human Trier** just finished testing `{project_id}` from a real human user's perspective and deployed this Feedback Packet directly to your Docking Pad! You now have the complete context of what the Trier just did, what it saw, and any bugs/UX friction/questions it noticed.\n\
+                         - Packet label: {}\n\
+                         - Required `origin` tag if you enqueue follow-up changes from this packet: `\"{internal_origin}\"`\n\n\
+                         ## Full Human Trier Session Context & Feedback\n{}\n\n\
+                         ## Instructions For Project Manager (YOU Decide Whether Changes Are Needed)\n\
+                         1. FIRST call `inspect_working_thread` to verify open/queued work items and active builder leases so you do not duplicate ongoing work or clash with an active builder.\n\
+                         2. Evaluate the Human Trier's exact steps, screenshots/visual observations, console/terminal errors, and findings carefully:\n\
+                            - **If real bugs, crashes, broken flows, or clear visual/UX regressions need fixing:** enqueue concrete work item(s) via `add_todo(..., origin=\"{internal_origin}\")` referencing the Trier's exact repro steps and evidence, and dispatch a builder (`feed_builder`) when safe (or queue for after any conflicting active lease). Optionally schedule a follow-up Human Trier verification (`schedule_task(action=\"schedule_trier\", ...)`).\n\
+                            - **If the Trier surfaced genuine product/design ambiguity or an open question needing the human user's decision:** call `schedule_task(action=\"ask_question\", title=..., question=..., context_summary=..., choices?, after_secs=1)` (or `publish_update(kind=\"question\", requires_reply=true)`) — the user's answer will deterministically re-route straight back to YOU with the question context!\n\
+                            - **If everything tested cleanly (`looks_good`) and no changes are needed:** call `keep_stack_unchanged` and optionally share a crisp plain-English summary via `publish_update(kind=\"result\")`.\n\
+                         3. Do NOT immediately re-dispatch the exact same Human Trier test in a loop unless code changes actually landed first.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                          ## GlobalProjectContext\n{}\n",
                         signal.trigger_reason,
@@ -6354,6 +6745,21 @@ pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         out
     }
+}
+
+fn snapshot_completed_receipt_hint(
+    project_id: &ProjectId,
+    completed: &Arc<Mutex<Vec<String>>>,
+) -> Option<StackReceiptHint> {
+    let guard = completed.lock().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    Some(StackReceiptHint {
+        project_id: project_id.to_string(),
+        work_ids: guard.clone(),
+        action: ReceiptActionKind::Completed,
+    })
 }
 
 fn snapshot_receipt_hint(

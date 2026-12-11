@@ -263,6 +263,10 @@ pub enum BrowserHandoffInput {
     Navigate {
         url: String,
     },
+    ResizeViewport {
+        width: u32,
+        height: u32,
+    },
     Back,
     Forward,
     Reload,
@@ -375,6 +379,12 @@ pub enum PeerBrowserRpcResponse {
         title: String,
         text_excerpt: String,
         elements: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        console_errors: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failed_resources: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        broken_images: Vec<String>,
     },
     OAuthCallbackRelayed {
         status_code: u16,

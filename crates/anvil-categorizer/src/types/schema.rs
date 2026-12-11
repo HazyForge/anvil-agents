@@ -14,6 +14,7 @@ pub enum StrictSubjectKind {
     DiscoverProject,
     SystemOps,
     GoalDirector,
+    HumanTrier,
     General,
     Unsure,
 }
@@ -21,9 +22,9 @@ pub enum StrictSubjectKind {
 /// OpenAI `strict: true` structured output schema for a single cut clause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StrictCutClause {
-    /// Routing target kind: "project", "new_project", "discover_project", "system_ops", "goal_director", "general", or "unsure".
+    /// Routing target kind: "project", "new_project", "discover_project", "system_ops", "goal_director", "human_trier", "general", or "unsure".
     pub subject_kind: StrictSubjectKind,
-    /// Canonical project ID/alias when subject_kind is "project", suggested new project name when "new_project", project search query when "discover_project", short ops topic when "system_ops", or short goals topic (e.g. "goals", "veto", "quota_pace", "sweep", "policy") when "goal_director"; otherwise null.
+    /// Canonical project ID/alias when subject_kind is "project" or "human_trier" (target project to test), suggested new project name when "new_project", project search query when "discover_project", short ops topic when "system_ops", or short goals topic (e.g. "goals", "veto", "quota_pace", "sweep", "policy") when "goal_director"; otherwise null.
     pub project_ref: Option<String>,
     /// Short 1-sentence summary when subject_kind is "new_project"; otherwise null.
     pub new_project_summary: Option<String>,
@@ -154,6 +155,20 @@ impl StrictCutBurst {
                             .unwrap_or("goals")
                             .to_string();
                         ClauseSubject::GoalDirector { topic }
+                    }
+                    StrictSubjectKind::HumanTrier => {
+                        let project_ref = c
+                            .project_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_placeholder_project_name(s))
+                            .map(str::to_string);
+                        let topic = if c.title.trim().is_empty() {
+                            "exploratory_qa".to_string()
+                        } else {
+                            c.title.trim().to_string()
+                        };
+                        ClauseSubject::HumanTrier { project_ref, topic }
                     }
                     StrictSubjectKind::General => ClauseSubject::General,
                     StrictSubjectKind::Unsure => ClauseSubject::Unsure {

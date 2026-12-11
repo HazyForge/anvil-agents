@@ -12,7 +12,8 @@ pub use anvil_categorizer::{
     ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
 };
 pub use manager::{
-    HarnessProjectOrganizer, ProjectSystemOpsPort, ProjectSystemOpsReport,
+    HarnessProjectOrganizer, ProjectHumanTrierPort, ProjectHumanTrierReport,
+    ProjectHumanTrierRequest, ProjectSystemOpsPort, ProjectSystemOpsReport,
     ProjectSystemOpsRequest, build_stack_contract_markdown,
     build_stack_contract_markdown_for_harness, sync_all_projects_stack_contracts,
 };

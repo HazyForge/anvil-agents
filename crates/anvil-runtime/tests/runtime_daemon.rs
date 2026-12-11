@@ -2158,3 +2158,291 @@ async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_scheduled_human_trier_delivers_feedback_packet() {
+    use anvil_categorizer::{
+        BurstCategorizer, CategorizerEvent, CutBurst, HumanTrierAgent, HumanTrierOutput,
+        HumanTrierRequest, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
+        ProjectStackOrganizer,
+    };
+    use anvil_messages::{BurstConfig, MessageBurst, StoredMessage};
+    use anvil_projects::{
+        GlobalProjectContext, Project, ProjectId, ProjectRegistry, ProjectSignalPacket,
+        ProjectSignalSourceKind, ScheduleTarget, ScheduledTask,
+    };
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    struct CountingCategorizer {
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait]
+    impl BurstCategorizer for CountingCategorizer {
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[StoredMessage],
+            _global_context: &GlobalProjectContext,
+        ) -> anvil_categorizer::Result<CutBurst> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                model: "fallback-categorizer".into(),
+                clauses: Vec::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+            })
+        }
+    }
+
+    struct CaptureOrganizer {
+        directives: Arc<Mutex<Vec<(String, String)>>>,
+        signals: Arc<Mutex<Vec<(String, ProjectSignalSourceKind, String)>>>,
+    }
+    #[async_trait]
+    impl ProjectStackOrganizer for CaptureOrganizer {
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            self.directives
+                .lock()
+                .unwrap()
+                .push((req.project_id.to_string(), req.directive));
+            Ok(ProjectOrganizerOutput {
+                summary: "PM received answer.".into(),
+                mutated_stack: false,
+                tool_calls_executed: 1,
+                model: Some("stub-pm".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                self.signals.lock().unwrap().push((
+                    project_id.to_string(),
+                    signal.source_kind,
+                    signal.summary.clone(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+
+    struct StubTrierWithPacket {
+        rt_holder: Arc<Mutex<Option<AnvilRuntime>>>,
+    }
+    #[async_trait]
+    impl HumanTrierAgent for StubTrierWithPacket {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-human-trier")
+        }
+        async fn handle(
+            &self,
+            req: HumanTrierRequest,
+            _events: Option<&broadcast::Sender<CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<HumanTrierOutput> {
+            let pid_str = req.project_id.clone().unwrap_or_else(|| "hazy-chat".into());
+            let pid = ProjectId::new(&pid_str);
+            let maybe_rt = self.rt_holder.lock().unwrap().clone();
+            if let Some(rt) = maybe_rt {
+                let pkt = ProjectSignalPacket::new(
+                    "trier-pkt-e2e",
+                    pid.clone(),
+                    ProjectSignalSourceKind::HumanTrier,
+                    "trier-pkt-e2e",
+                    "Human Trier (issues_found)",
+                    "human_trier:issues_found",
+                    format!(
+                        "Tested `{}` at `{}` and found broken tooltip alignment.",
+                        pid_str,
+                        req.target_url.as_deref().unwrap_or("local")
+                    ),
+                );
+                let _ = rt
+                    .execute_request(
+                        ClientRequestFrame {
+                            request_id: "fire-sig".into(),
+                            idempotency_key: None,
+                            request: ClientRequest::FireProjectSignal {
+                                project_id: pid_str.clone(),
+                                source_kind: "human_trier".into(),
+                                source_id: pkt.source_id,
+                                summary: Some(pkt.summary),
+                                profile_id: None,
+                            },
+                        },
+                        true,
+                    )
+                    .await;
+            }
+            Ok(HumanTrierOutput {
+                content: "Deployed feedback packet.".into(),
+                verdict: "issues_found".into(),
+                target_project_id: Some(pid_str),
+                packet_deployed: true,
+                packet_id: Some("trier-pkt-e2e".into()),
+                observations: Vec::new(),
+                steps_taken: Vec::new(),
+                model: Some("stub-human-trier".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls_executed: 2,
+            })
+        }
+    }
+
+    let dir = temp_dir("human-trier-and-pm-question-e2e");
+    let cat_calls = Arc::new(Mutex::new(0usize));
+    let directives = Arc::new(Mutex::new(Vec::new()));
+    let signals = Arc::new(Mutex::new(Vec::new()));
+    let rt_holder: Arc<Mutex<Option<AnvilRuntime>>> = Arc::new(Mutex::new(None));
+
+    let rt = AnvilRuntime::start_with_overrides(
+        AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            burst_config: BurstConfig {
+                quiet_window: Duration::from_millis(60),
+                max_window: Duration::from_millis(120),
+                max_messages: 4,
+            },
+            outbound_batch_config: anvil_categorizer::OutboundBatchConfig {
+                quiet_window_ms: 40,
+                max_window_ms: 100,
+                max_items: 8,
+                compose_timeout_ms: 500,
+            },
+            ..Default::default()
+        },
+        AnvilRuntimeOverrides {
+            categorizer: Some(Arc::new(CountingCategorizer {
+                calls: Arc::clone(&cat_calls),
+            })),
+            organizer: Some(Arc::new(CaptureOrganizer {
+                directives: Arc::clone(&directives),
+                signals: Arc::clone(&signals),
+            })),
+            human_trier: Some(Arc::new(StubTrierWithPacket {
+                rt_holder: Arc::clone(&rt_holder),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+    *rt_holder.lock().unwrap() = Some(rt.clone());
+
+    let pid = ProjectId::new("hazy-chat");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Hazy Chat").with_summary("Private chat app"))
+        .await
+        .unwrap();
+
+    // 1. PM schedules an Asking Question on the Global Scheduler and fires it!
+    let q_task = ScheduledTask::new_one_shot(
+        pid.clone(),
+        "Confirm mobile drawer",
+        "Should we switch to a mobile drawer menu?",
+        60,
+        ScheduleTarget::AskProjectQuestion {
+            question: "Should we switch to a mobile drawer menu?".into(),
+            context_summary: Some("Human Trier spotted header wrapping at 390px".into()),
+            choices: vec!["Yes, drawer".into(), "Keep tabs".into()],
+        },
+    );
+    let saved_q = rt.registry().upsert_scheduled_task(q_task).await.unwrap();
+    rt.fire_scheduled_task_now(&saved_q.id, "manual_test")
+        .await
+        .expect("fire scheduled asking question");
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let pending_before = rt.store().list_pending_replies(None).unwrap();
+    assert_eq!(
+        pending_before.len(),
+        1,
+        "scheduled AskProjectQuestion must create a PendingReplyItem for hazy-chat"
+    );
+    assert_eq!(pending_before[0].project_id.as_deref(), Some("hazy-chat"));
+
+    // 2. User posts a plain answer in Chat -> Categorizer routes it DETERMINISTICALLY back to
+    //    hazy-chat's PM with 0 LLM categorizer calls AND auto-resolves the PendingReply!
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "user-reply-1".into(),
+                idempotency_key: None,
+                request: ClientRequest::SendMessage {
+                    content: "Yes, go with the drawer menu".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: None,
+                    target_worker: None,
+                },
+            },
+            true,
+        )
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert_eq!(
+        *cat_calls.lock().unwrap(),
+        0,
+        "deterministic PM asking-question re-route must NOT invoke fallback LLM categorizer"
+    );
+    let got_directives = directives.lock().unwrap().clone();
+    assert_eq!(got_directives.len(), 1);
+    assert_eq!(got_directives[0].0, "hazy-chat");
+    assert!(got_directives[0].1.contains("Should we switch to a mobile drawer menu?"));
+    assert!(got_directives[0].1.contains("Yes, go with the drawer menu"));
+    assert!(
+        rt.store().list_pending_replies(None).unwrap().is_empty(),
+        "answering the PM question must auto-resolve the PendingReplyItem"
+    );
+
+    // 3. PM schedules a Human Trier QA run on Global Scheduler and fires it -> Trier runs and
+    //    deploys a `HumanTrier` feedback packet straight back to hazy-chat's PM floor!
+    let trier_task = ScheduledTask::new_one_shot(
+        pid.clone(),
+        "Run Human Trier QA",
+        "Check tooltip layout on chat view",
+        60,
+        ScheduleTarget::RunHumanTrier {
+            target_url: Some("http://127.0.0.1:5173".into()),
+            launch_hint: None,
+            target_node: None,
+        },
+    );
+    let saved_trier = rt.registry().upsert_scheduled_task(trier_task).await.unwrap();
+    rt.fire_scheduled_task_now(&saved_trier.id, "manual_test")
+        .await
+        .expect("fire scheduled human trier");
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let got_signals = signals.lock().unwrap().clone();
+    assert!(
+        got_signals.iter().any(|(p, kind, summary)| {
+            p == "hazy-chat"
+                && *kind == ProjectSignalSourceKind::HumanTrier
+                && summary.contains("broken tooltip alignment")
+        }),
+        "expected HumanTrier feedback packet delivered to hazy-chat PM floor: {got_signals:?}"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

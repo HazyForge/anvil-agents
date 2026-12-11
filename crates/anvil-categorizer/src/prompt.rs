@@ -44,6 +44,9 @@ STRICT RULES:
        2. **Stop, cancel, veto, skip, OR approve / run now** a pending Goal Director pre-flight countdown or proposal! Watch `Recent History Tail` carefully: if the assistant recently announced a Goal Director pre-flight notice (e.g. *"Goal Director is about to run X in 5m..."*) and the user replies `"stop"`, `"cancel that"`, `"don't run it"`, `"skip"`, `"veto"`, `"go ahead"`, or `"run it now"`, ALWAYS route cleanly to `subject_kind = "goal_director"` (`project_ref = "veto"` or `"run_now"`, `confidence = "clear"`) — NEVER drop it as `fluff` or mark `unsure`!
        3. Trigger a Goal Director idle/quota sweep right now ("check quotas and pick a goal to work on", "run a goal director sweep"), inspect daily quota burn pace / projected unused quota before reset / daily per-model usage trends in relation to goals, OR configure Goal Director autopilot settings (enable/disable autopilot, change the 5-minute veto countdown window, reserve floor %, idle grace, or max concurrent runs).
      * Keep concrete single-project coding tasks ("fix the navbar bug in hazy-chat") routed to `subject_kind = "project"`, and daemon/mesh/node/host diagnostics ("check archlinux CPU/disk") routed to `subject_kind = "system_ops"`.
+   - `human_trier` (HUMAN TRIER EXPLORATORY QA TESTER GATE):
+     * Emit `subject_kind = "human_trier"` (with `project_ref` set to the canonical target project ID from `GlobalProjectContext` if known, or `null` if testing a standalone URL without a project, `confidence = "clear"`) whenever the user explicitly asks the **Human Trier** to try/test software like a real human user (e.g. "have the human trier test hazy-chat", "send the human trier to try out http://localhost:5173", "ask the human trier to test the checkout flow like a human and report back to the PM", "run human trier on hazy-trade").
+     * If the user asks to **schedule** a future/recurring Human Trier test for a specific project (e.g. "schedule the human trier to test hazy-chat every hour"), route to `subject_kind = "project"` (`project_ref = "hazy-chat"`) so that project's PM creates the durable `run_human_trier` schedule; if testing right now, route directly to `subject_kind = "human_trier"`.
    - `general`: decoupled conceptual, language, or general-knowledge question, or listing tracked user projects/todo stacks, unrelated to mutating any tracked project or inspecting/configuring Anvil's internal daemon/nodes (`Q` lane).
    - `unsure`: use whenever required info is missing OR the target is genuinely ambiguous — including:
      * User asks to create a new project WITHOUT giving a name (e.g., "we should create a new project") -> set `subject_kind = "unsure"`, `confidence = "ambiguous"`, `project_ref = null`, and write a direct, friendly `clarification_question` asking what to name the project and what it will be about!
@@ -78,13 +81,53 @@ pub fn build_categorizer_user_prompt(
         out.push_str("(no prior messages)\n");
     } else {
         for m in prior.iter().rev().take(8).rev() {
+            let ask_tag = m
+                .metadata
+                .get("asking_project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|pid| format!(" asking_project_id={pid}"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- [seq={} id={} sender={}] {}\n",
+                "- [seq={} id={} sender={}{ask_tag}] {}\n",
                 m.seq, m.id, m.sender, m.content
             ));
         }
     }
     out.push('\n');
+
+    if let Some(last_asst) = prior
+        .iter()
+        .rev()
+        .take_while(|m| !matches!(m.sender, anvil_messages::Sender::User))
+        .find(|m| {
+            m.metadata
+                .get("requires_reply")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && m.metadata
+                    .get("pm_questions")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty())
+        })
+        && let Some(arr) = last_asst.metadata.get("pm_questions").and_then(|v| v.as_array())
+    {
+        out.push_str("## Active PM Asking Question(s) (Authoritative Provenance)\n");
+        for q in arr {
+            let pid = q.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+            let qtxt = q.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            let ctx = q
+                .get("context_summary")
+                .and_then(|v| v.as_str())
+                .map(|s| format!(" | context={s}"))
+                .unwrap_or_default();
+            if !pid.is_empty() {
+                out.push_str(&format!("- project_id=`{pid}`{ctx}: {qtxt}\n"));
+            }
+        }
+        out.push('\n');
+    }
 
     out.push_str(&format!(
         "## Incoming MessageBurst (burst_id={}, flush_reason={:?}, count={})\n",

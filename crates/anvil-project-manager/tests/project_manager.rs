@@ -3805,3 +3805,195 @@ async fn composable_contexts_balance_laws_guardrails_skills_and_isolation_across
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn project_manager_dispatches_human_trier_receives_feedback_packet_and_schedules_asking_question() {
+    use anvil_project_manager::{
+        ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
+    };
+    use anvil_projects::{ProjectSignalPacket, ProjectSignalSourceKind, ScheduleTarget};
+    use async_trait::async_trait;
+
+    struct StubTrierPort {
+        captured: Arc<std::sync::Mutex<Vec<ProjectHumanTrierRequest>>>,
+    }
+    #[async_trait]
+    impl ProjectHumanTrierPort for StubTrierPort {
+        async fn dispatch_human_trier(
+            &self,
+            req: ProjectHumanTrierRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectHumanTrierReport, String> {
+            self.captured.lock().unwrap().push(req);
+            Ok(ProjectHumanTrierReport {
+                packet_id: "trier-pkt-pm1".into(),
+                dispatched_async: true,
+                verdict: "running".into(),
+                summary: "Dispatched Human Trier asynchronously.".into(),
+                model: Some("stub-trier".into()),
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("hazy-chat");
+    registry
+        .register_project(Project::new(pid.clone(), "Hazy Chat").with_summary("Private messaging app"))
+        .await
+        .unwrap();
+
+    // 1. PM dispatches Human Trier AND schedules an asking question + follow-up Trier schedule!
+    let captured_dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pm_mock_1 = MockModel::new();
+    pm_mock_1
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![
+                ToolCall::new(
+                    "tc_trier_1",
+                    "dispatch_human_trier",
+                    json!({
+                        "goal": "Open the login page and test signing in and sending a message like a real user",
+                        "target_url": "http://127.0.0.1:5173",
+                        "launch_hint": "npm run dev",
+                        "delivery_mode": "async_packet"
+                    }),
+                ),
+                ToolCall::new(
+                    "tc_sched_q",
+                    "schedule_task",
+                    json!({
+                        "action": "ask_question",
+                        "title": "Confirm mobile header layout",
+                        "question": "Should the mobile header collapse into a drawer below 480px?",
+                        "context_summary": "Needed before finalizing responsive CSS",
+                        "choices": ["Drawer menu", "Keep compact icons"],
+                        "after_secs": 30
+                    }),
+                ),
+                ToolCall::new(
+                    "tc_sched_trier",
+                    "schedule_task",
+                    json!({
+                        "action": "schedule_trier",
+                        "title": "Post-deploy Human Trier check",
+                        "prompt": "Re-test message composer and theme toggle after fixes land",
+                        "target_url": "http://127.0.0.1:5173",
+                        "after_secs": 300
+                    }),
+                ),
+            ],
+        ))
+        .push_response(ModelResponse::text(
+            "Dispatched Human Trier and scheduled asking question + follow-up check.",
+        ));
+
+    let org_1 = HarnessProjectOrganizer::new(pm_mock_1).with_human_trier(Arc::new(StubTrierPort {
+        captured: Arc::clone(&captured_dispatches),
+    }));
+    let (ev_tx, _) = broadcast::channel(32);
+    let _ = org_1
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "manual_check".into(),
+                delta_text: "test and ask".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    let dispatches = captured_dispatches.lock().unwrap().clone();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].project_id, pid);
+    assert_eq!(dispatches[0].target_url.as_deref(), Some("http://127.0.0.1:5173"));
+    assert_eq!(dispatches[0].delivery_mode, "async_packet");
+
+    let tasks = registry.list_scheduled_tasks(Some(&pid)).await.unwrap();
+    assert!(
+        tasks.iter().any(|t| matches!(
+            &t.target,
+            ScheduleTarget::AskProjectQuestion { question, choices, .. }
+                if question.contains("collapse into a drawer") && choices.len() == 2
+        )),
+        "expected AskProjectQuestion scheduled task in registry: {tasks:?}"
+    );
+    assert!(
+        tasks.iter().any(|t| matches!(
+            &t.target,
+            ScheduleTarget::RunHumanTrier { target_url: Some(u), .. } if u == "http://127.0.0.1:5173"
+        )),
+        "expected RunHumanTrier scheduled task in registry: {tasks:?}"
+    );
+
+    // 2. Human Trier deploys its Feedback Packet back to the PM Docking Pad -> PM gets full
+    //    step-by-step context of what the Trier just did and decides to enqueue a concrete fix!
+    let pm_mock_2 = MockModel::new();
+    pm_mock_2
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![
+                ToolCall::new("tc_insp", "inspect_working_thread", json!({})),
+                ToolCall::new(
+                    "tc_fix",
+                    "add_todo",
+                    json!({
+                        "title": "Fix clipped Send button on mobile viewport",
+                        "prompt": "Human Trier observed the Send button clipped at 390x844 on http://127.0.0.1:5173/chat. Fix flex wrap/padding.",
+                        "priority": 10,
+                        "origin": "internal:trier-pkt-pm1"
+                    }),
+                ),
+            ],
+        ))
+        .push_response(ModelResponse::text(
+            "Reviewed Human Trier feedback packet and queued mobile Send button fix.",
+        ));
+
+    let org_2 = HarnessProjectOrganizer::new(pm_mock_2.clone());
+    let feedback_packet = ProjectSignalPacket::new(
+        "trier-pkt-pm1",
+        pid.clone(),
+        ProjectSignalSourceKind::HumanTrier,
+        "trier-pkt-pm1",
+        "Human Trier (issues_found)",
+        "human_trier:issues_found",
+        "### Human Trier Feedback Packet `trier-pkt-pm1` — verdict=`issues_found`\n\
+         - **Tester Summary:** Tried desktop & mobile chat composer; Send button clips at 390px.\n\
+         #### Chronological Activity Trace\n\
+         - Step 1 [`open_target_app` · ok] url=http://127.0.0.1:5173\n\
+         - Step 2 [`interact_ui` · ok] resize_viewport 390x844 -> Send button clipped",
+    );
+    let _ = org_2
+        .handle_trigger(
+            ProjectFloorTrigger::InternalSignal {
+                project_id: pid.clone(),
+                signal: Box::new(feedback_packet),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    let pm2_user_prompt = pm_mock_2.recorded_requests()[0]
+        .messages
+        .last()
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    assert!(pm2_user_prompt.contains("Human Trier QA Feedback Packet"));
+    assert!(pm2_user_prompt.contains("Send button clips at 390px"));
+    assert!(pm2_user_prompt.contains("Chronological Activity Trace"));
+
+    let stack = registry.project_stack(&pid).await.unwrap();
+    assert_eq!(stack.queued.len(), 1);
+    assert!(stack.queued[0].title.contains("clipped Send button"));
+    assert!(stack.queued[0].is_internal());
+}

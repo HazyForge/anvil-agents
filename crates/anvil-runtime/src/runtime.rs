@@ -16,11 +16,12 @@ use anvil_categorizer::{
     AdoptedRepoReport, AgentWakeRequest, BuildingModelRegistry, BurstCategorizer, BurstPipeline,
     CategorizerEvent, ChatWidget, ClusterContextProvider, GoalDirectorAgent,
     GoalDispatchNoticeWidget, HarnessCategorizer, HarnessOutboundComposer,
-    HarnessProjectDiscoverer, HarnessResponder, InitializedScratchReport, LlmProviderStatus,
+    HarnessProjectDiscoverer, HarnessResponder, HumanTrierAgent, HumanTrierRequest,
+    InitializedScratchReport, LlmProviderStatus,
     LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
     OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts, OutboundItem,
     OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
-    ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, StackReceiptVerifier,
+    ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, RouteAction, StackReceiptVerifier,
     SystemOpsAgent, SystemOpsRequest, WorkspaceAdopter, build_live_openai_model,
     build_outbound_instant_model, normalize_building_model_slot,
 };
@@ -29,7 +30,7 @@ use anvil_messages::{
     IngressEvent, MessageIngress, Sender, SqliteHistoryStore, StoredMessage,
 };
 use anvil_project_manager::{
-    HarnessProjectOrganizer, ProjectSystemOpsPort, ProjectSystemOpsReport,
+    HarnessProjectOrganizer, ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport,
     ProjectSystemOpsRequest, compose_project_contexts, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
@@ -81,6 +82,7 @@ use crate::capabilities::{apply_capability_updates, normalize_capability_tag, pr
 use crate::error::{Result, RuntimeError};
 use crate::event_log::DaemonStore;
 use crate::goal_director::HarnessGoalDirectorAgent;
+use crate::human_trier::{HarnessHumanTrierAgent, RuntimeProjectHumanTrierBridge};
 use crate::identity::load_or_create_node_identity;
 use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
@@ -158,6 +160,7 @@ pub struct AnvilRuntimeOverrides {
     pub discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     pub system_ops: Option<Arc<dyn SystemOpsAgent>>,
     pub goal_director: Option<Arc<dyn GoalDirectorAgent>>,
+    pub human_trier: Option<Arc<dyn HumanTrierAgent>>,
     pub mesh_adapter: Option<Arc<dyn MeshNetworkAdapter>>,
     pub ops_authorizer: Option<Arc<dyn OpsCodeAuthorizer>>,
 }
@@ -368,6 +371,7 @@ impl AnvilRuntime {
             overrides.discoverer,
             overrides.system_ops,
             overrides.goal_director,
+            overrides.human_trier,
             Arc::clone(&history),
             workers.clone(),
             persisted_building_models.clone(),
@@ -565,7 +569,7 @@ impl AnvilRuntime {
         self.core.read().expect("runtime core lock").ingress.clone()
     }
 
-    fn floor_tx(&self) -> mpsc::UnboundedSender<ProjectFloorTrigger> {
+    pub(crate) fn floor_tx(&self) -> mpsc::UnboundedSender<ProjectFloorTrigger> {
         self.core.read().expect("runtime core lock").floor_tx.clone()
     }
 
@@ -1579,6 +1583,18 @@ impl AnvilRuntime {
         })
     }
 
+    /// Build the canonical [`ProjectHumanTrierPort`] bridge connecting a Project Manager
+    /// directly to `trier_agent` (`human_trier`) for async Feedback Packet or sync QA testing.
+    pub fn project_human_trier_bridge(
+        &self,
+        trier_agent: Arc<dyn HumanTrierAgent>,
+    ) -> Arc<dyn ProjectHumanTrierPort> {
+        Arc::new(RuntimeProjectHumanTrierBridge::new(
+            self.clone(),
+            trier_agent,
+        ))
+    }
+
     pub fn ops_runner(&self) -> &OpsCodeRunner {
         &self.ops_runner
     }
@@ -2254,6 +2270,26 @@ impl AnvilRuntime {
                 }
                 Arc::new(agent)
             })
+    }
+
+    /// Canonical `HumanTrierAgent` resolver shared by Chat, Project Manager dispatch, and Scheduler.
+    pub fn resolve_human_trier_agent(&self) -> Option<Arc<dyn HumanTrierAgent>> {
+        self.ai_components.human_trier.clone().or_else(|| {
+            if !self.enable_live_llm {
+                return None;
+            }
+            self.ai_components
+                .shared_model
+                .clone()
+                .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
+                .map(|model| {
+                    let mut agent = HarnessHumanTrierAgent::new(model, self.clone());
+                    if let Some(ref bm) = self.ai_components.building_models {
+                        agent = agent.with_building_models(bm.clone());
+                    }
+                    Arc::new(agent) as Arc<dyn HumanTrierAgent>
+                })
+        })
     }
 
     /// Stage a concrete Global Goal dispatch (with pre-flight veto countdown, proposal wait, or immediate run).
@@ -6103,6 +6139,7 @@ impl AnvilRuntime {
                     "agent" => ProjectSignalSourceKind::Agent,
                     "system_ops" => ProjectSignalSourceKind::SystemOps,
                     "goal_director" => ProjectSignalSourceKind::GoalDirector,
+                    "human_trier" => ProjectSignalSourceKind::HumanTrier,
                     _ => ProjectSignalSourceKind::Listener,
                 };
                 let resolved_profile_id = profile_id
@@ -8429,6 +8466,42 @@ impl AnvilRuntime {
                     },
                 });
             }
+            CategorizerEvent::FactoryCapabilityStarted {
+                factory_id,
+                capability_name,
+                ..
+            } if factory_id == "human_trier" => {
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: "local_chat".to_string(),
+                    project_id: None,
+                    activity: ChatActivityState::Thinking {
+                        summary: format!("Human Trier ({capability_name})"),
+                    },
+                });
+            }
+            CategorizerEvent::ClauseRouted { action, .. } => {
+                if let RouteAction::DelegatedToProjectAgent { project_id, .. } = action.as_ref()
+                    && let Ok(pending_items) = self.daemon_store.list_pending_replies(None)
+                {
+                    let pid_str = project_id.as_str();
+                    for item in pending_items {
+                        if item
+                            .project_id
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(pid_str))
+                            && let Ok(Some(dest)) =
+                                self.daemon_store.resolve_pending_reply(&item.message_id)
+                        {
+                            let resolved_by = self.head_cursor().seq + 1;
+                            let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                                message_id: item.message_id,
+                                destination: dest,
+                                resolved_by_seq: resolved_by,
+                            });
+                        }
+                    }
+                }
+            }
             CategorizerEvent::ProjectToolCallStarted {
                 project_id,
                 tool_name,
@@ -8476,6 +8549,7 @@ impl AnvilRuntime {
                         "unsure" => "Lookback ?".to_string(),
                         "system_ops" => "System Ops".to_string(),
                         "goal_director" => "Goal Director".to_string(),
+                        "human_trier" => "Human Trier".to_string(),
                         "discovery" => "Project Discovery".to_string(),
                         other => other.to_string(),
                     };
@@ -8928,6 +9002,12 @@ impl AnvilRuntime {
                     ScheduleTarget::RunAgent { profile_id } => {
                         ("run_agent".to_string(), Some(profile_id))
                     }
+                    ScheduleTarget::RunHumanTrier { .. } => {
+                        ("run_human_trier".to_string(), Some("human_trier".to_string()))
+                    }
+                    ScheduleTarget::AskProjectQuestion { .. } => {
+                        ("ask_question".to_string(), None)
+                    }
                 };
                 let _ = self.emit_event(DaemonEvent::ScheduledTaskChanged {
                     task_id: task.id,
@@ -9200,6 +9280,143 @@ impl AnvilRuntime {
                 }
                 signal_id
             }
+            ScheduleTarget::RunHumanTrier {
+                target_url,
+                launch_hint,
+                target_node,
+            } => {
+                let run_id = format!(
+                    "trier-sch-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                if let Some(trier_agent) = self.resolve_human_trier_agent() {
+                    let rt = self.clone();
+                    let pid = target_pid.clone();
+                    let in_flight = Arc::clone(&self.in_flight_schedules);
+                    let key = in_flight_key.clone();
+                    let title = task.title.clone();
+                    let prompt = task.prompt.clone();
+                    let url = target_url.clone();
+                    let hint = launch_hint.clone();
+                    let node = target_node.clone();
+                    let rid = run_id.clone();
+                    in_flight.lock().await.insert(key.clone());
+                    tokio::spawn(async move {
+                        let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
+                        let rt_fwd = rt.clone();
+                        let fwd_task = tokio::spawn(async move {
+                            while let Ok(ev) = ev_rx.recv().await {
+                                rt_fwd.forward_categorizer_event(ev);
+                            }
+                        });
+                        let mut global_context =
+                            rt.registry().global_context().await.unwrap_or_default();
+                        global_context.nodes = rt.cluster_node_summaries().await;
+                        let history_tail = rt.history().recent(6).await.unwrap_or_default();
+                        let burst_id = anvil_messages::BurstId::generate();
+                        let configured_model = trier_agent.resolved_model_name();
+                        let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
+                            call_id: rid.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "human_trier".to_string(),
+                            project_id: Some(pid.to_string()),
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: format!("[Scheduled Trier: {title}] {prompt}"),
+                            context_preview: global_context.render_for_prompt(),
+                        });
+                        let req = HumanTrierRequest {
+                            call_id: rid.clone(),
+                            burst_id: burst_id.clone(),
+                            project_id: Some(pid.to_string()),
+                            topic: title,
+                            directive: prompt,
+                            target_url: url,
+                            launch_hint: hint,
+                            target_node: node,
+                            focus_areas: Vec::new(),
+                            question: None,
+                            auto_deploy_feedback_packet: true,
+                            history_tail,
+                            global_context,
+                        };
+                        match trier_agent.handle(req, Some(&ev_tx)).await {
+                            Ok(out) => {
+                                let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: rid,
+                                    burst_id,
+                                    lane: "human_trier".to_string(),
+                                    project_id: Some(pid.to_string()),
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
+                                    call_id: rid.clone(),
+                                    burst_id,
+                                    lane: "human_trier".to_string(),
+                                    project_id: Some(pid.to_string()),
+                                    model: configured_model,
+                                    error: err.to_string(),
+                                });
+                                let signal = ProjectSignalPacket::new(
+                                    rid.clone(),
+                                    pid.clone(),
+                                    ProjectSignalSourceKind::HumanTrier,
+                                    rid,
+                                    "Human Trier (error)",
+                                    "human_trier:error",
+                                    format!("Scheduled Human Trier run failed: {err}"),
+                                );
+                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                    project_id: pid,
+                                    signal: Box::new(signal),
+                                });
+                            }
+                        }
+                        drop(ev_tx);
+                        let _ = fwd_task.await;
+                        in_flight.lock().await.remove(&key);
+                    });
+                }
+                run_id
+            }
+            ScheduleTarget::AskProjectQuestion {
+                question,
+                context_summary,
+                choices,
+            } => {
+                let q_id = format!(
+                    "pmq-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let mut facts = OutboundFacts::default()
+                    .with_subject(task.title.clone())
+                    .with_question(question.clone())
+                    .with_question_id(q_id.clone());
+                if let Some(ctx) = context_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                    facts = facts
+                        .with_fact(ctx.to_string())
+                        .with_question_context(ctx.to_string());
+                }
+                if !choices.is_empty() {
+                    facts = facts.with_choices(choices.clone());
+                }
+                let item = OutboundItem::question(
+                    format!("project:{target_pid}"),
+                    question.clone(),
+                )
+                .with_lane("project")
+                .with_project(target_pid.to_string())
+                .with_requires_reply(true)
+                .with_facts(facts)
+                .with_title(task.title.clone());
+                let _ = self.outbound_bus().publish(item).await;
+                q_id
+            }
         }
     }
 
@@ -9408,6 +9625,7 @@ struct ResolvedAiComponents {
     discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops: Option<Arc<dyn SystemOpsAgent>>,
     goal_director: Option<Arc<dyn GoalDirectorAgent>>,
+    human_trier: Option<Arc<dyn HumanTrierAgent>>,
     shared_model: Option<harness::prelude::FallbackModel>,
     building_models: Option<BuildingModelRegistry>,
     llm_status: LlmProviderStatus,
@@ -9427,10 +9645,14 @@ fn build_pipeline_on_existing_bus(
     let final_system_ops: Option<Arc<dyn SystemOpsAgent>> = runtime.resolve_system_ops_agent();
     let final_goal_director: Option<Arc<dyn GoalDirectorAgent>> =
         runtime.resolve_goal_director_agent();
+    let final_human_trier: Option<Arc<dyn HumanTrierAgent>> = runtime.resolve_human_trier_agent();
 
     let pm_ops_bridge: Option<Arc<dyn ProjectSystemOpsPort>> = final_system_ops
         .as_ref()
         .map(|ops| runtime.project_system_ops_bridge(Arc::clone(ops)));
+    let pm_trier_bridge: Option<Arc<dyn ProjectHumanTrierPort>> = final_human_trier
+        .as_ref()
+        .map(|trier| runtime.project_human_trier_bridge(Arc::clone(trier)));
 
     let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
         ai.organizer.clone().or_else(|| {
@@ -9450,6 +9672,9 @@ fn build_pipeline_on_existing_bus(
                         }
                         if let Some(ref bridge) = pm_ops_bridge {
                             org = org.with_system_ops(Arc::clone(bridge));
+                        }
+                        if let Some(ref bridge) = pm_trier_bridge {
+                            org = org.with_human_trier(Arc::clone(bridge));
                         }
                         Arc::new(org) as Arc<dyn ProjectStackOrganizer>
                     })
@@ -9485,6 +9710,9 @@ fn build_pipeline_on_existing_bus(
         }
         if let Some(gd) = final_goal_director.clone() {
             pipe = pipe.with_goal_director_agent(gd);
+        }
+        if let Some(trier) = final_human_trier.clone() {
+            pipe = pipe.with_human_trier_agent(trier);
         }
         pipe
     });
@@ -9545,6 +9773,7 @@ fn resolve_ai_components(
     disc_ov: Option<Arc<dyn ProjectDiscoverer>>,
     ops_ov: Option<Arc<dyn SystemOpsAgent>>,
     gd_ov: Option<Arc<dyn GoalDirectorAgent>>,
+    trier_ov: Option<Arc<dyn HumanTrierAgent>>,
     history: Arc<dyn HistoryStore>,
     _workers: WorkerRegistry,
     initial_building_models: BTreeMap<String, String>,
@@ -9558,6 +9787,7 @@ fn resolve_ai_components(
             discoverer: disc_ov,
             system_ops: ops_ov,
             goal_director: gd_ov,
+            human_trier: trier_ov,
             shared_model: None,
             building_models: None,
             llm_status: LlmProviderStatus {
@@ -9607,6 +9837,7 @@ fn resolve_ai_components(
                 discoverer: disc,
                 system_ops: ops_ov,
                 goal_director: gd_ov,
+                human_trier: trier_ov,
                 shared_model: Some(model),
                 building_models: Some(bm),
                 llm_status: status,
@@ -9620,6 +9851,7 @@ fn resolve_ai_components(
             discoverer: disc_ov,
             system_ops: ops_ov,
             goal_director: gd_ov,
+            human_trier: trier_ov,
             shared_model: None,
             building_models: None,
             llm_status: LlmProviderStatus {

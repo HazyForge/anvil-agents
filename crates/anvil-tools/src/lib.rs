@@ -65,6 +65,7 @@ pub enum HarnessFactoryId {
     OutboundComposer,
     SystemOps,
     GoalDirector,
+    HumanTrier,
     ProjectManager,
 }
 
@@ -84,6 +85,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => "outbound_composer",
             Self::SystemOps => "system_ops",
             Self::GoalDirector => "goal_director",
+            Self::HumanTrier => "human_trier",
             Self::ProjectManager => "project_manager",
         }
     }
@@ -96,6 +98,7 @@ impl HarnessFactoryId {
             "outbound_composer" => Some(Self::OutboundComposer),
             "system_ops" => Some(Self::SystemOps),
             "goal_director" => Some(Self::GoalDirector),
+            "human_trier" => Some(Self::HumanTrier),
             "project_manager" => Some(Self::ProjectManager),
             _ => None,
         }
@@ -109,6 +112,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => "Outbound Composer AI",
             Self::SystemOps => "System Ops & Cluster AI",
             Self::GoalDirector => "Goal Director AI",
+            Self::HumanTrier => "Human Trier AI (QA Tester)",
             Self::ProjectManager => "Project Manager AI",
         }
     }
@@ -122,6 +126,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => OutboundComposerCapability::CATALOG,
             Self::SystemOps => SystemOpsTool::CATALOG,
             Self::GoalDirector => GoalDirectorTool::CATALOG,
+            Self::HumanTrier => HumanTrierTool::CATALOG,
             Self::ProjectManager => ProjectManagerTool::CATALOG,
         }
     }
@@ -135,6 +140,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => "OutboundComposerCapability",
             Self::SystemOps => "SystemOpsTool",
             Self::GoalDirector => "GoalDirectorTool",
+            Self::HumanTrier => "HumanTrierTool",
             Self::ProjectManager => "ProjectManagerTool",
         }
     }
@@ -159,6 +165,7 @@ pub enum ToolGroup {
     Terminal,
     Browser,
     Goals,
+    Testing,
 }
 
 impl ToolGroup {
@@ -179,6 +186,7 @@ impl ToolGroup {
             Self::Terminal => "Ops Code & Terminal",
             Self::Browser => "Browser, CUA & Handoff",
             Self::Goals => "Global Goals & Quotas",
+            Self::Testing => "Human Exploratory QA",
         }
     }
 }
@@ -204,6 +212,7 @@ pub enum ToolTarget {
     HostTerminal,
     BrowserHost,
     GoalLedger,
+    TrierSession,
 }
 
 /// Compile-time metadata record generated for every variant of an `AnvilToolCatalog` enum.
@@ -517,7 +526,7 @@ pub enum ProjectManagerTool {
         row = 4,
         col = 1,
         mutates_stack = true,
-        desc = "Create, list, or cancel durable one-shot (`after_secs`) or recurring (`interval_secs`) tasks on the Global Scheduler for this project (either pinging this project's Docking Pad directly or waking a shared read-only Specialist Agent)."
+        desc = "Create, list, or cancel durable one-shot (`after_secs`) or recurring (`interval_secs`) tasks on the Global Scheduler for this project — including pinging this project's Docking Pad, waking a shared read-only Specialist Agent, running the Human Trier QA harness (`run_human_trier`), or scheduling a user-facing Asking Question (`ask_question`) whose reply deterministically re-routes back to this Project Manager."
     )]
     ScheduleTask,
     #[tool(
@@ -542,6 +551,17 @@ pub enum ProjectManagerTool {
         desc = "Copy or sync any path (git repository via incremental git bundle + dirty snapshot, or arbitrary directory/file via pure-Rust tar.gz) Just-In-Time from any cluster node to any other node over Anvil's authenticated wire."
     )]
     SyncPathBetweenNodes,
+    #[tool(
+        name = "dispatch_human_trier",
+        label = "trier",
+        group = Testing,
+        target = TrierSession,
+        row = 4,
+        col = 4,
+        mutates_stack = false,
+        desc = "Dispatch the Human Trier QA harness (`human_trier`) to test this project's running software like a real human (browser/GUI CUA, visual screenshots, console/network errors, CLI/HTTP flows — zero source editing) and deploy a full feedback packet straight back to this project's Docking Pad (`DOCK`) so you can decide whether changes are needed."
+    )]
+    DispatchHumanTrier,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -992,6 +1012,144 @@ pub enum GoalDirectorTool {
     UpdateGoalDirectorPolicy,
 }
 
+/// Authoritative tool catalog for the Human Trier AI (`human_trier`).
+///
+/// Acts as a real human black-box software tester with strictly human-facing tools (browser,
+/// multimodal visual inspection, desktop/GUI CUA, running the app/CLI/HTTP checks, reading
+/// user-facing docs, Live Browser Handoff, non-blocking PM consult) — NEVER editing code —
+/// and deploys a full context-rich Feedback Packet straight back to the target Project Manager's
+/// Docking Pad (`DOCK`) so the PM decides whether changes are needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanTrierTool {
+    // Row 0 — Human Eyes & Hands (Browser, Multimodal Vision & GUI CUA)
+    #[tool(
+        name = "open_target_app",
+        label = "open",
+        group = Browser,
+        target = BrowserHost,
+        row = 0,
+        col = 0,
+        mutates_stack = false,
+        desc = "Open a target web app URL in the browser on the target node (preferring signed-in BrowserOS neo locally or managed Chromium + Xvfb on any cluster peer) at desktop/tablet/mobile viewport dimensions and return an immediate live screenshot."
+    )]
+    OpenTargetApp,
+    #[tool(
+        name = "look_at_screen",
+        label = "look",
+        group = Browser,
+        target = BrowserHost,
+        row = 0,
+        col = 1,
+        mutates_stack = false,
+        desc = "Inspect the live rendered screen like a human tester: capture a multimodal screenshot plus visible text, interactive element coordinates, broken images, browser console errors, and failed network resources."
+    )]
+    LookAtScreen,
+    #[tool(
+        name = "interact_ui",
+        label = "act",
+        group = Browser,
+        target = BrowserHost,
+        row = 0,
+        col = 2,
+        mutates_stack = false,
+        desc = "Perform real human UI actions (`click`, `double_click`, `right_click`, `type_text`, `key_press`, `scroll`, `navigate`, `back`, `forward`, `reload`, `resize_viewport`, `wait_ms`) and return the updated live screenshot."
+    )]
+    InteractUi,
+    #[tool(
+        name = "run_desktop_cua",
+        label = "cua",
+        group = Browser,
+        target = BrowserHost,
+        row = 0,
+        col = 3,
+        mutates_stack = false,
+        desc = "Drive native desktop apps or multi-step hybrid Computer-Use flows via signed-in BrowserOS neo or `cua-driver` MCP on local or remote cluster peers (with automatic Live Browser Handoff on auth/MFA/CAPTCHA)."
+    )]
+    RunDesktopCua,
+
+    // Row 1 — Running Software Like a User (App/CLI/HTTP, User Docs, Handoff & Read-Only PM Confer)
+    #[tool(
+        name = "run_app_as_user",
+        label = "run",
+        group = Terminal,
+        target = HostTerminal,
+        row = 1,
+        col = 0,
+        mutates_stack = false,
+        desc = "Launch or test the software as a human user on the project's host node (start a local preview server, run a CLI binary with flags/inputs, probe HTTP endpoints, inspect user-visible stdout/stderr/logs — strictly forbids source code edits)."
+    )]
+    RunAppAsUser,
+    #[tool(
+        name = "read_user_docs",
+        label = "docs",
+        group = Inspect,
+        target = BuilderWorkspace,
+        row = 1,
+        col = 1,
+        mutates_stack = false,
+        desc = "Read ONLY user-facing documentation and launch manifests (`README*`, `CHANGELOG*`, `docs/**/*.md`, `package.json`, `Cargo.toml`, `Makefile`, `justfile`) to learn how a real human launches and uses the software (never implementation source code)."
+    )]
+    ReadUserDocs,
+    #[tool(
+        name = "request_human_handoff",
+        label = "hand",
+        group = Browser,
+        target = BrowserHost,
+        row = 1,
+        col = 2,
+        mutates_stack = false,
+        desc = "Open a Live Browser Handoff session in Studio/Mobile whenever a real sign-in, OAuth consent, MFA, or CAPTCHA requires the human user (never attempts to bypass CAPTCHAs or guess credentials)."
+    )]
+    RequestHumanHandoff,
+    #[tool(
+        name = "ask_project_manager",
+        label = "askPM",
+        group = Control,
+        target = SpecialistAgent,
+        row = 1,
+        col = 3,
+        mutates_stack = false,
+        desc = "Confer non-blockingly with a read-only Project Manager side-thread to ask how to launch the app, what URL/port to test, what recently changed, or whether an observed behavior matches the KB/design."
+    )]
+    AskProjectManager,
+
+    // Row 2 — Session Observations, Feedback Packet Deployment & Follow-Up Scheduling
+    #[tool(
+        name = "log_observation",
+        label = "note",
+        group = Testing,
+        target = TrierSession,
+        row = 2,
+        col = 0,
+        mutates_stack = false,
+        desc = "Record a structured human-tester observation (`pass`, `bug`, `visual`, `ux_friction`, `error`, `performance`, `question`) with severity, exact repro steps, expected vs actual behavior, and evidence."
+    )]
+    LogObservation,
+    #[tool(
+        name = "deploy_feedback_packet",
+        label = "pack!",
+        group = Testing,
+        target = TodoStack,
+        row = 2,
+        col = 1,
+        mutates_stack = true,
+        desc = "Deploy the complete structured Human Trier Feedback Packet (verdict, summary, full chronological trace of every step tried, all observations, and open questions) straight to the target Project Manager's Docking Pad (`DOCK`) so the PM decides if changes are needed."
+    )]
+    DeployFeedbackPacket,
+    #[tool(
+        name = "schedule_with_pm",
+        label = "sched",
+        group = Testing,
+        target = SpecialistAgent,
+        row = 2,
+        col = 2,
+        mutates_stack = true,
+        desc = "Optionally schedule a follow-up check with the Project Manager (`ping_project`) or a follow-up Human Trier re-test (`run_human_trier`) on the Global Scheduler."
+    )]
+    ScheduleWithPm,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1016,7 +1174,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 28);
+        assert_eq!(ProjectManagerTool::ALL.len(), 29);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {
@@ -1109,5 +1267,26 @@ mod tests {
         assert!(GoalDirectorTool::StageGoalDispatch.mutates_stack());
         assert!(GoalDirectorTool::ManageGoalDispatch.mutates_stack());
         assert!(!GoalDirectorTool::InspectQuotaAndDailyUsage.mutates_stack());
+    }
+
+    #[test]
+    fn human_trier_catalog_has_eleven_real_tools_and_valid_slots() {
+        assert_eq!(HumanTrierTool::ALL.len(), HumanTrierTool::CATALOG.len());
+        assert_eq!(HumanTrierTool::ALL.len(), 11);
+        assert_catalog_well_formed(HumanTrierTool::CATALOG);
+        assert_eq!(
+            HarnessFactoryId::parse("human_trier"),
+            Some(HarnessFactoryId::HumanTrier)
+        );
+        assert_eq!(HarnessFactoryId::HumanTrier.catalog().len(), 11);
+        for tool in HumanTrierTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(HumanTrierTool::from_name(tool.name()), Some(*tool));
+        }
+        assert!(HumanTrierTool::DeployFeedbackPacket.mutates_stack());
+        assert!(HumanTrierTool::ScheduleWithPm.mutates_stack());
+        assert!(!HumanTrierTool::OpenTargetApp.mutates_stack());
+        assert!(!HumanTrierTool::LookAtScreen.mutates_stack());
+        assert!(!HumanTrierTool::RunAppAsUser.mutates_stack());
     }
 }

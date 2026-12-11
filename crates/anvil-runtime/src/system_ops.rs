@@ -2279,17 +2279,44 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         "provide at most one of `interval_secs` or `after_secs`",
                                     ));
                                 }
-                                let target = match args.get("target_agent_id") {
-                                    Some(Value::String(aid)) if !aid.trim().is_empty() => {
-                                        ScheduleTarget::RunAgent {
-                                            profile_id: aid.trim().to_string(),
-                                        }
+                                let target = if args
+                                    .get("target_kind")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|k| k.eq_ignore_ascii_case("run_human_trier"))
+                                {
+                                    ScheduleTarget::RunHumanTrier {
+                                        target_url: args
+                                            .get("target_url")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
+                                        launch_hint: args
+                                            .get("launch_hint")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
+                                        target_node: args
+                                            .get("target_node")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
                                     }
-                                    Some(Value::Null) => ScheduleTarget::PingProject,
-                                    _ => existing
-                                        .as_ref()
-                                        .map(|e| e.target.clone())
-                                        .unwrap_or(ScheduleTarget::PingProject),
+                                } else {
+                                    match args.get("target_agent_id") {
+                                        Some(Value::String(aid)) if !aid.trim().is_empty() => {
+                                            ScheduleTarget::RunAgent {
+                                                profile_id: aid.trim().to_string(),
+                                            }
+                                        }
+                                        Some(Value::Null) => ScheduleTarget::PingProject,
+                                        _ => existing
+                                            .as_ref()
+                                            .map(|e| e.target.clone())
+                                            .unwrap_or(ScheduleTarget::PingProject),
+                                    }
                                 };
                                 let mut task = if let Some(mut prev) = existing {
                                     prev.project_id = project_id;
@@ -2493,7 +2520,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
 ///   them alongside reliable CDP screenshot/page/input companions, and always exposes
 ///   `request_browser_handoff` so logins/MFA/CAPTCHAs hand off cleanly to Studio & Mobile!
 #[allow(clippy::too_many_arguments)]
-async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
+pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
     model: M,
     rt: AnvilRuntime,
     target_node: Option<&str>,

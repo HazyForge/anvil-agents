@@ -27,6 +27,7 @@ pub const SLOT_LANE_Q: &str = "lane_q";
 pub const SLOT_LANE_UNSURE: &str = "lane_unsure";
 pub const SLOT_SYSTEM_OPS: &str = "system_ops";
 pub const SLOT_GOAL_DIRECTOR: &str = "goal_director";
+pub const SLOT_HUMAN_TRIER: &str = "human_trier";
 pub const SLOT_PROJECT_MANAGER: &str = "project_manager";
 
 /// Canonical per-project slot key for a Project AI Building (`"project_manager:<project_id>"`).
@@ -63,6 +64,9 @@ pub fn normalize_building_model_slot(raw: &str) -> Option<String> {
         "system_ops" | "lane_ops" | "lane_ops_ai" | "ops" => Some(SLOT_SYSTEM_OPS.to_string()),
         "goal_director" | "goals" | "lane_goals" | "goal_director_ai" => {
             Some(SLOT_GOAL_DIRECTOR.to_string())
+        }
+        "human_trier" | "human-trier" | "trier" | "lane_trier" | "human_trier_ai" => {
+            Some(SLOT_HUMAN_TRIER.to_string())
         }
         "project_manager" | "pm" => Some(SLOT_PROJECT_MANAGER.to_string()),
         _ => Some(lower),

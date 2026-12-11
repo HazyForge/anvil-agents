@@ -8,18 +8,35 @@ use tokio::task::JoinHandle;
 use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
 use crate::error::Result;
 use crate::goal_director::{GoalDirectorAgent, GoalDirectorRequest};
+use crate::human_trier::{HumanTrierAgent, HumanTrierRequest};
 use crate::model_factory::{SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot};
 use crate::outbound::{
     OutboundBatchConfig, OutboundChatBus, OutboundDestination, OutboundFacts, OutboundItem,
-    ReceiptActionKind, StackReceiptHint, StackReceiptVerifier,
+    PmQuestionProvenance, ReceiptActionKind, StackReceiptHint, StackReceiptVerifier,
 };
 use crate::ports::{BurstCategorizer, ClusterContextProvider, ResponseSpeaker, WorkspaceAdopter};
 use crate::project_organizer::{ProjectOrganizeRequest, ProjectStackOrganizer};
 use crate::system_ops::{SystemOpsAgent, SystemOpsRequest};
 use crate::types::{
-    AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutClause,
-    ProcessedBurst, RouteAction, is_placeholder_project_name,
+    AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst,
+    CutClause, ProcessedBurst, RouteAction, is_placeholder_project_name,
 };
+
+/// Deterministic provenance for an open asking question sent by a specific project's Project
+/// Manager (via `publish_update(kind="question", requires_reply=true)` or scheduled
+/// `ScheduleTarget::AskProjectQuestion`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPmQuestion {
+    pub project_id: String,
+    pub source_message_id: Option<String>,
+    pub question_id: Option<String>,
+    pub question: Option<String>,
+    pub context_summary: Option<String>,
+    pub choices: Vec<String>,
+    /// True when the incoming burst explicitly referenced `reply_to_project_id` or
+    /// `reply_to_message_id` metadata pointing at this PM question.
+    pub explicit_reply: bool,
+}
 
 /// End-to-end deterministic Router & ProjectStack Builder wrapping a real [`BurstCategorizer`].
 ///
@@ -35,6 +52,7 @@ pub struct BurstPipeline {
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops_agent: Option<Arc<dyn SystemOpsAgent>>,
     goal_director_agent: Option<Arc<dyn GoalDirectorAgent>>,
+    human_trier_agent: Option<Arc<dyn HumanTrierAgent>>,
     cluster_context_provider: Option<Arc<dyn ClusterContextProvider>>,
     /// Mandatory single outbound delivery path — `BurstPipeline` never writes `Sender::Assistant` directly.
     outbound_bus: OutboundChatBus,
@@ -75,6 +93,7 @@ impl BurstPipeline {
             project_discoverer: None,
             system_ops_agent: None,
             goal_director_agent: None,
+            human_trier_agent: None,
             cluster_context_provider: None,
             outbound_bus,
             flush_bus_per_burst: true,
@@ -125,6 +144,13 @@ impl BurstPipeline {
     /// daily quota/model pacing, autonomous sweeps, and pre-flight dispatch vetoes.
     pub fn with_goal_director_agent(mut self, agent: Arc<dyn GoalDirectorAgent>) -> Self {
         self.goal_director_agent = Some(agent);
+        self
+    }
+
+    /// Attach the Human Trier QA harness (`human_trier`) for black-box human-like exploratory
+    /// software testing that deploys rich Feedback Packets back to the target Project Manager.
+    pub fn with_human_trier_agent(mut self, agent: Arc<dyn HumanTrierAgent>) -> Self {
+        self.human_trier_agent = Some(agent);
         self
     }
 
@@ -194,21 +220,44 @@ impl BurstPipeline {
             global_context.nodes = provider.cluster_nodes().await;
         }
 
-        let cut_burst = match self
-            .categorizer
-            .categorize_with_events(burst, &history_tail, &global_context, Some(&self.events))
-            .await
+        // Deterministic PM asking-question re-routing FIRST:
+        // If a project's PM explicitly sent the open asking question (or the user explicitly
+        // replied to that PM question message), route deterministically straight back to that
+        // project's PM without waiting for LLM guesswork. Otherwise fall back cleanly to the
+        // Categorizer LLM deducing target(s) and splitting multi-intent bursts.
+        let open_pm_question = detect_open_pm_question(burst, &history_tail, &global_context);
+        let mut cut_burst = if let Some(ref open_q) = open_pm_question
+            && should_fast_path_deterministic_pm_reply(burst, open_q, &global_context)
         {
-            Ok(cb) => cb,
-            Err(err) => {
-                let _ = self.events.send(CategorizerEvent::CategorizationFailed {
-                    burst_id: burst.id.clone(),
-                    model: categorizer_model,
-                    error: err.to_string(),
-                });
-                return Err(err);
+            build_deterministic_pm_reply_cut_burst(burst, open_q)
+        } else {
+            match self
+                .categorizer
+                .categorize_with_events(burst, &history_tail, &global_context, Some(&self.events))
+                .await
+            {
+                Ok(cb) => cb,
+                Err(err) => {
+                    let _ = self.events.send(CategorizerEvent::CategorizationFailed {
+                        burst_id: burst.id.clone(),
+                        model: categorizer_model,
+                        error: err.to_string(),
+                    });
+                    return Err(err);
+                }
             }
         };
+
+        // Post-categorizer deterministic provenance assist:
+        // If we fell back to LLM deduction while an unambiguous single-project PM question was
+        // open, promote any `Unsure`/`Ambiguous`/`Fluff` clause that isn't targeting another
+        // project or non-project gate back to the asking PM, and attach original question context
+        // onto clauses targeting that PM.
+        if let Some(ref open_q) = open_pm_question
+            && cut_burst.model != "deterministic-pm-question-router"
+        {
+            apply_pm_question_provenance_to_cut_burst(&mut cut_burst, open_q, &global_context);
+        }
 
         let _ = self.events.send(CategorizerEvent::BurstCategorized {
             cut_burst: cut_burst.clone(),
@@ -863,6 +912,84 @@ impl BurstPipeline {
                             .with_title(format!("Goal Director ({topic})")),
                     );
                 }
+                RouteAction::HandledHumanTrier {
+                    project_id,
+                    topic,
+                    directive,
+                } => {
+                    let ctx_dump = global_context.render_for_prompt();
+                    let pid_str = project_id.as_ref().map(ToString::to_string);
+                    let answer = if let Some(trier_agent) = &self.human_trier_agent {
+                        let configured_model = trier_agent.resolved_model_name();
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "human_trier".to_string(),
+                            project_id: pid_str.clone(),
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: format!("[{topic}] {directive}"),
+                            context_preview: ctx_dump,
+                        });
+                        let req = HumanTrierRequest {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            project_id: pid_str.clone(),
+                            topic: topic.clone(),
+                            directive: directive.clone(),
+                            target_url: extract_first_http_url(directive),
+                            launch_hint: None,
+                            target_node: None,
+                            focus_areas: Vec::new(),
+                            question: None,
+                            auto_deploy_feedback_packet: true,
+                            history_tail: history_tail.to_vec(),
+                            global_context: global_context.clone(),
+                        };
+                        match trier_agent.handle(req, Some(&self.events)).await {
+                            Ok(out) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "human_trier".to_string(),
+                                    project_id: out.target_project_id.clone().or(pid_str.clone()),
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content.clone(),
+                                });
+                                out.content
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "human_trier".to_string(),
+                                    project_id: pid_str.clone(),
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                });
+                                format!("Human Trier failed while testing `{topic}`: {e}")
+                            }
+                        }
+                    } else {
+                        format!(
+                            "Human Trier (`{topic}`) is not configured on this runtime yet — received: {directive}"
+                        )
+                    };
+                    let facts = OutboundFacts::default()
+                        .with_subject(format!("Human Trier ({topic})"))
+                        .with_fact(answer.clone());
+                    let mut ob = OutboundItem::result("human_trier", answer)
+                        .with_lane("human_trier")
+                        .with_burst(burst_id.to_string())
+                        .with_facts(facts)
+                        .with_title(format!("Human Trier ({topic})"));
+                    if let Some(pid) = pid_str {
+                        ob = ob.with_project(pid);
+                    }
+                    outbound_items.push(ob);
+                }
                 RouteAction::RoutedGeneral { question } => {
                     let ctx_dump = global_context.render_for_prompt();
                     let answer = if let Some(speaker) = &self.responder {
@@ -1114,6 +1241,21 @@ impl BurstPipeline {
                 },
                 false,
             )]),
+
+            ClauseSubject::HumanTrier { project_ref, topic } => {
+                let resolved_pid = project_ref
+                    .as_deref()
+                    .and_then(|r| find_project_in_context(global_context, r))
+                    .map(|p| p.project.id.clone());
+                Ok(vec![(
+                    RouteAction::HandledHumanTrier {
+                        project_id: resolved_pid,
+                        topic: topic.clone(),
+                        directive: clause.directive.clone(),
+                    },
+                    false,
+                )])
+            }
 
             ClauseSubject::General => Ok(vec![(
                 RouteAction::RoutedGeneral {
@@ -1793,5 +1935,395 @@ fn resolve_explicit_new_project_target(
         }
     }
 
+    None
+}
+
+/// Detect whether the incoming [`MessageBurst`] has authoritative deterministic provenance
+/// pointing back to an open asking question sent by a specific project's Project Manager.
+///
+/// Priority order:
+/// 1. Explicit `reply_to_project_id` or `reply_to_message_id` metadata on any message in `burst`.
+/// 2. Immediately preceding unanswered `Sender::Assistant` message in `history_tail` stamped by
+///    `OutboundChatBus` with `requires_reply == true` and an unambiguous single `asking_project_id`.
+///
+/// Returns `None` whenever no PM question provenance applies (or multiple projects asked in the
+/// same turn without an explicit reply pointer), signaling the pipeline to fall back to Categorizer
+/// LLM deduction.
+pub fn detect_open_pm_question(
+    burst: &MessageBurst,
+    history_tail: &[StoredMessage],
+    global_context: &GlobalProjectContext,
+) -> Option<OpenPmQuestion> {
+    // 1. Explicit reply pointer metadata attached by a client surface (Studio/Desktop/Mobile/CLI).
+    for msg in burst.messages.iter().rev() {
+        if let Some(reply_mid) = msg
+            .metadata
+            .get("reply_to_message_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(target_msg) = history_tail.iter().rev().find(|m| m.id.as_str() == reply_mid)
+            && let Some(found) = extract_open_pm_question_from_msg(target_msg, global_context, true)
+        {
+            return Some(found);
+        }
+        if let Some(reply_pid) = msg
+            .metadata
+            .get("reply_to_project_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(proj) = find_project_in_context(global_context, reply_pid)
+        {
+            let matching_msg = history_tail.iter().rev().find(|m| {
+                matches!(m.sender, anvil_messages::Sender::Assistant)
+                    && m.metadata
+                        .get("asking_project_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(proj.project.id.as_str()))
+            });
+            let prov = matching_msg
+                .and_then(|m| parse_pm_question_for_project(m, proj.project.id.as_str()));
+            return Some(OpenPmQuestion {
+                project_id: proj.project.id.to_string(),
+                source_message_id: matching_msg.map(|m| m.id.to_string()),
+                question_id: prov.as_ref().and_then(|p| p.question_id.clone()),
+                question: prov.as_ref().map(|p| p.question.clone()),
+                context_summary: prov.as_ref().and_then(|p| p.context_summary.clone()),
+                choices: prov.map(|p| p.choices).unwrap_or_default(),
+                explicit_reply: true,
+            });
+        }
+    }
+
+    // 2. Immediately preceding unanswered assistant message with single-project PM provenance.
+    let burst_ids: std::collections::HashSet<&str> =
+        burst.messages.iter().map(|m| m.id.as_str()).collect();
+    for m in history_tail.iter().rev() {
+        if burst_ids.contains(m.id.as_str()) {
+            continue;
+        }
+        match m.sender {
+            anvil_messages::Sender::User | anvil_messages::Sender::External(_) => {
+                // Another user turn already followed any older assistant question; do not hijack.
+                return None;
+            }
+            anvil_messages::Sender::Assistant => {
+                return extract_open_pm_question_from_msg(m, global_context, false);
+            }
+            anvil_messages::Sender::System => continue,
+        }
+    }
+    None
+}
+
+fn extract_open_pm_question_from_msg(
+    msg: &StoredMessage,
+    global_context: &GlobalProjectContext,
+    explicit_reply: bool,
+) -> Option<OpenPmQuestion> {
+    if !matches!(msg.sender, anvil_messages::Sender::Assistant) {
+        return None;
+    }
+    let requires_reply = msg
+        .metadata
+        .get("requires_reply")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !requires_reply && !explicit_reply {
+        return None;
+    }
+    let raw_pid = msg
+        .metadata
+        .get("asking_project_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let proj = find_project_in_context(global_context, raw_pid)?;
+    let prov = parse_pm_question_for_project(msg, proj.project.id.as_str());
+    Some(OpenPmQuestion {
+        project_id: proj.project.id.to_string(),
+        source_message_id: Some(msg.id.to_string()),
+        question_id: prov.as_ref().and_then(|p| p.question_id.clone()),
+        question: prov
+            .as_ref()
+            .map(|p| p.question.clone())
+            .or_else(|| {
+                let c = msg.content.trim();
+                (!c.is_empty()).then(|| c.chars().take(400).collect())
+            }),
+        context_summary: prov.as_ref().and_then(|p| p.context_summary.clone()),
+        choices: prov.map(|p| p.choices).unwrap_or_default(),
+        explicit_reply,
+    })
+}
+
+fn parse_pm_question_for_project(
+    msg: &StoredMessage,
+    project_id: &str,
+) -> Option<PmQuestionProvenance> {
+    let val = msg.metadata.get("pm_questions")?;
+    let items: Vec<PmQuestionProvenance> = serde_json::from_value(val.clone()).ok()?;
+    items
+        .into_iter()
+        .find(|p| p.project_id.eq_ignore_ascii_case(project_id))
+}
+
+fn contains_word_boundary_ci(haystack_lower: &str, needle: &str) -> bool {
+    let n = needle.trim().to_ascii_lowercase();
+    if n.len() < 3 {
+        return false;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = haystack_lower[from..].find(&n) {
+        let start = from + rel;
+        let end = start + n.len();
+        let left_ok = start == 0
+            || !haystack_lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let right_ok = end == haystack_lower.len()
+            || !haystack_lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn find_project_in_context<'a>(
+    global_context: &'a GlobalProjectContext,
+    raw: &str,
+) -> Option<&'a anvil_projects::ProjectSnapshot> {
+    let q = raw.trim();
+    if q.is_empty() {
+        return None;
+    }
+    global_context.projects.iter().find(|snap| {
+        snap.project.id.as_str().eq_ignore_ascii_case(q)
+            || snap.project.name.eq_ignore_ascii_case(q)
+            || snap
+                .project
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(q))
+    })
+}
+
+fn mentions_other_tracked_project(
+    text: &str,
+    asking_project_id: &str,
+    global_context: &GlobalProjectContext,
+) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for snap in &global_context.projects {
+        if snap
+            .project
+            .id
+            .as_str()
+            .eq_ignore_ascii_case(asking_project_id)
+        {
+            continue;
+        }
+        if contains_word_boundary_ci(&lower, snap.project.id.as_str())
+            || contains_word_boundary_ci(&lower, &snap.project.name)
+        {
+            return true;
+        }
+        for alias in &snap.project.aliases {
+            if contains_word_boundary_ci(&lower, alias) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_explicit_non_project_gate(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const GATE_MARKERS: &[&str] = &[
+        "new project",
+        "create a project",
+        "create project",
+        "adopt /",
+        "adopt ~/",
+        "discover project",
+        "find my repo",
+        "locate my repo",
+        "global goal",
+        "goal director",
+        "system ops",
+        "anvil-agentd",
+        "cluster node",
+        "connect peer",
+        "burst window",
+        "human trier",
+        "run trier",
+    ];
+    GATE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn should_fast_path_deterministic_pm_reply(
+    burst: &MessageBurst,
+    open_q: &OpenPmQuestion,
+    global_context: &GlobalProjectContext,
+) -> bool {
+    if open_q.explicit_reply {
+        return true;
+    }
+    let text = burst.coalesced_text();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if mentions_other_tracked_project(trimmed, &open_q.project_id, global_context) {
+        return false;
+    }
+    if looks_like_explicit_non_project_gate(trimmed) {
+        return false;
+    }
+    true
+}
+
+fn format_deterministic_pm_reply_directive(open_q: &OpenPmQuestion, user_reply: &str) -> String {
+    let mut out = format!(
+        "[Deterministic Reply to PM Asking Question (project=`{}`{})]\n",
+        open_q.project_id,
+        open_q
+            .question_id
+            .as_deref()
+            .map(|id| format!(" | question_id=`{id}`"))
+            .unwrap_or_default()
+    );
+    if let Some(ref q) = open_q.question
+        && !q.trim().is_empty()
+    {
+        out.push_str(&format!("Original PM Question: {}\n", q.trim()));
+    }
+    if let Some(ref ctx) = open_q.context_summary
+        && !ctx.trim().is_empty()
+    {
+        out.push_str(&format!("Original Question Context: {}\n", ctx.trim()));
+    }
+    if !open_q.choices.is_empty() {
+        out.push_str(&format!("Presented Choices: {}\n", open_q.choices.join(" | ")));
+    }
+    out.push_str(&format!("User Answer: {}", user_reply.trim()));
+    out
+}
+
+fn build_deterministic_pm_reply_cut_burst(
+    burst: &MessageBurst,
+    open_q: &OpenPmQuestion,
+) -> CutBurst {
+    let user_reply = burst.coalesced_text();
+    let source_message_ids: Vec<String> = burst.messages.iter().map(|m| m.id.to_string()).collect();
+    let directive = format_deterministic_pm_reply_directive(open_q, &user_reply);
+    let reasoning = if open_q.explicit_reply {
+        format!(
+            "Deterministic PM asking-question re-route via explicit reply metadata to `{}`.",
+            open_q.project_id
+        )
+    } else {
+        format!(
+            "Deterministic PM asking-question re-route: `{}`'s PM sent the open question ({}).",
+            open_q.project_id,
+            open_q.source_message_id.as_deref().unwrap_or("preceding")
+        )
+    };
+    CutBurst {
+        burst_id: burst.id.clone(),
+        model: "deterministic-pm-question-router".to_string(),
+        clauses: vec![CutClause {
+            index: 0,
+            subject: ClauseSubject::Project {
+                label: open_q.project_id.clone(),
+            },
+            intent: ClauseIntent::Steer,
+            confidence: ClauseConfidence::Clear,
+            title: format!("Answer {} PM question", open_q.project_id),
+            directive,
+            priority: 10,
+            target_work_id: None,
+            source_message_ids,
+            reasoning,
+            clarification_question: None,
+        }],
+        input_tokens: 0,
+        output_tokens: 0,
+    }
+}
+
+fn apply_pm_question_provenance_to_cut_burst(
+    cut_burst: &mut CutBurst,
+    open_q: &OpenPmQuestion,
+    global_context: &GlobalProjectContext,
+) {
+    for clause in &mut cut_burst.clauses {
+        match &clause.subject {
+            ClauseSubject::Project { label }
+                if find_project_in_context(global_context, label)
+                    .is_some_and(|p| p.project.id.as_str().eq_ignore_ascii_case(&open_q.project_id)) =>
+            {
+                if !clause.directive.contains("Original PM Question:") {
+                    clause.directive =
+                        format_deterministic_pm_reply_directive(open_q, &clause.directive);
+                }
+            }
+            ClauseSubject::Unsure { .. }
+                if !mentions_other_tracked_project(&clause.directive, &open_q.project_id, global_context)
+                    && !looks_like_explicit_non_project_gate(&clause.directive) =>
+            {
+                clause.subject = ClauseSubject::Project {
+                    label: open_q.project_id.clone(),
+                };
+                clause.intent = ClauseIntent::Steer;
+                clause.confidence = ClauseConfidence::Clear;
+                clause.clarification_question = None;
+                clause.directive =
+                    format_deterministic_pm_reply_directive(open_q, &clause.directive);
+                clause.reasoning = format!(
+                    "Promoted deterministically to `{}` because that project's PM sent the open question.",
+                    open_q.project_id
+                );
+            }
+            _ if (clause.confidence == ClauseConfidence::Ambiguous
+                || clause.intent == ClauseIntent::Fluff)
+                && !mentions_other_tracked_project(&clause.directive, &open_q.project_id, global_context)
+                && !looks_like_explicit_non_project_gate(&clause.directive) =>
+            {
+                clause.subject = ClauseSubject::Project {
+                    label: open_q.project_id.clone(),
+                };
+                clause.intent = ClauseIntent::Steer;
+                clause.confidence = ClauseConfidence::Clear;
+                clause.clarification_question = None;
+                clause.directive =
+                    format_deterministic_pm_reply_directive(open_q, &clause.directive);
+                clause.reasoning = format!(
+                    "Promoted deterministically to `{}` because that project's PM sent the open question.",
+                    open_q.project_id
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_first_http_url(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')
+        });
+        let trimmed = cleaned.trim_end_matches('.');
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(trimmed.to_string());
+        }
+    }
     None
 }

@@ -5087,6 +5087,102 @@ fn multi_node_project_renders_equivalent_platform_islands_with_mounted_workers_a
     )));
 }
 
+#[test]
+fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parcel() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
+        .expect("parse embedded library and redraw");
+
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "hazy-chat".into(),
+            name: "Hazy Chat".into(),
+            summary: "Private chat app".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ProjectToolCallStarted {
+            call_id: "pm-call-trier".into(),
+            tool_call_id: "tc-trier-1".into(),
+            burst_id: "b-trier".into(),
+            project_id: "hazy-chat".into(),
+            tool_name: "dispatch_human_trier".into(),
+            arguments_summary: "{\"goal\":\"test mobile layout\"}".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        ProjectSignalEmitted {
+            signal_id: "trier-pkt-iso1".into(),
+            project_id: "hazy-chat".into(),
+            source_kind: "human_trier".into(),
+            source_id: "trier-pkt-iso1".into(),
+            source_label: "Human Trier (issues_found)".into(),
+            trigger_reason: "human_trier:issues_found".into(),
+            summary: "Found clipped Send button at 390px viewport".into(),
+            completed_work_ids: Vec::new(),
+            proposed_work_titles: Vec::new(),
+        }
+    );
+
+    let scene = engine.render_scene();
+
+    // 1. Dedicated draggable `human_trier` station exists with non-overlapping bounds!
+    let trier_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "human_trier")
+        .expect("human_trier station must exist");
+    for other in &scene.nodes {
+        if other.node_id == "human_trier" {
+            continue;
+        }
+        assert!(
+            !trier_node.bounds.intersects_xy(&other.bounds, 0.2),
+            "human_trier ({:?}) must not overlap {} ({:?})",
+            trier_node.bounds,
+            other.node_id,
+            other.bounds
+        );
+    }
+
+    assert!(
+        scene
+            .building_models
+            .iter()
+            .any(|b| b.id == "human_trier" && b.target_id == "human_trier")
+    );
+
+    // 2. All 11 HumanTrierTool cubes render on `ftool_deck_human_trier`!
+    for tool in anvil_tools::HumanTrierTool::CATALOG {
+        let expected_id = format!("ftool_human_trier_{}", tool.name);
+        assert!(
+            scene.primitives.iter().any(|p| matches!(
+                p,
+                anvil_iso::RenderPrimitive::Box { id, .. } if id == &expected_id
+            )),
+            "expected Human Trier tool cube `{expected_id}` on station tool board"
+        );
+    }
+
+    // 3. PM `dispatch_human_trier` tool cube & Human Trier -> PM Docking Pad return arc render!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, .. } if id == "ptool_hazy-chat_dispatch_human_trier"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Connector { id, .. } if id == "conn_human_trier_to_dock_hazy-chat"
+    )));
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+            if id == "pdock_pkt_hazy-chat" && lbl == "TRIER"
+    )));
+}
+
 fn assert_unique_ids(elements: &[Value]) {
     let mut seen = HashSet::new();
     for el in elements {

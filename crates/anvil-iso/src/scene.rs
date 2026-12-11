@@ -766,6 +766,7 @@ fn normalize_token_lane(raw: &str) -> String {
         "unsure" | "lookback" | "?" => "lookback".to_string(),
         "system_ops" | "ops" => "system_ops".to_string(),
         "goal_director" | "goals" => "goal_director".to_string(),
+        "human_trier" | "human-trier" | "trier" => "human_trier".to_string(),
         "discovery" => "discovery".to_string(),
         "specialist" => "specialist".to_string(),
         "outbound" | "outbound_composer" | "composer" => "outbound_composer".to_string(),
@@ -1007,6 +1008,7 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "global"          @ ( 48, -17, 0),
         node "scheduler"       @ ( 68, -17, 0),
         node "goal_director"   @ ( 85, -38, 0),
+        node "human_trier"     @ (103, -38, 0),
         node "agent_hall"      @ ( 85, -19, 0),
         node "fluff_bin"       @ ( -6,  16, 0),
         node "lane_q"          @ ( 10,  23, 0),
@@ -1130,9 +1132,12 @@ pub struct IsoSceneEngine {
     pub(crate) goal_director_enabled: bool,
     pub(crate) goal_director_active_goals: usize,
     pub(crate) goal_director_pending_vetos: usize,
-    pub(crate) goal_director_summary: Option<String>,
     pub(crate) goal_director_goal_statuses: BTreeMap<String, String>,
     pub(crate) goal_director_dispatch_statuses: BTreeMap<String, String>,
+    pub(crate) goal_director_summary: Option<String>,
+    /// Live LLM call & activity state for the Human Trier QA harness (`human_trier`).
+    pub(crate) human_trier_call: LlmCallSiteState,
+    pub(crate) human_trier_last_project: Option<String>,
     pub(crate) project_calls: BTreeMap<String, LlmCallSiteState>,
     pub(crate) project_tool_calls: Vec<ProjectToolCallViz>,
     pub(crate) factory_capability_calls: Vec<FactoryCapabilityCallViz>,
@@ -1202,9 +1207,11 @@ impl IsoSceneEngine {
             goal_director_enabled: true,
             goal_director_active_goals: 0,
             goal_director_pending_vetos: 0,
-            goal_director_summary: None,
             goal_director_goal_statuses: BTreeMap::new(),
             goal_director_dispatch_statuses: BTreeMap::new(),
+            goal_director_summary: None,
+            human_trier_call: LlmCallSiteState::default(),
+            human_trier_last_project: None,
             project_calls: BTreeMap::new(),
             project_tool_calls: Vec::new(),
             factory_capability_calls: Vec::new(),
@@ -1823,7 +1830,7 @@ impl IsoSceneEngine {
         let mut placer = crate::floor_layout::FloorPlacer::new();
 
         // 1. Always-present core stations (base pad + attached wings + docks + tool decks)
-        const CORE_IDS: [&str; 11] = [
+        const CORE_IDS: [&str; 12] = [
             "history",
             "belt",
             "router_splitter",
@@ -1831,6 +1838,7 @@ impl IsoSceneEngine {
             "global",
             "scheduler",
             "goal_director",
+            "human_trier",
             "fluff_bin",
             "lane_q",
             "lane_unsure",
@@ -2216,9 +2224,11 @@ impl IsoSceneEngine {
         self.goal_director_enabled = true;
         self.goal_director_active_goals = 0;
         self.goal_director_pending_vetos = 0;
-        self.goal_director_summary = None;
         self.goal_director_goal_statuses.clear();
         self.goal_director_dispatch_statuses.clear();
+        self.goal_director_summary = None;
+        self.human_trier_call = LlmCallSiteState::default();
+        self.human_trier_last_project = None;
         self.project_calls.clear();
         self.project_tool_calls.clear();
         self.factory_capability_calls.clear();
@@ -2289,6 +2299,8 @@ impl IsoSceneEngine {
                 Some(self.ops_call.model_label().to_string())
             } else if self.goal_director_call.is_calling() {
                 Some(self.goal_director_call.model_label().to_string())
+            } else if self.human_trier_call.is_calling() {
+                Some(self.human_trier_call.model_label().to_string())
             } else if self.outbound_composer_call.is_calling() {
                 Some(self.outbound_composer_call.model_label().to_string())
             } else {
@@ -2609,6 +2621,12 @@ impl IsoSceneEngine {
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
                     "goal_director" => &mut self.goal_director_call,
+                    "human_trier" => {
+                        if let Some(pid) = project_id.clone() {
+                            self.human_trier_last_project = Some(pid);
+                        }
+                        &mut self.human_trier_call
+                    }
                     "project" => {
                         let key = project_id
                             .clone()
@@ -2667,6 +2685,12 @@ impl IsoSceneEngine {
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
                     "goal_director" => &mut self.goal_director_call,
+                    "human_trier" => {
+                        if let Some(pid) = project_id.clone() {
+                            self.human_trier_last_project = Some(pid);
+                        }
+                        &mut self.human_trier_call
+                    }
                     "project" => {
                         let key = project_id
                             .clone()
@@ -2732,6 +2756,12 @@ impl IsoSceneEngine {
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
                     "goal_director" => &mut self.goal_director_call,
+                    "human_trier" => {
+                        if let Some(pid) = project_id.clone() {
+                            self.human_trier_last_project = Some(pid);
+                        }
+                        &mut self.human_trier_call
+                    }
                     "project" => {
                         let key = project_id
                             .clone()
@@ -4782,6 +4812,7 @@ impl IsoSceneEngine {
                         "lookback" => Some(&mut self.unsure_call),
                         "system_ops" => Some(&mut self.ops_call),
                         "goal_director" => Some(&mut self.goal_director_call),
+                        "human_trier" => Some(&mut self.human_trier_call),
                         "outbound_composer" => Some(&mut self.outbound_composer_call),
                         "project_pm" => project_id.as_deref().map(|pid| {
                             self.project_calls.entry(pid.to_string()).or_default()

@@ -6097,6 +6097,7 @@ impl LiveBridge {
             "agent" => anvil_projects::ProjectSignalSourceKind::Agent,
             "system_ops" => anvil_projects::ProjectSignalSourceKind::SystemOps,
             "goal_director" => anvil_projects::ProjectSignalSourceKind::GoalDirector,
+            "human_trier" => anvil_projects::ProjectSignalSourceKind::HumanTrier,
             _ => anvil_projects::ProjectSignalSourceKind::Listener,
         };
         let resolved_profile = profile_id
@@ -6292,8 +6293,12 @@ impl LiveBridge {
             );
             packet.completed_work_ids = completed_ids;
             packet.profile_id = match &task.target {
-                anvil_projects::ScheduleTarget::PingProject => None,
+                anvil_projects::ScheduleTarget::PingProject
+                | anvil_projects::ScheduleTarget::AskProjectQuestion { .. } => None,
                 anvil_projects::ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
+                anvil_projects::ScheduleTarget::RunHumanTrier { .. } => {
+                    Some("human_trier".to_string())
+                }
             };
             packet.required_harness = task.required_harness.clone();
             packet.required_model = task.required_model.clone();
@@ -8632,6 +8637,15 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
                     0,
                     format!("Routed Global Goals request ({topic}) to Goal Director"),
                 ),
+                RouteAction::HandledHumanTrier {
+                    project_id, topic, ..
+                } => (
+                    "human_trier".to_string(),
+                    project_id.as_ref().map(ToString::to_string),
+                    None,
+                    0,
+                    format!("Routed Human Trier QA session ({topic}) to Human Trier"),
+                ),
                 RouteAction::RoutedGeneral { .. } => (
                     "general".to_string(),
                     None,
@@ -9128,6 +9142,13 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
                 anvil_projects::ScheduleTarget::PingProject => ("ping_project".to_string(), None),
                 anvil_projects::ScheduleTarget::RunAgent { profile_id } => {
                     ("run_agent".to_string(), Some(profile_id))
+                }
+                anvil_projects::ScheduleTarget::RunHumanTrier { .. } => (
+                    "run_human_trier".to_string(),
+                    Some("human_trier".to_string()),
+                ),
+                anvil_projects::ScheduleTarget::AskProjectQuestion { .. } => {
+                    ("ask_question".to_string(), None)
                 }
             };
             VizEvent::ScheduledTaskChanged {

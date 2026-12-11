@@ -140,12 +140,42 @@ pub struct OutboundFacts {
     /// Explicit question the user needs to answer when `requires_reply == true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// Optional durable identifier for a PM-sent or scheduled asking question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+    /// Optional compact context summary attached by the asking Project Manager so replies carry
+    /// full context back into the PM's turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_context: Option<String>,
     /// Optional explicit options for the user to choose from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
     /// True ONLY if this specific source completed its own scoped step (never implies other work is done).
     #[serde(default)]
     pub scope_completed: bool,
+}
+
+/// Authoritative provenance stamped by [`OutboundChatBus`] onto delivered assistant messages
+/// whenever a Project Manager sends an asking question (`requires_reply = true`, whether immediate
+/// via `publish_update` or scheduled via `ScheduleTarget::AskProjectQuestion`).
+///
+/// Allows `BurstPipeline` / the Categorizer to re-route user replies **deterministically** back to
+/// the asking project's Project Manager (and fall back cleanly to LLM deduction when absent or
+/// ambiguous across multiple projects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmQuestionProvenance {
+    pub project_id: String,
+    pub source: String,
+    pub lane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
 }
 
 impl OutboundFacts {
@@ -199,6 +229,22 @@ impl OutboundFacts {
 
     pub fn with_question(mut self, question: impl Into<String>) -> Self {
         self.question = Some(question.into());
+        self
+    }
+
+    pub fn with_question_id(mut self, question_id: impl Into<String>) -> Self {
+        let q = question_id.into();
+        if !q.trim().is_empty() {
+            self.question_id = Some(q);
+        }
+        self
+    }
+
+    pub fn with_question_context(mut self, context: impl Into<String>) -> Self {
+        let c = context.into();
+        if !c.trim().is_empty() {
+            self.question_context = Some(c);
+        }
         self
     }
 
@@ -1575,9 +1621,23 @@ impl BusChatDeliverySink {
         content: String,
         widgets: &[ChatWidget],
         ledger_entries: &[ReceiptLedgerEntry],
+        requires_reply: bool,
+        asking_project_id: Option<&str>,
+        pm_questions: &[PmQuestionProvenance],
     ) -> std::result::Result<StoredMessage, anvil_messages::MessageError> {
         let mut msg = InboundMessage::new(Sender::Assistant, content)
             .with_metadata("destination", serde_json::json!(destination.key()));
+        if requires_reply {
+            msg = msg.with_metadata("requires_reply", serde_json::json!(true));
+        }
+        if let Some(pid) = asking_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            msg = msg.with_metadata("asking_project_id", serde_json::json!(pid));
+        }
+        if !pm_questions.is_empty()
+            && let Ok(val) = serde_json::to_value(pm_questions)
+        {
+            msg = msg.with_metadata("pm_questions", val);
+        }
         if !widgets.is_empty()
             && let Ok(val) = serde_json::to_value(widgets)
         {
@@ -2005,6 +2065,7 @@ async fn run_composer_and_deliver(
     let model_ms = model_started.elapsed().as_millis() as u64;
 
     let any_requires_reply = group.iter().any(|i| i.requires_reply);
+    let (asking_project_id, pm_questions) = extract_pm_question_provenance(&group);
     let unique_project = {
         let first_pid = group.first().and_then(|i| i.project_id.clone());
         if first_pid.is_some() && group.iter().all(|i| i.project_id == first_pid) {
@@ -2045,7 +2106,15 @@ async fn run_composer_and_deliver(
             });
 
             let stored = sink
-                .deliver_assistant_message(&destination, content, &widgets, &ledger_entries)
+                .deliver_assistant_message(
+                    &destination,
+                    content,
+                    &widgets,
+                    &ledger_entries,
+                    any_requires_reply,
+                    asking_project_id.as_deref(),
+                    &pm_questions,
+                )
                 .await
                 .ok()?;
 
@@ -2123,6 +2192,9 @@ async fn run_composer_and_deliver(
                     fallback_content,
                     &fallback_widgets,
                     &fallback_ledger,
+                    any_requires_reply,
+                    asking_project_id.as_deref(),
+                    &pm_questions,
                 )
                 .await
                 .ok()?;
@@ -2166,6 +2238,106 @@ async fn run_composer_and_deliver(
             Some(delivery)
         }
     }
+}
+
+/// Extract deterministic PM-sent question provenance from a flush batch of [`OutboundItem`]s.
+///
+/// Returns `(unambiguous_asking_project_id, pm_questions)`:
+/// - `pm_questions` contains every `requires_reply == true` item in `group` that carries a
+///   `project_id` (sent by that project's PM via `publish_update` or scheduled `AskProjectQuestion`).
+/// - `unambiguous_asking_project_id` is `Some(pid)` ONLY when every `requires_reply == true` item
+///   in `group` belongs to that single `pid` (never stamped when two projects or a non-project
+///   clarifier asked in the same batch).
+fn extract_pm_question_provenance(
+    group: &[OutboundItem],
+) -> (Option<String>, Vec<PmQuestionProvenance>) {
+    let reply_items: Vec<&OutboundItem> = group.iter().filter(|i| i.requires_reply).collect();
+    if reply_items.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut pm_questions = Vec::new();
+    for item in &reply_items {
+        let Some(pid) = item
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let question = item
+            .facts
+            .question
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.facts
+                    .blocker
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| item.content.trim())
+            .to_string();
+        let context_summary = item
+            .facts
+            .question_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let parts: Vec<&str> = item
+                    .facts
+                    .facts
+                    .iter()
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    item.facts
+                        .subject
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    Some(parts.join(" · "))
+                }
+            });
+        pm_questions.push(PmQuestionProvenance {
+            project_id: pid.to_string(),
+            source: item.source_component.clone(),
+            lane: item.lane.clone(),
+            title: item.title.clone(),
+            question,
+            context_summary,
+            choices: item.facts.choices.clone(),
+            question_id: item.facts.question_id.clone(),
+        });
+    }
+
+    let first_pid = reply_items
+        .first()
+        .and_then(|i| i.project_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let unambiguous = match first_pid {
+        Some(pid)
+            if reply_items.iter().all(|i| {
+                i.project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(pid))
+            }) =>
+        {
+            Some(pid.to_string())
+        }
+        _ => None,
+    };
+    (unambiguous, pm_questions)
 }
 
 /// Bus-only deterministic fallback synthesizer.

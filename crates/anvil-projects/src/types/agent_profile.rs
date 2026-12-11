@@ -61,6 +61,10 @@ pub enum ProjectSignalSourceKind {
     SystemOps,
     /// Goal Director dispatching idle-time / expiring-quota work slices toward a Global Goal.
     GoalDirector,
+    /// Human Trier QA harness delivering an exploratory human-testing feedback packet (full step
+    /// trace, visual/UX/functional observations, and open questions) back to a project's Docking Pad (`DOCK`)
+    /// so the Project Manager decides whether code or UX changes are needed.
+    HumanTrier,
 }
 
 impl ProjectSignalSourceKind {
@@ -72,6 +76,7 @@ impl ProjectSignalSourceKind {
             Self::Agent => "agent",
             Self::SystemOps => "system_ops",
             Self::GoalDirector => "goal_director",
+            Self::HumanTrier => "human_trier",
         }
     }
 }
@@ -98,6 +103,27 @@ pub enum ScheduleTarget {
     /// Wake a reusable read-only Specialist Agent scoped strictly to this `project_id`, then have
     /// it deliver its message/proposal via Courier to the project's Docking Pad.
     RunAgent { profile_id: String },
+    /// Wake the Human Trier QA harness scoped strictly to this `project_id` to test the running
+    /// software like a real human and deploy its feedback packet straight back to the project's
+    /// Docking Pad (`DOCK`) / PM Inbox Queue.
+    RunHumanTrier {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_node: Option<String>,
+    },
+    /// Deliver a scheduled asking question from this project's Project Manager into Chat
+    /// (`requires_reply = true`) stamped with deterministic `asking_project_id` provenance so the
+    /// user's reply automatically re-routes back to this Project Manager!
+    AskProjectQuestion {
+        question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        choices: Vec<String>,
+    },
 }
 
 /// Durable scheduled task managed by the Global Scheduler across one or all (`"*"`) tracked projects.

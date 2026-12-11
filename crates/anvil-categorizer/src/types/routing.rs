@@ -92,6 +92,15 @@ pub enum RouteAction {
         topic: String,
         directive: String,
     },
+    /// Routed an exploratory human-testing request directly to the dedicated Human Trier QA
+    /// harness (`human_trier`), which tests the software like a real human and deploys its
+    /// feedback packet back to the target project's PM Docking Pad (`DOCK`).
+    HandledHumanTrier {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        topic: String,
+        directive: String,
+    },
     /// Routed a decoupled general question to the `Q` lane.
     RoutedGeneral { question: String },
     /// Routed an ambiguous or unresolved clause to the `?` Deep Lookback / Clarify lane.

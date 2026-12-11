@@ -24,6 +24,14 @@ pub enum ClauseSubject {
     /// Cross-project Global Goals, quota utilization autopilot, daily usage pacing, and pre-flight
     /// dispatch veto/run-now management (`goal_director` primitive agent gate).
     GoalDirector { topic: String },
+    /// Exploratory human-like black-box QA software tester (`human_trier` primitive agent gate)
+    /// that tests a running app/CLI/UI with human tools and deploys a Feedback Packet back to the
+    /// target project's Project Manager Docking Pad.
+    HumanTrier {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_ref: Option<String>,
+        topic: String,
+    },
     /// Decoupled general knowledge / architecture question (`Q` lane).
     General,
     /// Insufficient context or genuinely ambiguous target (`?` Deep Lookback / Clarify lane).

@@ -1291,7 +1291,19 @@ export type ScheduleKindSnapshot =
 
 export type ScheduleTargetSnapshot =
   | { kind: "ping_project" }
-  | { kind: "run_agent"; profile_id: string };
+  | { kind: "run_agent"; profile_id: string }
+  | {
+      kind: "run_human_trier";
+      target_url?: string | null;
+      launch_hint?: string | null;
+      target_node?: string | null;
+    }
+  | {
+      kind: "ask_project_question";
+      question: string;
+      context_summary?: string | null;
+      choices?: string[];
+    };
 
 export interface ScheduledTaskSnapshot {
   id: string;

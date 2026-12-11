@@ -27,7 +27,7 @@ interface ScheduleDraft {
   schedule_kind: "interval" | "one_shot";
   duration_value: number;
   duration_unit: CadenceUnit;
-  target_kind: "ping_project" | "run_agent";
+  target_kind: "ping_project" | "run_agent" | "run_human_trier" | "ask_project_question";
   target_agent_id: string;
   skip_if_unchanged: boolean;
   enabled: boolean;
@@ -215,6 +215,10 @@ function draftToTaskPayload(
     target:
       draft.target_kind === "run_agent" && draft.target_agent_id.trim()
         ? { kind: "run_agent", profile_id: draft.target_agent_id.trim() }
+        : draft.target_kind === "run_human_trier"
+        ? { kind: "run_human_trier" }
+        : draft.target_kind === "ask_project_question"
+        ? { kind: "ask_project_question", question: draft.prompt.trim() || draft.title.trim() }
         : { kind: "ping_project" },
     required_harness: draft.required_harness.trim() || null,
     required_model: draft.required_model.trim() || null,
@@ -541,7 +545,11 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                 onChange={(e) =>
                   setDraft((d) => ({
                     ...d,
-                    target_kind: e.target.value as "ping_project" | "run_agent",
+                    target_kind: e.target.value as
+                      | "ping_project"
+                      | "run_agent"
+                      | "run_human_trier"
+                      | "ask_project_question",
                     target_agent_id:
                       e.target.value === "run_agent" && !d.target_agent_id && globalAgents[0]
                         ? globalAgents[0].id
@@ -550,6 +558,8 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                 }
               >
                 <option value="ping_project">Ping Project Manager (local &amp; remote builders)</option>
+                <option value="run_human_trier">Human Trier QA Harness (black-box test → PM packet)</option>
+                <option value="ask_project_question">PM Asking Question (user reply → deterministic PM)</option>
                 <option value="run_agent" disabled={globalAgents.length === 0}>
                   Shared Read-Only Agent Hall{globalAgents.length === 0 ? " (none configured)" : ""}
                 </option>
@@ -803,6 +813,10 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                     <span className="ctx-pill">
                       {t.target.kind === "run_agent"
                         ? `Agent: ${t.target.profile_id}`
+                        : t.target.kind === "run_human_trier"
+                        ? "Human Trier QA"
+                        : t.target.kind === "ask_project_question"
+                        ? "PM Asking Question"
                         : "Ping PM"}
                     </span>
                     <span className="ctx-pill">

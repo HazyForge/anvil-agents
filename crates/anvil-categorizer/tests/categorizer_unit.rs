@@ -1118,3 +1118,369 @@ async fn new_project_explicit_node_initializes_scratch_and_auto_stays_cluster_un
         res_arch.replies[0].content
     );
 }
+
+#[tokio::test]
+async fn deterministic_pm_question_reply_routes_directly_and_falls_back_to_llm_when_switching_projects() {
+    use anvil_categorizer::{
+        OutboundBatchConfig, OutboundChatBus, OutboundFacts, OutboundItem, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use tokio::sync::{Mutex, broadcast};
+
+    struct CapturingOrganizer {
+        received: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for CapturingOrganizer {
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<anvil_categorizer::CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            self.received
+                .lock()
+                .await
+                .push((req.project_id.to_string(), req.directive.clone()));
+            Ok(ProjectOrganizerOutput {
+                summary: format!("PM {} accepted reply.", req.project_id),
+                mutated_stack: false,
+                tool_calls_executed: 1,
+                model: Some("stub-pm".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(Project::new("alpha", "Alpha App").with_summary("Primary web app"))
+        .await
+        .unwrap();
+    registry
+        .register_project(Project::new("beta", "Beta CLI").with_summary("Secondary CLI tool"))
+        .await
+        .unwrap();
+
+    // 1. Alpha's PM sends an asking question onto OutboundChatBus (`requires_reply = true`).
+    let bus = OutboundChatBus::spawn(
+        Arc::clone(&history),
+        None,
+        OutboundBatchConfig {
+            quiet_window_ms: 200,
+            max_window_ms: 500,
+            max_items: 8,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .unwrap();
+    bus.publish(
+        OutboundItem::question(
+            "project:alpha",
+            "Should we fix the clipped mobile Pay button before shipping?",
+        )
+        .with_lane("project")
+        .with_project("alpha")
+        .with_requires_reply(true)
+        .with_facts(
+            OutboundFacts::default()
+                .with_subject("Human Trier found mobile checkout clip")
+                .with_question("Should we fix the clipped mobile Pay button before shipping?")
+                .with_question_id("pmq-alpha-1")
+                .with_question_context("Human Trier saw Pay button cut off at 390x844")
+                .with_choices(["Yes, fix it first", "Ship as-is"]),
+        ),
+    )
+    .await
+    .unwrap();
+    // `OutboundItem::question` is non-batchable and delivers immediately; `flush_now()` acts as a barrier.
+    let _ = bus.flush_now().await;
+
+    let tail_after_q = history.recent(5).await.unwrap();
+    let asst_q = tail_after_q
+        .iter()
+        .rev()
+        .find(|m| m.sender == anvil_messages::Sender::Assistant)
+        .expect("delivered PM question");
+    assert_eq!(
+        asst_q.metadata.get("asking_project_id").and_then(|v| v.as_str()),
+        Some("alpha")
+    );
+    assert_eq!(
+        asst_q.metadata.get("requires_reply").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let q_msg_id = asst_q.id.to_string();
+
+    // 2. User answers plainly -> deterministically routed straight back to `alpha` PM with 0 LLM calls!
+    let user_reply = history
+        .append(anvil_messages::InboundMessage::user("yes, fix it first"))
+        .await
+        .unwrap();
+    let reply_burst = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![user_reply],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let received_pm = Arc::new(Mutex::new(Vec::new()));
+    let empty_llm = MockModel::new();
+    let pipe_det = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(empty_llm.clone())),
+        Arc::clone(&history),
+        registry.clone(),
+    )
+    .with_project_organizer(Arc::new(CapturingOrganizer {
+        received: Arc::clone(&received_pm),
+    }));
+
+    let det_out = pipe_det.process_burst(&reply_burst).await.unwrap();
+    assert_eq!(det_out.cut_burst.model, "deterministic-pm-question-router");
+    assert!(
+        empty_llm.recorded_requests().is_empty(),
+        "deterministic PM reply fast-path must consume 0 categorizer LLM calls"
+    );
+    let pm_calls = received_pm.lock().await.clone();
+    assert_eq!(pm_calls.len(), 1);
+    assert_eq!(pm_calls[0].0, "alpha");
+    assert!(pm_calls[0].1.contains("Original PM Question:"));
+    assert!(pm_calls[0].1.contains("Human Trier saw Pay button cut off"));
+    assert!(pm_calls[0].1.contains("yes, fix it first"));
+
+    // 3. Alpha asks again, user ignores it and names ANOTHER tracked project (`beta`) ->
+    //    must yield cleanly and fall back to Categorizer LLM deducing `beta`!
+    bus.publish(
+        OutboundItem::question("project:alpha", "Keep dark theme default?")
+            .with_lane("project")
+            .with_project("alpha")
+            .with_requires_reply(true)
+            .with_facts(
+                OutboundFacts::default()
+                    .with_question("Keep dark theme default?")
+                    .with_question_id("pmq-alpha-2"),
+            ),
+    )
+    .await
+    .unwrap();
+    let _ = bus.flush_now().await;
+
+    let switch_msg = history
+        .append(anvil_messages::InboundMessage::user(
+            "hold on, fix the arg parser bug in beta first",
+        ))
+        .await
+        .unwrap();
+    let switch_burst = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![switch_msg.clone()],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let llm_cut_beta = serde_json::json!({
+        "clauses": [{
+            "subject_kind": "project",
+            "project_ref": "beta",
+            "new_project_summary": null,
+            "repo_path": null,
+            "intent": "new_work",
+            "confidence": "clear",
+            "title": "Fix arg parser bug",
+            "directive": "Fix the arg parser bug in beta.",
+            "priority": 10,
+            "target_work_id": null,
+            "source_message_ids": [switch_msg.id.to_string()],
+            "reasoning": "User explicitly named beta.",
+            "clarification_question": null
+        }]
+    });
+    let llm_mock = MockModel::new().with_text(llm_cut_beta.to_string());
+    let pipe_fb = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(llm_mock.clone())),
+        Arc::clone(&history),
+        registry.clone(),
+    )
+    .with_project_organizer(Arc::new(CapturingOrganizer {
+        received: Arc::clone(&received_pm),
+    }));
+
+    let fb_out = pipe_fb.process_burst(&switch_burst).await.unwrap();
+    assert_eq!(llm_mock.recorded_requests().len(), 1);
+    assert!(matches!(
+        &fb_out.actions[0],
+        RouteAction::DelegatedToProjectAgent { project_id, .. } if project_id.as_str() == "beta"
+    ));
+
+    // 4. Explicit `reply_to_message_id` metadata re-routes deterministically even after other turns!
+    let explicit_msg = history
+        .append(
+            anvil_messages::InboundMessage::user("actually ship it as-is")
+                .with_metadata("reply_to_message_id", serde_json::json!(q_msg_id)),
+        )
+        .await
+        .unwrap();
+    let explicit_burst = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![explicit_msg],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let zero_llm = MockModel::new();
+    let pipe_exp = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(zero_llm.clone())),
+        Arc::clone(&history),
+        registry.clone(),
+    )
+    .with_project_organizer(Arc::new(CapturingOrganizer {
+        received: Arc::clone(&received_pm),
+    }));
+    let exp_out = pipe_exp.process_burst(&explicit_burst).await.unwrap();
+    assert_eq!(exp_out.cut_burst.model, "deterministic-pm-question-router");
+    assert!(zero_llm.recorded_requests().is_empty());
+    assert!(matches!(
+        &exp_out.actions[0],
+        RouteAction::DelegatedToProjectAgent { project_id, .. } if project_id.as_str() == "alpha"
+    ));
+
+    // 5. Explicit `reply_to_project_id` metadata also re-routes deterministically with 0 LLM calls.
+    let explicit_pid_msg = history
+        .append(
+            anvil_messages::InboundMessage::user("yes keep dark theme")
+                .with_metadata("reply_to_project_id", serde_json::json!("alpha")),
+        )
+        .await
+        .unwrap();
+    let explicit_pid_burst = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![explicit_pid_msg],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let zero_llm_2 = MockModel::new();
+    let pipe_exp_2 = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(zero_llm_2.clone())),
+        Arc::clone(&history),
+        registry,
+    )
+    .with_project_organizer(Arc::new(CapturingOrganizer {
+        received: Arc::clone(&received_pm),
+    }));
+    let exp_pid_out = pipe_exp_2.process_burst(&explicit_pid_burst).await.unwrap();
+    assert_eq!(exp_pid_out.cut_burst.model, "deterministic-pm-question-router");
+    assert!(zero_llm_2.recorded_requests().is_empty());
+    assert!(matches!(
+        &exp_pid_out.actions[0],
+        RouteAction::DelegatedToProjectAgent { project_id, .. } if project_id.as_str() == "alpha"
+    ));
+}
+
+#[tokio::test]
+async fn human_trier_clause_routes_to_trier_agent_with_resolved_project() {
+    use anvil_categorizer::{HumanTrierAgent, HumanTrierOutput, HumanTrierRequest};
+    use tokio::sync::{Mutex, broadcast};
+
+    struct StubHumanTrier {
+        captured: Arc<Mutex<Vec<HumanTrierRequest>>>,
+    }
+    #[async_trait::async_trait]
+    impl HumanTrierAgent for StubHumanTrier {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-trier")
+        }
+        async fn handle(
+            &self,
+            req: HumanTrierRequest,
+            _events: Option<&broadcast::Sender<anvil_categorizer::CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<HumanTrierOutput> {
+            self.captured.lock().await.push(req.clone());
+            Ok(HumanTrierOutput {
+                content: "Tested checkout at http://127.0.0.1:5173 and deployed feedback packet to PM."
+                    .into(),
+                verdict: "issues_found".into(),
+                target_project_id: req.project_id,
+                packet_deployed: true,
+                packet_id: Some("trier-pkt-test1".into()),
+                observations: Vec::new(),
+                steps_taken: Vec::new(),
+                model: Some("stub-trier".into()),
+                input_tokens: 12,
+                output_tokens: 8,
+                tool_calls_executed: 3,
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(Project::new("hazy-chat", "Hazy Chat").with_summary("Private chat app"))
+        .await
+        .unwrap();
+
+    let stored = history
+        .append(anvil_messages::InboundMessage::user(
+            "have the human trier test hazy-chat at http://127.0.0.1:5173 like a real user",
+        ))
+        .await
+        .unwrap();
+    let burst = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored.clone()],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let cut = serde_json::json!({
+        "clauses": [{
+            "subject_kind": "human_trier",
+            "project_ref": "hazy-chat",
+            "new_project_summary": null,
+            "repo_path": null,
+            "intent": "new_work",
+            "confidence": "clear",
+            "title": "Exploratory QA on hazy-chat",
+            "directive": "Test hazy-chat at http://127.0.0.1:5173 as a real human user and deploy feedback packet to PM.",
+            "priority": 0,
+            "target_work_id": null,
+            "source_message_ids": [stored.id.to_string()],
+            "reasoning": "User explicitly asked the Human Trier to test hazy-chat.",
+            "clarification_question": null
+        }]
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let pipe = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(MockModel::new().with_text(cut.to_string()))),
+        Arc::clone(&history),
+        registry,
+    )
+    .with_human_trier_agent(Arc::new(StubHumanTrier {
+        captured: Arc::clone(&captured),
+    }));
+
+    let out = pipe.process_burst(&burst).await.unwrap();
+    assert!(matches!(
+        &out.actions[0],
+        RouteAction::HandledHumanTrier { project_id: Some(pid), .. } if pid.as_str() == "hazy-chat"
+    ));
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].project_id.as_deref(), Some("hazy-chat"));
+    assert_eq!(reqs[0].target_url.as_deref(), Some("http://127.0.0.1:5173"));
+    assert!(reqs[0].auto_deploy_feedback_packet);
+}

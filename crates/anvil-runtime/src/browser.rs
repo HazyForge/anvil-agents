@@ -1372,6 +1372,22 @@ impl BrowserRuntimeManager {
                 )
                 .await?;
             }
+            BrowserHandoffInput::ResizeViewport { width, height } => {
+                let w = width.clamp(320, 2560);
+                let h = height.clamp(320, 1600);
+                cdp_send_command(
+                    &mut ws,
+                    next_id,
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": w,
+                        "height": h,
+                        "deviceScaleFactor": 1,
+                        "mobile": w <= 480
+                    }),
+                )
+                .await?;
+            }
             BrowserHandoffInput::Back | BrowserHandoffInput::Forward => {
                 let delta: i64 = if matches!(input, BrowserHandoffInput::Back) {
                     -1
@@ -1424,6 +1440,31 @@ impl BrowserRuntimeManager {
         .map_err(|e| format!("failed connecting to Chromium CDP WebSocket: {e}"))?;
 
         let expr = r#"(() => {
+  if (!window.__anvilTrierErrorHookInstalled) {
+    window.__anvilTrierErrorHookInstalled = true;
+    window.__anvilTrierConsoleErrors = window.__anvilTrierConsoleErrors || [];
+    const pushErr = (msg) => {
+      try {
+        const s = String(msg || '').slice(0, 240);
+        if (s && window.__anvilTrierConsoleErrors.length < 40) {
+          window.__anvilTrierConsoleErrors.push(s);
+        }
+      } catch (_) {}
+    };
+    const origErr = console.error;
+    console.error = function(...args) {
+      pushErr('console.error: ' + args.map(a => {
+        try { return typeof a === 'object' ? JSON.stringify(a) : String(a); } catch (_) { return String(a); }
+      }).join(' '));
+      return origErr.apply(console, args);
+    };
+    window.addEventListener('error', (ev) => {
+      pushErr('window.error: ' + (ev && (ev.message || (ev.error && ev.error.message)) || 'unknown'));
+    });
+    window.addEventListener('unhandledrejection', (ev) => {
+      pushErr('unhandledrejection: ' + (ev && ev.reason && (ev.reason.message || String(ev.reason)) || 'unknown'));
+    });
+  }
   const els = [];
   const nodes = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"]');
   for (const el of nodes) {
@@ -1443,11 +1484,34 @@ impl BrowserRuntimeManager {
       h: Math.round(r.height)
     });
   }
+  const failed_resources = [];
+  try {
+    const resEntries = performance.getEntriesByType('resource') || [];
+    for (const r of resEntries) {
+      if (failed_resources.length >= 25) break;
+      const st = typeof r.responseStatus === 'number' ? r.responseStatus : 0;
+      if (st >= 400) {
+        failed_resources.push(st + ' ' + String(r.name || '').slice(0, 180));
+      }
+    }
+  } catch (_) {}
+  const broken_images = [];
+  try {
+    for (const img of document.querySelectorAll('img')) {
+      if (broken_images.length >= 20) break;
+      if (img.complete && img.naturalWidth === 0) {
+        broken_images.push(String(img.getAttribute('src') || img.alt || '(unnamed img)').slice(0, 180));
+      }
+    }
+  } catch (_) {}
   return JSON.stringify({
     url: String(location.href || ''),
     title: String(document.title || ''),
     text_excerpt: String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 3500),
-    elements: els
+    elements: els,
+    console_errors: (window.__anvilTrierConsoleErrors || []).slice(-25),
+    failed_resources,
+    broken_images
   });
 })()"#;
 
@@ -1466,6 +1530,20 @@ impl BrowserRuntimeManager {
             .ok_or_else(|| "CDP Runtime.evaluate returned empty page summary".to_string())?;
         let parsed: Value = serde_json::from_str(raw)
             .map_err(|e| format!("invalid page summary JSON from CDP: {e}"))?;
+        let str_list = |key: &str| -> Vec<String> {
+            parsed
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         Ok(PeerBrowserRpcResponse::PageSummary {
             url: parsed
                 .get("url")
@@ -1487,6 +1565,9 @@ impl BrowserRuntimeManager {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            console_errors: str_list("console_errors"),
+            failed_resources: str_list("failed_resources"),
+            broken_images: str_list("broken_images"),
         })
     }
 

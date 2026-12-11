@@ -10,6 +10,7 @@ pub mod capabilities;
 pub mod error;
 pub mod event_log;
 pub mod goal_director;
+pub mod human_trier;
 pub mod identity;
 pub mod leadership;
 pub mod mesh;
@@ -33,6 +34,10 @@ pub use capabilities::{
 pub use error::{Result, RuntimeError};
 pub use event_log::DaemonStore;
 pub use goal_director::HarnessGoalDirectorAgent;
+pub use human_trier::{
+    HarnessHumanTrierAgent, is_allowed_user_doc_path, render_feedback_packet_markdown,
+    validate_trier_user_command,
+};
 pub use identity::{load_or_create_node_identity, resolve_workspace_worker_id};
 pub use leadership::LeadershipController;
 pub use mesh::{

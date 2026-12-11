@@ -38,6 +38,7 @@ fn palette_for_tool_group(group: ToolGroup) -> IsoPalette {
         ToolGroup::Control | ToolGroup::Terminal => IsoPalette::Green,
         ToolGroup::Browser => IsoPalette::Purple,
         ToolGroup::Goals => IsoPalette::Orange,
+        ToolGroup::Testing => IsoPalette::Cyan,
     }
 }
 
@@ -407,6 +408,7 @@ impl IsoSceneEngine {
         let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
         let scheduler_cell = self.anchor("scheduler", IsoCoord::new(68.0, -17.0, 0.0));
         let goal_director_cell = self.anchor("goal_director", IsoCoord::new(85.0, -38.0, 0.0));
+        let human_trier_cell = self.anchor("human_trier", IsoCoord::new(103.0, -38.0, 0.0));
         let agent_hall_cell = self.anchor("agent_hall", IsoCoord::new(85.0, -19.0, 0.0));
         let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
         let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 23.0, 0.0));
@@ -2679,6 +2681,7 @@ impl IsoSceneEngine {
                     "listener" => "DRAIN".to_string(),
                     "system_ops" => "OPS".to_string(),
                     "goal_director" => "GOAL".to_string(),
+                    "human_trier" => "TRIER".to_string(),
                     _ => "MSG".to_string(),
                 };
                 let pkt_pal = if sig_is_fresh {
@@ -2838,6 +2841,16 @@ impl IsoSceneEngine {
                         from: goal_director_cell.add(6.9, 8.0, 1.9),
                         to: dock_target,
                         color: if sig_is_fresh { "#d97706" } else { "#b45309" }.into(),
+                        dashed: !sig_is_fresh,
+                        animated: sig_is_fresh,
+                    });
+                } else if sig.source_kind == "human_trier" {
+                    // Feedback packet return arc from Human Trier (`human_trier`) -> Project Docking Pad (`DOCK`)
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_human_trier_to_dock_{}", proj.id),
+                        from: human_trier_cell.add(7.2, 8.0, 1.9),
+                        to: dock_target,
+                        color: if sig_is_fresh { "#0891b2" } else { "#0e7490" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
                     });
@@ -5991,6 +6004,129 @@ impl IsoSceneEngine {
             },
         );
 
+        // Dedicated Human Trier QA Harness Station (`human_trier`, always visible)
+        let trier_thinking = self.human_trier_call.is_calling();
+        let (trier_call_eff, trier_is_override) =
+            self.effective_llm_call_state("human_trier", &self.human_trier_call);
+        nodes.push(DraggableNodeInfo {
+            node_id: "human_trier".into(),
+            label: "HUMAN TRIER (QA TESTER)".into(),
+            anchor: human_trier_cell,
+            width: 14.4,
+            depth: 14.2,
+            bounds: IsoBounds::from_box(
+                human_trier_cell.x,
+                human_trier_cell.y,
+                human_trier_cell.z,
+                14.4,
+                14.2,
+                0.5,
+            ),
+            accent: "#0891b2".into(),
+        });
+        let trier_badge = if trier_thinking {
+            "TESTING…".to_string()
+        } else if let Some(ref pid) = self.human_trier_last_project {
+            format!("LAST: {pid}")
+        } else {
+            "READY".to_string()
+        };
+        primitives.push(RenderPrimitive::Box {
+            id: "human_trier_floor".into(),
+            node_id: "human_trier".into(),
+            x: human_trier_cell.x,
+            y: human_trier_cell.y,
+            z: 0.0,
+            w: 14.4,
+            d: 8.0,
+            h: 0.55,
+            palette: if trier_thinking {
+                IsoPalette::Orange
+            } else {
+                IsoPalette::Cyan
+            },
+            opacity: 0.96,
+            dashed: false,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Human Trier · Exploratory QA Tester".into(),
+                badge: trier_badge.clone(),
+                accent: "#0891b2".into(),
+                subtitle: Some(
+                    "Black-box human-like tester (browser/GUI CUA, vision, CLI/HTTP, zero code edits) deploying Feedback Packets to PM".into(),
+                ),
+                body: Some(
+                    trier_call_eff
+                        .output_preview
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "Tests running software as a real human user using browser/desktop CUA, visual screenshots, console/network diagnostics, and user-level commands, then deploys its complete Feedback Packet to the Project Manager's Docking Pad.".into()
+                        }),
+                ),
+                fields: vec![
+                    ("Model".into(), trier_call_eff.model_label().to_string()),
+                    (
+                        "Last Target".into(),
+                        self.human_trier_last_project
+                            .clone()
+                            .unwrap_or_else(|| "(none yet)".into()),
+                    ),
+                    ("Status".into(), trier_call_eff.status.clone()),
+                ],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_human_trier".into(),
+            node_id: "human_trier".into(),
+            at: human_trier_cell.add(1.6, 14.3, 0.0),
+            title: "HUMAN TRIER".into(),
+            metric: Some(trier_badge),
+            color: "#0e7490".into(),
+        });
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "human_trier_ai",
+                node_id: "human_trier",
+                origin: human_trier_cell.add(4.8, 1.5, 0.6),
+                w: 4.8,
+                d: 4.8,
+                housing_h: 1.65,
+                building_title: "Human Trier AI",
+                building_subtitle:
+                    "Human-perspective exploratory software tester & Feedback Packet deployer",
+                accent: "#0891b2",
+                state: &trier_call_eff,
+                detail_override: None,
+                context_fallback: "Browser/CUA vision, user docs, console/CLI & PM Feedback Packets",
+            },
+        );
+        building_models.push(BuildingModelTarget {
+            id: "human_trier".into(),
+            kind: "llm_building".into(),
+            label: "Human Trier AI".into(),
+            target_id: "human_trier".into(),
+            harness: None,
+            current_model: trier_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: trier_is_override,
+            linked_prim_ids: llm_building_prim_ids("human_trier_ai"),
+        });
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::HumanTrier,
+                node_id: "human_trier",
+                deck_origin: human_trier_cell.add(1.2, 8.4, 0.0),
+                llm_anchor: human_trier_cell.add(7.2, 3.9, 4.1),
+                accent: "#0891b2",
+                llm_state: &self.human_trier_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+
         // -------------------------------------------------------------------
         // NODE 8: CATEGORIZER OUTPUT CONVEYOR, DETERMINISTIC SPLITTER & BRANCH BELTS
         // Depicts the deterministic routing decision already resolved by Categorizer + route_clause.
@@ -7133,6 +7269,10 @@ impl IsoSceneEngine {
                 ToolTarget::ClusterMesh => (
                     lane_ops_cell.add(6.9, 3.8, 2.2),
                     "System Ops & Cluster Gate (lane_ops)".to_string(),
+                ),
+                ToolTarget::TrierSession => (
+                    human_trier_cell.add(7.2, 3.8, 2.2),
+                    "Human Trier QA Station (human_trier)".to_string(),
                 ),
                 ToolTarget::StackUnchanged
                 | ToolTarget::ModelTurn
@@ -9375,6 +9515,10 @@ impl IsoSceneEngine {
                     IsoPalette::Grey
                 } else if task.target_kind == "run_agent" {
                     IsoPalette::Purple
+                } else if task.target_kind == "run_human_trier" {
+                    IsoPalette::Cyan
+                } else if task.target_kind == "ask_question" {
+                    IsoPalette::Orange
                 } else {
                     IsoPalette::Blue
                 };
@@ -9394,9 +9538,13 @@ impl IsoSceneEngine {
                         "One-Shot delay".into()
                     }),
                     ("Next Run".into(), task.next_run_at.clone()),
-                    ("Target".into(), match &task.target_agent_id {
-                        Some(aid) => format!("Wake Shared Agent `{aid}`"),
-                        None => "Ping Project Docking Pad".into(),
+                    ("Target".into(), match task.target_kind.as_str() {
+                        "run_human_trier" => "Human Trier QA Harness (`human_trier`)".into(),
+                        "ask_question" => "Scheduled PM Asking Question (deterministic reply → PM)".into(),
+                        _ => match &task.target_agent_id {
+                            Some(aid) => format!("Wake Shared Agent `{aid}`"),
+                            None => "Ping Project Docking Pad".into(),
+                        },
                     }),
                     ("Fired".into(), format!("{} time(s)", task.fire_count)),
                 ];
@@ -9454,6 +9602,10 @@ impl IsoSceneEngine {
                             "#ea580c"
                         } else if task.target_kind == "run_agent" {
                             "#7e22ce"
+                        } else if task.target_kind == "run_human_trier" {
+                            "#0891b2"
+                        } else if task.target_kind == "ask_question" {
+                            "#d97706"
                         } else {
                             "#1d4ed8"
                         }
