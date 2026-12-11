@@ -4,12 +4,13 @@
   Build and install Anvil Agents Desktop natively on Windows 11.
 
 .DESCRIPTION
-  Builds the React/Vite UI and the Tauri 2 Rust release executable using the native
-  Windows MSVC Rust toolchain, installs anvil-desktop.exe into
+  Stages the desktop app + anvil-protocol crate onto local NTFS when invoked from a
+  WSL UNC path (\\wsl.localhost\...), builds the React/Vite UI and Tauri 2 Rust release
+  executable with the native Windows MSVC toolchain, installs anvil-desktop.exe into
   %LOCALAPPDATA%\Programs\AnvilAgentsDesktop, and creates a Start Menu shortcut.
 
-  Works both from a native Windows checkout and directly over a WSL path such as:
-    powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\palehazy\CodingFiles\HAZYFORGE\anvil-agents\scripts\build-desktop.ps1"
+  Works from both a native Windows checkout and directly over WSL UNC:
+    powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\palehazy\CodingFiles\HAZYFORGE\anvil-agents\scripts\build-desktop.ps1" -Launch
 
 .PARAMETER NoInstall
   Build the release executable without installing to %LOCALAPPDATA%\Programs or creating shortcuts.
@@ -24,29 +25,87 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$AppDir = Join-Path $RepoRoot "apps\anvil-desktop"
-$ManifestPath = Join-Path $AppDir "src-tauri\Cargo.toml"
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][scriptblock]$Command
+    )
+    $global:LASTEXITCODE = 0
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Label failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Sync-Dir {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [string[]]$ExcludeDirs = @()
+    )
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    $args = @($Source, $Destination, "/MIR", "/FFT", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
+    if ($ExcludeDirs.Count -gt 0) {
+        $args += "/XD"
+        $args += $ExcludeDirs
+    }
+    $global:LASTEXITCODE = 0
+    & robocopy @args | Out-Null
+    # Robocopy exit codes 0..7 indicate success (copied/extra/mismatched); >= 8 is failure.
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy failed ($Source -> $Destination) with exit code $LASTEXITCODE"
+    }
+}
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).ProviderPath
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\AnvilAgentsDesktop"
 $TargetDir = Join-Path $env:LOCALAPPDATA "AnvilAgentsDesktop\build-target"
+$IsUnc = $RepoRoot.StartsWith("\\")
+
+if ($IsUnc) {
+    Write-Host "[0/3] Staging sources from WSL UNC onto local NTFS for fast native Windows build..." -ForegroundColor Cyan
+    $WorkRoot = Join-Path $env:LOCALAPPDATA "AnvilAgentsDesktop\build-src"
+    New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
+
+    # Copy root Cargo.toml with workspace members scoped strictly to crates/anvil-protocol
+    $RootCargo = Get-Content -Raw -Path (Join-Path $RepoRoot "Cargo.toml")
+    $ScopedCargo = [regex]::Replace(
+        $RootCargo,
+        'members\s*=\s*\[[\s\S]*?\]',
+        'members = ["crates/anvil-protocol"]'
+    )
+    Set-Content -Path (Join-Path $WorkRoot "Cargo.toml") -Value $ScopedCargo -Encoding UTF8
+
+    Sync-Dir `
+        -Source (Join-Path $RepoRoot "crates\anvil-protocol") `
+        -Destination (Join-Path $WorkRoot "crates\anvil-protocol") `
+        -ExcludeDirs @("target")
+
+    Sync-Dir `
+        -Source (Join-Path $RepoRoot "apps\anvil-desktop") `
+        -Destination (Join-Path $WorkRoot "apps\anvil-desktop") `
+        -ExcludeDirs @("node_modules", "target", "dist", "schemas")
+} else {
+    $WorkRoot = $RepoRoot
+}
+
+$AppDir = Join-Path $WorkRoot "apps\anvil-desktop"
+$ManifestPath = Join-Path $AppDir "src-tauri\Cargo.toml"
 
 Write-Host "[1/3] Building Anvil Desktop frontend..." -ForegroundColor Cyan
-$DistIndex = Join-Path $AppDir "dist\index.html"
 $pnpmCmd = Get-Command pnpm -ErrorAction SilentlyContinue
 $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
 
 Push-Location $AppDir
 try {
     if ($pnpmCmd) {
-        pnpm install
-        pnpm build
+        Invoke-Checked "pnpm install" { & pnpm install --frozen-lockfile --ignore-scripts }
+        Invoke-Checked "pnpm build" { & pnpm build }
     } elseif ($npmCmd) {
-        npm install
-        npm run build
-    } elseif (Test-Path $DistIndex) {
-        Write-Host "  Using prebuilt frontend bundle in $AppDir\dist" -ForegroundColor Yellow
+        Invoke-Checked "npm install" { & npm install }
+        Invoke-Checked "npm run build" { & npm run build }
     } else {
-        throw "Neither pnpm nor npm was found on Windows PATH, and dist/index.html is missing. Run 'pnpm build' in apps/anvil-desktop first."
+        throw "Neither pnpm nor npm was found on Windows PATH."
     }
 } finally {
     Pop-Location
@@ -60,10 +119,9 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 $env:CARGO_TARGET_DIR = $TargetDir
 
-# Avoid UNC path issues when building from \\wsl.localhost by running cargo from $env:TEMP
-Push-Location $env:TEMP
+Push-Location (Join-Path $AppDir "src-tauri")
 try {
-    cargo build --release --manifest-path $ManifestPath
+    Invoke-Checked "cargo build --release" { & cargo build --release --manifest-path $ManifestPath }
 } finally {
     Pop-Location
 }
@@ -77,7 +135,6 @@ if (-not $NoInstall) {
     Write-Host "[3/3] Installing to $InstallDir and creating Start Menu shortcut..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-    # Stop any running instance cleanly before swapping executable
     Get-Process -Name "anvil-desktop" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
 

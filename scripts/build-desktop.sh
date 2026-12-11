@@ -29,7 +29,7 @@ for arg in "$@"; do
 done
 
 echo "[1/3] Building Anvil Desktop frontend (React + Vite)..."
-(cd "$APP_DIR" && pnpm install --frozen-lockfile 2>/dev/null || pnpm install)
+(cd "$APP_DIR" && pnpm install --frozen-lockfile --ignore-scripts 2>/dev/null || pnpm install --ignore-scripts)
 (cd "$APP_DIR" && pnpm build)
 
 echo "[2/3] Building Anvil Desktop native Linux release binary (Tauri 2)..."
