@@ -508,14 +508,14 @@ impl WorkerRegistry {
             .join(slug)
     }
 
-    /// Inspect live git worktrees for a bound workspace (currently supported on `local` workers).
+    /// Inspect live git worktrees for a bound workspace (currently supported on local workers).
     pub async fn inspect_worktrees(
         &self,
         worker_id: &WorkerId,
         workspace_path: &str,
         target_branch: Option<&str>,
     ) -> Result<Vec<WorktreeInfo>> {
-        if worker_id.as_str() != LOCAL_WORKER_ID {
+        if !self.is_local_worker(worker_id).await {
             return Ok(Vec::new());
         }
         inspect_local_worktrees(workspace_path, target_branch).await
@@ -532,7 +532,7 @@ impl WorkerRegistry {
         base_ref: Option<&str>,
         target_dir: Option<&Path>,
     ) -> Result<WorktreeInfo> {
-        if worker_id.as_str() != LOCAL_WORKER_ID {
+        if !self.is_local_worker(worker_id).await {
             return Err(WorkerError::InvalidArgument(format!(
                 "worktree creation is not yet supported on remote worker '{}'",
                 worker_id
@@ -554,7 +554,7 @@ impl WorkerRegistry {
         force: bool,
         delete_branch: bool,
     ) -> Result<RemovedWorktreeResult> {
-        if worker_id.as_str() != LOCAL_WORKER_ID {
+        if !self.is_local_worker(worker_id).await {
             return Err(WorkerError::InvalidArgument(format!(
                 "worktree removal is not yet supported on remote worker '{}'",
                 worker_id

@@ -348,7 +348,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .cloned()
             .unwrap_or_default();
 
-        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+        let existing = self.processes.read().await.get(project_id).cloned();
+        if let Some(existing) = existing {
             let same_ws = existing.state.read().await.workspace_path == binding.path;
             let same_scope = !existing.launch_scope.requires_respawn_compared_to(&scope);
             if same_ws && same_scope && existing.is_alive().await {

@@ -424,7 +424,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
 
         // Reuse existing live subprocess if pointing at the same workspace path, compatible scope,
         // and matching model (unless actively mid-turn).
-        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+        let existing = self.processes.read().await.get(project_id).cloned();
+        if let Some(existing) = existing {
             let (same_ws, model_compatible) = {
                 let st = existing.state.read().await;
                 let same_ws = st.workspace_path == binding.path;

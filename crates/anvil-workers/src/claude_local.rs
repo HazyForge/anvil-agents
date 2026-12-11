@@ -354,7 +354,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .cloned()
             .unwrap_or_default();
 
-        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+        let existing = self.processes.read().await.get(project_id).cloned();
+        if let Some(existing) = existing {
             let same_ws = existing.state.read().await.workspace_path == binding.path;
             let scope_compatible = !existing
                 .launch_scope

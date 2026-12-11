@@ -357,7 +357,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
 
         // If a live Codex thread is already running and the contract changed, append a KV-cache-
         // preserving developer message via `thread/inject_items` (zero extra tools!).
-        if let Some(proc_handle) = self.processes.read().await.get(project_id).cloned()
+        let proc_handle = self.processes.read().await.get(project_id).cloned();
+        if let Some(proc_handle) = proc_handle
             && proc_handle.is_alive().await
         {
             let (needs_inject, thread_id) = {
@@ -516,7 +517,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .cloned()
             .unwrap_or_default();
 
-        if let Some(existing) = self.processes.read().await.get(project_id).cloned() {
+        let existing = self.processes.read().await.get(project_id).cloned();
+        if let Some(existing) = existing {
             let same_ws = existing.state.read().await.workspace_path == binding.path;
             let scope_compatible = !existing
                 .launch_scope
@@ -672,10 +674,13 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         }
 
         // 2. Start dedicated managed Codex thread with initial `developerInstructions` stack contract.
+        // Read-write brokered leases use `danger-full-access` (matching pi/claude/agy) so linked
+        // git worktrees, `.git` commits, and shared `CARGO_TARGET_DIR` caches are writable;
+        // read-only leases stay strictly sandboxed in `read-only`.
         let sandbox_mode = if desired_scope.access.is_read_only() {
             "read-only"
         } else {
-            "workspace-write"
+            "danger-full-access"
         };
         let mut start_params = json!({
             "cwd": binding.path,
