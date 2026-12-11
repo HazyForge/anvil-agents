@@ -23,6 +23,20 @@ struct ChatView: View {
         return iso.url
     }
 
+    private var visiblePendingReplies: [MobilePendingReply] {
+        let inlineOpenPromptIDs = Set(
+            store.messages.flatMap { msg in
+                msg.questionPrompts
+                    .filter { $0.status == "pending" }
+                    .map(\.promptId)
+            }
+        )
+        return store.pendingReplies.filter { item in
+            guard let qp = item.questionPrompt else { return true }
+            return !inlineOpenPromptIDs.contains(qp.promptId)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -30,9 +44,9 @@ struct ChatView: View {
                     LiveIsoWebView(url: isoURL)
                 } else {
                     VStack(spacing: 0) {
-                if !store.pendingReplies.isEmpty {
+                if !visiblePendingReplies.isEmpty {
                     PendingRepliesStripView(
-                        items: store.pendingReplies,
+                        items: visiblePendingReplies,
                         onChoose: { messageID, choice in
                             store.replyToPending(messageID: messageID, replyText: choice)
                         }
@@ -62,7 +76,13 @@ struct ChatView: View {
                                 ForEach(store.messages, id: \.id) { message in
                                     MessageBubbleRow(
                                         message: message,
-                                        onRetry: { store.retryFailedMessage(localID: message.id) }
+                                        onRetry: { store.retryFailedMessage(localID: message.id) },
+                                        onAnswerQuestion: { promptID, answers in
+                                            store.answerQuestion(promptID: promptID, answers: answers)
+                                        },
+                                        onDismissQuestion: { promptID, reason in
+                                            store.dismissQuestion(promptID: promptID, reason: reason)
+                                        }
                                     )
                                     .id(message.id)
                                 }
@@ -274,6 +294,8 @@ private struct PendingRepliesStripView: View {
 private struct MessageBubbleRow: View {
     let message: MobileChatMessage
     let onRetry: () -> Void
+    let onAnswerQuestion: (String, [MobileQuestionAnswer]) -> Void
+    let onDismissQuestion: (String, String?) -> Void
 
     private var isUser: Bool {
         message.senderKind == .user
@@ -296,6 +318,14 @@ private struct MessageBubbleRow: View {
 
                     ForEach(message.receipts, id: \.receiptKey) { receipt in
                         QueueReceiptCardView(receipt: receipt)
+                    }
+
+                    ForEach(message.questionPrompts, id: \.promptId) { prompt in
+                        QuestionPromptCardView(
+                            prompt: prompt,
+                            onAnswer: onAnswerQuestion,
+                            onDismiss: onDismissQuestion
+                        )
                     }
                 }
                 .padding(.horizontal, 13)

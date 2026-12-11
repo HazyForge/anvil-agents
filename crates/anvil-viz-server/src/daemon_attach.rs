@@ -12,7 +12,8 @@ use anvil_agentd::DaemonClient;
 use anvil_categorizer::{CategorizerEvent, OutboundBusEvent};
 use anvil_iso::{
     BurstFlushReason, ChatWidgetViz, GoalDispatchNoticeViz, OutboundItemViz, PmInboxItemViz,
-    ProjectQueueReceiptViz, QueueReceiptItemViz, VizEvent,
+    ProjectQueueReceiptViz, QuestionAnswerViz, QuestionOptionViz, QuestionPromptViz,
+    QueueReceiptItemViz, StructuredQuestionViz, VizEvent,
 };
 use anvil_projects::GlobalProjectContext;
 use anvil_protocol::{
@@ -271,6 +272,9 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                             remaining_percent_label: n.remaining_percent_label.clone(),
                             reset_countdown_label: n.reset_countdown_label.clone(),
                         })
+                    }
+                    ChatWidgetDto::QuestionPrompt(p) => {
+                        ChatWidgetViz::QuestionPrompt(question_prompt_dto_to_viz(p))
                     }
                 })
                 .collect();
@@ -818,6 +822,13 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             input_tokens: *input_tokens,
             output_tokens: *output_tokens,
         }],
+        DaemonEvent::QuestionPromptUpdated {
+            destination,
+            prompt,
+        } => vec![VizEvent::QuestionPromptUpdated {
+            destination: destination.clone(),
+            prompt: question_prompt_dto_to_viz(prompt),
+        }],
         DaemonEvent::VizTelemetry { kind, payload } => match kind.as_str() {
             "categorizer_event" => serde_json::from_value::<CategorizerEvent>(payload.clone())
                 .ok()
@@ -830,6 +841,57 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             _ => Vec::new(),
         },
         _ => Vec::new(),
+    }
+}
+
+pub fn question_prompt_dto_to_viz(p: &anvil_protocol::QuestionPromptDto) -> QuestionPromptViz {
+    QuestionPromptViz {
+        prompt_id: p.prompt_id.clone(),
+        source: match p.source {
+            anvil_protocol::QuestionPromptSource::AnvilAgent => "anvil_agent".to_string(),
+            anvil_protocol::QuestionPromptSource::BuilderHarness => "builder_harness".to_string(),
+        },
+        title: p.title.clone(),
+        summary: p.summary.clone(),
+        project_id: p.project_id.clone(),
+        harness: p.harness.clone(),
+        worker_id: p.worker_id.clone(),
+        thread_id: p.thread_id.clone(),
+        destination: p.destination.clone(),
+        questions: p
+            .questions
+            .iter()
+            .map(|q| StructuredQuestionViz {
+                id: q.id.clone(),
+                header: q.header.clone(),
+                question: q.question.clone(),
+                options: q
+                    .options
+                    .iter()
+                    .map(|o| QuestionOptionViz {
+                        label: o.label.clone(),
+                        description: o.description.clone(),
+                        recommended: o.recommended,
+                    })
+                    .collect(),
+                multi_select: q.multi_select,
+                allow_other: q.allow_other,
+                is_secret: q.is_secret,
+            })
+            .collect(),
+        status: p.status.as_str().to_string(),
+        answers: p
+            .answers
+            .iter()
+            .map(|a| QuestionAnswerViz {
+                question_id: a.question_id.clone(),
+                selected: a.selected.clone(),
+                other_text: a.other_text.clone(),
+            })
+            .collect(),
+        resolved_by: p.resolved_by.clone(),
+        created_at: p.created_at.to_rfc3339(),
+        resolved_at: p.resolved_at.map(|t| t.to_rfc3339()),
     }
 }
 

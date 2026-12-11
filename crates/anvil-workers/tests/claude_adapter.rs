@@ -475,3 +475,146 @@ async fn worker_registry_defaults_include_claude_opus_5_5() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn claude_proxies_ask_user_question_control_request_and_replies_with_updated_input() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("anvil-claude-ui-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("claude-sessions");
+    let reply_log = tmp.join("ctrl_resp.jsonl");
+    let mock_bin = tmp.join("mock-claude-ui.py");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+reply_log = {reply_log:?}
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        print(json.dumps({{"type": "system", "subtype": "init", "session_id": "claude-ask-1"}}), flush=True)
+        print(json.dumps({{
+            "type": "control_request",
+            "request_id": "ctrl-ask-42",
+            "request": {{
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {{
+                    "questions": [
+                        {{
+                            "header": "Features",
+                            "question": "Which export formats should we support?",
+                            "multiSelect": True,
+                            "options": [
+                                {{"label": "JSON", "description": "Machine-readable export"}},
+                                {{"label": "CSV", "description": "Spreadsheet-friendly export"}}
+                            ]
+                        }}
+                    ]
+                }}
+            }}
+        }}), flush=True)
+    elif msg.get("type") == "control_response":
+        with open(reply_log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg) + "\n")
+        print(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": "claude-ask-1",
+            "result": "Added JSON and CSV exports."
+        }}), flush=True)
+"#,
+        reply_log = reply_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = ClaudeLocalAdapter::new(contracts).with_claude_binary(&mock_bin);
+    let mut rx = adapter.subscribe();
+    let pid = ProjectId::new("claude-ui-proj");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    adapter
+        .ensure_managed_thread(&pid, &binding, "claude-opus-5-5")
+        .await
+        .unwrap();
+    adapter
+        .dispatch(&pid, DispatchMode::Prompt, "Add export feature")
+        .await
+        .unwrap();
+
+    let mut req_id_seen = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(CanonicalThreadEvent::UserInputRequested {
+            request_id,
+            questions,
+            harness_kind,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            assert_eq!(harness_kind, HarnessKind::Claude);
+            assert_eq!(questions.len(), 1);
+            assert!(questions[0].multi_select);
+            assert_eq!(questions[0].options.len(), 2);
+            req_id_seen = Some(request_id);
+            break;
+        }
+    }
+    let request_id = req_id_seen.expect("expected Claude AskUserQuestion UserInputRequested");
+
+    adapter
+        .respond_to_user_input(
+            &pid,
+            &request_id,
+            anvil_workers::BuilderUserInputResolution::Answered {
+                answers: vec![anvil_workers::BuilderQuestionAnswer {
+                    question_id: "q1".into(),
+                    answers: vec!["JSON".into(), "CSV".into()],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut settled = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(CanonicalThreadEvent::AgentSettled {
+            last_assistant_text,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            assert_eq!(
+                last_assistant_text.as_deref(),
+                Some("Added JSON and CSV exports.")
+            );
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled);
+
+    let ctrl_resp: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&reply_log).unwrap().trim()).unwrap();
+    assert_eq!(ctrl_resp["type"], "control_response");
+    assert_eq!(ctrl_resp["response"]["request_id"], "ctrl-ask-42");
+    assert_eq!(ctrl_resp["response"]["response"]["behavior"], "allow");
+    assert_eq!(
+        ctrl_resp["response"]["response"]["updatedInput"]["answers"]
+            ["Which export formats should we support?"],
+        "JSON, CSV"
+    );
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -468,3 +468,149 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         assert_eq!(back, ev);
     }
 }
+
+#[test]
+fn structured_question_prompt_protocol_roundtrip() {
+    use anvil_protocol::{
+        ClientResponsePayload, PendingReplyItem, QuestionAnswerDto, QuestionOptionDto,
+        QuestionPromptDto, QuestionPromptSource, QuestionPromptStatus, StructuredQuestionDto,
+    };
+
+    let prompt = QuestionPromptDto {
+        prompt_id: "qprompt-rt-1".into(),
+        source: QuestionPromptSource::BuilderHarness,
+        title: "Auth provider choice".into(),
+        summary: Some("Codex paused mid-turn for your architectural call.".into()),
+        project_id: Some("hazy-auth".into()),
+        harness: Some("codex".into()),
+        worker_id: Some("local".into()),
+        thread_id: Some("thr-123".into()),
+        destination: Some("local_chat".into()),
+        questions: vec![
+            StructuredQuestionDto {
+                id: "q_provider".into(),
+                header: Some("Auth".into()),
+                question: "Which identity provider should we integrate?".into(),
+                options: vec![
+                    QuestionOptionDto {
+                        label: "ZITADEL (Recommended)".into(),
+                        description: Some("Default HazyForge production OIDC adapter".into()),
+                        recommended: true,
+                    },
+                    QuestionOptionDto {
+                        label: "Rauthy".into(),
+                        description: Some("Lightweight local simulation adapter".into()),
+                        recommended: false,
+                    },
+                ],
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            },
+            StructuredQuestionDto {
+                id: "q_scopes".into(),
+                header: Some("Scopes".into()),
+                question: "Select all OAuth scopes to request".into(),
+                options: vec![
+                    QuestionOptionDto {
+                        label: "openid".into(),
+                        description: None,
+                        recommended: true,
+                    },
+                    QuestionOptionDto {
+                        label: "profile".into(),
+                        description: None,
+                        recommended: false,
+                    },
+                    QuestionOptionDto {
+                        label: "offline_access".into(),
+                        description: Some("Enable refresh tokens".into()),
+                        recommended: false,
+                    },
+                ],
+                multi_select: true,
+                allow_other: false,
+                is_secret: false,
+            },
+        ],
+        status: QuestionPromptStatus::Pending,
+        answers: Vec::new(),
+        resolved_by: None,
+        created_at: Utc::now(),
+        resolved_at: None,
+    };
+
+    let answer = QuestionAnswerDto {
+        question_id: "q_scopes".into(),
+        selected: vec!["openid".into(), "offline_access".into()],
+        other_text: Some("email".into()),
+    };
+    assert_eq!(
+        answer.flattened_values(),
+        vec!["openid", "offline_access", "email"]
+    );
+
+    let widget = ChatWidgetDto::QuestionPrompt(prompt.clone());
+    let wjson = serde_json::to_string(&widget).expect("encode question prompt widget");
+    let wback: ChatWidgetDto = serde_json::from_str(&wjson).expect("decode question prompt widget");
+    assert_eq!(wback, widget);
+
+    let ev = DaemonEvent::QuestionPromptUpdated {
+        destination: "local_chat".into(),
+        prompt: prompt.clone(),
+    };
+    assert_eq!(ev.topic(), SubscriptionTopic::Chat);
+    assert!(ev.is_durable());
+    assert_eq!(ev.destination(), Some("local_chat"));
+    let ejson = serde_json::to_string(&ev).expect("encode question prompt event");
+    let eback: DaemonEvent = serde_json::from_str(&ejson).expect("decode question prompt event");
+    assert_eq!(eback, ev);
+
+    let reqs = vec![
+        ClientRequest::AnswerQuestion {
+            prompt_id: prompt.prompt_id.clone(),
+            answers: vec![answer.clone()],
+            destination: Some("local_chat".into()),
+        },
+        ClientRequest::DismissQuestion {
+            prompt_id: prompt.prompt_id.clone(),
+            reason: Some("Not needed".into()),
+        },
+        ClientRequest::ListQuestionPrompts {
+            destination: Some("local_chat".into()),
+            include_resolved: true,
+        },
+    ];
+    for req in reqs {
+        let json = serde_json::to_string(&req).expect("encode question request");
+        let back: ClientRequest = serde_json::from_str(&json).expect("decode question request");
+        assert_eq!(back, req);
+    }
+
+    let payload = ClientResponsePayload::QuestionPrompts {
+        prompts: vec![prompt.clone()],
+    };
+    let pjson = serde_json::to_string(&payload).expect("encode question prompts payload");
+    let pback: ClientResponsePayload =
+        serde_json::from_str(&pjson).expect("decode question prompts payload");
+    assert_eq!(pback, payload);
+
+    let pending = PendingReplyItem {
+        seq: 42,
+        message_id: "msg-42".into(),
+        destination: "local_chat".into(),
+        project_id: Some("hazy-auth".into()),
+        kind: "question".into(),
+        title: Some(prompt.title.clone()),
+        content: "Codex paused with a question".into(),
+        question: Some("Which identity provider should we integrate?".into()),
+        choices: vec!["ZITADEL (Recommended)".into(), "Rauthy".into()],
+        question_prompt: Some(prompt),
+        created_at: Utc::now(),
+        resolved: false,
+    };
+    let pr_json = serde_json::to_string(&pending).expect("encode pending reply with prompt");
+    let pr_back: PendingReplyItem =
+        serde_json::from_str(&pr_json).expect("decode pending reply with prompt");
+    assert_eq!(pr_back, pending);
+}

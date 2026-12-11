@@ -4,7 +4,9 @@
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use anvil_protocol::{ClientRequest, ClientResponsePayload, ClientSurface, DaemonWireFrame};
+use anvil_protocol::{
+    ClientRequest, ClientResponsePayload, ClientSurface, DaemonWireFrame, QuestionAnswerDto,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -17,7 +19,7 @@ use crate::transport::{
 };
 use crate::types::{
     MobileChatObserver, MobileChatSnapshot, MobileClientError, MobileConnectionPhase,
-    MobileCredentials,
+    MobileCredentials, MobileQuestionAnswer,
 };
 
 struct ActiveSession {
@@ -277,6 +279,117 @@ impl AnvilMobileClient {
                 None,
             )
             .await;
+        });
+    }
+
+    /// Submit structured answers for an interactive question prompt (Anvil-native or builder-proxied).
+    pub fn answer_question(&self, prompt_id: String, answers: Vec<MobileQuestionAnswer>) {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return;
+        };
+        let dto_answers: Vec<QuestionAnswerDto> = answers
+            .into_iter()
+            .map(|a| QuestionAnswerDto {
+                question_id: a.question_id,
+                selected: a.selected,
+                other_text: a.other_text,
+            })
+            .collect();
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.spawn(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::AnswerQuestion {
+                    prompt_id,
+                    answers: dto_answers,
+                    destination: Some(destination.clone()),
+                },
+                None,
+            )
+            .await
+            {
+                Ok(DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
+                    ..
+                }) => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        let dest = prompt.destination.as_deref().unwrap_or(&destination);
+                        st.apply_question_prompt_update(dest, &prompt);
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+                Ok(DaemonWireFrame::Response { error, .. }) => {
+                    let msg = error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "failed to submit question answer".to_string());
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.last_error = Some(msg);
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+                Err(err) => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.last_error = Some(err.to_string());
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// Dismiss / cancel an interactive question prompt without answering.
+    pub fn dismiss_question(&self, prompt_id: String, reason: Option<String>) {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return;
+        };
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.spawn(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::DismissQuestion { prompt_id, reason },
+                None,
+            )
+            .await
+            {
+                Ok(DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
+                    ..
+                }) => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        let dest = prompt.destination.as_deref().unwrap_or(&destination);
+                        st.apply_question_prompt_update(dest, &prompt);
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+                Err(err) => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.last_error = Some(err.to_string());
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+                _ => {}
+            }
         });
     }
 

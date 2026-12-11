@@ -621,6 +621,11 @@ fileprivate struct FfiConverterString: FfiConverter {
 public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     
     /**
+     * Submit structured answers for an interactive question prompt (Anvil-native or builder-proxied).
+     */
+    func answerQuestion(promptId: String, answers: [MobileQuestionAnswer]) 
+    
+    /**
      * Disconnect and wipe in-memory timeline/session state (used when unpairing a device).
      */
     func clearAndDisconnect() 
@@ -645,6 +650,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * Disconnect from the daemon and stop background reconnection.
      */
     func disconnect() 
+    
+    /**
+     * Dismiss / cancel an interactive question prompt without answering.
+     */
+    func dismissQuestion(promptId: String, reason: String?) 
     
     /**
      * Paginate older durable chat history strictly before the oldest loaded `seq`.
@@ -764,6 +774,19 @@ public convenience init(destination: String?) {
 
     
     /**
+     * Submit structured answers for an interactive question prompt (Anvil-native or builder-proxied).
+     */
+open func answerQuestion(promptId: String, answers: [MobileQuestionAnswer])  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_answer_question(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(promptId),
+        FfiConverterSequenceTypeMobileQuestionAnswer.lower(answers),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Disconnect and wipe in-memory timeline/session state (used when unpairing a device).
      */
 open func clearAndDisconnect()  {try! rustCall() {
@@ -819,6 +842,19 @@ open func disconnect()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_anvil_mobile_core_fn_method_anvilmobileclient_disconnect(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Dismiss / cancel an interactive question prompt without answering.
+     */
+open func dismissQuestion(promptId: String, reason: String?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_dismiss_question(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(promptId),
+        FfiConverterOptionString.lower(reason),uniffiCallStatus
     )
 }
 }
@@ -985,6 +1021,7 @@ public struct MobileChatMessage: Equatable, Hashable {
     public var projectId: String?
     public var lane: String?
     public var receipts: [MobileQueueReceipt]
+    public var questionPrompts: [MobileQuestionPrompt]
     public var requiresReply: Bool
     public var deliveryState: MobileDeliveryState
     public var idempotencyKey: String?
@@ -992,7 +1029,7 @@ public struct MobileChatMessage: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, seq: UInt64, senderKind: MobileSenderKind, senderLabel: String, content: String, projectId: String?, lane: String?, receipts: [MobileQueueReceipt], requiresReply: Bool, deliveryState: MobileDeliveryState, idempotencyKey: String?, createdAtEpochMs: Int64) {
+    public init(id: String, seq: UInt64, senderKind: MobileSenderKind, senderLabel: String, content: String, projectId: String?, lane: String?, receipts: [MobileQueueReceipt], questionPrompts: [MobileQuestionPrompt], requiresReply: Bool, deliveryState: MobileDeliveryState, idempotencyKey: String?, createdAtEpochMs: Int64) {
         self.id = id
         self.seq = seq
         self.senderKind = senderKind
@@ -1001,6 +1038,7 @@ public struct MobileChatMessage: Equatable, Hashable {
         self.projectId = projectId
         self.lane = lane
         self.receipts = receipts
+        self.questionPrompts = questionPrompts
         self.requiresReply = requiresReply
         self.deliveryState = deliveryState
         self.idempotencyKey = idempotencyKey
@@ -1031,6 +1069,7 @@ public struct FfiConverterTypeMobileChatMessage: FfiConverterRustBuffer {
                 projectId: FfiConverterOptionString.read(from: &buf), 
                 lane: FfiConverterOptionString.read(from: &buf), 
                 receipts: FfiConverterSequenceTypeMobileQueueReceipt.read(from: &buf), 
+                questionPrompts: FfiConverterSequenceTypeMobileQuestionPrompt.read(from: &buf), 
                 requiresReply: FfiConverterBool.read(from: &buf), 
                 deliveryState: FfiConverterTypeMobileDeliveryState.read(from: &buf), 
                 idempotencyKey: FfiConverterOptionString.read(from: &buf), 
@@ -1047,6 +1086,7 @@ public struct FfiConverterTypeMobileChatMessage: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.projectId, into: &buf)
         FfiConverterOptionString.write(value.lane, into: &buf)
         FfiConverterSequenceTypeMobileQueueReceipt.write(value.receipts, into: &buf)
+        FfiConverterSequenceTypeMobileQuestionPrompt.write(value.questionPrompts, into: &buf)
         FfiConverterBool.write(value.requiresReply, into: &buf)
         FfiConverterTypeMobileDeliveryState.write(value.deliveryState, into: &buf)
         FfiConverterOptionString.write(value.idempotencyKey, into: &buf)
@@ -1358,11 +1398,12 @@ public struct MobilePendingReply: Equatable, Hashable {
     public var content: String
     public var question: String?
     public var choices: [String]
+    public var questionPrompt: MobileQuestionPrompt?
     public var createdAtEpochMs: Int64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(messageId: String, seq: UInt64, projectId: String?, kind: String, title: String?, content: String, question: String?, choices: [String], createdAtEpochMs: Int64) {
+    public init(messageId: String, seq: UInt64, projectId: String?, kind: String, title: String?, content: String, question: String?, choices: [String], questionPrompt: MobileQuestionPrompt?, createdAtEpochMs: Int64) {
         self.messageId = messageId
         self.seq = seq
         self.projectId = projectId
@@ -1371,6 +1412,7 @@ public struct MobilePendingReply: Equatable, Hashable {
         self.content = content
         self.question = question
         self.choices = choices
+        self.questionPrompt = questionPrompt
         self.createdAtEpochMs = createdAtEpochMs
     }
 
@@ -1398,6 +1440,7 @@ public struct FfiConverterTypeMobilePendingReply: FfiConverterRustBuffer {
                 content: FfiConverterString.read(from: &buf), 
                 question: FfiConverterOptionString.read(from: &buf), 
                 choices: FfiConverterSequenceString.read(from: &buf), 
+                questionPrompt: FfiConverterOptionTypeMobileQuestionPrompt.read(from: &buf), 
                 createdAtEpochMs: FfiConverterInt64.read(from: &buf)
         )
     }
@@ -1411,6 +1454,7 @@ public struct FfiConverterTypeMobilePendingReply: FfiConverterRustBuffer {
         FfiConverterString.write(value.content, into: &buf)
         FfiConverterOptionString.write(value.question, into: &buf)
         FfiConverterSequenceString.write(value.choices, into: &buf)
+        FfiConverterOptionTypeMobileQuestionPrompt.write(value.questionPrompt, into: &buf)
         FfiConverterInt64.write(value.createdAtEpochMs, into: &buf)
     }
 }
@@ -1428,6 +1472,249 @@ public func FfiConverterTypeMobilePendingReply_lift(_ buf: RustBuffer) throws ->
 #endif
 @Sendable public func FfiConverterTypeMobilePendingReply_lower(_ value: MobilePendingReply) -> RustBuffer {
     return FfiConverterTypeMobilePendingReply.lower(value)
+}
+
+
+/**
+ * User- or PM-submitted answer for one question inside a [`MobileQuestionPrompt`].
+ */
+public struct MobileQuestionAnswer: Equatable, Hashable {
+    public var questionId: String
+    public var selected: [String]
+    public var otherText: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(questionId: String, selected: [String], otherText: String?) {
+        self.questionId = questionId
+        self.selected = selected
+        self.otherText = otherText
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileQuestionAnswer: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileQuestionAnswer: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileQuestionAnswer {
+        return
+            try MobileQuestionAnswer(
+                questionId: FfiConverterString.read(from: &buf), 
+                selected: FfiConverterSequenceString.read(from: &buf), 
+                otherText: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileQuestionAnswer, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.questionId, into: &buf)
+        FfiConverterSequenceString.write(value.selected, into: &buf)
+        FfiConverterOptionString.write(value.otherText, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileQuestionAnswer_lift(_ buf: RustBuffer) throws -> MobileQuestionAnswer {
+    return try FfiConverterTypeMobileQuestionAnswer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileQuestionAnswer_lower(_ value: MobileQuestionAnswer) -> RustBuffer {
+    return FfiConverterTypeMobileQuestionAnswer.lower(value)
+}
+
+
+/**
+ * One selectable option inside a structured interactive question card.
+ */
+public struct MobileQuestionOption: Equatable, Hashable {
+    public var label: String
+    public var description: String?
+    public var recommended: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, description: String?, recommended: Bool) {
+        self.label = label
+        self.description = description
+        self.recommended = recommended
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileQuestionOption: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileQuestionOption: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileQuestionOption {
+        return
+            try MobileQuestionOption(
+                label: FfiConverterString.read(from: &buf), 
+                description: FfiConverterOptionString.read(from: &buf), 
+                recommended: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileQuestionOption, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+        FfiConverterBool.write(value.recommended, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileQuestionOption_lift(_ buf: RustBuffer) throws -> MobileQuestionOption {
+    return try FfiConverterTypeMobileQuestionOption.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileQuestionOption_lower(_ value: MobileQuestionOption) -> RustBuffer {
+    return FfiConverterTypeMobileQuestionOption.lower(value)
+}
+
+
+/**
+ * Inline interactive single-choice / multi-choice / multi-question card attached to an assistant message.
+ */
+public struct MobileQuestionPrompt: Equatable, Hashable {
+    public var promptId: String
+    /**
+     * `"anvil_agent"` or `"builder_harness"`.
+     */
+    public var source: String
+    public var title: String
+    public var summary: String?
+    public var projectId: String?
+    public var harness: String?
+    public var workerId: String?
+    public var threadId: String?
+    public var destination: String?
+    public var questions: [MobileStructuredQuestion]
+    /**
+     * `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, or `"expired"`.
+     */
+    public var status: String
+    public var answers: [MobileQuestionAnswer]
+    public var resolvedBy: String?
+    public var createdAtEpochMs: Int64
+    public var resolvedAtEpochMs: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(promptId: String, 
+        /**
+         * `"anvil_agent"` or `"builder_harness"`.
+         */source: String, title: String, summary: String?, projectId: String?, harness: String?, workerId: String?, threadId: String?, destination: String?, questions: [MobileStructuredQuestion], 
+        /**
+         * `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, or `"expired"`.
+         */status: String, answers: [MobileQuestionAnswer], resolvedBy: String?, createdAtEpochMs: Int64, resolvedAtEpochMs: Int64?) {
+        self.promptId = promptId
+        self.source = source
+        self.title = title
+        self.summary = summary
+        self.projectId = projectId
+        self.harness = harness
+        self.workerId = workerId
+        self.threadId = threadId
+        self.destination = destination
+        self.questions = questions
+        self.status = status
+        self.answers = answers
+        self.resolvedBy = resolvedBy
+        self.createdAtEpochMs = createdAtEpochMs
+        self.resolvedAtEpochMs = resolvedAtEpochMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileQuestionPrompt: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileQuestionPrompt: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileQuestionPrompt {
+        return
+            try MobileQuestionPrompt(
+                promptId: FfiConverterString.read(from: &buf), 
+                source: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                summary: FfiConverterOptionString.read(from: &buf), 
+                projectId: FfiConverterOptionString.read(from: &buf), 
+                harness: FfiConverterOptionString.read(from: &buf), 
+                workerId: FfiConverterOptionString.read(from: &buf), 
+                threadId: FfiConverterOptionString.read(from: &buf), 
+                destination: FfiConverterOptionString.read(from: &buf), 
+                questions: FfiConverterSequenceTypeMobileStructuredQuestion.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                answers: FfiConverterSequenceTypeMobileQuestionAnswer.read(from: &buf), 
+                resolvedBy: FfiConverterOptionString.read(from: &buf), 
+                createdAtEpochMs: FfiConverterInt64.read(from: &buf), 
+                resolvedAtEpochMs: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileQuestionPrompt, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.promptId, into: &buf)
+        FfiConverterString.write(value.source, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.summary, into: &buf)
+        FfiConverterOptionString.write(value.projectId, into: &buf)
+        FfiConverterOptionString.write(value.harness, into: &buf)
+        FfiConverterOptionString.write(value.workerId, into: &buf)
+        FfiConverterOptionString.write(value.threadId, into: &buf)
+        FfiConverterOptionString.write(value.destination, into: &buf)
+        FfiConverterSequenceTypeMobileStructuredQuestion.write(value.questions, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterSequenceTypeMobileQuestionAnswer.write(value.answers, into: &buf)
+        FfiConverterOptionString.write(value.resolvedBy, into: &buf)
+        FfiConverterInt64.write(value.createdAtEpochMs, into: &buf)
+        FfiConverterOptionInt64.write(value.resolvedAtEpochMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileQuestionPrompt_lift(_ buf: RustBuffer) throws -> MobileQuestionPrompt {
+    return try FfiConverterTypeMobileQuestionPrompt.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileQuestionPrompt_lower(_ value: MobileQuestionPrompt) -> RustBuffer {
+    return FfiConverterTypeMobileQuestionPrompt.lower(value)
 }
 
 
@@ -1574,6 +1861,83 @@ public func FfiConverterTypeMobileReceiptItem_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeMobileReceiptItem_lower(_ value: MobileReceiptItem) -> RustBuffer {
     return FfiConverterTypeMobileReceiptItem.lower(value)
+}
+
+
+/**
+ * One structured question inside a [`MobileQuestionPrompt`].
+ */
+public struct MobileStructuredQuestion: Equatable, Hashable {
+    public var id: String
+    public var header: String?
+    public var question: String
+    public var options: [MobileQuestionOption]
+    public var multiSelect: Bool
+    public var allowOther: Bool
+    public var isSecret: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, header: String?, question: String, options: [MobileQuestionOption], multiSelect: Bool, allowOther: Bool, isSecret: Bool) {
+        self.id = id
+        self.header = header
+        self.question = question
+        self.options = options
+        self.multiSelect = multiSelect
+        self.allowOther = allowOther
+        self.isSecret = isSecret
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileStructuredQuestion: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileStructuredQuestion: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileStructuredQuestion {
+        return
+            try MobileStructuredQuestion(
+                id: FfiConverterString.read(from: &buf), 
+                header: FfiConverterOptionString.read(from: &buf), 
+                question: FfiConverterString.read(from: &buf), 
+                options: FfiConverterSequenceTypeMobileQuestionOption.read(from: &buf), 
+                multiSelect: FfiConverterBool.read(from: &buf), 
+                allowOther: FfiConverterBool.read(from: &buf), 
+                isSecret: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileStructuredQuestion, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterOptionString.write(value.header, into: &buf)
+        FfiConverterString.write(value.question, into: &buf)
+        FfiConverterSequenceTypeMobileQuestionOption.write(value.options, into: &buf)
+        FfiConverterBool.write(value.multiSelect, into: &buf)
+        FfiConverterBool.write(value.allowOther, into: &buf)
+        FfiConverterBool.write(value.isSecret, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileStructuredQuestion_lift(_ buf: RustBuffer) throws -> MobileStructuredQuestion {
+    return try FfiConverterTypeMobileStructuredQuestion.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileStructuredQuestion_lower(_ value: MobileStructuredQuestion) -> RustBuffer {
+    return FfiConverterTypeMobileStructuredQuestion.lower(value)
 }
 
 
@@ -2250,6 +2614,30 @@ public func FfiConverterCallbackInterfaceMobileChatObserver_lift(_ handle: UInt6
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
+    typealias SwiftType = Int64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -2290,6 +2678,30 @@ fileprivate struct FfiConverterOptionTypeMobileClusterSummary: FfiConverterRustB
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMobileClusterSummary.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileQuestionPrompt: FfiConverterRustBuffer {
+    typealias SwiftType = MobileQuestionPrompt?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileQuestionPrompt.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileQuestionPrompt.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2373,6 +2785,81 @@ fileprivate struct FfiConverterSequenceTypeMobilePendingReply: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileQuestionAnswer: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileQuestionAnswer]
+
+    public static func write(_ value: [MobileQuestionAnswer], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileQuestionAnswer.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileQuestionAnswer] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileQuestionAnswer]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileQuestionAnswer.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileQuestionOption: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileQuestionOption]
+
+    public static func write(_ value: [MobileQuestionOption], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileQuestionOption.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileQuestionOption] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileQuestionOption]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileQuestionOption.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileQuestionPrompt: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileQuestionPrompt]
+
+    public static func write(_ value: [MobileQuestionPrompt], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileQuestionPrompt.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileQuestionPrompt] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileQuestionPrompt]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileQuestionPrompt.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileQueueReceipt: FfiConverterRustBuffer {
     typealias SwiftType = [MobileQueueReceipt]
 
@@ -2423,6 +2910,31 @@ fileprivate struct FfiConverterSequenceTypeMobileReceiptItem: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileStructuredQuestion: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileStructuredQuestion]
+
+    public static func write(_ value: [MobileStructuredQuestion], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileStructuredQuestion.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileStructuredQuestion] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileStructuredQuestion]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileStructuredQuestion.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileWorkerHost: FfiConverterRustBuffer {
     typealias SwiftType = [MobileWorkerHost]
 
@@ -2460,6 +2972,9 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_answer_question() != 51206) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_clear_and_disconnect() != 49626) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2473,6 +2988,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_disconnect() != 57265) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_dismiss_question() != 8784) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_load_older_messages() != 15969) {

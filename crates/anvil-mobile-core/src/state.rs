@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use anvil_protocol::{
     ChatActivityState, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClusterStatus,
     DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor, NodeRole, PendingReplyItem,
+    QuestionPromptDto, QuestionPromptSource,
 };
 use chrono::Utc;
 use uuid::Uuid;
 
 use crate::types::{
     MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
-    MobileConnectionPhase, MobileDeliveryState, MobilePendingReply, MobileQueueReceipt,
-    MobileReceiptItem, MobileSenderKind, MobileWorkerHost,
+    MobileConnectionPhase, MobileDeliveryState, MobilePendingReply, MobileQuestionAnswer,
+    MobileQuestionOption, MobileQuestionPrompt, MobileQueueReceipt, MobileReceiptItem,
+    MobileSenderKind, MobileStructuredQuestion, MobileWorkerHost,
 };
 
 pub const DEFAULT_DESTINATION: &str = "local_chat";
@@ -153,6 +155,49 @@ impl MobileChatStore {
         self.pending_replies.remove(message_id);
     }
 
+    pub fn apply_question_prompt_update(
+        &mut self,
+        destination: &str,
+        prompt: &QuestionPromptDto,
+    ) -> bool {
+        if !destination.is_empty() && destination != self.destination {
+            return false;
+        }
+        let mapped = map_question_prompt(prompt);
+        let mut changed = false;
+        for msg in self.messages_by_id.values_mut() {
+            for existing in &mut msg.question_prompts {
+                if existing.prompt_id == mapped.prompt_id {
+                    *existing = mapped.clone();
+                    changed = true;
+                }
+            }
+        }
+        if !prompt.status.is_open() {
+            let before = self.pending_replies.len();
+            self.pending_replies.retain(|_, item| {
+                item.question_prompt
+                    .as_ref()
+                    .is_none_or(|qp| qp.prompt_id != mapped.prompt_id)
+            });
+            if self.pending_replies.len() != before {
+                changed = true;
+            }
+        } else {
+            for item in self.pending_replies.values_mut() {
+                if item
+                    .question_prompt
+                    .as_ref()
+                    .is_some_and(|qp| qp.prompt_id == mapped.prompt_id)
+                {
+                    item.question_prompt = Some(mapped.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn begin_optimistic_send(&mut self, content: String) -> (String, String) {
         let local_id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let idem = format!("mob-{}", Uuid::new_v4());
@@ -168,6 +213,7 @@ impl MobileChatStore {
             project_id: None,
             lane: None,
             receipts: Vec::new(),
+            question_prompts: Vec::new(),
             requires_reply: false,
             delivery_state: MobileDeliveryState::Sending,
             idempotency_key: Some(idem.clone()),
@@ -262,6 +308,7 @@ impl MobileChatStore {
                     project_id: None,
                     lane: None,
                     receipts: Vec::new(),
+                    question_prompts: Vec::new(),
                     requires_reply: false,
                     delivery_state: MobileDeliveryState::Sent,
                     idempotency_key: idempotency_key.clone(),
@@ -285,7 +332,8 @@ impl MobileChatStore {
                 if destination != &self.destination {
                     return false;
                 }
-                let receipts = widgets.iter().map(map_widget).collect();
+                let (receipts, question_prompts) = split_widgets(widgets);
+                let primary_prompt = question_prompts.first().cloned();
                 let msg = MobileChatMessage {
                     id: message_id.clone(),
                     seq: env.cursor.seq,
@@ -295,6 +343,7 @@ impl MobileChatStore {
                     project_id: project_id.clone(),
                     lane: Some(lane.clone()),
                     receipts,
+                    question_prompts,
                     requires_reply: *requires_reply,
                     delivery_state: MobileDeliveryState::Sent,
                     idempotency_key: None,
@@ -316,10 +365,26 @@ impl MobileChatStore {
                         kind: primary
                             .map(|i| i.kind.clone())
                             .unwrap_or_else(|| "question".to_string()),
-                        title: primary.and_then(|i| i.title.clone()),
+                        title: primary
+                            .and_then(|i| i.title.clone())
+                            .or_else(|| primary_prompt.as_ref().map(|q| q.title.clone())),
                         content: content.clone(),
-                        question: primary.and_then(|i| i.question.clone()),
-                        choices: primary.map(|i| i.choices.clone()).unwrap_or_default(),
+                        question: primary.and_then(|i| i.question.clone()).or_else(|| {
+                            primary_prompt
+                                .as_ref()
+                                .and_then(|q| q.questions.first().map(|sq| sq.question.clone()))
+                        }),
+                        choices: primary
+                            .map(|i| i.choices.clone())
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or_else(|| {
+                                primary_prompt
+                                    .as_ref()
+                                    .and_then(|q| q.questions.first())
+                                    .map(|sq| sq.options.iter().map(|o| o.label.clone()).collect())
+                                    .unwrap_or_default()
+                            }),
+                        question_prompt: primary_prompt,
                         created_at_epoch_ms: env.timestamp.timestamp_millis(),
                     };
                     self.pending_replies.insert(message_id.clone(), pending);
@@ -352,6 +417,10 @@ impl MobileChatStore {
                 }
                 self.pending_replies.remove(message_id).is_some()
             }
+            DaemonEvent::QuestionPromptUpdated {
+                destination,
+                prompt,
+            } => self.apply_question_prompt_update(destination, prompt),
             DaemonEvent::LeadershipChanged {
                 term,
                 role,
@@ -489,7 +558,7 @@ impl MobileChatStore {
     }
 
     fn upsert_timeline_entry(&mut self, entry: ChatTimelineEntry) {
-        let receipts = entry.widgets.iter().map(map_widget).collect();
+        let (receipts, question_prompts) = split_widgets(&entry.widgets);
         let msg = MobileChatMessage {
             id: entry.message_id.clone(),
             seq: entry.seq,
@@ -499,6 +568,7 @@ impl MobileChatStore {
             project_id: entry.project_id,
             lane: entry.lane,
             receipts,
+            question_prompts,
             requires_reply: entry.requires_reply,
             delivery_state: MobileDeliveryState::Sent,
             idempotency_key: None,
@@ -628,42 +698,99 @@ fn parse_sender_kind(sender: &str) -> MobileSenderKind {
     }
 }
 
-fn map_widget(widget: &ChatWidgetDto) -> MobileQueueReceipt {
-    match widget {
-        ChatWidgetDto::QueueReceipt(r) => MobileQueueReceipt {
-            receipt_key: r.receipt_key.clone(),
-            supersedes_key: r.supersedes_key.clone(),
-            project_id: r.project_id.clone(),
-            project_name: r.project_name.clone(),
-            goal: r.goal.clone(),
-            understood: r.understood.clone(),
-            status: r.status.clone(),
-            next_step: r.next_step.clone(),
-            stack_revision: r.stack_revision,
-            items: r
-                .items
-                .iter()
-                .map(|it| MobileReceiptItem {
-                    title: it.title.clone(),
-                    status: it.status.clone(),
-                })
-                .collect(),
+fn split_widgets(widgets: &[ChatWidgetDto]) -> (Vec<MobileQueueReceipt>, Vec<MobileQuestionPrompt>) {
+    let mut receipts = Vec::new();
+    let mut prompts = Vec::new();
+    for widget in widgets {
+        match widget {
+            ChatWidgetDto::QueueReceipt(r) => receipts.push(MobileQueueReceipt {
+                receipt_key: r.receipt_key.clone(),
+                supersedes_key: r.supersedes_key.clone(),
+                project_id: r.project_id.clone(),
+                project_name: r.project_name.clone(),
+                goal: r.goal.clone(),
+                understood: r.understood.clone(),
+                status: r.status.clone(),
+                next_step: r.next_step.clone(),
+                stack_revision: r.stack_revision,
+                items: r
+                    .items
+                    .iter()
+                    .map(|it| MobileReceiptItem {
+                        title: it.title.clone(),
+                        status: it.status.clone(),
+                    })
+                    .collect(),
+            }),
+            ChatWidgetDto::GoalDispatchNotice(n) => receipts.push(MobileQueueReceipt {
+                receipt_key: format!("goal-dispatch:{}", n.dispatch_id),
+                supersedes_key: None,
+                project_id: n.project_id.clone(),
+                project_name: format!("Goal Director · {}", n.goal_title),
+                goal: n.title.clone(),
+                understood: n.rationale.clone(),
+                status: n.status.as_str().to_string(),
+                next_step: Some(format!(
+                    "{} -> {} · reply \"stop\" to veto",
+                    n.provider, n.required_harness
+                )),
+                stack_revision: 0,
+                items: Vec::new(),
+            }),
+            ChatWidgetDto::QuestionPrompt(p) => prompts.push(map_question_prompt(p)),
+        }
+    }
+    (receipts, prompts)
+}
+
+fn map_question_prompt(p: &QuestionPromptDto) -> MobileQuestionPrompt {
+    MobileQuestionPrompt {
+        prompt_id: p.prompt_id.clone(),
+        source: match p.source {
+            QuestionPromptSource::AnvilAgent => "anvil_agent".to_string(),
+            QuestionPromptSource::BuilderHarness => "builder_harness".to_string(),
         },
-        ChatWidgetDto::GoalDispatchNotice(n) => MobileQueueReceipt {
-            receipt_key: format!("goal-dispatch:{}", n.dispatch_id),
-            supersedes_key: None,
-            project_id: n.project_id.clone(),
-            project_name: format!("Goal Director · {}", n.goal_title),
-            goal: n.title.clone(),
-            understood: n.rationale.clone(),
-            status: n.status.as_str().to_string(),
-            next_step: Some(format!(
-                "{} -> {} · reply \"stop\" to veto",
-                n.provider, n.required_harness
-            )),
-            stack_revision: 0,
-            items: Vec::new(),
-        },
+        title: p.title.clone(),
+        summary: p.summary.clone(),
+        project_id: p.project_id.clone(),
+        harness: p.harness.clone(),
+        worker_id: p.worker_id.clone(),
+        thread_id: p.thread_id.clone(),
+        destination: p.destination.clone(),
+        questions: p
+            .questions
+            .iter()
+            .map(|q| MobileStructuredQuestion {
+                id: q.id.clone(),
+                header: q.header.clone(),
+                question: q.question.clone(),
+                options: q
+                    .options
+                    .iter()
+                    .map(|o| MobileQuestionOption {
+                        label: o.label.clone(),
+                        description: o.description.clone(),
+                        recommended: o.recommended,
+                    })
+                    .collect(),
+                multi_select: q.multi_select,
+                allow_other: q.allow_other,
+                is_secret: q.is_secret,
+            })
+            .collect(),
+        status: p.status.as_str().to_string(),
+        answers: p
+            .answers
+            .iter()
+            .map(|a| MobileQuestionAnswer {
+                question_id: a.question_id.clone(),
+                selected: a.selected.clone(),
+                other_text: a.other_text.clone(),
+            })
+            .collect(),
+        resolved_by: p.resolved_by.clone(),
+        created_at_epoch_ms: p.created_at.timestamp_millis(),
+        resolved_at_epoch_ms: p.resolved_at.map(|t| t.timestamp_millis()),
     }
 }
 
@@ -690,6 +817,7 @@ fn map_pending_reply(item: PendingReplyItem) -> MobilePendingReply {
         content: item.content,
         question: item.question,
         choices: item.choices,
+        question_prompt: item.question_prompt.as_ref().map(map_question_prompt),
         created_at_epoch_ms: item.created_at.timestamp_millis(),
     }
 }

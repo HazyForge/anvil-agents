@@ -5,7 +5,7 @@
 
 use anvil_protocol::{
     ChatTimelinePage, ClusterStatus, DaemonEventEnvelope, DaemonHealthDto, EventCursor,
-    PendingReplyItem,
+    PendingReplyItem, QuestionPromptDto,
 };
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -134,6 +134,19 @@ impl WasmMobileChatReducer {
 
     pub fn resolve_pending_local(&mut self, message_id: String) {
         self.store.resolve_pending_local(&message_id);
+    }
+
+    pub fn apply_question_prompt_update_json(
+        &mut self,
+        destination: String,
+        prompt_json: String,
+    ) -> bool {
+        if let Ok(prompt) = serde_json::from_str::<QuestionPromptDto>(&prompt_json) {
+            self.store
+                .apply_question_prompt_update(&destination, &prompt)
+        } else {
+            false
+        }
     }
 
     pub fn apply_event_json(&mut self, envelope_json: String) -> bool {

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::error::Result;
-use crate::outbound::StackReceiptHint;
+use crate::outbound::{StackReceiptHint, StructuredQuestionWidget};
 use crate::types::{CategorizerEvent, ClauseIntent};
 
 /// Request passed to a project's unified Floor Agent after the Burst Belt categorizes a clause.
@@ -68,6 +68,19 @@ pub enum ProjectFloorTrigger {
         project_id: ProjectId,
         signal: Box<ProjectSignalPacket>,
     },
+    /// A running builder harness (`codex`, `claude`, `pi`, etc.) paused mid-turn awaiting a
+    /// structured user-input / multiple-choice decision. The Project Manager triages it first:
+    /// answering directly if project KB/stack context is authoritative, or proxying the exact
+    /// interactive choice card to the user in Chat when human judgment is needed.
+    BuilderQuestionRequested {
+        project_id: ProjectId,
+        request_id: String,
+        thread_id: String,
+        worker_id: String,
+        harness: String,
+        title: String,
+        questions: Vec<StructuredQuestionWidget>,
+    },
 }
 
 impl ProjectFloorTrigger {
@@ -77,7 +90,8 @@ impl ProjectFloorTrigger {
             Self::ThreadCheckpoint { project_id, .. }
             | Self::OutsideStackChanged { project_id, .. }
             | Self::PropertyMissing { project_id, .. }
-            | Self::InternalSignal { project_id, .. } => project_id,
+            | Self::InternalSignal { project_id, .. }
+            | Self::BuilderQuestionRequested { project_id, .. } => project_id,
         }
     }
 
@@ -96,6 +110,9 @@ impl ProjectFloorTrigger {
                     signal.trigger_reason,
                     signal.source_label
                 )
+            }
+            Self::BuilderQuestionRequested { harness, title, .. } => {
+                format!("[builder_question:{harness}] {title}")
             }
         }
     }

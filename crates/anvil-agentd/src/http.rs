@@ -12,7 +12,7 @@ use anvil_protocol::{
     PeerFsTreeResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerTelemetryRequest, PeerVoteRequest,
-    SubscriptionTopic, WireError, WireErrorCode,
+    QuestionAnswerDto, SubscriptionTopic, WireError, WireErrorCode,
 };
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -98,6 +98,12 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/rpc", post(rpc_handler))
         .route("/v1/chat/timeline", get(chat_timeline))
         .route("/v1/chat/pending", get(chat_pending))
+        .route("/v1/chat/questions", get(list_question_prompts))
+        .route("/v1/chat/questions/{id}/answer", post(answer_question_http))
+        .route(
+            "/v1/chat/questions/{id}/dismiss",
+            post(dismiss_question_http),
+        )
         .route("/v1/chats", get(list_chats).post(create_chat))
         .route("/v1/chats/search", get(search_chat_archive))
         .route("/v1/projects", get(list_projects))
@@ -394,6 +400,145 @@ async fn chat_pending(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct QuestionPromptsQuery {
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    include_resolved: bool,
+}
+
+async fn list_question_prompts(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<QuestionPromptsQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+        return (code, Json(json!({ "error": "unauthorized" })));
+    }
+    match state
+        .mesh
+        .runtime()
+        .store()
+        .list_question_prompts(q.destination.as_deref(), q.include_resolved)
+    {
+        Ok(prompts) => (StatusCode::OK, Json(json!({ "prompts": prompts }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct AnswerQuestionBody {
+    answers: Vec<QuestionAnswerDto>,
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+async fn answer_question_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(prompt_id): Path<String>,
+    Json(body): Json<AnswerQuestionBody>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-answer-question".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::AnswerQuestion {
+            prompt_id,
+            answers: body.answers,
+            destination: body.destination,
+        },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
+            ..
+        } => (StatusCode::OK, Json(json!({ "prompt": prompt }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => {
+            let status = match err.code {
+                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+                WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+                WireErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({ "error": err.message })))
+        }
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected answer_question response" })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct DismissQuestionBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn dismiss_question_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(prompt_id): Path<String>,
+    body: Option<Json<DismissQuestionBody>>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-dismiss-question".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::DismissQuestion {
+            prompt_id,
+            reason: body.and_then(|b| b.0.reason),
+        },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
+            ..
+        } => (StatusCode::OK, Json(json!({ "prompt": prompt }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => {
+            let status = match err.code {
+                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+                WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+                WireErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({ "error": err.message })))
+        }
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected dismiss_question response" })),
         ),
     }
 }

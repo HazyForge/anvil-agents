@@ -22,8 +22,9 @@ use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
 use crate::skills::BuilderLaunchScope;
 use crate::types::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
-    WorkspaceCheckResult, WorkspaceEvidence,
+    BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
+    DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot, WorkspaceCheckResult,
+    WorkspaceEvidence,
 };
 use crate::workspace::{
     init_local_git_workspace, inspect_local_workspace_diff, resolve_cli_binary,
@@ -33,9 +34,17 @@ use crate::workspace::{
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "auto";
 
+#[derive(Debug, Clone)]
+struct PendingClaudeQuestion {
+    control_request_id: String,
+    original_input: Value,
+    question_texts_by_id: HashMap<String, String>,
+}
+
 struct ManagedClaudeProcess {
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
+    pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
@@ -394,6 +403,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .arg("--output-format")
             .arg("stream-json")
             .arg("--verbose")
+            .arg("--permission-prompt-tool")
+            .arg("stdio")
             .arg("--model")
             .arg(&claude_model)
             .arg("--permission-mode")
@@ -459,6 +470,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         let stderr = child.stderr.take();
 
         let stdin_arc = Arc::new(Mutex::new(stdin));
+        let pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let req_seq = Arc::new(AtomicU64::new(0));
         let aborted_flag = Arc::new(AtomicBool::new(false));
         let initial_tid = resume_session_id
@@ -481,6 +494,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 project_id: project_id.clone(),
                 worker_id: self.worker_id.clone(),
                 stdin: Arc::clone(&stdin_arc),
+                pending_user_input: Arc::clone(&pending_user_input),
                 state: Arc::clone(&state),
                 aborted_flag: Arc::clone(&aborted_flag),
                 last_session_ids: Arc::clone(&self.last_session_ids),
@@ -513,6 +527,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         let proc_handle = Arc::new(ManagedClaudeProcess {
             child: Mutex::new(child),
             stdin: stdin_arc,
+            pending_user_input,
             state: Arc::clone(&state),
             launch_scope: desired_scope,
             aborted_flag,
@@ -677,6 +692,66 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         }
     }
 
+    async fn respond_to_user_input(
+        &self,
+        project_id: &ProjectId,
+        request_id: &str,
+        resolution: BuilderUserInputResolution,
+    ) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let pending = proc_handle
+            .pending_user_input
+            .lock()
+            .await
+            .remove(request_id)
+            .ok_or_else(|| {
+                WorkerError::Process(format!(
+                    "no pending claude AskUserQuestion `{request_id}` on project `{project_id}`"
+                ))
+            })?;
+
+        let cancelled = matches!(resolution, BuilderUserInputResolution::Cancelled { .. });
+        let reply = build_claude_ask_user_control_response(&pending, &resolution);
+        proc_handle.write_json_line(&reply).await?;
+
+        let thread_id = {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(if cancelled {
+                format!("claude AskUserQuestion `{request_id}` cancelled")
+            } else {
+                format!("claude AskUserQuestion `{request_id}` answered")
+            });
+            st.thread_id.clone()
+        };
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Claude,
+            event_type: "anvil_user_input_response".to_string(),
+            summary: if cancelled {
+                format!("cancelled AskUserQuestion `{request_id}`")
+            } else {
+                format!("answered AskUserQuestion `{request_id}`")
+            },
+            raw_json: reply.to_string(),
+        });
+        let _ = self.events_tx.send(CanonicalThreadEvent::UserInputResolved {
+            project_id: project_id.clone(),
+            thread_id,
+            request_id: request_id.to_string(),
+            cancelled,
+        });
+        Ok(())
+    }
+
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
@@ -809,12 +884,144 @@ struct ClaudeReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
     stdin: Arc<Mutex<ChildStdin>>,
+    pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     aborted_flag: Arc<AtomicBool>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     contract_path: PathBuf,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+}
+
+/// Pure parser mapping Claude Code's `AskUserQuestion` tool input into canonical [`BuilderQuestionItem`]s.
+pub fn parse_claude_ask_user_question(input: &Value) -> Option<(String, Vec<BuilderQuestionItem>)> {
+    let raw_qs = input.get("questions")?.as_array()?;
+    let mut questions = Vec::new();
+    for (idx, q) in raw_qs.iter().enumerate() {
+        let question = q
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let header = q
+            .get("header")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let multi_select = q
+            .get("multiSelect")
+            .or_else(|| q.get("multi_select"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<BuilderQuestionOption> = q
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|opt| {
+                        let label = opt
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let recommended = label.to_ascii_lowercase().contains("(recommended)");
+                        Some(BuilderQuestionOption {
+                            label,
+                            description,
+                            recommended,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        questions.push(BuilderQuestionItem {
+            id: format!("q{}", idx + 1),
+            header,
+            question,
+            options,
+            multi_select,
+            allow_other: true,
+            is_secret: false,
+        });
+    }
+    if questions.is_empty() {
+        return None;
+    }
+    let title = questions
+        .first()
+        .and_then(|q| q.header.clone())
+        .unwrap_or_else(|| "Claude needs your input".to_string());
+    Some((title, questions))
+}
+
+fn build_claude_ask_user_control_response(
+    pending: &PendingClaudeQuestion,
+    resolution: &BuilderUserInputResolution,
+) -> Value {
+    match resolution {
+        BuilderUserInputResolution::Answered { answers } => {
+            let mut answer_map = serde_json::Map::new();
+            for ans in answers {
+                let key = pending
+                    .question_texts_by_id
+                    .get(&ans.question_id)
+                    .cloned()
+                    .unwrap_or_else(|| ans.question_id.clone());
+                let joined = ans
+                    .answers
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !joined.is_empty() {
+                    answer_map.insert(key, Value::String(joined));
+                }
+            }
+            let mut updated_input = pending.original_input.clone();
+            if let Some(obj) = updated_input.as_object_mut() {
+                obj.insert("answers".to_string(), Value::Object(answer_map));
+            } else {
+                updated_input = json!({ "answers": answer_map });
+            }
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": pending.control_request_id,
+                    "response": {
+                        "behavior": "allow",
+                        "updatedInput": updated_input
+                    }
+                }
+            })
+        }
+        BuilderUserInputResolution::Cancelled { reason } => {
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": pending.control_request_id,
+                    "response": {
+                        "behavior": "deny",
+                        "message": reason
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("User dismissed the question prompt.")
+                    }
+                }
+            })
+        }
+    }
 }
 
 fn spawn_claude_stdout_reader(
@@ -919,6 +1126,77 @@ fn spawn_claude_stdout_reader(
                     summary,
                     raw_json,
                 });
+            }
+
+            // Handle incoming Claude stdio control_request frames (`--permission-prompt-tool stdio`):
+            // - Intercept `AskUserQuestion` so Anvil's PM/Chat can answer or proxy it to the user.
+            // - Auto-allow routine non-question tool permission checks so headless turns never stall.
+            if val.get("type").and_then(|v| v.as_str()) == Some("control_request") {
+                if let Some(ctrl_req_id) = val.get("request_id").and_then(|v| v.as_str()) {
+                    let req = val.get("request");
+                    let subtype = req
+                        .and_then(|r| r.get("subtype"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if subtype == "can_use_tool" {
+                        let tool_name = req
+                            .and_then(|r| r.get("tool_name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let input = req
+                            .and_then(|r| r.get("input"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        if tool_name == "AskUserQuestion"
+                            && let Some((title, questions)) = parse_claude_ask_user_question(&input)
+                        {
+                            let request_id = format!("claude-ui-{ctrl_req_id}");
+                            let question_texts_by_id = questions
+                                .iter()
+                                .map(|q| (q.id.clone(), q.question.clone()))
+                                .collect();
+                            ctx.pending_user_input.lock().await.insert(
+                                request_id.clone(),
+                                PendingClaudeQuestion {
+                                    control_request_id: ctrl_req_id.to_string(),
+                                    original_input: input,
+                                    question_texts_by_id,
+                                },
+                            );
+                            {
+                                let mut st = ctx.state.write().await;
+                                st.push_note(format!(
+                                    "awaiting AskUserQuestion ({}): {}",
+                                    questions.len(),
+                                    truncate_line(&title, 140)
+                                ));
+                            }
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::UserInputRequested {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: thread_id.clone(),
+                                worker_id: ctx.worker_id.clone(),
+                                harness_kind: HarnessKind::Claude,
+                                request_id,
+                                title,
+                                questions,
+                            });
+                        } else {
+                            let allow_resp = json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": ctrl_req_id,
+                                    "response": {
+                                        "behavior": "allow",
+                                        "updatedInput": input
+                                    }
+                                }
+                            });
+                            let _ = write_claude_json_line(&ctx.stdin, &allow_resp).await;
+                        }
+                    }
+                }
+                continue;
             }
 
             let parsed_events =

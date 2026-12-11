@@ -166,9 +166,58 @@ export interface GoalDispatchNoticeDto {
   reset_countdown_label?: string | null;
 }
 
+export type QuestionPromptSource = "anvil_agent" | "builder_harness";
+export type QuestionPromptStatus =
+  | "pending"
+  | "answered"
+  | "answered_by_pm"
+  | "dismissed"
+  | "expired";
+
+export interface QuestionOptionDto {
+  label: string;
+  description?: string | null;
+  recommended?: boolean;
+}
+
+export interface StructuredQuestionDto {
+  id: string;
+  header?: string | null;
+  question: string;
+  options: QuestionOptionDto[];
+  multi_select: boolean;
+  allow_other: boolean;
+  is_secret: boolean;
+}
+
+export interface QuestionAnswerDto {
+  question_id: string;
+  selected: string[];
+  other_text?: string | null;
+}
+
+export interface QuestionPromptDto {
+  prompt_id: string;
+  source: QuestionPromptSource;
+  title: string;
+  summary?: string | null;
+  project_id?: string | null;
+  harness?: string | null;
+  worker_id?: string | null;
+  thread_id?: string | null;
+  destination?: string | null;
+  questions: StructuredQuestionDto[];
+  status: QuestionPromptStatus;
+  answers: QuestionAnswerDto[];
+  resolved_by?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
 export type ChatWidgetDto =
   | ({ widget: "queue_receipt" } & ChatReceiptDto)
-  | ({ widget: "goal_dispatch_notice" } & GoalDispatchNoticeDto);
+  | ({ widget: "goal_dispatch_notice" } & GoalDispatchNoticeDto)
+  | ({ widget: "question_prompt" } & QuestionPromptDto);
 
 export interface DesktopChatMessage {
   id: string;
@@ -203,6 +252,7 @@ export interface PendingReplyItem {
   content: string;
   question?: string | null;
   choices: string[];
+  question_prompt?: QuestionPromptDto | null;
   created_at: string;
   resolved: boolean;
 }

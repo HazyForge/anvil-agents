@@ -15,6 +15,7 @@ import type {
   GoalDispatchDto,
   PeerFsDiffResponse,
   PeerFsTreeResponse,
+  QuestionAnswerDto,
 } from "./types";
 
 export const desktopApi = {
@@ -148,6 +149,23 @@ export const desktopApi = {
 
   executeGoalDispatchNow: (dispatchId: string) =>
     invoke<GoalDispatchDto>("execute_goal_dispatch_now", { dispatchId }),
+
+  answerQuestion: (
+    promptId: string,
+    answers: QuestionAnswerDto[],
+    destination?: string | null
+  ) =>
+    invoke<DesktopSnapshot>("answer_question", {
+      promptId,
+      answers,
+      destination: destination ?? null,
+    }),
+
+  dismissQuestion: (promptId: string, reason?: string | null) =>
+    invoke<DesktopSnapshot>("dismiss_question", {
+      promptId,
+      reason: reason ?? null,
+    }),
 
   discoverMeshPeers: () => invoke<DiscoveredMeshPeer[]>("discover_mesh_peers"),
 

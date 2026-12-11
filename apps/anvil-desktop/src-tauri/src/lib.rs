@@ -81,6 +81,8 @@ pub fn run() {
             commands::trigger_goal_director_sweep,
             commands::veto_goal_dispatch,
             commands::execute_goal_dispatch_now,
+            commands::answer_question,
+            commands::dismiss_question,
             commands::discover_mesh_peers,
             commands::capture_handoff_frame,
             commands::dispatch_handoff_input,

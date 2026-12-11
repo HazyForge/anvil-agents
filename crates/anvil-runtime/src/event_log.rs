@@ -9,11 +9,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anvil_protocol::{
-    ChatTimelineEntry, ChatTimelinePage, ClaimedDeviceTokenDto, ClientSurface, DaemonEvent,
-    DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto, DailyProviderUsageDto,
+    ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClaimedDeviceTokenDto, ClientSurface,
+    DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto, DailyProviderUsageDto,
     DailyUsageAnalyticsDto, EventCursor, GlobalGoalDto, GoalDispatchDto, GoalDispatchStatus,
     NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
-    PendingReplyItem, ProviderPaceInsightDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
+    PendingReplyItem, ProviderPaceInsightDto, QuestionPromptDto, SubscriptionQuotasSnapshot,
+    SubscriptionTopic,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -118,6 +119,21 @@ impl DaemonStore {
             );
             CREATE INDEX IF NOT EXISTS idx_pending_replies_unresolved
                 ON pending_replies(resolved, destination, seq);
+
+            CREATE TABLE IF NOT EXISTS question_prompts (
+                prompt_id TEXT PRIMARY KEY,
+                message_id TEXT,
+                destination TEXT NOT NULL,
+                project_id TEXT,
+                status TEXT NOT NULL,
+                prompt_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_question_prompts_dest_status
+                ON question_prompts(destination, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_question_prompts_msg
+                ON question_prompts(message_id);
 
             CREATE TABLE IF NOT EXISTS paired_devices (
                 device_id TEXT PRIMARY KEY,
@@ -266,7 +282,8 @@ impl DaemonStore {
             conn.execute_batch(
                 "DELETE FROM daemon_events;
                  DELETE FROM idempotency_keys;
-                 DELETE FROM pending_replies;",
+                 DELETE FROM pending_replies;
+                 DELETE FROM question_prompts;",
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -610,8 +627,22 @@ impl DaemonStore {
             let mut entries = Vec::with_capacity(trimmed.len());
             for raw in trimmed {
                 if let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(raw)
-                    && let Some(entry) = envelope_to_timeline_entry(&env)
+                    && let Some(mut entry) = envelope_to_timeline_entry(&env)
                 {
+                    for w in &mut entry.widgets {
+                        if let ChatWidgetDto::QuestionPrompt(qp) = w
+                            && let Ok(Some(latest_json)) = conn
+                                .query_row(
+                                    "SELECT prompt_json FROM question_prompts WHERE prompt_id = ?1",
+                                    params![&qp.prompt_id],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()
+                            && let Ok(latest) = serde_json::from_str::<QuestionPromptDto>(&latest_json)
+                        {
+                            *qp = latest;
+                        }
+                    }
                     entries.push(entry);
                 }
             }
@@ -653,6 +684,7 @@ impl DaemonStore {
                     content: r.get(6)?,
                     question: r.get(7)?,
                     choices,
+                    question_prompt: None,
                     created_at: parse_ts(&created_raw),
                     resolved: resolved_int != 0,
                 })
@@ -687,6 +719,129 @@ impl DaemonStore {
                     out.push(r.map_err(sqlite_err)?);
                 }
             }
+            for item in &mut out {
+                if let Ok(Some(prompt_json)) = conn
+                    .query_row(
+                        "SELECT prompt_json FROM question_prompts WHERE message_id = ?1 LIMIT 1",
+                        params![&item.message_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    && let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&prompt_json)
+                {
+                    item.question_prompt = Some(qp);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_question_prompt(
+        &self,
+        prompt: &QuestionPromptDto,
+        message_id: Option<&str>,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            upsert_question_prompt_conn(conn, prompt, message_id)
+        })
+    }
+
+    pub fn get_question_prompt(&self, prompt_id: &str) -> Result<Option<QuestionPromptDto>> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT prompt_json FROM question_prompts WHERE prompt_id = ?1",
+                    params![prompt_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(raw.and_then(|s| serde_json::from_str::<QuestionPromptDto>(&s).ok()))
+        })
+    }
+
+    pub fn find_message_id_for_prompt(&self, prompt_id: &str) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            let raw: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT message_id FROM question_prompts WHERE prompt_id = ?1",
+                    params![prompt_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(raw.flatten().filter(|s| !s.trim().is_empty()))
+        })
+    }
+
+    pub fn list_question_prompts(
+        &self,
+        destination: Option<&str>,
+        include_resolved: bool,
+    ) -> Result<Vec<QuestionPromptDto>> {
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            let push_rows = |rows: Vec<String>, dst: &mut Vec<QuestionPromptDto>| {
+                for raw in rows {
+                    if let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                        dst.push(qp);
+                    }
+                }
+            };
+            let raw_rows: Vec<String> = match (destination, include_resolved) {
+                (Some(dest), true) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT prompt_json FROM question_prompts
+                             WHERE destination = ?1
+                             ORDER BY created_at DESC LIMIT 80",
+                        )
+                        .map_err(sqlite_err)?;
+                    stmt.query_map(params![dest], |r| r.get::<_, String>(0))
+                        .map_err(sqlite_err)?
+                        .filter_map(|r| r.ok())
+                        .collect()
+                }
+                (Some(dest), false) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT prompt_json FROM question_prompts
+                             WHERE destination = ?1 AND status = 'pending'
+                             ORDER BY created_at ASC",
+                        )
+                        .map_err(sqlite_err)?;
+                    stmt.query_map(params![dest], |r| r.get::<_, String>(0))
+                        .map_err(sqlite_err)?
+                        .filter_map(|r| r.ok())
+                        .collect()
+                }
+                (None, true) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT prompt_json FROM question_prompts
+                             ORDER BY created_at DESC LIMIT 80",
+                        )
+                        .map_err(sqlite_err)?;
+                    stmt.query_map([], |r| r.get::<_, String>(0))
+                        .map_err(sqlite_err)?
+                        .filter_map(|r| r.ok())
+                        .collect()
+                }
+                (None, false) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT prompt_json FROM question_prompts
+                             WHERE status = 'pending'
+                             ORDER BY created_at ASC",
+                        )
+                        .map_err(sqlite_err)?;
+                    stmt.query_map([], |r| r.get::<_, String>(0))
+                        .map_err(sqlite_err)?
+                        .filter_map(|r| r.ok())
+                        .collect()
+                }
+            };
+            push_rows(raw_rows, &mut out);
             Ok(out)
         })
     }
@@ -1639,6 +1794,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::OutboundDelivered { .. } => "outbound_delivered",
         DaemonEvent::ChatActivityChanged { .. } => "chat_activity_changed",
         DaemonEvent::PendingReplyResolved { .. } => "pending_reply_resolved",
+        DaemonEvent::QuestionPromptUpdated { .. } => "question_prompt_updated",
         DaemonEvent::ProjectUpserted { .. } => "project_upserted",
         DaemonEvent::WorkItemChanged { .. } => "work_item_changed",
         DaemonEvent::LeaseChanged { .. } => "lease_changed",
@@ -1703,41 +1859,60 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
             destination,
             project_id,
             content,
+            widgets,
             items,
             requires_reply,
             ..
-        } if *requires_reply => {
-            let primary = items
-                .iter()
-                .find(|i| i.requires_reply)
-                .or_else(|| items.first());
-            let kind = primary
-                .map(|i| i.kind.clone())
-                .unwrap_or_else(|| "question".to_string());
-            let title = primary.and_then(|i| i.title.clone());
-            let question = primary.and_then(|i| i.question.clone());
-            let choices = primary.map(|i| i.choices.clone()).unwrap_or_default();
-            let choices_json = serde_json::to_string(&choices)?;
-            tx.execute(
-                "INSERT INTO pending_replies (
-                    message_id, seq, destination, project_id, kind, title, content,
-                    question, choices_json, created_at, resolved
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
-                 ON CONFLICT(message_id) DO NOTHING",
-                params![
-                    message_id,
-                    envelope.cursor.seq as i64,
-                    destination,
-                    project_id,
-                    kind,
-                    title,
-                    content,
-                    question,
-                    choices_json,
-                    format_ts(&envelope.timestamp),
-                ],
-            )
-            .map_err(sqlite_err)?;
+        } => {
+            for w in widgets {
+                if let ChatWidgetDto::QuestionPrompt(qp) = w {
+                    let mut stamped = qp.clone();
+                    if stamped.destination.is_none() {
+                        stamped.destination = Some(destination.clone());
+                    }
+                    upsert_question_prompt_conn(tx, &stamped, Some(message_id.as_str()))?;
+                }
+            }
+            if *requires_reply {
+                let primary = items
+                    .iter()
+                    .find(|i| i.requires_reply)
+                    .or_else(|| items.first());
+                let kind = primary
+                    .map(|i| i.kind.clone())
+                    .unwrap_or_else(|| "question".to_string());
+                let title = primary.and_then(|i| i.title.clone());
+                let question = primary.and_then(|i| i.question.clone());
+                let choices = primary.map(|i| i.choices.clone()).unwrap_or_default();
+                let choices_json = serde_json::to_string(&choices)?;
+                tx.execute(
+                    "INSERT INTO pending_replies (
+                        message_id, seq, destination, project_id, kind, title, content,
+                        question, choices_json, created_at, resolved
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
+                     ON CONFLICT(message_id) DO NOTHING",
+                    params![
+                        message_id,
+                        envelope.cursor.seq as i64,
+                        destination,
+                        project_id,
+                        kind,
+                        title,
+                        content,
+                        question,
+                        choices_json,
+                        format_ts(&envelope.timestamp),
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+        DaemonEvent::QuestionPromptUpdated { destination, prompt } => {
+            let mut stamped = prompt.clone();
+            if stamped.destination.is_none() {
+                stamped.destination = Some(destination.clone());
+            }
+            upsert_question_prompt_conn(tx, &stamped, None)?;
         }
         DaemonEvent::PendingReplyResolved { message_id, .. } => {
             tx.execute(
@@ -1898,4 +2073,42 @@ fn envelope_to_timeline_entry(env: &DaemonEventEnvelope) -> Option<ChatTimelineE
         }),
         _ => None,
     }
+}
+
+fn upsert_question_prompt_conn(
+    conn: &Connection,
+    prompt: &QuestionPromptDto,
+    message_id: Option<&str>,
+) -> Result<()> {
+    let prompt_json = serde_json::to_string(prompt)?;
+    let dest = prompt
+        .destination
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("local_chat");
+    let now = Utc::now();
+    conn.execute(
+        "INSERT INTO question_prompts (
+            prompt_id, message_id, destination, project_id, status, prompt_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(prompt_id) DO UPDATE SET
+            message_id = COALESCE(excluded.message_id, question_prompts.message_id),
+            destination = excluded.destination,
+            project_id = COALESCE(excluded.project_id, question_prompts.project_id),
+            status = excluded.status,
+            prompt_json = excluded.prompt_json,
+            updated_at = excluded.updated_at",
+        params![
+            &prompt.prompt_id,
+            message_id,
+            dest,
+            &prompt.project_id,
+            prompt.status.as_str(),
+            prompt_json,
+            format_ts(&prompt.created_at),
+            format_ts(&now),
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
 }

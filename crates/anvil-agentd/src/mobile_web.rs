@@ -412,6 +412,83 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       flex: 1; min-width: 140px; background: var(--bg); color: var(--text);
       border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; font-size: 13px;
     }
+
+    /* Inline Structured Question Prompt Cards */
+    .qp-card {
+      margin-top: 8px; padding: 10px 11px; border-radius: 12px;
+      background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(99, 102, 241, 0.35);
+      border-left: 3px solid #818cf8; display: flex; flex-direction: column; gap: 8px;
+    }
+    .qp-card.source-builder_harness.status-pending {
+      border-color: rgba(245, 158, 11, 0.45); border-left-color: #f59e0b;
+    }
+    .qp-card.status-answered, .qp-card.status-answered_by_pm {
+      border-color: rgba(52, 211, 153, 0.4); border-left-color: #34d399;
+    }
+    .qp-card.status-dismissed, .qp-card.status-expired {
+      border-color: var(--border); border-left-color: var(--muted); opacity: 0.78;
+    }
+    .qp-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; }
+    .qp-src { font-weight: 700; color: var(--muted); letter-spacing: 0.02em; }
+    .qp-badge {
+      font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+      background: rgba(129, 140, 248, 0.2); color: #c7d2fe;
+    }
+    .qp-card.source-builder_harness .qp-badge.status-pending { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .qp-badge.status-answered, .qp-badge.status-answered_by_pm { background: rgba(52, 211, 153, 0.2); color: #6ee7b7; }
+    .qp-badge.status-dismissed, .qp-badge.status-expired { background: rgba(148, 163, 184, 0.16); color: var(--muted); }
+    .qp-title { font-size: 13.5px; font-weight: 700; color: var(--text); line-height: 1.3; }
+    .qp-summary { font-size: 12px; color: var(--muted); line-height: 1.4; }
+    .qp-q { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+    .qp-qhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+    .qp-qtag {
+      font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 1px 6px;
+      border-radius: 4px; background: rgba(148, 163, 184, 0.16); color: var(--muted);
+    }
+    .qp-qtext { font-size: 13px; font-weight: 600; color: var(--text); }
+    .qp-qhint { font-size: 10.5px; color: var(--muted); margin-left: auto; }
+    .qp-opt {
+      display: flex; align-items: flex-start; gap: 8px; width: 100%; text-align: left;
+      padding: 8px 10px; border-radius: 9px; border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.72); color: var(--text); cursor: pointer;
+    }
+    .qp-opt.selected { border-color: #34d399; background: rgba(52, 211, 153, 0.12); }
+    .qp-mark {
+      width: 16px; height: 16px; flex-shrink: 0; margin-top: 1px;
+      display: inline-flex; align-items: center; justify-content: center;
+      border: 1.5px solid var(--muted); font-size: 10px; font-weight: 800; color: #052e16;
+    }
+    .qp-mark.single { border-radius: 999px; }
+    .qp-mark.multi { border-radius: 4px; }
+    .qp-mark.checked { border-color: #34d399; background: #34d399; }
+    .qp-opt-body { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+    .qp-opt-label { font-size: 13px; font-weight: 600; }
+    .qp-rec {
+      font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+      background: rgba(52, 211, 153, 0.18); color: #6ee7b7; margin-left: 6px;
+    }
+    .qp-opt-desc { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+    .qp-other-input {
+      width: 100%; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px;
+    }
+    .qp-actions { display: flex; gap: 8px; align-items: center; padding-top: 2px; }
+    .qp-submit {
+      background: #10b981; color: #022c22; border: none; border-radius: 9px;
+      padding: 7px 12px; font-size: 12.5px; font-weight: 700; cursor: pointer;
+    }
+    .qp-submit:disabled { opacity: 0.4; cursor: not-allowed; }
+    .qp-dismiss {
+      background: transparent; color: var(--muted); border: 1px solid var(--border);
+      border-radius: 9px; padding: 7px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .qp-err { font-size: 12px; color: #fca5a5; }
+    .qp-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .qp-chip {
+      font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 7px;
+      background: rgba(52, 211, 153, 0.16); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.3);
+    }
+    .qp-foot { font-size: 11px; color: var(--muted); border-top: 1px dashed var(--border); padding-top: 5px; }
   </style>
 </head>
 <body>
@@ -813,6 +890,334 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     </div>`;
   }
 
+  function applyQuestionPromptUpdate(prompt) {
+    if (!prompt || !prompt.prompt_id) return;
+    for (const entry of state.entries.values()) {
+      if (!Array.isArray(entry.widgets)) continue;
+      for (let i = 0; i < entry.widgets.length; i += 1) {
+        const w = entry.widgets[i];
+        if (w && w.widget === "question_prompt" && w.prompt_id === prompt.prompt_id) {
+          entry.widgets[i] = { widget: "question_prompt", ...prompt };
+        }
+      }
+    }
+    if (prompt.status !== "pending") {
+      state.pendingReplies = state.pendingReplies.filter(
+        (p) => !(p.question_prompt && p.question_prompt.prompt_id === prompt.prompt_id)
+      );
+    }
+    renderPending();
+    renderTimeline(false);
+  }
+
+  function renderQuestionPromptNode(prompt) {
+    const isPending = prompt.status === "pending";
+    const card = document.createElement("form");
+    card.className = `qp-card status-${prompt.status || "pending"} source-${prompt.source || "anvil_agent"}`;
+
+    const head = document.createElement("div");
+    head.className = "qp-head";
+    const src = document.createElement("span");
+    src.className = "qp-src";
+    const srcLabel = prompt.source === "builder_harness"
+      ? `${String(prompt.harness || "BUILDER").toUpperCase()}${prompt.project_id ? ` · ${prompt.project_id}` : ""}`
+      : (prompt.project_id ? `Anvil · ${prompt.project_id}` : "Anvil Question");
+    src.textContent = srcLabel;
+    const badge = document.createElement("span");
+    badge.className = `qp-badge status-${prompt.status || "pending"}`;
+    badge.textContent =
+      prompt.status === "pending" ? "Needs answer"
+      : prompt.status === "answered" ? "✓ Answered"
+      : prompt.status === "answered_by_pm" ? "✓ Answered by PM"
+      : prompt.status === "dismissed" ? "Dismissed"
+      : "Expired";
+    head.appendChild(src);
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    const title = document.createElement("div");
+    title.className = "qp-title";
+    title.textContent = prompt.title || "Question";
+    card.appendChild(title);
+
+    if (prompt.summary) {
+      const sum = document.createElement("div");
+      sum.className = "qp-summary";
+      sum.textContent = prompt.summary;
+      card.appendChild(sum);
+    }
+
+    const questions = Array.isArray(prompt.questions) ? prompt.questions : [];
+    const answersById = new Map();
+    for (const a of (prompt.answers || [])) {
+      if (a && a.question_id) answersById.set(a.question_id, a);
+    }
+
+    const selections = {};
+    const otherActive = {};
+    const otherText = {};
+    let busy = false;
+    const errEl = document.createElement("div");
+    errEl.className = "qp-err";
+    errEl.style.display = "none";
+
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "submit";
+    submitBtn.className = "qp-submit";
+    submitBtn.textContent = prompt.source === "builder_harness" ? "Send to builder" : "Submit answer";
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "qp-dismiss";
+    dismissBtn.textContent = "Dismiss";
+
+    const syncSubmitDisabled = () => {
+      let missing = 0;
+      for (const q of questions) {
+        const sel = selections[q.id] || [];
+        const txt = (otherText[q.id] || "").trim();
+        const useOther = (q.options || []).length === 0 || !!otherActive[q.id] || txt.length > 0;
+        if (sel.length === 0 && !(useOther && txt.length > 0)) missing += 1;
+      }
+      submitBtn.disabled = busy || missing > 0;
+      dismissBtn.disabled = busy;
+    };
+
+    const qContainers = [];
+    for (const q of questions) {
+      const qBox = document.createElement("div");
+      qBox.className = "qp-q";
+      const qHead = document.createElement("div");
+      qHead.className = "qp-qhead";
+      if (q.header) {
+        const tag = document.createElement("span");
+        tag.className = "qp-qtag";
+        tag.textContent = q.header;
+        qHead.appendChild(tag);
+      }
+      const qTxt = document.createElement("span");
+      qTxt.className = "qp-qtext";
+      qTxt.textContent = q.question;
+      qHead.appendChild(qTxt);
+      if (isPending) {
+        const hint = document.createElement("span");
+        hint.className = "qp-qhint";
+        hint.textContent = (q.options || []).length === 0
+          ? (q.is_secret ? "Secret" : "Text")
+          : (q.multi_select ? "Multi-select" : "Select one");
+        qHead.appendChild(hint);
+      }
+      qBox.appendChild(qHead);
+
+      if (isPending) {
+        const optButtons = [];
+        const otherInput = document.createElement("input");
+        otherInput.className = "qp-other-input";
+        otherInput.type = q.is_secret ? "password" : "text";
+        otherInput.placeholder = q.is_secret ? "Enter secret value…" : "Type your answer…";
+
+        const refreshQ = () => {
+          const sel = selections[q.id] || [];
+          for (const item of optButtons) {
+            const on = item.isOther ? !!otherActive[q.id] : sel.includes(item.label);
+            item.btn.classList.toggle("selected", on);
+            item.mark.classList.toggle("checked", on);
+            item.mark.textContent = on ? (q.multi_select ? "✓" : "●") : "";
+          }
+          const showInput = (q.options || []).length === 0 || !!otherActive[q.id];
+          otherInput.style.display = showInput ? "block" : "none";
+          syncSubmitDisabled();
+        };
+
+        for (const opt of (q.options || [])) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "qp-opt";
+          const mark = document.createElement("span");
+          mark.className = `qp-mark ${q.multi_select ? "multi" : "single"}`;
+          const body = document.createElement("span");
+          body.className = "qp-opt-body";
+          const top = document.createElement("span");
+          const lbl = document.createElement("span");
+          lbl.className = "qp-opt-label";
+          lbl.textContent = opt.label;
+          top.appendChild(lbl);
+          if (opt.recommended) {
+            const rec = document.createElement("span");
+            rec.className = "qp-rec";
+            rec.textContent = "Recommended";
+            top.appendChild(rec);
+          }
+          body.appendChild(top);
+          if (opt.description) {
+            const desc = document.createElement("span");
+            desc.className = "qp-opt-desc";
+            desc.textContent = opt.description;
+            body.appendChild(desc);
+          }
+          btn.appendChild(mark);
+          btn.appendChild(body);
+          btn.onclick = () => {
+            if (busy) return;
+            errEl.style.display = "none";
+            const cur = selections[q.id] || [];
+            if (q.multi_select) {
+              selections[q.id] = cur.includes(opt.label)
+                ? cur.filter((x) => x !== opt.label)
+                : [...cur, opt.label];
+            } else {
+              selections[q.id] = [opt.label];
+              otherActive[q.id] = false;
+            }
+            refreshQ();
+          };
+          optButtons.push({ btn, mark, label: opt.label, isOther: false });
+          qBox.appendChild(btn);
+        }
+
+        if (q.allow_other !== false || (q.options || []).length === 0) {
+          if ((q.options || []).length > 0) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "qp-opt";
+            const mark = document.createElement("span");
+            mark.className = `qp-mark ${q.multi_select ? "multi" : "single"}`;
+            const lbl = document.createElement("span");
+            lbl.className = "qp-opt-label";
+            lbl.textContent = "Other (custom answer)";
+            btn.appendChild(mark);
+            btn.appendChild(lbl);
+            btn.onclick = () => {
+              if (busy) return;
+              errEl.style.display = "none";
+              if (!q.multi_select) {
+                selections[q.id] = [];
+                otherActive[q.id] = true;
+              } else {
+                otherActive[q.id] = !otherActive[q.id];
+              }
+              refreshQ();
+              if (otherActive[q.id]) otherInput.focus();
+            };
+            optButtons.push({ btn, mark, label: "", isOther: true });
+            qBox.appendChild(btn);
+          }
+          otherInput.oninput = () => {
+            otherText[q.id] = otherInput.value;
+            if (!q.multi_select && otherInput.value.length > 0) {
+              selections[q.id] = [];
+              otherActive[q.id] = true;
+            }
+            refreshQ();
+          };
+          qBox.appendChild(otherInput);
+        }
+        qContainers.push(refreshQ);
+      } else {
+        const chips = document.createElement("div");
+        chips.className = "qp-chips";
+        const ans = answersById.get(q.id);
+        const vals = ans ? [...(ans.selected || []), ...(ans.other_text ? [ans.other_text] : [])] : [];
+        if (prompt.status === "dismissed" || prompt.status === "expired" || vals.length === 0) {
+          const muted = document.createElement("span");
+          muted.style.cssText = "font-size:12px;color:var(--muted);font-style:italic;";
+          muted.textContent = prompt.status === "dismissed" ? "Dismissed" : "Resolved";
+          chips.appendChild(muted);
+        } else {
+          for (const v of vals) {
+            const chip = document.createElement("span");
+            chip.className = "qp-chip";
+            chip.textContent = q.is_secret ? "••••••" : v;
+            chips.appendChild(chip);
+          }
+        }
+        qBox.appendChild(chips);
+      }
+      card.appendChild(qBox);
+    }
+
+    card.appendChild(errEl);
+
+    if (isPending) {
+      const actions = document.createElement("div");
+      actions.className = "qp-actions";
+      actions.appendChild(submitBtn);
+      actions.appendChild(dismissBtn);
+      card.appendChild(actions);
+      qContainers.forEach((fn) => fn());
+
+      card.onsubmit = async (ev) => {
+        ev.preventDefault();
+        if (busy) return;
+        const answers = questions.map((q) => {
+          const sel = selections[q.id] || [];
+          const txt = (otherText[q.id] || "").trim();
+          const useOther = (q.options || []).length === 0 || !!otherActive[q.id] || txt.length > 0;
+          return {
+            question_id: q.id,
+            selected: sel,
+            other_text: useOther && txt.length > 0 ? txt : null,
+          };
+        });
+        busy = true;
+        submitBtn.textContent = "Submitting…";
+        syncSubmitDisabled();
+        try {
+          const res = await fetch(
+            state.baseUrl.replace(/\/$/, "") + `/v1/chat/questions/${encodeURIComponent(prompt.prompt_id)}/answer`,
+            {
+              method: "POST",
+              headers: authHeaders(),
+              body: JSON.stringify({ answers, destination: prompt.destination || "local_chat" }),
+            }
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.prompt) applyQuestionPromptUpdate(data.prompt);
+        } catch (err) {
+          busy = false;
+          submitBtn.textContent = prompt.source === "builder_harness" ? "Send to builder" : "Submit answer";
+          errEl.textContent = String(err.message || err);
+          errEl.style.display = "block";
+          syncSubmitDisabled();
+        }
+      };
+
+      dismissBtn.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        dismissBtn.textContent = "Dismissing…";
+        syncSubmitDisabled();
+        try {
+          const res = await fetch(
+            state.baseUrl.replace(/\/$/, "") + `/v1/chat/questions/${encodeURIComponent(prompt.prompt_id)}/dismiss`,
+            {
+              method: "POST",
+              headers: authHeaders(),
+              body: JSON.stringify({ reason: "Dismissed from mobile web" }),
+            }
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.prompt) applyQuestionPromptUpdate(data.prompt);
+        } catch (err) {
+          busy = false;
+          dismissBtn.textContent = "Dismiss";
+          errEl.textContent = String(err.message || err);
+          errEl.style.display = "block";
+          syncSubmitDisabled();
+        }
+      };
+    } else if (prompt.resolved_by) {
+      const foot = document.createElement("div");
+      foot.className = "qp-foot";
+      foot.textContent = `Resolved by ${prompt.resolved_by}`;
+      card.appendChild(foot);
+    }
+
+    return card;
+  }
+
   function upsertEntry(entry) {
     // Reconcile optimistic send by idempotency_key or message_id
     if (entry.idempotency_key) {
@@ -855,7 +1260,13 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       if (isUser) {
         bubble.textContent = m.content;
       } else {
-        bubble.innerHTML = renderMarkdown(m.content) + (m.widgets || []).map(renderWidget).join("");
+        const widgets = Array.isArray(m.widgets) ? m.widgets : [];
+        bubble.innerHTML = renderMarkdown(m.content) + widgets.map(renderWidget).join("");
+        for (const w of widgets) {
+          if (w && w.widget === "question_prompt") {
+            bubble.appendChild(renderQuestionPromptNode(w));
+          }
+        }
       }
       row.appendChild(bubble);
 
@@ -890,7 +1301,17 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   function renderPending() {
     const bar = $("pending-bar");
     bar.innerHTML = "";
-    const open = state.pendingReplies.filter((p) => !p.resolved);
+    const inlineOpenIds = new Set();
+    for (const entry of state.entries.values()) {
+      for (const w of (entry.widgets || [])) {
+        if (w && w.widget === "question_prompt" && w.status === "pending") {
+          inlineOpenIds.add(w.prompt_id);
+        }
+      }
+    }
+    const open = state.pendingReplies.filter(
+      (p) => !p.resolved && !(p.question_prompt && inlineOpenIds.has(p.question_prompt.prompt_id))
+    );
     bar.classList.toggle("show", open.length > 0);
     for (const p of open) {
       const card = document.createElement("div");
@@ -1205,6 +1626,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     } else if (ev.event === "pending_reply_resolved") {
       state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== ev.message_id);
       renderPending();
+    } else if (ev.event === "question_prompt_updated") {
+      if (ev.prompt) applyQuestionPromptUpdate(ev.prompt);
     } else if (ev.event === "ops_code_started") {
       const key = `${ev.exec_id}:${ev.target_node_id}`;
       state.opsRuns.set(key, {

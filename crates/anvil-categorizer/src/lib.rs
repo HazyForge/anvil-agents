@@ -43,9 +43,10 @@ pub use outbound::{
     OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, OutboundComposeContext,
     OutboundComposer, OutboundDelivery, OutboundDeliveryMode, OutboundDeliveryTelemetry,
     OutboundDestination, OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher,
-    PmQuestionProvenance, ProjectQueueReceiptWidget, QueueReceiptItem, QueueReceiptStatus,
-    ReceiptActionKind, ReceiptLedgerEntry, StackReceiptHint, StackReceiptVerifier,
-    StrictOutboundCompose, StrictReceiptDraft, VerifiedProjectStackInfo, VerifiedReceiptAnchor,
+    PmQuestionProvenance, ProjectQueueReceiptWidget, QuestionAnswerWidget, QuestionOptionWidget,
+    QuestionPromptWidget, QueueReceiptItem, QueueReceiptStatus, ReceiptActionKind,
+    ReceiptLedgerEntry, StackReceiptHint, StackReceiptVerifier, StrictOutboundCompose,
+    StrictReceiptDraft, StructuredQuestionWidget, VerifiedProjectStackInfo, VerifiedReceiptAnchor,
     sanitize_plain_text,
 };
 pub use pipeline::{BurstPipeline, OpenPmQuestion, detect_open_pm_question};
@@ -59,7 +60,8 @@ pub use project_organizer::{
 };
 pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 pub use responder::{
-    HarnessResponder, format_archive_search_hits, render_archived_chats_index,
+    HarnessResponder, format_archive_search_hits, parse_clarification_response,
+    parse_structured_questions_from_json, render_archived_chats_index,
     search_past_chats_tool_spec,
 };
 pub use system_ops::{SystemOpsAgent, SystemOpsOutput, SystemOpsRequest};

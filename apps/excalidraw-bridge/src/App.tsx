@@ -15,7 +15,7 @@ import {
   BrowserHandoffModal,
   upsertBrowserHandoff,
 } from "./BrowserHandoffPanel";
-import { ChatWidgetList, parseChatWidgets } from "./ChatWidgets";
+import { ChatWidgetList, parseChatWidgets, parseQuestionPromptObject } from "./ChatWidgets";
 import { ContextsPanel } from "./ContextsPanel";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { GoalsPanel } from "./GoalsPanel";
@@ -53,6 +53,8 @@ import type {
   OutboundDeliveryTelemetry,
   PartCatalogEntry,
   ProfileCatalogDto,
+  QuestionAnswer,
+  QuestionPromptWidget,
   RecordedSimulation,
   RenderScene,
   RouteDecisionViz,
@@ -793,6 +795,36 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
       return {
         badge,
         detail: `${pid} · ${label} (${reason}) → DOCK${tail ? ` · ${tail.slice(0, 96)}` : ""}`,
+        color,
+      };
+    }
+    case "question_prompt_updated": {
+      const promptObj =
+        ev.prompt && typeof ev.prompt === "object"
+          ? (ev.prompt as Record<string, unknown>)
+          : {};
+      const status = String(promptObj.status ?? "pending").toLowerCase();
+      const title = String(promptObj.title ?? "Question");
+      const harness = typeof promptObj.harness === "string" ? promptObj.harness : "";
+      const badge =
+        status === "pending"
+          ? harness
+            ? `${harness.toUpperCase()} · ASK`
+            : "QUESTION · ASK"
+          : status === "answered_by_pm"
+            ? "QUESTION · PM"
+            : status === "answered"
+              ? "QUESTION · ANS"
+              : "QUESTION · CLOSED";
+      const color =
+        status === "pending"
+          ? "#d97706"
+          : status === "answered" || status === "answered_by_pm"
+            ? "#15803d"
+            : "#64748b";
+      return {
+        badge,
+        detail: `${title} (${status})`,
         color,
       };
     }
@@ -1645,6 +1677,28 @@ export default function App() {
   const [liveGoalDispatchStatuses, setLiveGoalDispatchStatuses] = useState<
     Record<string, GoalDispatchStatus>
   >({});
+  const [localQuestionPromptOverrides, setLocalQuestionPromptOverrides] = useState<
+    Record<string, QuestionPromptWidget>
+  >({});
+  const liveQuestionPrompts = useMemo(() => {
+    const out: Record<string, QuestionPromptWidget> = {};
+    const limit = timelineCursor > 0 ? Math.min(timelineCursor, timelineEvents.length) : timelineEvents.length;
+    for (let i = 0; i < limit; i += 1) {
+      const ev = timelineEvents[i];
+      if (ev.type === "question_prompt_updated" && ev.prompt) {
+        const parsed = parseQuestionPromptObject(ev.prompt);
+        if (parsed) {
+          out[parsed.prompt_id] = parsed;
+        }
+      }
+    }
+    for (const [pid, override] of Object.entries(localQuestionPromptOverrides)) {
+      if (!out[pid] || out[pid].status === "pending") {
+        out[pid] = override;
+      }
+    }
+    return out;
+  }, [timelineEvents, timelineCursor, localQuestionPromptOverrides]);
 
   const applyGoalsOverviewState = useCallback((ov: GoalDirectorOverviewDto) => {
     setActiveGoalsCount(ov.goals.filter((g) => g.status === "active").length);
@@ -2694,6 +2748,7 @@ export default function App() {
             setLlmStatus(msg.llm_status);
             setEventFeed([]);
             setChatMessages([]);
+            setLocalQuestionPromptOverrides({});
             setActiveChatDestination("local_chat");
             setChatStacks([]);
             setArchiveSearchHits([]);
@@ -5684,6 +5739,7 @@ export default function App() {
                                   <ChatWidgetList
                                     widgets={m.widgets}
                                     liveGoalDispatchStatuses={liveGoalDispatchStatuses}
+                                    liveQuestionPrompts={liveQuestionPrompts}
                                     onVetoGoalDispatch={async (dispatchId) => {
                                       await bridgeApi.vetoGoalDispatch(
                                         dispatchId,
@@ -5696,6 +5752,45 @@ export default function App() {
                                       await bridgeApi.executeGoalDispatchNow(dispatchId);
                                       setGoalsRefreshNonce((n) => n + 1);
                                       showToast("Started Goal Director run immediately");
+                                    }}
+                                    onAnswerQuestion={async (
+                                      promptId: string,
+                                      answers: QuestionAnswer[]
+                                    ) => {
+                                      const res = await bridgeApi.answerQuestion(
+                                        promptId,
+                                        answers,
+                                        m.destination ?? activeChatDestination
+                                      );
+                                      if (res?.prompt) {
+                                        const parsed = parseQuestionPromptObject(res.prompt);
+                                        if (parsed) {
+                                          setLocalQuestionPromptOverrides((prev) => ({
+                                            ...prev,
+                                            [parsed.prompt_id]: parsed,
+                                          }));
+                                        }
+                                      }
+                                      showToast("Answer submitted");
+                                    }}
+                                    onDismissQuestion={async (
+                                      promptId: string,
+                                      reason?: string
+                                    ) => {
+                                      const res = await bridgeApi.dismissQuestion(
+                                        promptId,
+                                        reason
+                                      );
+                                      if (res?.prompt) {
+                                        const parsed = parseQuestionPromptObject(res.prompt);
+                                        if (parsed) {
+                                          setLocalQuestionPromptOverrides((prev) => ({
+                                            ...prev,
+                                            [parsed.prompt_id]: parsed,
+                                          }));
+                                        }
+                                      }
+                                      showToast("Question dismissed");
                                     }}
                                   />
                                 )}

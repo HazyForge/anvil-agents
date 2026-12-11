@@ -7,7 +7,8 @@ use anvil_protocol::{
     ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClientSurface, ClusterResourcesSnapshot,
     ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor,
     GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem, PmInboxItemDto,
-    ProfileCatalogDto, ProjectOverviewDto, SubscriptionQuotasSnapshot, WorkspaceHostStatus,
+    ProfileCatalogDto, ProjectOverviewDto, QuestionPromptDto, SubscriptionQuotasSnapshot,
+    WorkspaceHostStatus,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -446,6 +447,53 @@ impl DesktopStateStore {
         self.pending_replies.remove(message_id);
     }
 
+    pub fn apply_question_prompt_update(&mut self, destination: &str, prompt: QuestionPromptDto) {
+        let prompt_id = prompt.prompt_id.clone();
+        let mut updated_any = false;
+        if let Some(tl) = self.timelines.get_mut(destination) {
+            for msg in tl.messages_by_id.values_mut() {
+                for w in &mut msg.widgets {
+                    if let ChatWidgetDto::QuestionPrompt(existing) = w
+                        && existing.prompt_id == prompt_id
+                    {
+                        *existing = prompt.clone();
+                        updated_any = true;
+                    }
+                }
+            }
+        }
+        if !updated_any {
+            for tl in self.timelines.values_mut() {
+                for msg in tl.messages_by_id.values_mut() {
+                    for w in &mut msg.widgets {
+                        if let ChatWidgetDto::QuestionPrompt(existing) = w
+                            && existing.prompt_id == prompt_id
+                        {
+                            *existing = prompt.clone();
+                        }
+                    }
+                }
+            }
+        }
+        if !prompt.status.is_open() {
+            self.pending_replies.retain(|_, item| {
+                item.question_prompt
+                    .as_ref()
+                    .is_none_or(|qp| qp.prompt_id != prompt_id)
+            });
+        } else {
+            for item in self.pending_replies.values_mut() {
+                if item
+                    .question_prompt
+                    .as_ref()
+                    .is_some_and(|qp| qp.prompt_id == prompt_id)
+                {
+                    item.question_prompt = Some(prompt.clone());
+                }
+            }
+        }
+    }
+
     pub fn set_projects(&mut self, projects: Vec<ProjectOverviewDto>) {
         self.projects.clear();
         for p in projects {
@@ -628,6 +676,10 @@ impl DesktopStateStore {
                 requires_reply,
                 ..
             } => {
+                let question_prompt = widgets.iter().find_map(|w| match w {
+                    ChatWidgetDto::QuestionPrompt(p) => Some(p.clone()),
+                    _ => None,
+                });
                 let tl = self.timelines.entry(destination.clone()).or_default();
                 tl.activity = ChatActivityState::Idle;
                 tl.messages_by_id.insert(
@@ -659,9 +711,24 @@ impl DesktopStateStore {
 
                 if requires_reply {
                     let first_item = items.iter().find(|i| i.requires_reply).or(items.first());
-                    let title = first_item.and_then(|i| i.title.clone());
-                    let question = first_item.and_then(|i| i.question.clone());
-                    let choices = first_item.map(|i| i.choices.clone()).unwrap_or_default();
+                    let title = first_item
+                        .and_then(|i| i.title.clone())
+                        .or_else(|| question_prompt.as_ref().map(|q| q.title.clone()));
+                    let question = first_item.and_then(|i| i.question.clone()).or_else(|| {
+                        question_prompt
+                            .as_ref()
+                            .and_then(|q| q.questions.first().map(|sq| sq.question.clone()))
+                    });
+                    let choices = first_item
+                        .map(|i| i.choices.clone())
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| {
+                            question_prompt
+                                .as_ref()
+                                .and_then(|q| q.questions.first())
+                                .map(|sq| sq.options.iter().map(|o| o.label.clone()).collect())
+                                .unwrap_or_default()
+                        });
                     let kind = first_item
                         .map(|i| i.kind.clone())
                         .unwrap_or_else(|| lane.clone());
@@ -677,6 +744,7 @@ impl DesktopStateStore {
                             content: content.clone(),
                             question: question.clone(),
                             choices,
+                            question_prompt,
                             created_at: env.timestamp,
                             resolved: false,
                         },
@@ -714,6 +782,12 @@ impl DesktopStateStore {
             }
             DaemonEvent::PendingReplyResolved { message_id, .. } => {
                 self.pending_replies.remove(&message_id);
+            }
+            DaemonEvent::QuestionPromptUpdated {
+                destination,
+                prompt,
+            } => {
+                self.apply_question_prompt_update(&destination, prompt);
             }
             DaemonEvent::ProjectUpserted {
                 project_id,

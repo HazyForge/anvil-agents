@@ -29,6 +29,8 @@ import type {
   ProfileSeedMode,
   ProjectMetaSnapshot,
   ProjectPropertiesSnapshot,
+  QuestionAnswer,
+  QuestionPromptWidget,
   RecordedSimulation,
   RuntimeProfileDto,
   RuntimeSnapshotDto,
@@ -643,5 +645,22 @@ export const bridgeApi = {
     }),
   getDailyUsageAnalytics: (days = 7) =>
     getJson<{ ok: boolean; analytics: DailyUsageAnalyticsDto }>(`/api/usage/daily?days=${days}`),
+  listQuestionPrompts: (destination?: string, includeResolved = false) => {
+    const params = new URLSearchParams();
+    if (destination) params.set("destination", destination);
+    if (includeResolved) params.set("include_resolved", "true");
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return getJson<{ ok: boolean; prompts: QuestionPromptWidget[] }>(`/api/questions${qs}`);
+  },
+  answerQuestion: (promptId: string, answers: QuestionAnswer[], destination?: string) =>
+    postJson<{ ok: boolean; prompt: QuestionPromptWidget }>(
+      `/api/questions/${encodeURIComponent(promptId)}/answer`,
+      { answers, destination }
+    ),
+  dismissQuestion: (promptId: string, reason?: string) =>
+    postJson<{ ok: boolean; prompt: QuestionPromptWidget }>(
+      `/api/questions/${encodeURIComponent(promptId)}/dismiss`,
+      { reason }
+    ),
   reset: () => postJson("/api/reset"),
 };

@@ -25,8 +25,9 @@ use crate::skills::{
     BuilderLaunchScope, stage_codex_ephemeral_isolated_home, stage_codex_isolated_home,
 };
 use crate::types::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
-    WorkspaceCheckResult, WorkspaceEvidence,
+    BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
+    DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot, WorkspaceCheckResult,
+    WorkspaceEvidence,
 };
 use crate::workspace::{
     init_local_git_workspace, inspect_local_workspace_diff, resolve_cli_binary,
@@ -35,10 +36,26 @@ use crate::workspace::{
 
 pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
 
+#[derive(Debug, Clone)]
+enum PendingCodexInputKind {
+    ToolRequestUserInput,
+    McpFormElicitation {
+        field_keys: Vec<String>,
+        multi_select_keys: std::collections::HashSet<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingCodexInput {
+    jsonrpc_id: Value,
+    kind: PendingCodexInputKind,
+}
+
 struct ManagedCodexProcess {
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     launch_scope: BuilderLaunchScope,
     reader_task: tokio::task::JoinHandle<()>,
@@ -573,6 +590,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         let stdin_arc = Arc::new(Mutex::new(stdin));
         let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let req_seq = Arc::new(AtomicU64::new(0));
         let initial_contract = self.read_contract_if_present(project_id).await;
 
@@ -589,6 +608,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             worker_id: self.worker_id.clone(),
             stdin: Arc::clone(&stdin_arc),
             pending_rpc: Arc::clone(&pending_rpc),
+            pending_user_input: Arc::clone(&pending_user_input),
             req_seq: Arc::clone(&req_seq),
             state: Arc::clone(&state),
             events_tx: self.events_tx.clone(),
@@ -618,6 +638,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             child: Mutex::new(child),
             stdin: stdin_arc,
             pending_rpc,
+            pending_user_input,
             state: Arc::clone(&state),
             launch_scope: desired_scope.clone(),
             reader_task,
@@ -634,6 +655,9 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                         "name": "anvil-agents",
                         "title": "Anvil Agents Project Floor",
                         "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "capabilities": {
+                        "experimentalApi": true
                     }
                 }),
             )
@@ -850,6 +874,78 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 }
             }
         }
+    }
+
+    async fn respond_to_user_input(
+        &self,
+        project_id: &ProjectId,
+        request_id: &str,
+        resolution: BuilderUserInputResolution,
+    ) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let pending = proc_handle
+            .pending_user_input
+            .lock()
+            .await
+            .remove(request_id)
+            .ok_or_else(|| {
+                WorkerError::Process(format!(
+                    "no pending codex user-input request `{request_id}` on project `{project_id}`"
+                ))
+            })?;
+
+        let cancelled = matches!(resolution, BuilderUserInputResolution::Cancelled { .. });
+        let reply = build_codex_user_input_reply(&pending, &resolution);
+        let mut payload = serde_json::to_string(&reply)?;
+        payload.push('\n');
+        {
+            let mut stdin = proc_handle.stdin.lock().await;
+            stdin
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|e| WorkerError::Process(format!("codex write user input reply failed: {e}")))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| WorkerError::Process(format!("codex flush user input reply failed: {e}")))?;
+        }
+
+        let thread_id = {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(if cancelled {
+                format!("user input `{request_id}` cancelled")
+            } else {
+                format!("user input `{request_id}` answered")
+            });
+            st.thread_id.clone()
+        };
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Codex,
+            event_type: "anvil_user_input_response".to_string(),
+            summary: if cancelled {
+                format!("cancelled user input `{request_id}`")
+            } else {
+                format!("answered user input `{request_id}`")
+            },
+            raw_json: reply.to_string(),
+        });
+        let _ = self.events_tx.send(CanonicalThreadEvent::UserInputResolved {
+            project_id: project_id.clone(),
+            thread_id,
+            request_id: request_id.to_string(),
+            cancelled,
+        });
+        Ok(())
     }
 
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
@@ -1384,10 +1480,294 @@ struct CodexReaderCtx {
     worker_id: WorkerId,
     stdin: Arc<Mutex<ChildStdin>>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
     req_seq: Arc<AtomicU64>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+}
+
+/// Pure parser turning a Codex `item/tool/requestUserInput` or `mcpServer/elicitation/request`
+/// JSON-RPC server request into canonical [`BuilderQuestionItem`]s.
+pub fn parse_codex_user_input_request(val: &Value) -> Option<(String, Vec<BuilderQuestionItem>)> {
+    parse_codex_user_input_request_internal(val).map(|(title, questions, _)| (title, questions))
+}
+
+fn parse_codex_user_input_request_internal(
+    val: &Value,
+) -> Option<(String, Vec<BuilderQuestionItem>, PendingCodexInputKind)> {
+    let method = val.get("method").and_then(|v| v.as_str())?;
+    let params = val.get("params")?;
+    match method {
+        "item/tool/requestUserInput" => {
+            let raw_qs = params.get("questions")?.as_array()?;
+            let mut questions = Vec::new();
+            for (idx, q) in raw_qs.iter().enumerate() {
+                let id = q
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("q{}", idx + 1));
+                let question = q
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_string();
+                let header = q
+                    .get("header")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let is_other = q.get("isOther").and_then(|v| v.as_bool()).unwrap_or(true);
+                let is_secret = q.get("isSecret").and_then(|v| v.as_bool()).unwrap_or(false);
+                let options: Vec<BuilderQuestionOption> = q
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|opt| {
+                                let label = opt
+                                    .get("label")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())?
+                                    .to_string();
+                                let description = opt
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                let recommended = label.to_ascii_lowercase().contains("(recommended)");
+                                Some(BuilderQuestionOption {
+                                    label,
+                                    description,
+                                    recommended,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let allow_other = is_other || options.is_empty();
+                questions.push(BuilderQuestionItem {
+                    id,
+                    header,
+                    question,
+                    options,
+                    multi_select: false,
+                    allow_other,
+                    is_secret,
+                });
+            }
+            if questions.is_empty() {
+                return None;
+            }
+            let title = questions
+                .first()
+                .and_then(|q| q.header.clone())
+                .unwrap_or_else(|| "Codex needs your input".to_string());
+            Some((title, questions, PendingCodexInputKind::ToolRequestUserInput))
+        }
+        "mcpServer/elicitation/request" => {
+            let mode = params.get("mode").and_then(|v| v.as_str())?;
+            if mode != "form" {
+                return None;
+            }
+            let server = params
+                .get("serverName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MCP server");
+            let message = params
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Input requested");
+            let props = params
+                .get("requestedSchema")
+                .and_then(|s| s.get("properties"))
+                .and_then(|p| p.as_object())?;
+            let mut questions = Vec::new();
+            let mut field_keys = Vec::new();
+            let mut multi_select_keys = std::collections::HashSet::new();
+            for (key, schema) in props {
+                let stype = schema.get("type").and_then(|v| v.as_str()).unwrap_or("string");
+                let label = schema
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(key.as_str());
+                let desc = schema.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let q_text = if desc.is_empty() {
+                    format!("{message} — {label}")
+                } else {
+                    format!("{label}: {desc}")
+                };
+                let (options, multi_select) = if stype == "array" {
+                    let mut opts = Vec::new();
+                    if let Some(items) = schema.get("items") {
+                        if let Some(any_of) = items.get("anyOf").and_then(|v| v.as_array()) {
+                            for entry in any_of {
+                                if let Some(c) = entry.get("const").and_then(|v| v.as_str()) {
+                                    let t = entry.get("title").and_then(|v| v.as_str()).unwrap_or(c);
+                                    opts.push(BuilderQuestionOption {
+                                        label: t.to_string(),
+                                        description: (t != c).then(|| c.to_string()),
+                                        recommended: false,
+                                    });
+                                }
+                            }
+                        } else if let Some(en) = items.get("enum").and_then(|v| v.as_array()) {
+                            for entry in en {
+                                if let Some(s) = entry.as_str() {
+                                    opts.push(BuilderQuestionOption {
+                                        label: s.to_string(),
+                                        description: None,
+                                        recommended: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    multi_select_keys.insert(key.clone());
+                    (opts, true)
+                } else if stype == "boolean" {
+                    (
+                        vec![
+                            BuilderQuestionOption {
+                                label: "Yes".to_string(),
+                                description: None,
+                                recommended: false,
+                            },
+                            BuilderQuestionOption {
+                                label: "No".to_string(),
+                                description: None,
+                                recommended: false,
+                            },
+                        ],
+                        false,
+                    )
+                } else if let Some(one_of) = schema.get("oneOf").and_then(|v| v.as_array()) {
+                    let opts = one_of
+                        .iter()
+                        .filter_map(|entry| {
+                            let c = entry.get("const").and_then(|v| v.as_str())?;
+                            let t = entry.get("title").and_then(|v| v.as_str()).unwrap_or(c);
+                            Some(BuilderQuestionOption {
+                                label: t.to_string(),
+                                description: (t != c).then(|| c.to_string()),
+                                recommended: false,
+                            })
+                        })
+                        .collect();
+                    (opts, false)
+                } else if let Some(en) = schema.get("enum").and_then(|v| v.as_array()) {
+                    let opts = en
+                        .iter()
+                        .filter_map(|entry| {
+                            entry.as_str().map(|s| BuilderQuestionOption {
+                                label: s.to_string(),
+                                description: None,
+                                recommended: false,
+                            })
+                        })
+                        .collect();
+                    (opts, false)
+                } else {
+                    (Vec::new(), false)
+                };
+                field_keys.push(key.clone());
+                let allow_other = options.is_empty();
+                questions.push(BuilderQuestionItem {
+                    id: key.clone(),
+                    header: Some(label.to_string()),
+                    question: q_text,
+                    options,
+                    multi_select,
+                    allow_other,
+                    is_secret: false,
+                });
+            }
+            if questions.is_empty() {
+                return None;
+            }
+            Some((
+                format!("{server}: {message}"),
+                questions,
+                PendingCodexInputKind::McpFormElicitation {
+                    field_keys,
+                    multi_select_keys,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn build_codex_user_input_reply(
+    pending: &PendingCodexInput,
+    resolution: &BuilderUserInputResolution,
+) -> Value {
+    match (&pending.kind, resolution) {
+        (PendingCodexInputKind::ToolRequestUserInput, BuilderUserInputResolution::Answered { answers }) => {
+            let mut map = serde_json::Map::new();
+            for ans in answers {
+                map.insert(
+                    ans.question_id.clone(),
+                    json!({ "answers": ans.answers }),
+                );
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": pending.jsonrpc_id,
+                "result": { "answers": map }
+            })
+        }
+        (PendingCodexInputKind::ToolRequestUserInput, BuilderUserInputResolution::Cancelled { .. }) => {
+            json!({
+                "jsonrpc": "2.0",
+                "id": pending.jsonrpc_id,
+                "result": { "answers": {} }
+            })
+        }
+        (
+            PendingCodexInputKind::McpFormElicitation {
+                field_keys,
+                multi_select_keys,
+            },
+            BuilderUserInputResolution::Answered { answers },
+        ) => {
+            let mut content = serde_json::Map::new();
+            for ans in answers {
+                if !field_keys.contains(&ans.question_id) {
+                    continue;
+                }
+                if multi_select_keys.contains(&ans.question_id) {
+                    content.insert(ans.question_id.clone(), json!(ans.answers));
+                } else if let Some(first) = ans.answers.first() {
+                    let val = match first.to_ascii_lowercase().as_str() {
+                        "yes" | "true" => json!(true),
+                        "no" | "false" => json!(false),
+                        _ => json!(first),
+                    };
+                    content.insert(ans.question_id.clone(), val);
+                }
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": pending.jsonrpc_id,
+                "result": { "action": "accept", "content": content }
+            })
+        }
+        (PendingCodexInputKind::McpFormElicitation { .. }, BuilderUserInputResolution::Cancelled { .. }) => {
+            json!({
+                "jsonrpc": "2.0",
+                "id": pending.jsonrpc_id,
+                "result": { "action": "decline" }
+            })
+        }
+    }
 }
 
 fn spawn_codex_stdout_reader(
@@ -1438,8 +1818,46 @@ fn spawn_codex_stdout_reader(
                 continue;
             }
 
-            // 2. Unexpected Server Request (`id` AND `method` both present): reply safely so Codex never deadlocks.
+            // 2. Server Request (`id` AND `method` both present): proxy user-input/elicitation prompts
+            //    to Anvil's PM/Chat pipeline, auto-accept approvals, and safely reject unknown methods.
             if let (Some(req_id), Some(method)) = (val.get("id"), val.get("method").and_then(|v| v.as_str())) {
+                if let Some((title, questions, kind)) = parse_codex_user_input_request_internal(&val) {
+                    let item_part = val
+                        .get("params")
+                        .and_then(|p| p.get("itemId"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("req");
+                    let id_str = req_id
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| req_id.to_string());
+                    let request_id = format!("codex-ui-{item_part}-{id_str}");
+                    ctx.pending_user_input.lock().await.insert(
+                        request_id.clone(),
+                        PendingCodexInput {
+                            jsonrpc_id: req_id.clone(),
+                            kind,
+                        },
+                    );
+                    {
+                        let mut st = ctx.state.write().await;
+                        st.push_note(format!(
+                            "awaiting user input ({}): {}",
+                            questions.len(),
+                            truncate_line(&title, 140)
+                        ));
+                    }
+                    let _ = ctx.events_tx.send(CanonicalThreadEvent::UserInputRequested {
+                        project_id: ctx.project_id.clone(),
+                        thread_id: thread_id.clone(),
+                        worker_id: ctx.worker_id.clone(),
+                        harness_kind: HarnessKind::Codex,
+                        request_id,
+                        title,
+                        questions,
+                    });
+                    continue;
+                }
                 let reply = if method.contains("Approval") || method.contains("requestApproval") {
                     json!({
                         "jsonrpc": "2.0",

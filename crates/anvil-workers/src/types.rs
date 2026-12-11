@@ -24,6 +24,58 @@ impl DispatchMode {
     }
 }
 
+/// One selectable option inside a live mid-turn user-input request from a builder harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderQuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// One structured question emitted by a paused builder harness (`codex`, `claude`, `pi`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderQuestionItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<BuilderQuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_builder_allow_other")]
+    pub allow_other: bool,
+    #[serde(default)]
+    pub is_secret: bool,
+}
+
+fn default_builder_allow_other() -> bool {
+    true
+}
+
+/// One answered question passed back to a waiting builder harness subprocess.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderQuestionAnswer {
+    pub question_id: String,
+    #[serde(default)]
+    pub answers: Vec<String>,
+}
+
+/// Resolution written back to a paused builder harness waiting for interactive user input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BuilderUserInputResolution {
+    Answered {
+        answers: Vec<BuilderQuestionAnswer>,
+    },
+    Cancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
 /// Harness-agnostic canonical stream of builder activity emitted at zero LLM cost.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -94,6 +146,24 @@ pub enum CanonicalThreadEvent {
         #[serde(default)]
         cached_input_tokens: u64,
     },
+    /// Emitted when a builder harness pauses mid-turn awaiting structured user/PM input
+    /// (e.g. Codex `item/tool/requestUserInput`, Claude `AskUserQuestion`, Pi `extension_ui_request`).
+    UserInputRequested {
+        project_id: ProjectId,
+        thread_id: String,
+        worker_id: WorkerId,
+        harness_kind: HarnessKind,
+        request_id: String,
+        title: String,
+        questions: Vec<BuilderQuestionItem>,
+    },
+    /// Emitted when a pending builder user-input request is answered or cancelled.
+    UserInputResolved {
+        project_id: ProjectId,
+        thread_id: String,
+        request_id: String,
+        cancelled: bool,
+    },
     Error {
         project_id: ProjectId,
         thread_id: String,
@@ -113,6 +183,8 @@ impl CanonicalThreadEvent {
             | Self::QueueUpdated { project_id, .. }
             | Self::AgentSettled { project_id, .. }
             | Self::TokenUsageReported { project_id, .. }
+            | Self::UserInputRequested { project_id, .. }
+            | Self::UserInputResolved { project_id, .. }
             | Self::Error { project_id, .. } => project_id,
         }
     }

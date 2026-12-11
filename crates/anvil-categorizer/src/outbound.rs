@@ -43,7 +43,8 @@ Strict rules:
    - For `verified_status="completed"` anchors, ALWAYS emit the completion receipt closing out the task (even when `is_update=true` supersedes the earlier queued receipt).
    - When an anchor lists multiple parallel, queued, or completed `tasks`, make sure `goal` and `understood` reflect ALL of those tasks together (not just one of them).
    - For minor steering/amendment updates (`verified_status="updated"`, `is_update=true`) where a card would add noise, prefer concise plain text with `"receipts": []` unless scope materially changed.
-   - Never contradict an anchor's verified status or next step."#;
+   - Never contradict an anchor's verified status or next step.
+7. When an item carries an attached interactive `question_prompt` option card, write a brief 1–2 sentence lead-in framing the decision—do NOT duplicate every option bullet in prose because the interactive choice card renders right underneath."#;
 
 /// Typed classification for an outbound update published onto the shared [`OutboundChatBus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,12 +401,82 @@ pub struct GoalDispatchNoticeWidget {
     pub reset_countdown_label: Option<String>,
 }
 
+/// One selectable option inside an inline interactive question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOptionWidget {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// One structured question inside an inline interactive question card (supports single-select,
+/// multi-select, custom "Other" text input, and optional secret masking).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredQuestionWidget {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOptionWidget>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_true")]
+    pub allow_other: bool,
+    #[serde(default)]
+    pub is_secret: bool,
+}
+
+/// Submitted answer for one question inside a [`QuestionPromptWidget`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswerWidget {
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_text: Option<String>,
+}
+
+/// Inline interactive single-choice / multi-choice / multi-question card attached to an outbound message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionPromptWidget {
+    pub prompt_id: String,
+    /// `"anvil_agent"` or `"builder_harness"`.
+    pub source: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub questions: Vec<StructuredQuestionWidget>,
+    /// `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, or `"expired"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<QuestionAnswerWidget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
 /// Strictly typed outbound Chat widget union (pure inert data—zero executable UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatWidget {
     ProjectQueueReceipt(ProjectQueueReceiptWidget),
     GoalDispatchNotice(GoalDispatchNoticeWidget),
+    QuestionPrompt(QuestionPromptWidget),
 }
 
 /// Server-only dedup & goal-memory record persisted in `StoredMessage.metadata["receipt_ledger"]`.
@@ -1549,6 +1620,15 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
             if !item.facts.choices.is_empty() {
                 prompt.push_str(&format!("   choices: {}\n", item.facts.choices.join(" | ")));
             }
+            for w in &item.attached_widgets {
+                if let ChatWidget::QuestionPrompt(qp) = w {
+                    prompt.push_str(&format!(
+                        "   attached_question_card: \"{}\" ({} question(s) rendered interactively below)\n",
+                        qp.title,
+                        qp.questions.len()
+                    ));
+                }
+            }
         } else if !item.content.trim().is_empty() {
             // Untrusted raw note from legacy/uninstructed caller — must be rewritten cleanly.
             prompt.push_str(&format!("   unstructured_note: {}\n", item.content.trim()));
@@ -2307,6 +2387,20 @@ fn extract_pm_question_provenance(
                     Some(parts.join(" · "))
                 }
             });
+        let mut choices = item.facts.choices.clone();
+        let mut question_id = item.facts.question_id.clone();
+        for w in &item.attached_widgets {
+            if let ChatWidget::QuestionPrompt(qp) = w {
+                if question_id.is_none() {
+                    question_id = Some(qp.prompt_id.clone());
+                }
+                if choices.is_empty()
+                    && let Some(first_q) = qp.questions.first()
+                {
+                    choices = first_q.options.iter().map(|o| o.label.clone()).collect();
+                }
+            }
+        }
         pm_questions.push(PmQuestionProvenance {
             project_id: pid.to_string(),
             source: item.source_component.clone(),
@@ -2314,8 +2408,8 @@ fn extract_pm_question_provenance(
             title: item.title.clone(),
             question,
             context_summary,
-            choices: item.facts.choices.clone(),
-            question_id: item.facts.question_id.clone(),
+            choices,
+            question_id,
         });
     }
 

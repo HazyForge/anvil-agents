@@ -364,3 +364,159 @@ for raw in sys.stdin:
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn codex_proxies_request_user_input_and_writes_structured_answers_back() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("anvil-codex-ui-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("codex-sessions");
+    let reply_log = tmp.join("replies.jsonl");
+    let mock_bin = tmp.join("mock-codex-ui.py");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+reply_log = {reply_log:?}
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"thread": {{"id": "thr-ui-1", "path": "/tmp/thr-ui-1"}}, "model": "gpt-6.2-sol"}}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"turn": {{"id": "turn-ui-1"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "turn/started", "params": {{"turn": {{"id": "turn-ui-1"}}}}}}), flush=True)
+        # Emit server-to-client item/tool/requestUserInput request!
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "item/tool/requestUserInput",
+            "params": {{
+                "threadId": "thr-ui-1",
+                "turnId": "turn-ui-1",
+                "itemId": "item-ask-1",
+                "isBlocking": True,
+                "questions": [
+                    {{
+                        "id": "db_choice",
+                        "header": "Database",
+                        "question": "Which storage engine should we use?",
+                        "isOther": True,
+                        "isSecret": False,
+                        "options": [
+                            {{"label": "SQLite (Recommended)", "description": "Zero-dependency local persistence"}},
+                            {{"label": "Postgres", "description": "Multi-node shared database"}}
+                        ]
+                    }}
+                ]
+            }}
+        }}), flush=True)
+    elif method is None and req_id == 9001:
+        with open(reply_log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg) + "\n")
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {{"item": {{"id": "m-done", "type": "agentMessage", "text": "Proceeding with SQLite."}}}}
+        }}), flush=True)
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "turn/completed",
+            "params": {{"turn": {{"id": "turn-ui-1", "status": "completed"}}}}
+        }}), flush=True)
+"#,
+        reply_log = reply_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = CodexLocalAdapter::new(contracts).with_codex_binary(&mock_bin);
+    let mut rx = adapter.subscribe();
+    let pid = ProjectId::new("codex-ui-proj");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-6.2-sol")
+        .await
+        .unwrap();
+    adapter
+        .dispatch(&pid, anvil_workers::DispatchMode::Prompt, "Set up storage")
+        .await
+        .unwrap();
+
+    let mut req_id_seen = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            && let CanonicalThreadEvent::UserInputRequested {
+                request_id,
+                questions,
+                harness_kind,
+                ..
+            } = ev
+        {
+            assert_eq!(harness_kind, HarnessKind::Codex);
+            assert_eq!(questions.len(), 1);
+            assert_eq!(questions[0].id, "db_choice");
+            assert_eq!(questions[0].options.len(), 2);
+            assert!(questions[0].options[0].recommended);
+            req_id_seen = Some(request_id);
+            break;
+        }
+    }
+    let request_id = req_id_seen.expect("expected Codex UserInputRequested event");
+
+    adapter
+        .respond_to_user_input(
+            &pid,
+            &request_id,
+            anvil_workers::BuilderUserInputResolution::Answered {
+                answers: vec![anvil_workers::BuilderQuestionAnswer {
+                    question_id: "db_choice".into(),
+                    answers: vec!["SQLite (Recommended)".into()],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut settled = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(CanonicalThreadEvent::AgentSettled {
+            last_assistant_text,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            assert_eq!(
+                last_assistant_text.as_deref(),
+                Some("Proceeding with SQLite.")
+            );
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "codex turn should settle after answering user input");
+
+    let reply_json: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&reply_log).unwrap().trim()).unwrap();
+    assert_eq!(reply_json["id"], json!(9001));
+    assert_eq!(
+        reply_json["result"]["answers"]["db_choice"]["answers"],
+        json!(["SQLite (Recommended)"])
+    );
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

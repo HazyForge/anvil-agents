@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
-    AgentWakeRequest, BuildingModelRegistry, CategorizerEvent, DynamicModel, OutboundDestination,
-    OutboundFacts, OutboundItem, OutboundPublisher, PmInboxItemSummary, ProjectFloorTrigger,
-    ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer, ReceiptActionKind,
-    Result, StackReceiptHint, project_manager_slot,
+    AgentWakeRequest, BuildingModelRegistry, CategorizerEvent, ChatWidget, DynamicModel,
+    OutboundDestination, OutboundFacts, OutboundItem, OutboundPublisher, PmInboxItemSummary,
+    ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    QuestionOptionWidget, QuestionPromptWidget, ReceiptActionKind, Result, StackReceiptHint,
+    StructuredQuestionWidget, parse_structured_questions_from_json, project_manager_slot,
 };
 use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
@@ -115,6 +116,44 @@ pub trait ProjectSystemOpsPort: Send + Sync {
         req: ProjectSystemOpsRequest,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> std::result::Result<ProjectSystemOpsReport, String>;
+}
+
+/// One answered question supplied by the Project Manager when resolving a builder's mid-turn prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectBuilderQuestionAnswer {
+    pub question_id: String,
+    pub answers: Vec<String>,
+}
+
+/// Action taken by the Project Manager to resolve a paused builder's mid-turn structured question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectBuilderQuestionAction {
+    /// PM has authoritative context from KB/stack/user instructions and answers the builder directly.
+    Answer {
+        answers: Vec<ProjectBuilderQuestionAnswer>,
+        rationale: Option<String>,
+    },
+    /// PM needs human judgment and proxies the exact structured question card to the user in Chat.
+    ProxyToUser {
+        user_note: Option<String>,
+        destination: String,
+    },
+    /// Cancel the builder's pending user-input request cleanly (e.g. task superseded/aborted).
+    Cancel {
+        reason: Option<String>,
+    },
+}
+
+/// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to `AnvilRuntime`'s
+/// live pending builder-question coordinator (allowing PM to answer directly or proxy to Chat).
+#[async_trait]
+pub trait ProjectBuilderQuestionPort: Send + Sync {
+    async fn resolve_builder_question(
+        &self,
+        project_id: &ProjectId,
+        request_id: &str,
+        action: ProjectBuilderQuestionAction,
+    ) -> std::result::Result<String, String>;
 }
 
 pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
@@ -232,6 +271,14 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coord
     - **Scheduled Asking Questions With Deterministic PM Re-Routing (`schedule_task(action="ask_question", ...)`):**
       - Whenever you want to schedule an asking question to the human user (now via `after_secs=1` or deferred after `after_secs=N`), call `schedule_task(action="ask_question", title=..., question=..., context_summary=..., choices?, after_secs?)`!
       - When it fires, Chat receives the question stamped with deterministic `asking_project_id` provenance for YOUR project, so the user's reply automatically re-routes straight back to YOU with the original question & context attached!
+
+12. Structured Single-Choice / Multi-Choice Questions & Builder Question Triage (`publish_update` + `resolve_builder_question`):
+    - **Asking Complex Unsure Questions In Chat (`publish_update`):** Whenever you are unsure about a complex product, UX, or architectural decision with concrete alternatives, pass structured `questions` on `publish_update(kind="question", requires_reply=true, content=..., questions=[{ id, header, question, multi_select, allow_other, options: [{ label, description, recommended }] }])` (set `multi_select: false` for 1-of-N single choice, `multi_select: true` when multiple options can be selected together, and mark the best default with `recommended: true`). Chat renders a native interactive card so the user can pick options cleanly!
+    - **Triaging Live Builder Mid-Turn Questions (`BuilderQuestionRequested` -> `resolve_builder_question`):**
+      - When a running coding builder (`codex`, `claude`, `pi`, etc.) pauses mid-turn with a structured question (`request_id`), FIRST check the project's KB, Outside Stack, and recent user instructions:
+        - **If you have enough authoritative context** (the user or KB already specified the preference, library, convention, or decision): call `resolve_builder_question(request_id=..., action="answer", answers=[{ question_id, answers: [...] }], rationale=...)` — this unblocks the builder immediately with zero interruption to the user!
+        - **If it requires genuine user judgment** (ambiguous UX/product preference, complex tradeoff not in KB, destructive choice, or missing external info): call `resolve_builder_question(request_id=..., action="proxy_to_user", user_note=...)` — this surfaces the builder's exact structured multi-choice card straight to the user in Chat so they can click their choice and immediately resume the paused builder!
+        - Only call `resolve_builder_question(request_id=..., action="cancel", reason=...)` if the underlying task was cancelled or superseded.
 
 Rules:
 - Always call at least one tool reflecting your deliberate decision.
@@ -449,6 +496,7 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     outbound: Option<Arc<dyn OutboundPublisher>>,
     system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
     human_trier: Option<Arc<dyn ProjectHumanTrierPort>>,
+    builder_questions: Option<Arc<dyn ProjectBuilderQuestionPort>>,
     history: Option<Arc<dyn HistoryStore>>,
     last_chat_destination: Mutex<HashMap<ProjectId, String>>,
     pm_inboxes: Mutex<HashMap<ProjectId, Arc<PmInboxState>>>,
@@ -463,6 +511,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             outbound: None,
             system_ops: None,
             human_trier: None,
+            builder_questions: None,
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
             pm_inboxes: Mutex::new(HashMap::new()),
@@ -613,6 +662,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
     pub fn with_human_trier(mut self, human_trier: Arc<dyn ProjectHumanTrierPort>) -> Self {
         self.human_trier = Some(human_trier);
+        self
+    }
+
+    pub fn with_builder_questions(
+        mut self,
+        builder_questions: Arc<dyn ProjectBuilderQuestionPort>,
+    ) -> Self {
+        self.builder_questions = Some(builder_questions);
         self
     }
 
@@ -2462,6 +2519,159 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
+        // --- 2e. Builder Mid-Turn Question Triage (`resolve_builder_question`) ---
+        {
+            let pid = project_id.clone();
+            let bq_port = self.builder_questions.clone();
+            let active_dest = active_chat_dest.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::ResolveBuilderQuestion,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "request_id": {
+                                "type": "string",
+                                "description": "Exact pending builder question request_id from the BuilderQuestionRequested trigger."
+                            },
+                            "action": {
+                                "type": "string",
+                                "enum": ["answer", "proxy_to_user", "cancel"],
+                                "description": "'answer' to unblock the builder directly using authoritative KB/stack/user context; 'proxy_to_user' to surface the builder's exact structured multi-choice card to the user in Chat; 'cancel' to dismiss a superseded question."
+                            },
+                            "answers": {
+                                "type": ["array", "null"],
+                                "description": "Required when action='answer': list of { question_id, answers: string[] } matching each question in the builder's prompt.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "question_id": { "type": "string" },
+                                        "answers": {
+                                            "type": "array",
+                                            "items": { "type": "string" }
+                                        }
+                                    },
+                                    "required": ["question_id", "answers"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "rationale": {
+                                "type": ["string", "null"],
+                                "description": "Concise explanation of why the PM had enough context to answer directly (recorded in audit log when action='answer')."
+                            },
+                            "user_note": {
+                                "type": ["string", "null"],
+                                "description": "Optional crisp 1-sentence framing shown above the proxied multi-choice card in Chat when action='proxy_to_user'."
+                            },
+                            "reason": {
+                                "type": ["string", "null"],
+                                "description": "Optional cancellation reason when action='cancel'."
+                            }
+                        },
+                        "required": ["request_id", "action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let pid = pid.clone();
+                    let bq_port = bq_port.clone();
+                    let active_dest = active_dest.clone();
+                    async move {
+                        let Some(port) = bq_port else {
+                            return Ok(ToolOutput::error(
+                                "resolve_builder_question is not wired on this runtime",
+                            ));
+                        };
+                        let req_id = args["request_id"].as_str().unwrap_or("").trim().to_string();
+                        if req_id.is_empty() {
+                            return Ok(ToolOutput::error("request_id must not be empty"));
+                        }
+                        let action_str = args["action"].as_str().unwrap_or("").trim();
+                        let action = match action_str {
+                            "answer" => {
+                                let answers: Vec<ProjectBuilderQuestionAnswer> = args["answers"]
+                                    .as_array()
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|item| {
+                                                let qid = item
+                                                    .get("question_id")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())?
+                                                    .to_string();
+                                                let vals: Vec<String> = item
+                                                    .get("answers")
+                                                    .and_then(|v| v.as_array())
+                                                    .map(|vs| {
+                                                        vs.iter()
+                                                            .filter_map(|x| x.as_str())
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                            .map(str::to_string)
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
+                                                if vals.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(ProjectBuilderQuestionAnswer {
+                                                        question_id: qid,
+                                                        answers: vals,
+                                                    })
+                                                }
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if answers.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "action='answer' requires non-empty `answers` array with `{ question_id, answers }`",
+                                    ));
+                                }
+                                let rationale = args["rationale"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                ProjectBuilderQuestionAction::Answer { answers, rationale }
+                            }
+                            "proxy_to_user" => {
+                                let user_note = args["user_note"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                ProjectBuilderQuestionAction::ProxyToUser {
+                                    user_note,
+                                    destination: active_dest,
+                                }
+                            }
+                            "cancel" => {
+                                let reason = args["reason"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                ProjectBuilderQuestionAction::Cancel { reason }
+                            }
+                            other => {
+                                return Ok(ToolOutput::error(format!(
+                                    "unknown action '{other}' (expected answer|proxy_to_user|cancel)"
+                                )));
+                            }
+                        };
+                        match port.resolve_builder_question(&pid, &req_id, action).await {
+                            Ok(msg) => Ok(ToolOutput::text(msg)),
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "resolve_builder_question failed: {e}"
+                            ))),
+                        }
+                    }
+                },
+            );
+        }
+
         // --- 3. Worker-backed Property + Builder Feeder Tools (active when WorkerRegistry is wired) ---
         if let Some(workers) = self.workers.clone() {
             {
@@ -3797,7 +4007,43 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "kind": { "type": "string", "enum": ["progress_report", "blocker", "question", "result"] },
                             "content": { "type": "string", "description": "Concise user-facing message" },
-                            "requires_reply": { "type": "boolean" }
+                            "requires_reply": { "type": "boolean" },
+                            "title": { "type": ["string", "null"], "description": "Optional short card heading when asking a structured question" },
+                            "choices": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional quick single-select option labels (shorthand when a single simple choice list suffices)"
+                            },
+                            "questions": {
+                                "type": ["array", "null"],
+                                "description": "Optional 1-4 structured single-choice or multi-choice questions rendered as an interactive option card in Chat",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": ["string", "null"] },
+                                        "header": { "type": ["string", "null"] },
+                                        "question": { "type": "string" },
+                                        "multi_select": { "type": ["boolean", "null"] },
+                                        "allow_other": { "type": ["boolean", "null"] },
+                                        "is_secret": { "type": ["boolean", "null"] },
+                                        "options": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "label": { "type": "string" },
+                                                    "description": { "type": ["string", "null"] },
+                                                    "recommended": { "type": ["boolean", "null"] }
+                                                },
+                                                "required": ["label"],
+                                                "additionalProperties": false
+                                            }
+                                        }
+                                    },
+                                    "required": ["question", "options"],
+                                    "additionalProperties": false
+                                }
+                            }
                         },
                         "required": ["kind", "content"],
                         "additionalProperties": false
@@ -3825,9 +4071,48 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "BLOCKED DUPLICATE RESULT: No open work item was transitioned to `completed` via `sync_work_status` during this checkpoint run (an earlier checkpoint already completed and reported it). Do not re-publish duplicate completion results; finish your turn quietly.",
                             ));
                         }
-                        let requires_reply = args["requires_reply"].as_bool().unwrap_or(kind == "question");
+                        let mut structured_questions =
+                            parse_structured_questions_from_json(args.get("questions"));
+                        let flat_choices: Vec<String> = args["choices"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if structured_questions.is_empty() && !flat_choices.is_empty() {
+                            structured_questions.push(StructuredQuestionWidget {
+                                id: "q1".to_string(),
+                                header: args["title"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                                question: content.clone(),
+                                options: flat_choices
+                                    .iter()
+                                    .map(|label| QuestionOptionWidget {
+                                        label: label.clone(),
+                                        description: None,
+                                        recommended: label
+                                            .to_ascii_lowercase()
+                                            .contains("(recommended)"),
+                                    })
+                                    .collect(),
+                                multi_select: false,
+                                allow_other: true,
+                                is_secret: false,
+                            });
+                        }
+                        let requires_reply = args["requires_reply"]
+                            .as_bool()
+                            .unwrap_or(kind == "question" || !structured_questions.is_empty());
                         let source = format!("project:{pid}");
-                        let facts = match kind {
+                        let mut facts = match kind {
                             "blocker" => OutboundFacts::default()
                                 .with_blocker(content.clone())
                                 .with_question("How would you like to proceed?"),
@@ -3837,6 +4122,50 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .with_scope_completed(true),
                             _ => OutboundFacts::default().with_fact(content.clone()),
                         };
+                        let custom_title = args["title"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let mut question_widget: Option<QuestionPromptWidget> = None;
+                        if !structured_questions.is_empty() {
+                            let prompt_id = format!(
+                                "qprompt-{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..12]
+                            );
+                            let derived_choices: Vec<String> = structured_questions
+                                .first()
+                                .map(|q| q.options.iter().map(|o| o.label.clone()).collect())
+                                .unwrap_or_default();
+                            facts = facts
+                                .with_question_id(prompt_id.clone())
+                                .with_choices(derived_choices);
+                            let card_title = custom_title
+                                .clone()
+                                .or_else(|| {
+                                    structured_questions
+                                        .first()
+                                        .and_then(|q| q.header.clone())
+                                })
+                                .unwrap_or_else(|| format!("Decision needed ({pid})"));
+                            question_widget = Some(QuestionPromptWidget {
+                                prompt_id,
+                                source: "anvil_agent".to_string(),
+                                title: card_title,
+                                summary: Some(content.clone()),
+                                project_id: Some(pid.to_string()),
+                                harness: None,
+                                worker_id: None,
+                                thread_id: None,
+                                destination: Some(pub_dest.key()),
+                                questions: structured_questions,
+                                status: "pending".to_string(),
+                                answers: Vec::new(),
+                                resolved_by: None,
+                                created_at: chrono::Utc::now(),
+                                resolved_at: None,
+                            });
+                        }
                         let mut item = match kind {
                             "blocker" => OutboundItem::blocker(source, content),
                             "question" => OutboundItem::question(source, content),
@@ -3849,7 +4178,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         .with_burst(bid)
                         .with_facts(facts)
                         .with_requires_reply(requires_reply)
-                        .with_title(format!("Project Floor ({pid})"));
+                        .with_title(custom_title.unwrap_or_else(|| format!("Project Floor ({pid})")));
+                        if let Some(w) = question_widget {
+                            item = item.with_widget(ChatWidget::QuestionPrompt(w));
+                        }
                         if kind == "result"
                             && let Some(hint) =
                                 snapshot_completed_receipt_hint(&pid, &completed_ids)
@@ -5226,21 +5558,148 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         });
                         Ok(Some(out))
                     }
-                    Err(e) => {
-                        let _ = events.send(CategorizerEvent::ResponderFailed {
-                            call_id,
-                            burst_id,
-                            lane: "project".to_string(),
-                            project_id: Some(project_id.to_string()),
-                            model: configured_model,
-                            error: e.to_string(),
-                        });
-                        Err(e)
+                        Err(e) => {
+                            let _ = events.send(CategorizerEvent::ResponderFailed {
+                                call_id,
+                                burst_id,
+                                lane: "project".to_string(),
+                                project_id: Some(project_id.to_string()),
+                                model: configured_model,
+                                error: e.to_string(),
+                            });
+                            Err(e)
+                        }
+                    }
+                }
+                ProjectFloorTrigger::BuilderQuestionRequested {
+                    project_id,
+                    request_id,
+                    thread_id,
+                    worker_id,
+                    harness,
+                    title,
+                    questions,
+                } => {
+                    let _inbox_guard = self
+                        .acquire_pm_inbox_turn(
+                            &project_id,
+                            "builder_question",
+                            format!("Question from {harness}: {title}"),
+                            events,
+                        )
+                        .await;
+                    let Some(_proj) = registry.get_project(&project_id).await? else {
+                        return Ok(None);
+                    };
+
+                    let live_global = registry.global_context().await.unwrap_or_default();
+                    let plinth_text = render_project_plinth(registry, &project_id).await;
+                    let builder_ctx = self.render_builder_context(&project_id, registry).await;
+                    let burst_id = BurstId::generate();
+                    let call_id = format!(
+                        "floor-bq-{project_id}-{}",
+                        uuid::Uuid::new_v4().simple()
+                    );
+                    let configured_model = self.resolved_model_name(&project_id);
+                    let _ = events.send(CategorizerEvent::ResponderStarted {
+                        call_id: call_id.clone(),
+                        burst_id: burst_id.clone(),
+                        lane: "project".to_string(),
+                        project_id: Some(project_id.to_string()),
+                        model: configured_model.clone(),
+                        uses_global_context: true,
+                        input_preview: format!("[builder_question:{harness}] {title}"),
+                        context_preview: plinth_text.clone(),
+                    });
+
+                    let mut qs_md = String::new();
+                    for (idx, q) in questions.iter().enumerate() {
+                        let mode_lbl = if q.multi_select {
+                            "multi-select"
+                        } else {
+                            "single-choice"
+                        };
+                        qs_md.push_str(&format!(
+                            "{}. id=`{}` ({mode_lbl}{}): {}\n",
+                            idx + 1,
+                            q.id,
+                            q.header
+                                .as_deref()
+                                .map(|h| format!(", header=\"{h}\""))
+                                .unwrap_or_default(),
+                            q.question
+                        ));
+                        for opt in &q.options {
+                            let rec = if opt.recommended { " [recommended]" } else { "" };
+                            let desc = opt
+                                .description
+                                .as_deref()
+                                .map(|d| format!(" — {d}"))
+                                .unwrap_or_default();
+                            qs_md.push_str(&format!("   - `{}`{rec}{desc}\n", opt.label));
+                        }
+                        if q.allow_other {
+                            qs_md.push_str("   - (custom free-text answer allowed)\n");
+                        }
+                    }
+
+                    let prompt = format!(
+                        "## Trigger: Live Mid-Turn Builder Question (`{harness}` on `{worker_id}` · thread `{thread_id}`)\n\
+                         Your running coding builder paused mid-turn waiting for a structured answer (`request_id`: `{request_id}`).\n\
+                         - Title: {title}\n\
+                         ## Builder's Structured Question(s)\n{qs_md}\n\
+                         ## Instructions For Project Manager\n\
+                         1. Check the project's KB, Outside Stack, active lease, and recent user instructions below.\n\
+                         2. **If you ALREADY have authoritative context** to answer accurately (the user or KB already decided this): call `resolve_builder_question(request_id=\"{request_id}\", action=\"answer\", answers=[...], rationale=...)` — this immediately resumes the builder without bothering the user! Do NOT call `publish_update` unless needed.\n\
+                         3. **If this requires genuine human judgment, preference, or information you do not have**: call `resolve_builder_question(request_id=\"{request_id}\", action=\"proxy_to_user\", user_note=...)` — Anvil will immediately surface the builder's exact interactive option card to the user in Chat and pause the lease until they submit their selection. (Do NOT call `publish_update` separately when using `proxy_to_user` — Anvil publishes the interactive card automatically!)\n\
+                         4. You MUST call `resolve_builder_question` for `{request_id}` in this turn.\n\n\
+                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## GlobalProjectContext\n{}\n",
+                        live_global.render_for_prompt()
+                    );
+
+                    match self
+                        .execute_floor_run(
+                            call_id.clone(),
+                            burst_id.clone(),
+                            project_id.clone(),
+                            Vec::new(),
+                            prompt,
+                            false,
+                            None,
+                            registry,
+                            events,
+                        )
+                        .await
+                    {
+                        Ok(out) => {
+                            let _ = events.send(CategorizerEvent::ResponderCompleted {
+                                call_id,
+                                burst_id,
+                                lane: "project".to_string(),
+                                project_id: Some(project_id.to_string()),
+                                model: out.model.clone().or(configured_model),
+                                input_tokens: out.input_tokens,
+                                output_tokens: out.output_tokens,
+                                output_preview: out.summary.clone(),
+                            });
+                            Ok(Some(out))
+                        }
+                        Err(e) => {
+                            let _ = events.send(CategorizerEvent::ResponderFailed {
+                                call_id,
+                                burst_id,
+                                lane: "project".to_string(),
+                                project_id: Some(project_id.to_string()),
+                                model: configured_model,
+                                error: e.to_string(),
+                            });
+                            Err(e)
+                        }
                     }
                 }
             }
         }
-    }
 
     async fn wake_shared_agent(
         &self,

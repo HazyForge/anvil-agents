@@ -562,6 +562,17 @@ pub enum ProjectManagerTool {
         desc = "Dispatch the Human Trier QA harness (`human_trier`) to test this project's running software like a real human (browser/GUI CUA, visual screenshots, console/network errors, CLI/HTTP flows — zero source editing) and deploy a full feedback packet straight back to this project's Docking Pad (`DOCK`) so you can decide whether changes are needed."
     )]
     DispatchHumanTrier,
+    #[tool(
+        name = "resolve_builder_question",
+        label = "ansQ",
+        group = Control,
+        target = BuilderWorkspace,
+        row = 4,
+        col = 5,
+        mutates_stack = false,
+        desc = "Resolve a paused coding builder's mid-turn structured question (`request_id`): answer it directly from authoritative project KB/stack/user context (`action='answer'`), proxy the exact interactive multi-choice card to the user in Chat (`action='proxy_to_user'`), or cancel it (`action='cancel'`)."
+    )]
+    ResolveBuilderQuestion,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -1174,7 +1185,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 29);
+        assert_eq!(ProjectManagerTool::ALL.len(), 30);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {
@@ -1187,6 +1198,10 @@ mod tests {
         assert_eq!(ProjectManagerTool::BrokerLease.target(), ToolTarget::StackLease);
         assert!(ProjectManagerTool::BrokerLease.mutates_stack());
         assert!(!ProjectManagerTool::InspectWorkingThread.mutates_stack());
+        assert_eq!(
+            ProjectManagerTool::ResolveBuilderQuestion.name(),
+            "resolve_builder_question"
+        );
     }
 
     #[test]

@@ -28,7 +28,8 @@ pub use browser::{
 pub use chat::{
     ChatActivityState, ChatArchiveSearchHitDto, ChatDeliveryItemDto, ChatReceiptDto,
     ChatReceiptItemDto, ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto,
-    PendingReplyItem,
+    PendingReplyItem, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
+    QuestionPromptSource, QuestionPromptStatus, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};

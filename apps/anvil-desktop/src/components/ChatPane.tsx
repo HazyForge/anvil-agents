@@ -1,8 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { BrowserHandoffSessionDto, DesktopSnapshot, PendingReplyItem } from "../types";
+import type {
+  BrowserHandoffSessionDto,
+  DesktopSnapshot,
+  PendingReplyItem,
+  QuestionAnswerDto,
+} from "../types";
 import { AnvilBrandMark, PanelLeftIcon, PanelRightIcon } from "./AnvilIcon";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { OpsInlineCard } from "./OpsInlineCard";
+import { QuestionPromptCard } from "./QuestionPromptCard";
 import { QueueReceiptCard } from "./QueueReceiptCard";
 
 interface ChatPaneProps {
@@ -26,6 +32,12 @@ interface ChatPaneProps {
   onSelectProject: (projectId: string) => void;
   onVetoGoalDispatch?: (dispatchId: string) => Promise<void>;
   onRunGoalDispatchNow?: (dispatchId: string) => Promise<void>;
+  onAnswerQuestion: (
+    promptId: string,
+    answers: QuestionAnswerDto[],
+    destination?: string | null
+  ) => Promise<void>;
+  onDismissQuestion: (promptId: string, reason?: string | null) => Promise<void>;
 }
 
 const STARTER_PROMPTS = [
@@ -60,6 +72,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onSelectProject,
   onVetoGoalDispatch,
   onRunGoalDispatchNow,
+  onAnswerQuestion,
+  onDismissQuestion,
 }) => {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -97,12 +111,26 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     return map;
   }, [snapshot.goals_overview]);
 
+  const inlineOpenPromptIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const msg of snapshot.messages) {
+      for (const w of msg.widgets) {
+        if (w.widget === "question_prompt" && w.status === "pending") {
+          ids.add(w.prompt_id);
+        }
+      }
+    }
+    return ids;
+  }, [snapshot.messages]);
+
   const pendingForActiveChat = useMemo(
     () =>
       snapshot.pending_replies.filter(
-        (p) => p.destination === snapshot.active_destination
+        (p) =>
+          p.destination === snapshot.active_destination &&
+          !(p.question_prompt && inlineOpenPromptIds.has(p.question_prompt.prompt_id))
       ),
-    [snapshot.pending_replies, snapshot.active_destination]
+    [snapshot.pending_replies, snapshot.active_destination, inlineOpenPromptIds]
   );
 
   const liveOpsRuns = useMemo(
@@ -532,7 +560,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                     </div>
                                   </div>
                                 );
-                              })() : null
+                              })() : w.widget === "question_prompt" ? (
+                                <QuestionPromptCard
+                                  key={w.prompt_id}
+                                  prompt={w}
+                                  onAnswer={onAnswerQuestion}
+                                  onDismiss={onDismissQuestion}
+                                  onSelectProject={onSelectProject}
+                                />
+                              ) : null
                             )}
                           </div>
                         )}

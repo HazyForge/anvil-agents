@@ -9,7 +9,7 @@ use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
     ClientRequest, ClientResponsePayload, ClientSurface, DaemonEvent, DaemonWireFrame,
     DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
-    GoalDispatchDto, PeerFsDiffResponse, PeerFsTreeResponse,
+    GoalDispatchDto, PeerFsDiffResponse, PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -916,6 +916,80 @@ impl DesktopEngine {
         let _ = self.refresh_goals_overview_inner(&conn, 7).await;
         self.emit_and_sync_tray(app);
         Ok(updated)
+    }
+
+    pub async fn answer_question(
+        &self,
+        app: &AppHandle,
+        prompt_id: String,
+        answers: Vec<QuestionAnswerDto>,
+        destination: Option<String>,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        let effective_dest = destination.or_else(|| {
+            self.store
+                .lock()
+                .ok()
+                .map(|g| g.active_destination.clone())
+        });
+        let updated: QuestionPromptDto = match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::AnswerQuestion {
+                prompt_id,
+                answers,
+                destination: effective_dest.clone(),
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::QuestionPrompt(p) => p,
+            other => return Err(format!("unexpected answer_question response: {other:?}")),
+        };
+        let dest_key = updated
+            .destination
+            .clone()
+            .or(effective_dest)
+            .unwrap_or_else(|| crate::state::DEFAULT_DESTINATION.to_string());
+        if let Ok(mut guard) = self.store.lock() {
+            guard.apply_question_prompt_update(&dest_key, updated);
+        }
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn dismiss_question(
+        &self,
+        app: &AppHandle,
+        prompt_id: String,
+        reason: Option<String>,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        let updated: QuestionPromptDto = match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::DismissQuestion { prompt_id, reason },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::QuestionPrompt(p) => p,
+            other => return Err(format!("unexpected dismiss_question response: {other:?}")),
+        };
+        let dest_key = updated
+            .destination
+            .clone()
+            .unwrap_or_else(|| crate::state::DEFAULT_DESTINATION.to_string());
+        if let Ok(mut guard) = self.store.lock() {
+            guard.apply_question_prompt_update(&dest_key, updated);
+        }
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
     }
 
     pub async fn discover_mesh_peers(&self) -> Result<Vec<DiscoveredMeshPeer>, String> {

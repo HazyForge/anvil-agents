@@ -11,9 +11,9 @@ use std::time::Duration;
 use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
 use anvil_runtime::AnvilRuntime;
 use anvil_workers::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
-    REMOTE_SCRATCH_PREFIX, RawHarnessEmit, Result as WorkerResult, ThreadSnapshot, WorkerError,
-    WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+    BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode, ExternalSessionSummary,
+    HarnessCapabilities, REMOTE_SCRATCH_PREFIX, RawHarnessEmit, Result as WorkerResult,
+    ThreadSnapshot, WorkerError, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
 };
 use async_trait::async_trait;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket as AxumWebSocket};
@@ -79,6 +79,12 @@ pub enum PeerWorkerRpcRequest {
         project_id: ProjectId,
         mode: DispatchMode,
         message: String,
+    },
+    RespondToUserInput {
+        harness: HarnessKind,
+        project_id: ProjectId,
+        request_id: String,
+        resolution: BuilderUserInputResolution,
     },
     Abort {
         harness: HarnessKind,
@@ -282,6 +288,20 @@ pub async fn execute_peer_worker_rpc(
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
             }
         }
+        PeerWorkerRpcRequest::RespondToUserInput {
+            harness,
+            project_id,
+            request_id,
+            resolution,
+        } => {
+            match workers
+                .respond_to_user_input(&project_id, &local_wid, harness, &request_id, resolution)
+                .await
+            {
+                Ok(()) => PeerWorkerRpcResponse::ok_val(true),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
         PeerWorkerRpcRequest::Abort {
             harness,
             project_id,
@@ -355,7 +375,8 @@ pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: Axum
                     Ok(mut ev) => {
                         match &mut ev {
                             CanonicalThreadEvent::ThreadStarted { worker_id, .. }
-                            | CanonicalThreadEvent::TokenUsageReported { worker_id, .. } => {
+                            | CanonicalThreadEvent::TokenUsageReported { worker_id, .. }
+                            | CanonicalThreadEvent::UserInputRequested { worker_id, .. } => {
                                 *worker_id = self_wid.clone();
                             }
                             _ => {}
@@ -731,6 +752,23 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
             message: message.to_string(),
         })
         .await
+    }
+
+    async fn respond_to_user_input(
+        &self,
+        project_id: &ProjectId,
+        request_id: &str,
+        resolution: BuilderUserInputResolution,
+    ) -> WorkerResult<()> {
+        let _: bool = self
+            .call_rpc(PeerWorkerRpcRequest::RespondToUserInput {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+                request_id: request_id.to_string(),
+                resolution,
+            })
+            .await?;
+        Ok(())
     }
 
     async fn abort(&self, project_id: &ProjectId) -> WorkerResult<()> {

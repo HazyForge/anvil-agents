@@ -268,3 +268,130 @@ async fn inspect_workspace_diff_and_sync_stack_contract_work_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn pi_proxies_extension_ui_request_and_writes_extension_ui_response() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("anvil-pi-ui-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("ws");
+    let sessions = tmp.join("pi-sessions");
+    let reply_log = tmp.join("pi_ui_resp.jsonl");
+    let mock_bin = tmp.join("mock-pi-ui.py");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+reply_log = {reply_log:?}
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "get_state":
+        print(json.dumps({{
+            "type": "response",
+            "id": msg.get("id"),
+            "command": "get_state",
+            "success": True,
+            "data": {{"sessionId": "pi-ui-sess-1", "isStreaming": False}}
+        }}), flush=True)
+    elif t == "prompt":
+        print(json.dumps({{
+            "type": "response",
+            "id": msg.get("id"),
+            "command": "prompt",
+            "success": True,
+            "data": {{"disposition": "accepted"}}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "extension_ui_request",
+            "id": "ext-sel-7",
+            "method": "select",
+            "title": "Select deploy target",
+            "options": ["Staging (Recommended)", "Production"]
+        }}), flush=True)
+    elif t == "extension_ui_response":
+        with open(reply_log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg) + "\n")
+        print(json.dumps({{"type": "agent_settled", "aborted": False}}), flush=True)
+"#,
+        reply_log = reply_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = PiLocalAdapter::new(sessions).with_pi_binary(&mock_bin);
+    let mut rx = adapter.subscribe();
+    let pid = ProjectId::new("pi-ui-proj");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    adapter
+        .ensure_managed_thread(&pid, &binding, "google-ai-ultra/gemini-4-neon")
+        .await
+        .unwrap();
+    adapter
+        .dispatch(&pid, anvil_workers::DispatchMode::Prompt, "Deploy app")
+        .await
+        .unwrap();
+
+    let mut req_id_seen = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(CanonicalThreadEvent::UserInputRequested {
+            request_id,
+            questions,
+            harness_kind,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            assert_eq!(harness_kind, HarnessKind::Pi);
+            assert_eq!(questions.len(), 1);
+            assert_eq!(questions[0].options.len(), 2);
+            assert!(questions[0].options[0].recommended);
+            req_id_seen = Some(request_id);
+            break;
+        }
+    }
+    let request_id = req_id_seen.expect("expected Pi extension_ui_request UserInputRequested");
+
+    adapter
+        .respond_to_user_input(
+            &pid,
+            &request_id,
+            anvil_workers::BuilderUserInputResolution::Answered {
+                answers: vec![anvil_workers::BuilderQuestionAnswer {
+                    question_id: "q1".into(),
+                    answers: vec!["Staging (Recommended)".into()],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut settled = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(CanonicalThreadEvent::AgentSettled { .. })) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled);
+
+    let ui_resp: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&reply_log).unwrap().trim()).unwrap();
+    assert_eq!(ui_resp["type"], "extension_ui_response");
+    assert_eq!(ui_resp["id"], "ext-sel-7");
+    assert_eq!(ui_resp["value"], "Staging (Recommended)");
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

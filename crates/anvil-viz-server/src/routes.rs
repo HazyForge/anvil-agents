@@ -81,6 +81,9 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/messages/config", post(update_burst_config))
         .route("/api/chats", get(list_chats).post(create_chat))
         .route("/api/chats/search", get(search_chat_archive))
+        .route("/api/questions", get(list_question_prompts_api))
+        .route("/api/questions/{id}/answer", post(answer_question_api))
+        .route("/api/questions/{id}/dismiss", post(dismiss_question_api))
         .route("/api/projects", post(register_project))
         .route("/api/projects/seed-workspace", post(seed_workspace))
         .route("/api/projects/enqueue", post(enqueue_work))
@@ -2259,6 +2262,96 @@ async fn execute_goal_dispatch_now_api(
         Ok(dispatch) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "dispatch": dispatch })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StudioQuestionsQuery {
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    include_resolved: bool,
+}
+
+async fn list_question_prompts_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<StudioQuestionsQuery>,
+) -> impl IntoResponse {
+    match bridge
+        .list_question_prompts(q.destination, q.include_resolved)
+        .await
+    {
+        Ok(prompts) => {
+            let viz_prompts: Vec<_> = prompts
+                .iter()
+                .map(crate::daemon_attach::question_prompt_dto_to_viz)
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "prompts": viz_prompts })),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StudioAnswerQuestionBody {
+    answers: Vec<anvil_protocol::QuestionAnswerDto>,
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+async fn answer_question_api(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    Json(body): Json<StudioAnswerQuestionBody>,
+) -> impl IntoResponse {
+    match bridge
+        .answer_question(id, body.answers, body.destination)
+        .await
+    {
+        Ok(prompt) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "prompt": crate::daemon_attach::question_prompt_dto_to_viz(&prompt)
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StudioDismissQuestionBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn dismiss_question_api(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    body: Option<Json<StudioDismissQuestionBody>>,
+) -> impl IntoResponse {
+    let reason = body.and_then(|Json(b)| b.reason);
+    match bridge.dismiss_question(id, reason).await {
+        Ok(prompt) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "prompt": crate::daemon_attach::question_prompt_dto_to_viz(&prompt)
+            })),
         ),
         Err(err) => (
             StatusCode::BAD_REQUEST,

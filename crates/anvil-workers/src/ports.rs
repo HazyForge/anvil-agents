@@ -6,8 +6,8 @@ use crate::error::Result;
 use crate::runtime::HarnessCapabilities;
 use crate::skills::BuilderLaunchScope;
 use crate::types::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
-    WorkspaceCheckResult, WorkspaceEvidence,
+    BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode, ExternalSessionSummary,
+    RawHarnessEmit, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence,
 };
 
 /// Universal harness-agnostic worker adapter port.
@@ -95,6 +95,19 @@ pub trait WorkerHarnessAdapter: Send + Sync {
         mode: DispatchMode,
         message: &str,
     ) -> Result<String>;
+
+    /// Answer or cancel a live mid-turn user-input request emitted by `project_id`'s managed thread.
+    async fn respond_to_user_input(
+        &self,
+        _project_id: &ProjectId,
+        request_id: &str,
+        _resolution: BuilderUserInputResolution,
+    ) -> Result<()> {
+        Err(crate::error::WorkerError::Process(format!(
+            "harness `{}` does not support mid-turn user input replies (request_id={request_id})",
+            self.harness_kind()
+        )))
+    }
 
     /// Abort the currently running turn on `project_id`'s managed thread.
     async fn abort(&self, project_id: &ProjectId) -> Result<()>;

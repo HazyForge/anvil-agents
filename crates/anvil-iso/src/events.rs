@@ -80,6 +80,7 @@ pub enum VizEventKind {
     LlmUsageRecorded,
     BuilderTokenUsage,
     GoalDirectorStatus,
+    QuestionPromptUpdated,
 }
 
 impl VizEventKind {
@@ -137,6 +138,7 @@ impl VizEventKind {
             Self::LlmUsageRecorded => "llm_usage_recorded",
             Self::BuilderTokenUsage => "builder_token_usage",
             Self::GoalDirectorStatus => "goal_director_status",
+            Self::QuestionPromptUpdated => "question_prompt_updated",
         }
     }
 }
@@ -290,12 +292,87 @@ pub struct GoalDispatchNoticeViz {
     pub reset_countdown_label: Option<String>,
 }
 
-/// Strictly typed read-only Chat widget union carried on `VizEvent::OutboundDelivered`.
+/// One selectable option inside an inline interactive question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOptionViz {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// One question inside an inline interactive question card (supports single-select, multi-select,
+/// custom "Other" text input, and optional secret masking).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredQuestionViz {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOptionViz>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_allow_other_viz")]
+    pub allow_other: bool,
+    #[serde(default)]
+    pub is_secret: bool,
+}
+
+fn default_allow_other_viz() -> bool {
+    true
+}
+
+/// Submitted answer for one question inside a [`QuestionPromptViz`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswerViz {
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_text: Option<String>,
+}
+
+/// Inline interactive single-choice / multi-choice / multi-question card carried on `VizEvent::OutboundDelivered`
+/// and updated live via `VizEvent::QuestionPromptUpdated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionPromptViz {
+    pub prompt_id: String,
+    /// `"anvil_agent"` or `"builder_harness"`.
+    pub source: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub questions: Vec<StructuredQuestionViz>,
+    /// `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, or `"expired"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<QuestionAnswerViz>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+}
+
+/// Strictly typed Chat widget union carried on `VizEvent::OutboundDelivered`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatWidgetViz {
     ProjectQueueReceipt(ProjectQueueReceiptViz),
     GoalDispatchNotice(GoalDispatchNoticeViz),
+    QuestionPrompt(QuestionPromptViz),
 }
 
 /// Non-blocking latency & fidelity telemetry carried on `VizEvent::OutboundDelivered`.
@@ -976,6 +1053,11 @@ pub enum VizEvent {
         #[serde(default)]
         output_tokens: u64,
     },
+    /// Live lifecycle update for an interactive structured question prompt card (pending -> answered/dismissed).
+    QuestionPromptUpdated {
+        destination: String,
+        prompt: QuestionPromptViz,
+    },
 }
 
 impl VizEvent {
@@ -1033,6 +1115,7 @@ impl VizEvent {
             Self::LlmUsageRecorded { .. } => VizEventKind::LlmUsageRecorded,
             Self::BuilderTokenUsage { .. } => VizEventKind::BuilderTokenUsage,
             Self::GoalDirectorStatus { .. } => VizEventKind::GoalDirectorStatus,
+            Self::QuestionPromptUpdated { .. } => VizEventKind::QuestionPromptUpdated,
         }
     }
 }

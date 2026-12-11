@@ -11,6 +11,7 @@ use crate::browser::{
 };
 use crate::chat::{
     ChatArchiveSearchHitDto, ChatStackSummaryDto, ChatTimelinePage, PendingReplyItem,
+    QuestionAnswerDto, QuestionPromptDto,
 };
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
@@ -378,6 +379,27 @@ pub enum ClientRequest {
     ResolvePendingReply {
         message_id: String,
     },
+    /// Submit structured answers for an open single/multi-choice question prompt (either Anvil-native
+    /// or proxied from a paused builder harness).
+    AnswerQuestion {
+        prompt_id: String,
+        answers: Vec<QuestionAnswerDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+    },
+    /// Dismiss or cancel an open structured question prompt (cleanly cancels a waiting builder input if proxied).
+    DismissQuestion {
+        prompt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// List open (or optionally resolved) structured question prompts for a chat destination.
+    ListQuestionPrompts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default)]
+        include_resolved: bool,
+    },
     /// List all persisted chat stacks ordered most-recently-active first.
     ListChats {
         #[serde(default = "default_chat_list_limit")]
@@ -669,6 +691,10 @@ pub enum ClientResponsePayload {
     },
     PendingReplies {
         items: Vec<PendingReplyItem>,
+    },
+    QuestionPrompt(QuestionPromptDto),
+    QuestionPrompts {
+        prompts: Vec<QuestionPromptDto>,
     },
     Projects {
         projects: Vec<ProjectOverviewDto>,

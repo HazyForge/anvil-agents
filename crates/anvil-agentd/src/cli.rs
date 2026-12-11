@@ -610,6 +610,26 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
                                             n.required_harness
                                         );
                                     }
+                                    anvil_protocol::ChatWidgetDto::QuestionPrompt(qp) => {
+                                        println!(
+                                            "  [question {} | {}] {}",
+                                            qp.prompt_id,
+                                            qp.status.as_str(),
+                                            qp.title
+                                        );
+                                        for q in &qp.questions {
+                                            let opts: Vec<&str> = q
+                                                .options
+                                                .iter()
+                                                .map(|o| o.label.as_str())
+                                                .collect();
+                                            println!(
+                                                "     ? {} [{}]",
+                                                q.question,
+                                                opts.join(" | ")
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             if requires_reply {
@@ -669,6 +689,19 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
                         n.project_id,
                         n.required_harness
                     );
+                }
+                anvil_protocol::ChatWidgetDto::QuestionPrompt(qp) => {
+                    println!(
+                        "   └─ [Question {} · {}] {}",
+                        qp.prompt_id,
+                        qp.status.as_str(),
+                        qp.title
+                    );
+                    for q in &qp.questions {
+                        let opts: Vec<&str> =
+                            q.options.iter().map(|o| o.label.as_str()).collect();
+                        println!("       ? {} [{}]", q.question, opts.join(" | "));
+                    }
                 }
             }
         }
@@ -789,6 +822,26 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
                                                 n.required_harness,
                                                 n.dispatch_id
                                             );
+                                        }
+                                        anvil_protocol::ChatWidgetDto::QuestionPrompt(qp) => {
+                                            println!(
+                                                "   └─ [Question {} · {}] {}",
+                                                qp.prompt_id,
+                                                qp.status.as_str(),
+                                                qp.title
+                                            );
+                                            for q in &qp.questions {
+                                                let opts: Vec<&str> = q
+                                                    .options
+                                                    .iter()
+                                                    .map(|o| o.label.as_str())
+                                                    .collect();
+                                                println!(
+                                                    "       ? {} [{}]",
+                                                    q.question,
+                                                    opts.join(" | ")
+                                                );
+                                            }
                                         }
                                     }
                                 }

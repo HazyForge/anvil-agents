@@ -27,8 +27,9 @@ use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
 use crate::skills::{BuilderLaunchScope, resolve_skill_sources, stage_pi_isolated_agent_dir};
 use crate::types::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
-    WorkspaceCheckResult, WorkspaceEvidence,
+    BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
+    DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot, WorkspaceCheckResult,
+    WorkspaceEvidence,
 };
 use crate::workspace::{
     init_local_git_workspace, inspect_local_workspace_diff, resolve_cli_binary,
@@ -61,10 +62,17 @@ export default function anvilProjectStack(pi: any) {
 }
 "#;
 
+#[derive(Debug, Clone)]
+struct PendingPiUiRequest {
+    rpc_id: String,
+    method: String,
+}
+
 struct ManagedPiProcess {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     launch_scope: BuilderLaunchScope,
     reader_task: tokio::task::JoinHandle<()>,
@@ -528,6 +536,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
 
         let pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let thread_id = format!("pi-{project_id}");
         let state = Arc::new(RwLock::new(ManagedRuntimeState::new(
             HarnessKind::Pi,
@@ -542,6 +552,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             self.worker_id.clone(),
             stdout,
             Arc::clone(&pending_rpc),
+            Arc::clone(&pending_user_input),
             Arc::clone(&state),
             self.events_tx.clone(),
             self.raw_events_tx.clone(),
@@ -570,6 +581,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             pending_rpc,
+            pending_user_input,
             state: Arc::clone(&state),
             launch_scope: desired_scope,
             reader_task,
@@ -743,6 +755,78 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .unwrap_or("accepted")
             .to_string();
         Ok(disposition)
+    }
+
+    async fn respond_to_user_input(
+        &self,
+        project_id: &ProjectId,
+        request_id: &str,
+        resolution: BuilderUserInputResolution,
+    ) -> Result<()> {
+        let proc_handle = self
+            .processes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
+
+        let pending = proc_handle
+            .pending_user_input
+            .lock()
+            .await
+            .remove(request_id)
+            .ok_or_else(|| {
+                WorkerError::Process(format!(
+                    "no pending pi extension_ui_request `{request_id}` on project `{project_id}`"
+                ))
+            })?;
+
+        let cancelled = matches!(resolution, BuilderUserInputResolution::Cancelled { .. });
+        let reply = build_pi_extension_ui_response(&pending, &resolution);
+        let mut payload = serde_json::to_string(&reply)?;
+        payload.push('\n');
+        {
+            let mut stdin = proc_handle.stdin.lock().await;
+            stdin
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|e| WorkerError::Process(format!("pi write extension_ui_response failed: {e}")))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| WorkerError::Process(format!("pi flush extension_ui_response failed: {e}")))?;
+        }
+
+        let thread_id = {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(if cancelled {
+                format!("pi extension UI `{request_id}` cancelled")
+            } else {
+                format!("pi extension UI `{request_id}` answered")
+            });
+            st.thread_id.clone()
+        };
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Pi,
+            event_type: "anvil_user_input_response".to_string(),
+            summary: if cancelled {
+                format!("cancelled pi prompt `{request_id}`")
+            } else {
+                format!("answered pi prompt `{request_id}`")
+            },
+            raw_json: reply.to_string(),
+        });
+        let _ = self.events_tx.send(CanonicalThreadEvent::UserInputResolved {
+            project_id: project_id.clone(),
+            thread_id,
+            request_id: request_id.to_string(),
+            cancelled,
+        });
+        Ok(())
     }
 
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
@@ -1075,11 +1159,157 @@ pub fn summarize_pi_raw_event(val: &Value) -> Option<(String, String)> {
     }
 }
 
+/// Pure parser mapping a blocking Pi `extension_ui_request` (`select`, `confirm`, `input`, `editor`)
+/// into `(rpc_id, method, title, questions)`. Returns `None` for fire-and-forget UI notifications.
+pub fn parse_pi_extension_ui_request(
+    val: &Value,
+) -> Option<(String, String, String, Vec<BuilderQuestionItem>)> {
+    if val.get("type").and_then(|v| v.as_str()) != Some("extension_ui_request") {
+        return None;
+    }
+    let rpc_id = val.get("id").and_then(|v| v.as_str())?.trim().to_string();
+    if rpc_id.is_empty() {
+        return None;
+    }
+    let method = val.get("method").and_then(|v| v.as_str())?.trim().to_string();
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Pi needs your input")
+        .to_string();
+
+    let question = match method.as_str() {
+        "select" => {
+            let options: Vec<BuilderQuestionOption> = val
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| BuilderQuestionOption {
+                            label: s.to_string(),
+                            description: None,
+                            recommended: s.to_ascii_lowercase().contains("(recommended)"),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            BuilderQuestionItem {
+                id: "q1".to_string(),
+                header: Some("Selection".to_string()),
+                question: title.clone(),
+                options,
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            }
+        }
+        "confirm" => {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&title);
+            BuilderQuestionItem {
+                id: "q1".to_string(),
+                header: Some(title.clone()),
+                question: msg.to_string(),
+                options: vec![
+                    BuilderQuestionOption {
+                        label: "Confirm".to_string(),
+                        description: None,
+                        recommended: true,
+                    },
+                    BuilderQuestionOption {
+                        label: "Cancel".to_string(),
+                        description: None,
+                        recommended: false,
+                    },
+                ],
+                multi_select: false,
+                allow_other: false,
+                is_secret: false,
+            }
+        }
+        "input" | "editor" => {
+            let hint = val
+                .get("placeholder")
+                .or_else(|| val.get("prefill"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let q = match hint {
+                Some(h) => format!("{title} ({h})"),
+                None => title.clone(),
+            };
+            BuilderQuestionItem {
+                id: "q1".to_string(),
+                header: Some("Input".to_string()),
+                question: q,
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            }
+        }
+        _ => return None,
+    };
+    Some((rpc_id, method, title, vec![question]))
+}
+
+fn build_pi_extension_ui_response(
+    pending: &PendingPiUiRequest,
+    resolution: &BuilderUserInputResolution,
+) -> Value {
+    match resolution {
+        BuilderUserInputResolution::Cancelled { .. } => json!({
+            "type": "extension_ui_response",
+            "id": pending.rpc_id,
+            "cancelled": true
+        }),
+        BuilderUserInputResolution::Answered { answers } => {
+            let first = answers
+                .first()
+                .and_then(|a| a.answers.first())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if pending.method == "confirm" {
+                let confirmed = matches!(
+                    first.to_ascii_lowercase().as_str(),
+                    "confirm" | "yes" | "y" | "ok" | "true" | "approve"
+                );
+                json!({
+                    "type": "extension_ui_response",
+                    "id": pending.rpc_id,
+                    "confirmed": confirmed
+                })
+            } else {
+                let joined = answers
+                    .first()
+                    .map(|a| a.answers.join(", "))
+                    .unwrap_or_default();
+                json!({
+                    "type": "extension_ui_response",
+                    "id": pending.rpc_id,
+                    "value": joined
+                })
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_pi_stdout_reader(
     project_id: ProjectId,
     worker_id: WorkerId,
     stdout: tokio::process::ChildStdout,
     pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
@@ -1125,6 +1355,31 @@ fn spawn_pi_stdout_reader(
                 {
                     let _ = tx.send(val);
                 }
+                continue;
+            }
+
+            if let Some((rpc_id, method, title, questions)) = parse_pi_extension_ui_request(&val) {
+                let request_id = format!("pi-ui-{rpc_id}");
+                pending_user_input.lock().await.insert(
+                    request_id.clone(),
+                    PendingPiUiRequest { rpc_id, method },
+                );
+                {
+                    let mut st = state.write().await;
+                    st.push_note(format!(
+                        "awaiting pi extension UI: {}",
+                        truncate_line(&title, 140)
+                    ));
+                }
+                let _ = events_tx.send(CanonicalThreadEvent::UserInputRequested {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    worker_id: worker_id.clone(),
+                    harness_kind: HarnessKind::Pi,
+                    request_id,
+                    title,
+                    questions,
+                });
                 continue;
             }
 

@@ -421,6 +421,7 @@ async fn pairing_codes_device_tokens_revocation_and_notification_hooks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn snapshot_replication_leader_failover_and_host_offline_handling() {
     let dir_a = temp_dir("node-a");
@@ -1859,6 +1860,7 @@ async fn telemetry_watch_config_persists_and_wakes_system_ops_in_advisory_mode()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn daily_quota_usage_rollup_tracks_burn_deltas_resets_and_model_tokens() {
     use anvil_protocol::{QuotaWindowDto, SubscriptionQuotaDto, SubscriptionQuotasSnapshot};
@@ -2159,6 +2161,7 @@ async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_scheduled_human_trier_delivers_feedback_packet() {
     use anvil_categorizer::{
@@ -2441,6 +2444,578 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
                 && summary.contains("broken tooltip alignment")
         }),
         "expected HumanTrier feedback packet delivered to hazy-chat PM floor: {got_signals:?}"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn structured_question_prompts_pm_auto_answer_builder_proxy_and_anvil_native_e2e() {
+    use anvil_categorizer::{
+        ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use anvil_messages::BurstConfig;
+    use anvil_project_manager::{ProjectBuilderQuestionAction, ProjectBuilderQuestionAnswer};
+    use anvil_projects::{
+        HarnessKind, LeaseState, Project, ProjectId, ProjectRegistry, ScheduleTarget,
+        ScheduledTask, StackLease, TrackedThread, WorkerId, WorkspaceBinding,
+    };
+    use anvil_protocol::{
+        ChatWidgetDto, QuestionAnswerDto, QuestionPromptStatus,
+    };
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use anvil_workers::{
+        BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution,
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    struct MockQuestionAdapter {
+        worker_id: WorkerId,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+        replies: Arc<Mutex<Vec<(String, BuilderUserInputResolution)>>>,
+    }
+
+    impl MockQuestionAdapter {
+        fn new() -> Self {
+            let (ev_tx, _) = broadcast::channel(64);
+            let (raw_tx, _) = broadcast::channel(64);
+            Self {
+                worker_id: WorkerId::local(),
+                ev_tx,
+                raw_tx,
+                replies: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for MockQuestionAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "gpt-5.3-codex".into(),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn verify_workspace(&self, _path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: true,
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(
+            &self,
+            path: &str,
+        ) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: None,
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(
+            &self,
+            path: &str,
+        ) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok(String::new())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread::new_managed(
+                "thr-mock-1",
+                project_id.clone(),
+                self.worker_id.clone(),
+                HarnessKind::Codex,
+                "sess-mock-1",
+                model,
+            ))
+        }
+        async fn dispatch(
+            &self,
+            _project_id: &ProjectId,
+            _mode: DispatchMode,
+            _message: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("thr-mock-1".into())
+        }
+        async fn respond_to_user_input(
+            &self,
+            _project_id: &ProjectId,
+            request_id: &str,
+            resolution: BuilderUserInputResolution,
+        ) -> anvil_workers::Result<()> {
+            self.replies
+                .lock()
+                .unwrap()
+                .push((request_id.to_string(), resolution));
+            Ok(())
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TriageOrganizer {
+        rt_holder: Arc<Mutex<Option<AnvilRuntime>>>,
+        pm_directives: Arc<Mutex<Vec<(String, String)>>>,
+        triaged_requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ProjectStackOrganizer for TriageOrganizer {
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<anvil_categorizer::CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            self.pm_directives
+                .lock()
+                .unwrap()
+                .push((req.project_id.to_string(), req.directive));
+            Ok(ProjectOrganizerOutput {
+                summary: "PM processed user answer.".into(),
+                mutated_stack: false,
+                tool_calls_executed: 1,
+                model: Some("stub-pm".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            registry: &ProjectRegistry,
+            events: &broadcast::Sender<anvil_categorizer::CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            match trigger {
+                ProjectFloorTrigger::UserDirective(req) => {
+                    return self.organize(*req, registry, events).await.map(Some);
+                }
+                ProjectFloorTrigger::BuilderQuestionRequested {
+                    project_id,
+                    request_id,
+                    ..
+                } => {
+                    self.triaged_requests.lock().unwrap().push(request_id.clone());
+                    let maybe_rt = self.rt_holder.lock().unwrap().clone();
+                    if let Some(rt) = maybe_rt {
+                        if request_id == "req-pm-auto" {
+                            // PM has authoritative context -> answers builder directly!
+                            let _ = rt
+                                .project_builder_question_bridge()
+                                .resolve_builder_question(
+                                    &project_id,
+                                    &request_id,
+                                    ProjectBuilderQuestionAction::Answer {
+                                        answers: vec![ProjectBuilderQuestionAnswer {
+                                            question_id: "q_adapter".into(),
+                                            answers: vec!["ZITADEL".into()],
+                                        }],
+                                        rationale: Some(
+                                            "Default HazyForge production adapter".into(),
+                                        ),
+                                    },
+                                )
+                                .await;
+                        }
+                        // For "req-proxy-user", PM leaves it unresolved -> runtime fail-safe auto-proxies to user!
+                    }
+                }
+                _ => {}
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = temp_dir("structured-questions-e2e");
+    let rt_holder: Arc<Mutex<Option<AnvilRuntime>>> = Arc::new(Mutex::new(None));
+    let pm_directives = Arc::new(Mutex::new(Vec::new()));
+    let triaged_requests = Arc::new(Mutex::new(Vec::new()));
+
+    let rt = AnvilRuntime::start_with_overrides(
+        AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            burst_config: BurstConfig {
+                quiet_window: Duration::from_millis(50),
+                max_window: Duration::from_millis(120),
+                max_messages: 4,
+            },
+            outbound_batch_config: anvil_categorizer::OutboundBatchConfig {
+                quiet_window_ms: 40,
+                max_window_ms: 100,
+                max_items: 8,
+                compose_timeout_ms: 500,
+            },
+            ..Default::default()
+        },
+        AnvilRuntimeOverrides {
+            organizer: Some(Arc::new(TriageOrganizer {
+                rt_holder: Arc::clone(&rt_holder),
+                pm_directives: Arc::clone(&pm_directives),
+                triaged_requests: Arc::clone(&triaged_requests),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+    *rt_holder.lock().unwrap() = Some(rt.clone());
+
+    let adapter = Arc::new(MockQuestionAdapter::new());
+    let adapter_replies = Arc::clone(&adapter.replies);
+    let adapter_ev_tx = adapter.ev_tx.clone();
+    rt.workers().register(adapter).await;
+
+    let pid = ProjectId::new("hazy-auth");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Hazy Auth"))
+        .await
+        .unwrap();
+    rt.registry()
+        .upsert_lease(StackLease::new(
+            "lease-auth-1",
+            pid.clone(),
+            "thr-mock-1",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![anvil_projects::WorkItemId::new("wi-auth-1")],
+        ))
+        .await
+        .unwrap();
+
+    // 1) Builder emits `req-pm-auto` -> PM auto-answers directly without interrupting user!
+    let _ = adapter_ev_tx.send(CanonicalThreadEvent::UserInputRequested {
+        project_id: pid.clone(),
+        thread_id: "thr-mock-1".into(),
+        worker_id: WorkerId::local(),
+        harness_kind: HarnessKind::Codex,
+        request_id: "req-pm-auto".into(),
+        title: "Choose OIDC adapter".into(),
+        questions: vec![BuilderQuestionItem {
+            id: "q_adapter".into(),
+            header: Some("Auth".into()),
+            question: "Which OIDC adapter?".into(),
+            options: vec![
+                BuilderQuestionOption {
+                    label: "ZITADEL".into(),
+                    description: Some("Default production".into()),
+                    recommended: true,
+                },
+                BuilderQuestionOption {
+                    label: "Rauthy".into(),
+                    description: Some("Local sim".into()),
+                    recommended: false,
+                },
+            ],
+            multi_select: false,
+            allow_other: true,
+            is_secret: false,
+        }],
+    });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    {
+        let replies = adapter_replies.lock().unwrap();
+        assert_eq!(replies.len(), 1, "PM should answer req-pm-auto directly");
+        assert_eq!(replies[0].0, "req-pm-auto");
+        match &replies[0].1 {
+            BuilderUserInputResolution::Answered { answers } => {
+                assert_eq!(answers[0].question_id, "q_adapter");
+                assert_eq!(answers[0].answers, vec!["ZITADEL"]);
+            }
+            other => panic!("expected Answered, got {other:?}"),
+        }
+    }
+    assert!(
+        rt.store().list_pending_replies(None).unwrap().is_empty(),
+        "PM-answered builder question must NOT interrupt user with a pending reply"
+    );
+    let stored_auto = rt.store().get_question_prompt("req-pm-auto").unwrap().unwrap();
+    assert_eq!(stored_auto.status, QuestionPromptStatus::AnsweredByPm);
+    assert_eq!(stored_auto.resolved_by.as_deref(), Some("project_manager"));
+
+    // 2) Builder emits `req-proxy-user` -> PM leaves unresolved -> fail-safe proxies to user!
+    let _ = adapter_ev_tx.send(CanonicalThreadEvent::UserInputRequested {
+        project_id: pid.clone(),
+        thread_id: "thr-mock-1".into(),
+        worker_id: WorkerId::local(),
+        harness_kind: HarnessKind::Codex,
+        request_id: "req-proxy-user".into(),
+        title: "Configure OAuth scopes & client secret".into(),
+        questions: vec![
+            BuilderQuestionItem {
+                id: "q_scopes".into(),
+                header: Some("Scopes".into()),
+                question: "Which scopes should be requested?".into(),
+                options: vec![
+                    BuilderQuestionOption {
+                        label: "openid".into(),
+                        description: None,
+                        recommended: true,
+                    },
+                    BuilderQuestionOption {
+                        label: "offline_access".into(),
+                        description: Some("Enable refresh tokens".into()),
+                        recommended: false,
+                    },
+                ],
+                multi_select: true,
+                allow_other: true,
+                is_secret: false,
+            },
+            BuilderQuestionItem {
+                id: "q_secret".into(),
+                header: Some("Secret".into()),
+                question: "Paste the staging client secret".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: true,
+                is_secret: true,
+            },
+        ],
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pending_after_proxy = rt.store().list_pending_replies(None).unwrap();
+    assert_eq!(pending_after_proxy.len(), 1);
+    let proxied_qp = pending_after_proxy[0]
+        .question_prompt
+        .as_ref()
+        .expect("pending reply should carry hydrated question_prompt");
+    assert_eq!(proxied_qp.prompt_id, "req-proxy-user");
+    assert_eq!(proxied_qp.status, QuestionPromptStatus::Pending);
+
+    let lease_waiting = rt.registry().get_active_lease(&pid).await.unwrap().unwrap();
+    assert_eq!(lease_waiting.state, LeaseState::WaitingForUser);
+
+    // User answers via ClientRequest::AnswerQuestion
+    let ans_frame = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "ans-builder-1".into(),
+                idempotency_key: None,
+                request: ClientRequest::AnswerQuestion {
+                    prompt_id: "req-proxy-user".into(),
+                    answers: vec![
+                        QuestionAnswerDto {
+                            question_id: "q_scopes".into(),
+                            selected: vec!["openid".into(), "offline_access".into()],
+                            other_text: None,
+                        },
+                        QuestionAnswerDto {
+                            question_id: "q_secret".into(),
+                            selected: Vec::new(),
+                            other_text: Some("super-secret-token-999".into()),
+                        },
+                    ],
+                    destination: Some("local_chat".into()),
+                },
+            },
+            true,
+        )
+        .await;
+    match ans_frame {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::QuestionPrompt(p)),
+            ..
+        } => {
+            assert_eq!(p.status, QuestionPromptStatus::Answered);
+            assert_eq!(p.answers.len(), 2);
+        }
+        other => panic!("expected QuestionPrompt response, got {other:?}"),
+    }
+
+    // Builder adapter received exact UNMASKED answers!
+    {
+        let replies = adapter_replies.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[1].0, "req-proxy-user");
+        match &replies[1].1 {
+            BuilderUserInputResolution::Answered { answers } => {
+                assert_eq!(answers[0].answers, vec!["openid", "offline_access"]);
+                assert_eq!(answers[1].answers, vec!["super-secret-token-999"]);
+            }
+            other => panic!("expected Answered, got {other:?}"),
+        }
+    }
+
+    // Lease resumed to Active & timeline hydrated to Answered & secret masked in chat echo!
+    let lease_resumed = rt.registry().get_active_lease(&pid).await.unwrap().unwrap();
+    assert_eq!(lease_resumed.state, LeaseState::Active);
+    assert!(rt.store().list_pending_replies(None).unwrap().is_empty());
+
+    let timeline = rt
+        .store()
+        .chat_timeline("local_chat", None, None, 20)
+        .unwrap();
+    let user_echo = timeline
+        .entries
+        .iter()
+        .find(|e| e.sender == "user" && e.content.contains("openid"))
+        .expect("expected user answer echo in chat timeline");
+    assert!(
+        !user_echo.content.contains("super-secret-token-999"),
+        "secret answer must NEVER leak into chat timeline prose: {}",
+        user_echo.content
+    );
+    assert!(user_echo.content.contains("••••••"));
+
+    let hydrated_widget = timeline
+        .entries
+        .iter()
+        .flat_map(|e| e.widgets.iter())
+        .find_map(|w| match w {
+            ChatWidgetDto::QuestionPrompt(qp) if qp.prompt_id == "req-proxy-user" => Some(qp),
+            _ => None,
+        })
+        .expect("timeline must carry hydrated QuestionPrompt widget");
+    assert_eq!(hydrated_widget.status, QuestionPromptStatus::Answered);
+
+    // 3) Anvil-native QuestionPrompt (via ScheduleTarget::AskProjectQuestion) -> AnswerQuestion routes to PM!
+    let native_task = ScheduledTask::new_one_shot(
+        pid.clone(),
+        "Token expiry choice",
+        "How long should access tokens live?",
+        60,
+        ScheduleTarget::AskProjectQuestion {
+            question: "How long should access tokens live?".into(),
+            context_summary: Some("Setting default TTL for Hazy Auth".into()),
+            choices: vec!["15 minutes".into(), "1 hour".into()],
+        },
+    );
+    let saved_native = rt.registry().upsert_scheduled_task(native_task).await.unwrap();
+    rt.fire_scheduled_task_now(&saved_native.id, "manual_test")
+        .await
+        .expect("fire native question");
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let native_pending = rt.store().list_pending_replies(None).unwrap();
+    assert_eq!(native_pending.len(), 1);
+    let native_qp = native_pending[0]
+        .question_prompt
+        .as_ref()
+        .expect("AskProjectQuestion must attach structured question_prompt widget");
+    assert_eq!(native_qp.questions.len(), 1);
+    let native_qid = native_qp.questions[0].id.clone();
+
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "ans-native-1".into(),
+                idempotency_key: None,
+                request: ClientRequest::AnswerQuestion {
+                    prompt_id: native_qp.prompt_id.clone(),
+                    answers: vec![QuestionAnswerDto {
+                        question_id: native_qid,
+                        selected: vec!["15 minutes".into()],
+                        other_text: None,
+                    }],
+                    destination: Some("local_chat".into()),
+                },
+            },
+            true,
+        )
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert!(rt.store().list_pending_replies(None).unwrap().is_empty());
+    let stored_native = rt
+        .store()
+        .get_question_prompt(&native_qp.prompt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_native.status, QuestionPromptStatus::Answered);
+    let dirs = pm_directives.lock().unwrap().clone();
+    assert!(
+        dirs.iter()
+            .any(|(p, d)| p == "hazy-auth" && d.contains("15 minutes")),
+        "expected native AnswerQuestion to route answer back to hazy-auth PM: {dirs:?}"
     );
 
     rt.shutdown().await;

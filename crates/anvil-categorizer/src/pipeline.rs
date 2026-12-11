@@ -11,11 +11,13 @@ use crate::goal_director::{GoalDirectorAgent, GoalDirectorRequest};
 use crate::human_trier::{HumanTrierAgent, HumanTrierRequest};
 use crate::model_factory::{SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot};
 use crate::outbound::{
-    OutboundBatchConfig, OutboundChatBus, OutboundDestination, OutboundFacts, OutboundItem,
-    PmQuestionProvenance, ReceiptActionKind, StackReceiptHint, StackReceiptVerifier,
+    ChatWidget, OutboundBatchConfig, OutboundChatBus, OutboundDestination, OutboundFacts,
+    OutboundItem, PmQuestionProvenance, QuestionOptionWidget, QuestionPromptWidget,
+    ReceiptActionKind, StackReceiptHint, StackReceiptVerifier, StructuredQuestionWidget,
 };
 use crate::ports::{BurstCategorizer, ClusterContextProvider, ResponseSpeaker, WorkspaceAdopter};
 use crate::project_organizer::{ProjectOrganizeRequest, ProjectStackOrganizer};
+use crate::responder::parse_clarification_response;
 use crate::system_ops::{SystemOpsAgent, SystemOpsRequest};
 use crate::types::{
     AssistantReply, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst,
@@ -450,14 +452,78 @@ impl BurstPipeline {
                             "Nothing was adopted automatically — reply with which candidate (if any) you want me to adopt."
                         });
                     }
-                    outbound_items.push(
-                        OutboundItem::question("discovery_ai", content)
-                            .with_lane("discovery")
-                            .with_burst(burst_id.to_string())
-                            .with_requires_reply(true)
-                            .with_facts(facts)
-                            .with_title(format!("Project discovery: {query}")),
-                    );
+                    let mut discovery_item = OutboundItem::question("discovery_ai", content)
+                        .with_lane("discovery")
+                        .with_burst(burst_id.to_string())
+                        .with_requires_reply(true)
+                        .with_title(format!("Project discovery: {query}"));
+                    if !candidates.is_empty() {
+                        let prompt_id = format!(
+                            "qprompt-{}",
+                            &uuid::Uuid::new_v4().simple().to_string()[..12]
+                        );
+                        let mut options: Vec<QuestionOptionWidget> = candidates
+                            .iter()
+                            .enumerate()
+                            .take(6)
+                            .map(|(idx, c)| {
+                                let git_tag = if c.is_git_repo {
+                                    match c.branch.as_deref() {
+                                        Some(b) if !b.is_empty() => format!("git:{b}"),
+                                        _ => "git".to_string(),
+                                    }
+                                } else {
+                                    "folder".to_string()
+                                };
+                                QuestionOptionWidget {
+                                    label: c.name.clone(),
+                                    description: Some(format!("{} ({git_tag})", c.path)),
+                                    recommended: idx == 0 && candidates.len() == 1,
+                                }
+                            })
+                            .collect();
+                        options.push(QuestionOptionWidget {
+                            label: "Don't adopt any of these".to_string(),
+                            description: Some("Leave project list unchanged".to_string()),
+                            recommended: false,
+                        });
+                        let flat_choices: Vec<String> =
+                            options.iter().map(|o| o.label.clone()).collect();
+                        facts = facts
+                            .with_question_id(prompt_id.clone())
+                            .with_choices(flat_choices);
+                        let widget = QuestionPromptWidget {
+                            prompt_id,
+                            source: "anvil_agent".to_string(),
+                            title: format!("Adopt folder for \"{query}\"?"),
+                            summary: Some(format!("Found {} matching candidate(s) in {source}.", candidates.len())),
+                            project_id: None,
+                            harness: None,
+                            worker_id: None,
+                            thread_id: None,
+                            destination: Some(destination.key()),
+                            questions: vec![StructuredQuestionWidget {
+                                id: "adopt_candidate".to_string(),
+                                header: Some("Folder".to_string()),
+                                question: if candidates.len() == 1 {
+                                    "Which folder should I adopt?".to_string()
+                                } else {
+                                    "Choose a candidate folder to adopt (or type another path):".to_string()
+                                },
+                                options,
+                                multi_select: false,
+                                allow_other: true,
+                                is_secret: false,
+                            }],
+                            status: "pending".to_string(),
+                            answers: Vec::new(),
+                            resolved_by: None,
+                            created_at: chrono::Utc::now(),
+                            resolved_at: None,
+                        };
+                        discovery_item = discovery_item.with_widget(ChatWidget::QuestionPrompt(widget));
+                    }
+                    outbound_items.push(discovery_item.with_facts(facts));
                 }
                 RouteAction::DelegatedToProjectAgent {
                     project_id,
@@ -1126,18 +1192,53 @@ impl BurstPipeline {
                                 format!("Could you clarify before I proceed? ({reason})")
                             })
                     };
-                    let facts = OutboundFacts::default()
+                    let (prompt_msg, structured_questions) =
+                        parse_clarification_response(&prompt_msg);
+                    let mut facts = OutboundFacts::default()
                         .with_subject(directive.clone())
                         .with_fact("Nothing has been queued yet.")
                         .with_question(prompt_msg.clone());
-                    outbound_items.push(
-                        OutboundItem::question("lookback_ai", prompt_msg)
-                            .with_lane("unsure")
-                            .with_burst(burst_id.to_string())
-                            .with_requires_reply(true)
-                            .with_facts(facts)
-                            .with_title("Clarification Question"),
-                    );
+                    let mut clarify_item = OutboundItem::question("lookback_ai", prompt_msg.clone())
+                        .with_lane("unsure")
+                        .with_burst(burst_id.to_string())
+                        .with_requires_reply(true)
+                        .with_title("Clarification Question");
+                    if !structured_questions.is_empty() {
+                        let prompt_id = format!(
+                            "qprompt-{}",
+                            &uuid::Uuid::new_v4().simple().to_string()[..12]
+                        );
+                        if let Some(first_q) = structured_questions.first() {
+                            facts = facts
+                                .with_question_id(prompt_id.clone())
+                                .with_choices(
+                                    first_q.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
+                                );
+                        }
+                        let card_title = structured_questions
+                            .first()
+                            .and_then(|q| q.header.clone())
+                            .unwrap_or_else(|| "Clarification Needed".to_string());
+                        let widget = QuestionPromptWidget {
+                            prompt_id,
+                            source: "anvil_agent".to_string(),
+                            title: card_title,
+                            summary: Some(prompt_msg),
+                            project_id: None,
+                            harness: None,
+                            worker_id: None,
+                            thread_id: None,
+                            destination: Some(destination.key()),
+                            questions: structured_questions,
+                            status: "pending".to_string(),
+                            answers: Vec::new(),
+                            resolved_by: None,
+                            created_at: chrono::Utc::now(),
+                            resolved_at: None,
+                        };
+                        clarify_item = clarify_item.with_widget(ChatWidget::QuestionPrompt(widget));
+                    }
+                    outbound_items.push(clarify_item.with_facts(facts));
                 }
                 RouteAction::DroppedFluff { .. } => {
                     // Pure conversational filler stays quiet rather than spamming the chat.

@@ -2790,3 +2790,338 @@ button {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.42; }
 }
+
+/* ─── Inline Structured Question Prompt Cards ─── */
+.qp-card {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--teal);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qp-card.source-builder_harness.status-pending {
+  border-color: rgba(245, 158, 11, 0.45);
+  border-left-color: var(--amber);
+}
+
+.qp-card.status-answered,
+.qp-card.status-answered_by_pm {
+  border-color: rgba(52, 211, 153, 0.35);
+  border-left-color: var(--emerald);
+}
+
+.qp-card.status-dismissed,
+.qp-card.status-expired {
+  opacity: 0.78;
+  border-left-color: var(--text-muted);
+}
+
+.qp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qp-source-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.qp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--teal);
+  flex-shrink: 0;
+}
+
+.qp-card.source-builder_harness.status-pending .qp-dot {
+  background: var(--amber);
+}
+
+.qp-card.status-answered .qp-dot,
+.qp-card.status-answered_by_pm .qp-dot {
+  background: var(--emerald);
+}
+
+.qp-source-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+}
+
+.qp-project-chip {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.qp-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--teal);
+  flex-shrink: 0;
+}
+
+.qp-card.source-builder_harness .qp-badge.status-pending {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--amber);
+}
+
+.qp-badge.status-answered,
+.qp-badge.status-answered_by_pm {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--emerald);
+}
+
+.qp-badge.status-dismissed,
+.qp-badge.status-expired {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+
+.qp-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.qp-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.qp-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.qp-question-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.qp-question-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.qp-q-tag {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-hairline);
+}
+
+.qp-q-text {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.qp-q-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.qp-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qp-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.qp-option:hover:not(:disabled) {
+  border-color: var(--teal);
+}
+
+.qp-option.selected {
+  border-color: var(--emerald);
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.qp-marker {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--text-muted);
+  font-size: 10px;
+  font-weight: 800;
+  color: #09110d;
+}
+
+.qp-marker.single {
+  border-radius: 999px;
+}
+
+.qp-marker.multi {
+  border-radius: 4px;
+}
+
+.qp-marker.checked {
+  border-color: var(--emerald);
+  background: var(--emerald);
+}
+
+.qp-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.qp-option-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qp-option-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.qp-rec-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--emerald);
+}
+
+.qp-option-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.qp-other-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qp-other-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.qp-other-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.qp-other-input:focus {
+  outline: none;
+  border-color: var(--emerald);
+}
+
+.qp-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.qp-remaining {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.qp-error {
+  font-size: 12px;
+  color: var(--danger);
+  background: rgba(255, 92, 106, 0.1);
+  border: 1px solid rgba(255, 92, 106, 0.3);
+  border-radius: 8px;
+  padding: 6px 9px;
+}
+
+.qp-resolved-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qp-resolved-chip {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 7px;
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--emerald);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+}
+
+.qp-resolved-muted {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.qp-foot {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  border-top: 1px dashed var(--border-hairline);
+  padding-top: 6px;
+}

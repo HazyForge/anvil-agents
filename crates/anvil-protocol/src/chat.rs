@@ -35,12 +35,145 @@ pub struct ChatReceiptDto {
     pub items: Vec<ChatReceiptItemDto>,
 }
 
+/// One selectable option inside a structured single-choice or multi-choice question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOptionDto {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// One question inside an interactive chat question prompt (supports single-select, multi-select,
+/// optional custom "Other" text input, and optional secret masking).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredQuestionDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOptionDto>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_allow_other")]
+    pub allow_other: bool,
+    #[serde(default)]
+    pub is_secret: bool,
+}
+
+fn default_allow_other() -> bool {
+    true
+}
+
+/// User (or PM) submitted answer for one question inside a [`QuestionPromptDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswerDto {
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_text: Option<String>,
+}
+
+impl QuestionAnswerDto {
+    /// Flatten selected labels + custom "Other" text into non-empty answer strings.
+    pub fn flattened_values(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .selected
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(other) = self
+            .other_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !out.iter().any(|v| v == other)
+        {
+            out.push(other.to_string());
+        }
+        out
+    }
+}
+
+/// Origin of a structured interactive question prompt surfaced in chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionPromptSource {
+    /// Originated from Anvil's own agents (PM, `?` Clarifier, Discovery, System Ops, Scheduler).
+    AnvilAgent,
+    /// Proxied live mid-turn user-input request from a coding builder harness (`codex`, `claude`, `pi`, etc.).
+    BuilderHarness,
+}
+
+/// Live lifecycle status of a structured interactive question prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionPromptStatus {
+    Pending,
+    Answered,
+    AnsweredByPm,
+    Dismissed,
+    Expired,
+}
+
+impl QuestionPromptStatus {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Answered => "answered",
+            Self::AnsweredByPm => "answered_by_pm",
+            Self::Dismissed => "dismissed",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// Interactive single-choice / multi-choice / multi-question card delivered inline in Chat.
+///
+/// Used uniformly for BOTH Anvil-native clarifying questions and proxied builder-harness pauses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionPromptDto {
+    pub prompt_id: String,
+    pub source: QuestionPromptSource,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub questions: Vec<StructuredQuestionDto>,
+    pub status: QuestionPromptStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<QuestionAnswerDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
 /// Structured chat widget carried on outbound deliveries for mobile/TUI/desktop rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "widget", rename_all = "snake_case")]
 pub enum ChatWidgetDto {
     QueueReceipt(ChatReceiptDto),
     GoalDispatchNotice(GoalDispatchNoticeDto),
+    QuestionPrompt(QuestionPromptDto),
 }
 
 /// Compact metadata describing one upstream agent item folded into an outbound delivery.
@@ -116,6 +249,8 @@ pub struct PendingReplyItem {
     pub question: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_prompt: Option<QuestionPromptDto>,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub resolved: bool,

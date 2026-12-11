@@ -34,8 +34,8 @@ pub use agy_sessions::{
 };
 pub use claude_local::{
     ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, extract_claude_result_usage, normalize_claude_model,
-    normalize_claude_tool_name, parse_claude_stream_events, parse_claude_stream_last_result,
-    summarize_claude_raw_event,
+    normalize_claude_tool_name, parse_claude_ask_user_question, parse_claude_stream_events,
+    parse_claude_stream_last_result, summarize_claude_raw_event,
 };
 pub use claude_sessions::{
     default_claude_projects_root, discover_claude_external_sessions,
@@ -43,7 +43,8 @@ pub use claude_sessions::{
 };
 pub use codex_local::{
     CodexLocalAdapter, DEFAULT_CODEX_MODEL, extract_codex_token_usage, normalize_codex_model,
-    parse_codex_exec_last_agent_message, parse_codex_notification, summarize_codex_raw_event,
+    parse_codex_exec_last_agent_message, parse_codex_notification, parse_codex_user_input_request,
+    summarize_codex_raw_event,
 };
 pub use codex_sessions::{
     default_codex_sessions_root, discover_codex_external_sessions, summarize_codex_session_file,
@@ -58,7 +59,8 @@ pub use fs_inspect::{
 };
 pub use pi_local::{
     DEFAULT_PI_MODEL, PiLocalAdapter, extract_pi_message_usage, normalize_pi_model,
-    parse_pi_rpc_event, split_provider_model, summarize_pi_raw_event,
+    parse_pi_extension_ui_request, parse_pi_rpc_event, split_provider_model,
+    summarize_pi_raw_event,
 };
 pub use pi_sessions::{
     default_pi_sessions_root, discover_pi_external_sessions, encode_pi_session_dir_name,
@@ -74,6 +76,7 @@ pub use skills::{
     stage_pi_isolated_agent_dir,
 };
 pub use types::{
+    BuilderQuestionAnswer, BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution,
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,
     RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
 };

@@ -4,9 +4,23 @@ import type {
   GoalDispatchNoticeWidget,
   GoalDispatchStatus,
   ProjectQueueReceiptWidget,
+  QuestionAnswer,
+  QuestionOption,
+  QuestionPromptSource,
+  QuestionPromptStatus,
+  QuestionPromptWidget,
   QueueReceiptItem,
   QueueReceiptStatus,
+  StructuredQuestion,
 } from "./types";
+
+const ALLOWED_QUESTION_STATUSES: ReadonlySet<QuestionPromptStatus> = new Set([
+  "pending",
+  "answered",
+  "answered_by_pm",
+  "dismissed",
+  "expired",
+]);
 
 const ALLOWED_STATUSES: ReadonlySet<QueueReceiptStatus> = new Set([
   "queued",
@@ -31,6 +45,11 @@ export function parseChatWidgets(raw: unknown): ChatWidget[] {
   for (const entry of raw) {
     if (!entry || typeof entry !== "object") continue;
     const obj = entry as Record<string, unknown>;
+    if (obj.kind === "question_prompt") {
+      const parsed = parseQuestionPromptObject(obj);
+      if (parsed) valid.push(parsed);
+      continue;
+    }
     if (obj.kind === "goal_dispatch_notice") {
       if (
         !isNonEmptyString(obj.dispatch_id) ||
@@ -115,6 +134,85 @@ export function parseChatWidgets(raw: unknown): ChatWidget[] {
     });
   }
   return valid;
+}
+
+export function parseQuestionPromptObject(raw: unknown): QuestionPromptWidget | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (!isNonEmptyString(obj.prompt_id) || !isNonEmptyString(obj.title)) {
+    return null;
+  }
+  const rawQuestions = Array.isArray(obj.questions) ? obj.questions : [];
+  const questions: StructuredQuestion[] = [];
+  for (let i = 0; i < rawQuestions.length; i += 1) {
+    const rq = rawQuestions[i];
+    if (!rq || typeof rq !== "object") continue;
+    const qObj = rq as Record<string, unknown>;
+    if (!isNonEmptyString(qObj.question)) continue;
+    const rawOpts = Array.isArray(qObj.options) ? qObj.options : [];
+    const options: QuestionOption[] = [];
+    for (const ro of rawOpts) {
+      if (!ro || typeof ro !== "object") continue;
+      const oObj = ro as Record<string, unknown>;
+      if (!isNonEmptyString(oObj.label)) continue;
+      options.push({
+        label: oObj.label.trim(),
+        description: isNonEmptyString(oObj.description) ? oObj.description.trim() : null,
+        recommended: Boolean(oObj.recommended),
+      });
+    }
+    questions.push({
+      id: isNonEmptyString(qObj.id) ? qObj.id.trim() : `q${i + 1}`,
+      header: isNonEmptyString(qObj.header) ? qObj.header.trim() : null,
+      question: qObj.question.trim(),
+      options,
+      multi_select: Boolean(qObj.multi_select),
+      allow_other: qObj.allow_other === undefined ? true : Boolean(qObj.allow_other),
+      is_secret: Boolean(qObj.is_secret),
+    });
+  }
+  if (questions.length === 0) return null;
+
+  const rawAnswers = Array.isArray(obj.answers) ? obj.answers : [];
+  const answers: QuestionAnswer[] = [];
+  for (const ra of rawAnswers) {
+    if (!ra || typeof ra !== "object") continue;
+    const aObj = ra as Record<string, unknown>;
+    if (!isNonEmptyString(aObj.question_id)) continue;
+    const selected = Array.isArray(aObj.selected)
+      ? aObj.selected.filter((v): v is string => isNonEmptyString(v)).map((v) => v.trim())
+      : [];
+    const other_text = isNonEmptyString(aObj.other_text) ? aObj.other_text.trim() : null;
+    answers.push({ question_id: aObj.question_id.trim(), selected, other_text });
+  }
+
+  const rawStatus = isNonEmptyString(obj.status) ? obj.status.trim() : "pending";
+  const status: QuestionPromptStatus = ALLOWED_QUESTION_STATUSES.has(
+    rawStatus as QuestionPromptStatus
+  )
+    ? (rawStatus as QuestionPromptStatus)
+    : "pending";
+  const source: QuestionPromptSource =
+    obj.source === "builder_harness" ? "builder_harness" : "anvil_agent";
+
+  return {
+    kind: "question_prompt",
+    prompt_id: obj.prompt_id.trim(),
+    source,
+    title: obj.title.trim(),
+    summary: isNonEmptyString(obj.summary) ? obj.summary.trim() : null,
+    project_id: isNonEmptyString(obj.project_id) ? obj.project_id.trim() : null,
+    harness: isNonEmptyString(obj.harness) ? obj.harness.trim() : null,
+    worker_id: isNonEmptyString(obj.worker_id) ? obj.worker_id.trim() : null,
+    thread_id: isNonEmptyString(obj.thread_id) ? obj.thread_id.trim() : null,
+    destination: isNonEmptyString(obj.destination) ? obj.destination.trim() : null,
+    questions,
+    status,
+    answers,
+    resolved_by: isNonEmptyString(obj.resolved_by) ? obj.resolved_by.trim() : null,
+    created_at: isNonEmptyString(obj.created_at) ? obj.created_at.trim() : "",
+    resolved_at: isNonEmptyString(obj.resolved_at) ? obj.resolved_at.trim() : null,
+  };
 }
 
 function statusLabel(status: QueueReceiptStatus): string {
@@ -397,15 +495,371 @@ const GoalDispatchNoticeCard: React.FC<GoalDispatchCardProps> = React.memo(
 
 GoalDispatchNoticeCard.displayName = "GoalDispatchNoticeCard";
 
+interface QuestionPromptCardProps {
+  prompt: QuestionPromptWidget;
+  livePrompt?: QuestionPromptWidget;
+  onAnswer?: (promptId: string, answers: QuestionAnswer[]) => Promise<void> | void;
+  onDismiss?: (promptId: string, reason?: string) => Promise<void> | void;
+}
+
+function questionStatusLabel(status: QuestionPromptStatus): string {
+  switch (status) {
+    case "pending":
+      return "Waiting for answer";
+    case "answered":
+      return "✓ Answered";
+    case "answered_by_pm":
+      return "✓ Answered by PM";
+    case "dismissed":
+      return "Dismissed";
+    case "expired":
+      return "Expired";
+  }
+}
+
+function formatQuestionSourceLabel(prompt: QuestionPromptWidget): string {
+  if (prompt.source === "builder_harness") {
+    const h = prompt.harness ? prompt.harness.toUpperCase() : "BUILDER";
+    return prompt.project_id ? `${h} · ${prompt.project_id}` : h;
+  }
+  return prompt.project_id ? `Anvil · ${prompt.project_id}` : "Anvil Question";
+}
+
+const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
+  ({ prompt, livePrompt, onAnswer, onDismiss }) => {
+    const active = livePrompt ?? prompt;
+    const isPending = active.status === "pending";
+
+    const [selections, setSelections] = useState<Record<string, string[]>>({});
+    const [otherInputs, setOtherInputs] = useState<Record<string, string>>({});
+    const [otherActive, setOtherActive] = useState<Record<string, boolean>>({});
+    const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+    const [busyAction, setBusyAction] = useState<"submit" | "dismiss" | null>(null);
+    const [submitError, setSubmitError] = useState<string | null>(null);
+
+    const toggleOption = (q: StructuredQuestion, label: string) => {
+      if (!isPending || busyAction !== null) return;
+      setSubmitError(null);
+      setSelections((prev) => {
+        const cur = prev[q.id] ?? [];
+        if (q.multi_select) {
+          const exists = cur.includes(label);
+          return {
+            ...prev,
+            [q.id]: exists ? cur.filter((v) => v !== label) : [...cur, label],
+          };
+        }
+        return { ...prev, [q.id]: [label] };
+      });
+      if (!q.multi_select) {
+        setOtherActive((prev) => ({ ...prev, [q.id]: false }));
+      }
+    };
+
+    const activateOther = (q: StructuredQuestion) => {
+      if (!isPending || busyAction !== null) return;
+      setSubmitError(null);
+      if (!q.multi_select) {
+        setSelections((prev) => ({ ...prev, [q.id]: [] }));
+        setOtherActive((prev) => ({ ...prev, [q.id]: true }));
+      } else {
+        setOtherActive((prev) => ({ ...prev, [q.id]: !prev[q.id] }));
+      }
+    };
+
+    const buildAnswers = (): { answers: QuestionAnswer[]; missing: number } => {
+      let missing = 0;
+      const answers: QuestionAnswer[] = active.questions.map((q) => {
+        const selected = selections[q.id] ?? [];
+        const useOther =
+          q.options.length === 0 || Boolean(otherActive[q.id]) || Boolean((otherInputs[q.id] ?? "").trim());
+        const otherTrimmed = useOther ? (otherInputs[q.id] ?? "").trim() : "";
+        if (selected.length === 0 && otherTrimmed.length === 0) {
+          missing += 1;
+        }
+        return {
+          question_id: q.id,
+          selected,
+          other_text: otherTrimmed.length > 0 ? otherTrimmed : null,
+        };
+      });
+      return { answers, missing };
+    };
+
+    const { answers: draftAnswers, missing: missingCount } = buildAnswers();
+    const canSubmit = isPending && missingCount === 0 && busyAction === null && Boolean(onAnswer);
+
+    const handleSubmit = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!onAnswer || !isPending || busyAction !== null) return;
+      const { answers, missing } = buildAnswers();
+      if (missing > 0) {
+        setSubmitError(
+          missing === 1
+            ? "Select an option or enter a custom answer before submitting."
+            : `Please answer all ${active.questions.length} questions before submitting.`
+        );
+        return;
+      }
+      setBusyAction("submit");
+      setSubmitError(null);
+      try {
+        await onAnswer(active.prompt_id, answers);
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    };
+
+    const handleDismiss = async () => {
+      if (!onDismiss || !isPending || busyAction !== null) return;
+      setBusyAction("dismiss");
+      setSubmitError(null);
+      try {
+        await onDismiss(active.prompt_id, "Dismissed by user");
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    };
+
+    const answersById = new Map<string, QuestionAnswer>();
+    for (const ans of active.answers) {
+      answersById.set(ans.question_id, ans);
+    }
+
+    return (
+      <form
+        className={`question-prompt-card status-${active.status} source-${active.source}`}
+        data-prompt-id={active.prompt_id}
+        onSubmit={handleSubmit}
+      >
+        <div className="question-prompt-head">
+          <span className="question-prompt-source">
+            <span className="question-prompt-dot" aria-hidden="true" />
+            <span>{formatQuestionSourceLabel(active)}</span>
+          </span>
+          <span className={`question-prompt-badge status-${active.status}`}>
+            {questionStatusLabel(active.status)}
+          </span>
+        </div>
+
+        <div className="question-prompt-title">{active.title}</div>
+        {active.summary && <div className="question-prompt-summary">{active.summary}</div>}
+
+        <div className="question-prompt-list">
+          {active.questions.map((q, qIdx) => {
+            const chosen = selections[q.id] ?? [];
+            const isOtherOn =
+              q.options.length === 0 ||
+              Boolean(otherActive[q.id]) ||
+              (q.multi_select && Boolean((otherInputs[q.id] ?? "").trim()));
+            const resolvedAns = answersById.get(q.id);
+            const resolvedValues = resolvedAns
+              ? [
+                  ...resolvedAns.selected,
+                  ...(resolvedAns.other_text ? [resolvedAns.other_text] : []),
+                ]
+              : [];
+
+            return (
+              <div key={q.id || `q-${qIdx}`} className="question-prompt-item">
+                <div className="question-prompt-qhead">
+                  {q.header && <span className="question-prompt-qtag">{q.header}</span>}
+                  <span className="question-prompt-qtext">{q.question}</span>
+                  {isPending && (
+                    <span className="question-prompt-qhint">
+                      {q.options.length === 0
+                        ? q.is_secret
+                          ? "Secret input"
+                          : "Free response"
+                        : q.multi_select
+                          ? "Select all that apply"
+                          : "Select one"}
+                    </span>
+                  )}
+                </div>
+
+                {isPending ? (
+                  <div className="question-prompt-options">
+                    {q.options.map((opt) => {
+                      const isSelected = chosen.includes(opt.label);
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          className={`question-option-btn${isSelected ? " selected" : ""}`}
+                          disabled={busyAction !== null}
+                          onClick={() => toggleOption(q, opt.label)}
+                          aria-pressed={isSelected}
+                        >
+                          <span
+                            className={`question-option-marker${q.multi_select ? " multi" : " single"}${isSelected ? " checked" : ""}`}
+                            aria-hidden="true"
+                          >
+                            {isSelected ? (q.multi_select ? "✓" : "●") : ""}
+                          </span>
+                          <span className="question-option-body">
+                            <span className="question-option-label-row">
+                              <span className="question-option-label">{opt.label}</span>
+                              {opt.recommended && (
+                                <span className="question-option-rec">Recommended</span>
+                              )}
+                            </span>
+                            {opt.description && (
+                              <span className="question-option-desc">{opt.description}</span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    {(q.allow_other || q.options.length === 0) && (
+                      <div className={`question-other-row${isOtherOn ? " active" : ""}`}>
+                        {q.options.length > 0 && (
+                          <button
+                            type="button"
+                            className={`question-option-btn other-toggle${isOtherOn ? " selected" : ""}`}
+                            disabled={busyAction !== null}
+                            onClick={() => activateOther(q)}
+                            aria-pressed={isOtherOn}
+                          >
+                            <span
+                              className={`question-option-marker${q.multi_select ? " multi" : " single"}${isOtherOn ? " checked" : ""}`}
+                              aria-hidden="true"
+                            >
+                              {isOtherOn ? (q.multi_select ? "✓" : "●") : ""}
+                            </span>
+                            <span className="question-option-label">Other (custom answer)</span>
+                          </button>
+                        )}
+                        {isOtherOn && (
+                          <div className="question-other-input-wrap">
+                            <input
+                              type={q.is_secret && !revealedSecrets[q.id] ? "password" : "text"}
+                              className="question-other-input"
+                              placeholder={
+                                q.is_secret
+                                  ? "Enter secret value…"
+                                  : q.options.length > 0
+                                    ? "Type your custom answer…"
+                                    : "Type your answer…"
+                              }
+                              value={otherInputs[q.id] ?? ""}
+                              disabled={busyAction !== null}
+                              onChange={(ev) => {
+                                const val = ev.target.value;
+                                setSubmitError(null);
+                                setOtherInputs((prev) => ({ ...prev, [q.id]: val }));
+                                if (!q.multi_select && val.length > 0) {
+                                  setSelections((prev) => ({ ...prev, [q.id]: [] }));
+                                  setOtherActive((prev) => ({ ...prev, [q.id]: true }));
+                                }
+                              }}
+                            />
+                            {q.is_secret && (
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                onClick={() =>
+                                  setRevealedSecrets((prev) => ({
+                                    ...prev,
+                                    [q.id]: !prev[q.id],
+                                  }))
+                                }
+                              >
+                                {revealedSecrets[q.id] ? "Hide" : "Show"}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="question-prompt-resolved-ans">
+                    {active.status === "dismissed" || active.status === "expired" ? (
+                      <span className="question-resolved-muted">No answer submitted</span>
+                    ) : resolvedValues.length > 0 ? (
+                      resolvedValues.map((val, vIdx) => (
+                        <span key={`${q.id}-ans-${vIdx}`} className="question-resolved-chip">
+                          {q.is_secret ? "••••••" : val}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="question-resolved-muted">Resolved</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {submitError && <div className="question-prompt-error">{submitError}</div>}
+
+        {isPending ? (
+          <div className="question-prompt-actions">
+            <button type="submit" className="question-submit-btn" disabled={!canSubmit}>
+              {busyAction === "submit"
+                ? "Submitting…"
+                : active.source === "builder_harness"
+                  ? "Send to builder"
+                  : "Submit answer"}
+            </button>
+            {onDismiss && (
+              <button
+                type="button"
+                className="question-dismiss-btn"
+                disabled={busyAction !== null}
+                onClick={() => void handleDismiss()}
+              >
+                {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
+              </button>
+            )}
+            {draftAnswers.some((a) => a.selected.length > 0 || a.other_text) &&
+              missingCount > 0 && (
+                <span className="question-prompt-remaining">
+                  {missingCount} remaining
+                </span>
+              )}
+          </div>
+        ) : (
+          active.resolved_by && (
+            <div className="question-prompt-foot">
+              Resolved by <strong>{active.resolved_by}</strong>
+            </div>
+          )
+        )}
+      </form>
+    );
+  }
+);
+
+QuestionPromptCard.displayName = "QuestionPromptCard";
+
 interface ChatWidgetListProps {
   widgets: ChatWidget[];
   liveGoalDispatchStatuses?: Record<string, GoalDispatchStatus>;
+  liveQuestionPrompts?: Record<string, QuestionPromptWidget>;
   onVetoGoalDispatch?: (dispatchId: string) => Promise<void> | void;
   onExecuteGoalDispatchNow?: (dispatchId: string) => Promise<void> | void;
+  onAnswerQuestion?: (promptId: string, answers: QuestionAnswer[]) => Promise<void> | void;
+  onDismissQuestion?: (promptId: string, reason?: string) => Promise<void> | void;
 }
 
 export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
-  ({ widgets, liveGoalDispatchStatuses, onVetoGoalDispatch, onExecuteGoalDispatchNow }) => {
+  ({
+    widgets,
+    liveGoalDispatchStatuses,
+    liveQuestionPrompts,
+    onVetoGoalDispatch,
+    onExecuteGoalDispatchNow,
+    onAnswerQuestion,
+    onDismissQuestion,
+  }) => {
     if (widgets.length === 0) return null;
     return (
       <div className="chat-widget-list">
@@ -421,6 +875,16 @@ export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
                   liveStatus={liveGoalDispatchStatuses?.[w.dispatch_id]}
                   onVeto={onVetoGoalDispatch}
                   onRunNow={onExecuteGoalDispatchNow}
+                />
+              );
+            case "question_prompt":
+              return (
+                <QuestionPromptCard
+                  key={w.prompt_id}
+                  prompt={w}
+                  livePrompt={liveQuestionPrompts?.[w.prompt_id]}
+                  onAnswer={onAnswerQuestion}
+                  onDismiss={onDismissQuestion}
                 />
               );
           }

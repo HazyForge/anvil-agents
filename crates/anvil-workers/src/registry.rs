@@ -16,8 +16,9 @@ use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::HarnessCapabilities;
 use crate::skills::BuilderLaunchScope;
 use crate::types::{
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,
-    RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
+    BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode, ExternalSessionSummary,
+    RawHarnessEmit, RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence,
+    WorktreeInfo,
 };
 use crate::workspace::{
     create_local_git_worktree, inspect_local_worktrees, remove_local_git_worktree,
@@ -747,6 +748,20 @@ impl WorkerRegistry {
         self.adapter_for(worker_id, harness)
             .await?
             .dispatch(project_id, mode, message)
+            .await
+    }
+
+    pub async fn respond_to_user_input(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        request_id: &str,
+        resolution: BuilderUserInputResolution,
+    ) -> Result<()> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .respond_to_user_input(project_id, request_id, resolution)
             .await
     }
 

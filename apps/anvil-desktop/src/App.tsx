@@ -245,6 +245,14 @@ export const App: React.FC = () => {
           const next = await desktopApi.refreshGoalsOverview(7);
           setSnapshot(next);
         }}
+        onAnswerQuestion={async (promptId, answers, destination) => {
+          const next = await desktopApi.answerQuestion(promptId, answers, destination);
+          setSnapshot(next);
+        }}
+        onDismissQuestion={async (promptId, reason) => {
+          const next = await desktopApi.dismissQuestion(promptId, reason);
+          setSnapshot(next);
+        }}
       />
 
       <RunsProjectsDrawer

@@ -14,6 +14,7 @@ use crate::error::Result;
 use crate::model_factory::{
     BuildingModelRegistry, DynamicModel, SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot,
 };
+use crate::outbound::{QuestionOptionWidget, StructuredQuestionWidget};
 use crate::ports::{ResponseSpeaker, SpeakerOutput};
 use crate::types::CategorizerEvent;
 
@@ -27,8 +28,141 @@ You ALWAYS receive the live `GlobalProjectContext` below (every tracked project,
 const PROJECT_QUESTION_PROMPT: &str = r#"You are Anvil Agents answering a non-mutating question about a specific tracked project.
 Answer STRICTLY from the provided project context (summary, active/queued stack, and local KB). If the exact UI step or implementation detail is not recorded in the project's KB yet, say so honestly in 1-2 crisp sentences and offer to queue a quick investigation task or check the codebase—never hallucinate UI buttons or code you haven't seen."#;
 
-const CLARIFY_PROMPT: &str = r#"You are Anvil Agents identifying the single clarifying question needed before mutating any project state.
-State briefly what you understood, note that nothing is queued yet, and ask ONLY what is needed (1-2 crisp sentences) so the user can reply immediately."#;
+const CLARIFY_PROMPT: &str = r#"You are Anvil Agents identifying the clarifying question needed before mutating any project state.
+State briefly what you understood, note that nothing is queued yet, and ask ONLY what is needed so the user can reply immediately.
+- For simple open-ended questions (like asking for a new project name or file path), reply with 1-2 crisp sentences of plain text.
+- Whenever the ambiguity is more complex or has 2-4 concrete alternatives (choosing a target project, picking an architectural approach, or selecting multiple features/options), return ONLY a JSON object with this exact shape so Chat renders an interactive single-choice or multi-choice card:
+  {"message": "Short 1-sentence lead-in (nothing queued yet).", "questions": [{"id": "q1", "header": "Short label", "question": "Clear question?", "multi_select": false, "allow_other": true, "options": [{"label": "Option A", "description": "Brief rationale", "recommended": true}, {"label": "Option B", "description": "Brief rationale", "recommended": false}]}]}
+  Set `multi_select: true` when the user may select multiple choices; set `multi_select: false` when they should pick one."#;
+
+/// Parse an optional structured JSON clarification reply from the `?` lane (`lookback_ai`) into
+/// `(plain_message, structured_questions)`. Falls back cleanly to `(raw, vec![])` for plain text.
+pub fn parse_clarification_response(raw: &str) -> (String, Vec<StructuredQuestionWidget>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let json_candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if !json_candidate.starts_with('{') {
+        return (trimmed.to_string(), Vec::new());
+    }
+    let Ok(val) = serde_json::from_str::<Value>(json_candidate) else {
+        return (trimmed.to_string(), Vec::new());
+    };
+    let msg = val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| trimmed.to_string());
+    let questions = parse_structured_questions_from_json(val.get("questions"));
+    (msg, questions)
+}
+
+/// Parse an array of structured questions from JSON (shared by `?` Clarifier, PM `publish_update`,
+/// and scheduled questions).
+pub fn parse_structured_questions_from_json(raw: Option<&Value>) -> Vec<StructuredQuestionWidget> {
+    let Some(arr) = raw.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, q) in arr.iter().take(6).enumerate() {
+        let Some(question) = q
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = q
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("q{}", idx + 1));
+        let header = q
+            .get("header")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let multi_select = q
+            .get("multi_select")
+            .or_else(|| q.get("multiSelect"))
+            .or_else(|| q.get("is_multi_select"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let allow_other = q
+            .get("allow_other")
+            .or_else(|| q.get("allowOther"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let is_secret = q
+            .get("is_secret")
+            .or_else(|| q.get("isSecret"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<QuestionOptionWidget> = q
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|opts| {
+                opts.iter()
+                    .take(8)
+                    .filter_map(|opt| {
+                        if let Some(s) = opt.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            return Some(QuestionOptionWidget {
+                                label: s.to_string(),
+                                description: None,
+                                recommended: s.to_ascii_lowercase().contains("(recommended)"),
+                            });
+                        }
+                        let label = opt
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let recommended = opt
+                            .get("recommended")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| {
+                                label.to_ascii_lowercase().contains("(recommended)")
+                            });
+                        Some(QuestionOptionWidget {
+                            label,
+                            description,
+                            recommended,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(StructuredQuestionWidget {
+            id,
+            header,
+            question: question.to_string(),
+            options,
+            multi_select,
+            allow_other,
+            is_secret,
+        });
+    }
+    out
+}
 
 /// Canonical `ToolSpec` for the reusable `search_past_chats` tool (paired with the `"chat-archive"` Process Context).
 pub fn search_past_chats_tool_spec() -> ToolSpec {

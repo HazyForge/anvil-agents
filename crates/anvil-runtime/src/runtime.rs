@@ -21,22 +21,24 @@ use anvil_categorizer::{
     LocalHomeDiscoverySource, OutboundBatchConfig, OutboundBusEvent, OutboundChatBus,
     OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts, OutboundItem,
     OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
-    ProjectFloorTrigger, ProjectStackOrganizer, ResponseSpeaker, RouteAction, StackReceiptVerifier,
-    SystemOpsAgent, SystemOpsRequest, WorkspaceAdopter, build_live_openai_model,
-    build_outbound_instant_model, normalize_building_model_slot,
+    ProjectFloorTrigger, ProjectStackOrganizer, QuestionAnswerWidget, QuestionOptionWidget,
+    QuestionPromptWidget, ResponseSpeaker, RouteAction, StackReceiptVerifier,
+    StructuredQuestionWidget, SystemOpsAgent, SystemOpsRequest, WorkspaceAdopter,
+    build_live_openai_model, build_outbound_instant_model, normalize_building_model_slot,
 };
 use anvil_messages::{
     BurstConfig, ChatStackSummary, HistoryStore, InMemoryHistoryStore, InboundMessage,
     IngressEvent, MessageIngress, Sender, SqliteHistoryStore, StoredMessage,
 };
 use anvil_project_manager::{
-    HarnessProjectOrganizer, ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport,
-    ProjectSystemOpsRequest, compose_project_contexts, sync_all_projects_stack_contracts,
+    HarnessProjectOrganizer, ProjectBuilderQuestionAction, ProjectBuilderQuestionPort,
+    ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
+    compose_project_contexts, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
     AgentProfile, AgentTrigger, ClusterNodeSummary, ComposableContext, ContextPolicy,
     GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
-    InMemoryProjectStore, KnowledgeBase, LeaseAccess, LocalGitLogReader, MarkdownKb,
+    InMemoryProjectStore, KnowledgeBase, LeaseAccess, LeaseState, LocalGitLogReader, MarkdownKb,
     NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
     ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ScheduleKind, ScheduleTarget,
     ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem,
@@ -58,15 +60,17 @@ use anvil_protocol::{
     PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity, PeerFsDiffRequest,
     PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerOpsWsServerFrame,
     PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse, PmInboxItemDto,
-    ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto, ReplicatedKbDoc,
-    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionQuotasSnapshot, TelemetryThresholdBreach,
+    ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto,
+    QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
+    QuestionPromptStatus, ReplicatedKbDoc, RuntimeProfileDto, RuntimeSnapshotDto,
+    StructuredQuestionDto, SubscriptionQuotasSnapshot, TelemetryThresholdBreach,
     TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
 };
 use anvil_workers::{
-    CanonicalThreadEvent, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport,
-    describe_harness_isolation, discover_available_skills, normalize_agy_model,
-    normalize_claude_model, normalize_codex_model, normalize_pi_model,
-    read_project_root_instructions,
+    BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
+    REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport, describe_harness_isolation,
+    discover_available_skills, normalize_agy_model, normalize_claude_model, normalize_codex_model,
+    normalize_pi_model, read_project_root_instructions,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -177,6 +181,27 @@ struct RuntimeCore {
     checkpoint_interval_secs: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuilderQuestionState {
+    TriagingByPm,
+    ProxiedToUser,
+    Resolved,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBuilderQuestion {
+    request_id: String,
+    project_id: ProjectId,
+    thread_id: String,
+    worker_id: WorkerId,
+    harness_kind: HarnessKind,
+    title: String,
+    questions: Vec<StructuredQuestionDto>,
+    destination: String,
+    state: BuilderQuestionState,
+    created_at: chrono::DateTime<Utc>,
+}
+
 /// Canonical headless Anvil Agents runtime engine.
 #[derive(Clone)]
 pub struct AnvilRuntime {
@@ -210,6 +235,7 @@ pub struct AnvilRuntime {
     goal_director_config: Arc<std::sync::RwLock<GoalDirectorConfigDto>>,
     last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
     goal_sweep_lock: Arc<Mutex<()>>,
+    pending_builder_questions: Arc<Mutex<HashMap<String, PendingBuilderQuestion>>>,
 }
 
 impl AnvilRuntime {
@@ -453,6 +479,7 @@ impl AnvilRuntime {
             goal_director_config: Arc::new(std::sync::RwLock::new(persisted_goal_director)),
             last_user_activity_at: Arc::new(std::sync::RwLock::new(Utc::now())),
             goal_sweep_lock: Arc::new(Mutex::new(())),
+            pending_builder_questions: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -835,6 +862,7 @@ impl AnvilRuntime {
             self.stack_drained_watermarks.lock().await.clear();
             self.timer_last_fired.lock().await.clear();
             self.in_flight_schedules.lock().await.clear();
+            self.pending_builder_questions.lock().await.clear();
         }
         self.spawn_background_loops(
             burst_rx,
@@ -1113,6 +1141,7 @@ impl AnvilRuntime {
         self.stack_drained_watermarks.lock().await.clear();
         self.timer_last_fired.lock().await.clear();
         self.in_flight_schedules.lock().await.clear();
+        self.pending_builder_questions.lock().await.clear();
         self.set_state_epoch(target_epoch);
 
         self.spawn_background_loops(
@@ -5331,6 +5360,45 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::AnswerQuestion {
+                prompt_id,
+                answers,
+                destination,
+            } => match self
+                .answer_question_prompt(&prompt_id, answers, destination.as_deref())
+                .await
+            {
+                Ok(prompt) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::QuestionPrompt(prompt))
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::DismissQuestion { prompt_id, reason } => {
+                match self
+                    .dismiss_question_prompt(&prompt_id, reason.as_deref())
+                    .await
+                {
+                    Ok(prompt) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::QuestionPrompt(prompt))
+                    }
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::ListQuestionPrompts {
+                destination,
+                include_resolved,
+            } => match self
+                .daemon_store
+                .list_question_prompts(destination.as_deref(), include_resolved)
+            {
+                Ok(prompts) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::QuestionPrompts { prompts })
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
             ClientRequest::ListChats { limit } => {
                 match self.history().list_chat_stacks(limit.clamp(1, 200)).await {
                     Ok(stacks) => {
@@ -7368,6 +7436,8 @@ impl AnvilRuntime {
             }));
         }
 
+        let has_project_organizer = project_organizer.is_some();
+
         // 1. Project Floor trigger runner with loop guard + leader check + HostOffline guard.
         if let Some(org) = project_organizer {
             let rt = self.clone();
@@ -7476,10 +7546,12 @@ impl AnvilRuntime {
                                 continue;
                             }
                         }
+                        ProjectFloorTrigger::BuilderQuestionRequested { .. } => {}
                     }
                     let org_clone = org.clone();
                     let reg_clone = rt.registry();
                     let ev_tx_clone = ev_tx.clone();
+                    let rt_after = rt.clone();
                     let in_flight_clone = Arc::clone(&rt.in_flight_schedules);
                     let sched_signal_key = match &trigger {
                         ProjectFloorTrigger::InternalSignal { signal, .. }
@@ -7489,10 +7561,24 @@ impl AnvilRuntime {
                         }
                         _ => None,
                     };
+                    let builder_q_req_id = match &trigger {
+                        ProjectFloorTrigger::BuilderQuestionRequested { request_id, .. } => {
+                            Some(request_id.clone())
+                        }
+                        _ => None,
+                    };
                     tokio::spawn(async move {
                         let _ = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
+                        if let Some(req_id) = builder_q_req_id {
+                            // Fail-safe: if the PM turn finished/errored without resolving or
+                            // proxying the builder's blocking question, surface it directly to the
+                            // user in Chat so the coding builder never deadlocks.
+                            rt_after
+                                .ensure_builder_question_proxied_if_still_triaging(&req_id)
+                                .await;
+                        }
                         if let Some(key) = sched_signal_key {
                             in_flight_clone.lock().await.remove(&key);
                         }
@@ -7722,6 +7808,35 @@ impl AnvilRuntime {
                                 active_tool: None,
                                 rolling_summary: last_assistant_text.unwrap_or_default(),
                             });
+                        }
+                        CanonicalThreadEvent::UserInputRequested {
+                            project_id,
+                            thread_id,
+                            worker_id,
+                            harness_kind,
+                            request_id,
+                            title,
+                            questions,
+                        } => {
+                            if rt.leadership.is_leader() {
+                                rt.handle_builder_user_input_requested(
+                                    project_id,
+                                    thread_id,
+                                    worker_id,
+                                    harness_kind,
+                                    request_id,
+                                    title,
+                                    questions,
+                                    has_project_organizer,
+                                )
+                                .await;
+                            }
+                        }
+                        CanonicalThreadEvent::UserInputResolved {
+                            request_id,
+                            ..
+                        } => {
+                            rt.pending_builder_questions.lock().await.remove(&request_id);
                         }
                         CanonicalThreadEvent::Error {
                             project_id,
@@ -9406,7 +9521,7 @@ impl AnvilRuntime {
                 if !choices.is_empty() {
                     facts = facts.with_choices(choices.clone());
                 }
-                let item = OutboundItem::question(
+                let mut item = OutboundItem::question(
                     format!("project:{target_pid}"),
                     question.clone(),
                 )
@@ -9415,6 +9530,41 @@ impl AnvilRuntime {
                 .with_requires_reply(true)
                 .with_facts(facts)
                 .with_title(task.title.clone());
+                if !choices.is_empty() {
+                    let widget = QuestionPromptWidget {
+                        prompt_id: q_id.clone(),
+                        source: "anvil_agent".to_string(),
+                        title: task.title.clone(),
+                        summary: context_summary.clone(),
+                        project_id: Some(target_pid.to_string()),
+                        harness: None,
+                        worker_id: None,
+                        thread_id: None,
+                        destination: Some("local_chat".to_string()),
+                        questions: vec![StructuredQuestionWidget {
+                            id: "q1".to_string(),
+                            header: Some(task.title.clone()),
+                            question: question.clone(),
+                            options: choices
+                                .iter()
+                                .map(|c| QuestionOptionWidget {
+                                    label: c.clone(),
+                                    description: None,
+                                    recommended: c.to_ascii_lowercase().contains("(recommended)"),
+                                })
+                                .collect(),
+                            multi_select: false,
+                            allow_other: true,
+                            is_secret: false,
+                        }],
+                        status: "pending".to_string(),
+                        answers: Vec::new(),
+                        resolved_by: None,
+                        created_at: Utc::now(),
+                        resolved_at: None,
+                    };
+                    item = item.with_widget(ChatWidget::QuestionPrompt(widget));
+                }
                 let _ = self.outbound_bus().publish(item).await;
                 q_id
             }
@@ -9654,6 +9804,8 @@ fn build_pipeline_on_existing_bus(
     let pm_trier_bridge: Option<Arc<dyn ProjectHumanTrierPort>> = final_human_trier
         .as_ref()
         .map(|trier| runtime.project_human_trier_bridge(Arc::clone(trier)));
+    let pm_builder_q_bridge: Arc<dyn ProjectBuilderQuestionPort> =
+        runtime.project_builder_question_bridge();
 
     let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
         ai.organizer.clone().or_else(|| {
@@ -9665,6 +9817,7 @@ fn build_pipeline_on_existing_bus(
                         let mut org = HarnessProjectOrganizer::new(model)
                             .with_workers(workers)
                             .with_history(Arc::clone(&history))
+                            .with_builder_questions(Arc::clone(&pm_builder_q_bridge))
                             .with_outbound(
                                 Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
                             );
@@ -9923,6 +10076,9 @@ fn map_outbound_delivery(delivery: OutboundDelivery) -> DaemonEvent {
                     reset_countdown_label: n.reset_countdown_label,
                 })
             }
+            ChatWidget::QuestionPrompt(qp) => {
+                ChatWidgetDto::QuestionPrompt(question_prompt_widget_to_dto(qp))
+            }
         })
         .collect();
     let requires_reply = delivery.items.iter().any(|i| i.requires_reply);
@@ -10017,6 +10173,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
+            | ClientRequest::AnswerQuestion { .. }
+            | ClientRequest::DismissQuestion { .. }
             | ClientRequest::RegisterProject { .. }
             | ClientRequest::BindWorkspace { .. }
             | ClientRequest::InitScratchWorkspace { .. }
@@ -10465,6 +10623,839 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
         });
 
         Ok(report)
+    }
+}
+
+struct RuntimeBuilderQuestionBridge {
+    runtime: AnvilRuntime,
+}
+
+#[async_trait]
+impl ProjectBuilderQuestionPort for RuntimeBuilderQuestionBridge {
+    async fn resolve_builder_question(
+        &self,
+        project_id: &ProjectId,
+        request_id: &str,
+        action: ProjectBuilderQuestionAction,
+    ) -> std::result::Result<String, String> {
+        self.runtime
+            .resolve_builder_question_from_pm(project_id, request_id, action)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl AnvilRuntime {
+    pub fn project_builder_question_bridge(&self) -> Arc<dyn ProjectBuilderQuestionPort> {
+        Arc::new(RuntimeBuilderQuestionBridge {
+            runtime: self.clone(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_builder_user_input_requested(
+        &self,
+        project_id: ProjectId,
+        thread_id: String,
+        worker_id: WorkerId,
+        harness_kind: HarnessKind,
+        request_id: String,
+        title: String,
+        questions: Vec<BuilderQuestionItem>,
+        has_project_organizer: bool,
+    ) {
+        if questions.is_empty() {
+            return;
+        }
+        let dto_questions: Vec<StructuredQuestionDto> = questions
+            .iter()
+            .map(builder_question_to_dto)
+            .collect();
+        let widget_questions: Vec<StructuredQuestionWidget> = dto_questions
+            .iter()
+            .map(structured_question_dto_to_widget)
+            .collect();
+        let destination = "local_chat".to_string();
+
+        let pending = PendingBuilderQuestion {
+            request_id: request_id.clone(),
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: worker_id.clone(),
+            harness_kind,
+            title: title.clone(),
+            questions: dto_questions,
+            destination: destination.clone(),
+            state: BuilderQuestionState::TriagingByPm,
+            created_at: Utc::now(),
+        };
+        self.pending_builder_questions
+            .lock()
+            .await
+            .insert(request_id.clone(), pending);
+
+        if has_project_organizer {
+            let _ = self
+                .floor_tx()
+                .send(ProjectFloorTrigger::BuilderQuestionRequested {
+                    project_id,
+                    request_id,
+                    thread_id,
+                    worker_id: worker_id.to_string(),
+                    harness: harness_kind.to_string(),
+                    title,
+                    questions: widget_questions,
+                });
+        } else {
+            let _ = self
+                .proxy_builder_question_to_user(&request_id, None, Some(destination))
+                .await;
+        }
+    }
+
+    async fn ensure_builder_question_proxied_if_still_triaging(&self, request_id: &str) {
+        let still_triaging = self
+            .pending_builder_questions
+            .lock()
+            .await
+            .get(request_id)
+            .is_some_and(|p| p.state == BuilderQuestionState::TriagingByPm);
+        if still_triaging {
+            let _ = self
+                .proxy_builder_question_to_user(request_id, None, None)
+                .await;
+        }
+    }
+
+    async fn resolve_builder_question_from_pm(
+        &self,
+        project_id: &ProjectId,
+        request_id: &str,
+        action: ProjectBuilderQuestionAction,
+    ) -> Result<String> {
+        let pending = {
+            let map = self.pending_builder_questions.lock().await;
+            map.get(request_id).cloned()
+        }
+        .ok_or_else(|| {
+            RuntimeError::NotFound(format!(
+                "pending builder question `{request_id}` not found or already resolved"
+            ))
+        })?;
+        if pending.project_id != *project_id {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "builder question `{request_id}` belongs to project `{}` (not `{project_id}`)",
+                pending.project_id
+            )));
+        }
+        if pending.state == BuilderQuestionState::Resolved {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "builder question `{request_id}` was already resolved"
+            )));
+        }
+
+        match action {
+            ProjectBuilderQuestionAction::Answer { answers, rationale } => {
+                let worker_answers: Vec<BuilderQuestionAnswer> = answers
+                    .iter()
+                    .map(|a| BuilderQuestionAnswer {
+                        question_id: a.question_id.clone(),
+                        answers: a.answers.clone(),
+                    })
+                    .collect();
+                self.workers()
+                    .respond_to_user_input(
+                        &pending.project_id,
+                        &pending.worker_id,
+                        pending.harness_kind,
+                        request_id,
+                        BuilderUserInputResolution::Answered {
+                            answers: worker_answers,
+                        },
+                    )
+                    .await
+                    .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+
+                if let Some(entry) = self.pending_builder_questions.lock().await.get_mut(request_id)
+                {
+                    entry.state = BuilderQuestionState::Resolved;
+                }
+                self.pending_builder_questions
+                    .lock()
+                    .await
+                    .remove(request_id);
+
+                let dto_answers: Vec<QuestionAnswerDto> = answers
+                    .into_iter()
+                    .map(|a| QuestionAnswerDto {
+                        question_id: a.question_id,
+                        selected: a.answers,
+                        other_text: None,
+                    })
+                    .collect();
+                let resolved_prompt = QuestionPromptDto {
+                    prompt_id: request_id.to_string(),
+                    source: QuestionPromptSource::BuilderHarness,
+                    title: pending.title.clone(),
+                    summary: rationale.clone(),
+                    project_id: Some(pending.project_id.to_string()),
+                    harness: Some(pending.harness_kind.to_string()),
+                    worker_id: Some(pending.worker_id.to_string()),
+                    thread_id: Some(pending.thread_id.clone()),
+                    destination: Some(pending.destination.clone()),
+                    questions: pending.questions.clone(),
+                    status: QuestionPromptStatus::AnsweredByPm,
+                    answers: dto_answers,
+                    resolved_by: Some("project_manager".to_string()),
+                    created_at: pending.created_at,
+                    resolved_at: Some(Utc::now()),
+                };
+                let _ = self
+                    .daemon_store
+                    .upsert_question_prompt(&resolved_prompt, None);
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: pending.destination.clone(),
+                    prompt: resolved_prompt,
+                });
+
+                Ok(format!(
+                    "Answered `{}` question `{request_id}` directly from Project Manager context; builder resumed.",
+                    pending.harness_kind
+                ))
+            }
+            ProjectBuilderQuestionAction::ProxyToUser {
+                user_note,
+                destination,
+            } => {
+                self.proxy_builder_question_to_user(request_id, user_note, Some(destination))
+                    .await?;
+                Ok(format!(
+                    "Proxied `{}` question `{request_id}` to the user in Chat as an interactive option card (lease paused until user responds).",
+                    pending.harness_kind
+                ))
+            }
+            ProjectBuilderQuestionAction::Cancel { reason } => {
+                self.workers()
+                    .respond_to_user_input(
+                        &pending.project_id,
+                        &pending.worker_id,
+                        pending.harness_kind,
+                        request_id,
+                        BuilderUserInputResolution::Cancelled {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+                self.pending_builder_questions
+                    .lock()
+                    .await
+                    .remove(request_id);
+                let dismissed = QuestionPromptDto {
+                    prompt_id: request_id.to_string(),
+                    source: QuestionPromptSource::BuilderHarness,
+                    title: pending.title.clone(),
+                    summary: reason,
+                    project_id: Some(pending.project_id.to_string()),
+                    harness: Some(pending.harness_kind.to_string()),
+                    worker_id: Some(pending.worker_id.to_string()),
+                    thread_id: Some(pending.thread_id.clone()),
+                    destination: Some(pending.destination.clone()),
+                    questions: pending.questions.clone(),
+                    status: QuestionPromptStatus::Dismissed,
+                    answers: Vec::new(),
+                    resolved_by: Some("project_manager".to_string()),
+                    created_at: pending.created_at,
+                    resolved_at: Some(Utc::now()),
+                };
+                let _ = self.daemon_store.upsert_question_prompt(&dismissed, None);
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: pending.destination.clone(),
+                    prompt: dismissed,
+                });
+                Ok(format!("Cancelled builder question `{request_id}`."))
+            }
+        }
+    }
+
+    async fn proxy_builder_question_to_user(
+        &self,
+        request_id: &str,
+        user_note: Option<String>,
+        destination_override: Option<String>,
+    ) -> Result<()> {
+        let pending = {
+            let mut map = self.pending_builder_questions.lock().await;
+            let Some(entry) = map.get_mut(request_id) else {
+                return Err(RuntimeError::NotFound(format!(
+                    "pending builder question `{request_id}` not found"
+                )));
+            };
+            if entry.state != BuilderQuestionState::TriagingByPm {
+                return Ok(());
+            }
+            entry.state = BuilderQuestionState::ProxiedToUser;
+            if let Some(dest) = destination_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                entry.destination = dest.to_string();
+            }
+            entry.clone()
+        };
+
+        // Park the builder's active lease in `WaitingForUser` while waiting on the human's selection.
+        if let Ok(Some(mut lease)) = self
+            .registry()
+            .get_active_lease_for_harness(&pending.project_id, pending.harness_kind)
+            .await
+            && lease.state != LeaseState::WaitingForUser
+        {
+            lease.state = LeaseState::WaitingForUser;
+            lease.note = Some(format!("Waiting for your input: {}", pending.title));
+            lease.updated_at = Utc::now();
+            let _ = self.registry().upsert_lease(lease).await;
+        }
+
+        let summary_text = user_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                pending
+                    .questions
+                    .first()
+                    .map(|q| q.question.clone())
+                    .unwrap_or_else(|| pending.title.clone())
+            });
+
+        let dto = QuestionPromptDto {
+            prompt_id: pending.request_id.clone(),
+            source: QuestionPromptSource::BuilderHarness,
+            title: pending.title.clone(),
+            summary: Some(summary_text.clone()),
+            project_id: Some(pending.project_id.to_string()),
+            harness: Some(pending.harness_kind.to_string()),
+            worker_id: Some(pending.worker_id.to_string()),
+            thread_id: Some(pending.thread_id.clone()),
+            destination: Some(pending.destination.clone()),
+            questions: pending.questions.clone(),
+            status: QuestionPromptStatus::Pending,
+            answers: Vec::new(),
+            resolved_by: None,
+            created_at: pending.created_at,
+            resolved_at: None,
+        };
+        let _ = self.daemon_store.upsert_question_prompt(&dto, None);
+        let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+            destination: pending.destination.clone(),
+            prompt: dto.clone(),
+        });
+
+        let flat_choices: Vec<String> = pending
+            .questions
+            .first()
+            .map(|q| q.options.iter().map(|o| o.label.clone()).collect())
+            .unwrap_or_default();
+        let facts = OutboundFacts::default()
+            .with_subject(pending.title.clone())
+            .with_question(summary_text.clone())
+            .with_question_id(pending.request_id.clone())
+            .with_choices(flat_choices);
+        let widget = question_prompt_dto_to_widget(&dto);
+        let item = OutboundItem::question(
+            format!("project:{}", pending.project_id),
+            summary_text,
+        )
+        .with_lane("project")
+        .with_destination(OutboundDestination::from_key(&pending.destination))
+        .with_project(pending.project_id.to_string())
+        .with_requires_reply(true)
+        .with_facts(facts)
+        .with_title(pending.title.clone())
+        .with_widget(ChatWidget::QuestionPrompt(widget))
+        .with_batchable(false);
+        let _ = self.outbound_bus().publish(item).await;
+        Ok(())
+    }
+
+    pub async fn answer_question_prompt(
+        &self,
+        prompt_id: &str,
+        answers: Vec<QuestionAnswerDto>,
+        destination_override: Option<&str>,
+    ) -> Result<QuestionPromptDto> {
+        let mut prompt = self
+            .daemon_store
+            .get_question_prompt(prompt_id)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("question prompt '{prompt_id}' not found"))
+            })?;
+        if !prompt.status.is_open() {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "question prompt '{prompt_id}' is already {}",
+                prompt.status.as_str()
+            )));
+        }
+
+        let dest = destination_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| prompt.destination.clone())
+            .unwrap_or_else(|| "local_chat".to_string());
+
+        let formatted_visible = format_question_answers_for_chat(&prompt, &answers, true);
+        let formatted_agent = format_question_answers_for_chat(&prompt, &answers, false);
+
+        if prompt.source == QuestionPromptSource::BuilderHarness {
+            let pending = self
+                .pending_builder_questions
+                .lock()
+                .await
+                .remove(prompt_id);
+            let Some(pending) = pending else {
+                prompt.status = QuestionPromptStatus::Expired;
+                prompt.resolved_at = Some(Utc::now());
+                let _ = self.daemon_store.upsert_question_prompt(&prompt, None);
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: dest,
+                    prompt: prompt.clone(),
+                });
+                return Err(RuntimeError::NotFound(format!(
+                    "builder question '{prompt_id}' is no longer waiting on the harness"
+                )));
+            };
+
+            let worker_answers: Vec<BuilderQuestionAnswer> = answers
+                .iter()
+                .map(|a| BuilderQuestionAnswer {
+                    question_id: a.question_id.clone(),
+                    answers: a.flattened_values(),
+                })
+                .filter(|a| !a.answers.is_empty())
+                .collect();
+            self.workers()
+                .respond_to_user_input(
+                    &pending.project_id,
+                    &pending.worker_id,
+                    pending.harness_kind,
+                    prompt_id,
+                    BuilderUserInputResolution::Answered {
+                        answers: worker_answers,
+                    },
+                )
+                .await
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+
+            // Resume active lease cleanly out of `WaitingForUser`.
+            if let Ok(Some(mut lease)) = self
+                .registry()
+                .get_active_lease_for_harness(&pending.project_id, pending.harness_kind)
+                .await
+                && lease.state == LeaseState::WaitingForUser
+            {
+                lease.state = LeaseState::Active;
+                lease.note = Some(format!("Resumed after user answered: {}", pending.title));
+                lease.updated_at = Utc::now();
+                let _ = self.registry().upsert_lease(lease).await;
+            }
+        }
+
+        // Mask secret answers before persisting to durable chat/event storage.
+        let secret_ids: HashSet<&str> = prompt
+            .questions
+            .iter()
+            .filter(|q| q.is_secret)
+            .map(|q| q.id.as_str())
+            .collect();
+        let stored_answers: Vec<QuestionAnswerDto> = answers
+            .iter()
+            .map(|a| {
+                if secret_ids.contains(a.question_id.as_str()) {
+                    QuestionAnswerDto {
+                        question_id: a.question_id.clone(),
+                        selected: vec!["••••••••".to_string()],
+                        other_text: None,
+                    }
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+
+        prompt.status = QuestionPromptStatus::Answered;
+        prompt.answers = stored_answers;
+        prompt.resolved_by = Some("user".to_string());
+        prompt.resolved_at = Some(Utc::now());
+        prompt.destination = Some(dest.clone());
+
+        self.daemon_store.upsert_question_prompt(&prompt, None)?;
+        if let Ok(Some(msg_id)) = self.daemon_store.find_message_id_for_prompt(prompt_id)
+            && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(&msg_id)
+        {
+            let resolved_by = self.head_cursor().seq + 1;
+            let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                message_id: msg_id,
+                destination: pending_dest,
+                resolved_by_seq: resolved_by,
+            });
+        }
+        let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+            destination: dest.clone(),
+            prompt: prompt.clone(),
+        });
+
+        self.mark_user_activity();
+        if prompt.source == QuestionPromptSource::BuilderHarness {
+            // Log the user's visible answer into Chat History so the timeline & future PM turns
+            // see the decision without launching a duplicate Categorizer burst.
+            let msg = InboundMessage::new(Sender::User, formatted_visible)
+                .with_metadata("destination", json!(&dest))
+                .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
+                .with_metadata("answered_prompt_id", json!(prompt_id))
+                .with_metadata("builder_question_reply", json!(true));
+            if let Ok(stored) = self.history().append(msg).await {
+                let _ = self.emit_event(DaemonEvent::UserMessageAccepted {
+                    message_id: stored.id.to_string(),
+                    history_seq: stored.seq,
+                    sender: stored.sender.to_string(),
+                    destination: dest,
+                    content: stored.content,
+                    idempotency_key: None,
+                    source_surface: None,
+                });
+            }
+        } else if let Some(ref pid_str) = prompt.project_id
+            && let pid = ProjectId::new(pid_str)
+            && self.registry().get_project(&pid).await.ok().flatten().is_some()
+        {
+            // Project-scoped Anvil-native question (PM publish_update / AskProjectQuestion):
+            // persist the masked visible answer in chat history and wake the asking project's PM
+            // deterministically (zero Categorizer calls, immune to interleaved messages, secret-safe).
+            let msg = InboundMessage::new(Sender::User, formatted_visible)
+                .with_metadata("destination", json!(&dest))
+                .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
+                .with_metadata("answered_prompt_id", json!(prompt_id))
+                .with_metadata("project_id", json!(pid.as_str()));
+            let mut source_message_ids = Vec::new();
+            if let Ok(stored) = self.history().append(msg).await {
+                source_message_ids.push(stored.id.to_string());
+                let _ = self.emit_event(DaemonEvent::UserMessageAccepted {
+                    message_id: stored.id.to_string(),
+                    history_seq: stored.seq,
+                    sender: stored.sender.to_string(),
+                    destination: dest.clone(),
+                    content: stored.content,
+                    idempotency_key: None,
+                    source_surface: None,
+                });
+            }
+            let history_tail = self
+                .history()
+                .recent_for_destination(&dest, 12)
+                .await
+                .unwrap_or_default();
+            let global_context = self
+                .registry()
+                .global_context()
+                .await
+                .unwrap_or_default();
+            let project_context = match self.registry().project_plinth(&pid, 1500, 3).await {
+                Ok(plinth) => {
+                    let mut s = plinth.snapshot.render_compact();
+                    if !plinth.kb_summary.trim().is_empty() {
+                        s.push_str("\nKB:\n");
+                        s.push_str(plinth.kb_summary.trim());
+                    }
+                    s
+                }
+                Err(_) => String::new(),
+            };
+            let organize_req = anvil_categorizer::ProjectOrganizeRequest {
+                call_id: format!("qans-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                burst_id: anvil_messages::BurstId::generate(),
+                project_id: pid,
+                intent: anvil_categorizer::ClauseIntent::Steer,
+                title: format!("Answer: {}", prompt.title),
+                directive: formatted_agent,
+                priority: 10,
+                source_message_ids,
+                target_work_id: None,
+                history_tail,
+                global_context,
+                project_context,
+            };
+            let _ = self
+                .floor_tx()
+                .send(ProjectFloorTrigger::UserDirective(Box::new(organize_req)));
+        } else {
+            // Unscoped Anvil-native question (? Clarifier, discovery_ai) -> route straight through
+            // MessageIngress + flush now so the Categorizer routes the clarified choice immediately.
+            let inbound = InboundMessage::new(Sender::User, formatted_agent)
+                .with_metadata("destination", json!(&dest))
+                .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
+                .with_metadata("answered_prompt_id", json!(prompt_id));
+            if let Ok(stored) = self.ingress().ingest(inbound).await {
+                let _ = self.emit_event(DaemonEvent::UserMessageAccepted {
+                    message_id: stored.id.to_string(),
+                    history_seq: stored.seq,
+                    sender: stored.sender.to_string(),
+                    destination: dest,
+                    content: formatted_visible,
+                    idempotency_key: None,
+                    source_surface: None,
+                });
+                let _ = self.ingress().flush_now().await;
+            }
+        }
+
+        Ok(prompt)
+    }
+
+    pub async fn dismiss_question_prompt(
+        &self,
+        prompt_id: &str,
+        reason: Option<&str>,
+    ) -> Result<QuestionPromptDto> {
+        let mut prompt = self
+            .daemon_store
+            .get_question_prompt(prompt_id)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("question prompt '{prompt_id}' not found"))
+            })?;
+        let dest = prompt
+            .destination
+            .clone()
+            .unwrap_or_else(|| "local_chat".to_string());
+
+        if prompt.source == QuestionPromptSource::BuilderHarness
+            && let Some(pending) = self.pending_builder_questions.lock().await.remove(prompt_id)
+        {
+            let _ = self
+                .workers()
+                .respond_to_user_input(
+                    &pending.project_id,
+                    &pending.worker_id,
+                    pending.harness_kind,
+                    prompt_id,
+                    BuilderUserInputResolution::Cancelled {
+                        reason: reason.map(str::to_string),
+                    },
+                )
+                .await;
+            if let Ok(Some(mut lease)) = self
+                .registry()
+                .get_active_lease_for_harness(&pending.project_id, pending.harness_kind)
+                .await
+                && lease.state == LeaseState::WaitingForUser
+            {
+                lease.state = LeaseState::Active;
+                lease.updated_at = Utc::now();
+                let _ = self.registry().upsert_lease(lease).await;
+            }
+        }
+
+        prompt.status = QuestionPromptStatus::Dismissed;
+        prompt.resolved_by = Some("user".to_string());
+        prompt.resolved_at = Some(Utc::now());
+        self.daemon_store.upsert_question_prompt(&prompt, None)?;
+
+        if let Ok(Some(msg_id)) = self.daemon_store.find_message_id_for_prompt(prompt_id)
+            && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(&msg_id)
+        {
+            let resolved_by = self.head_cursor().seq + 1;
+            let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                message_id: msg_id,
+                destination: pending_dest,
+                resolved_by_seq: resolved_by,
+            });
+        }
+        let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+            destination: dest,
+            prompt: prompt.clone(),
+        });
+        Ok(prompt)
+    }
+}
+
+fn builder_question_to_dto(q: &BuilderQuestionItem) -> StructuredQuestionDto {
+    StructuredQuestionDto {
+        id: q.id.clone(),
+        header: q.header.clone(),
+        question: q.question.clone(),
+        options: q
+            .options
+            .iter()
+            .map(|o| QuestionOptionDto {
+                label: o.label.clone(),
+                description: o.description.clone(),
+                recommended: o.recommended,
+            })
+            .collect(),
+        multi_select: q.multi_select,
+        allow_other: q.allow_other,
+        is_secret: q.is_secret,
+    }
+}
+
+fn structured_question_dto_to_widget(q: &StructuredQuestionDto) -> StructuredQuestionWidget {
+    StructuredQuestionWidget {
+        id: q.id.clone(),
+        header: q.header.clone(),
+        question: q.question.clone(),
+        options: q
+            .options
+            .iter()
+            .map(|o| QuestionOptionWidget {
+                label: o.label.clone(),
+                description: o.description.clone(),
+                recommended: o.recommended,
+            })
+            .collect(),
+        multi_select: q.multi_select,
+        allow_other: q.allow_other,
+        is_secret: q.is_secret,
+    }
+}
+
+fn question_prompt_dto_to_widget(dto: &QuestionPromptDto) -> QuestionPromptWidget {
+    QuestionPromptWidget {
+        prompt_id: dto.prompt_id.clone(),
+        source: match dto.source {
+            QuestionPromptSource::AnvilAgent => "anvil_agent".to_string(),
+            QuestionPromptSource::BuilderHarness => "builder_harness".to_string(),
+        },
+        title: dto.title.clone(),
+        summary: dto.summary.clone(),
+        project_id: dto.project_id.clone(),
+        harness: dto.harness.clone(),
+        worker_id: dto.worker_id.clone(),
+        thread_id: dto.thread_id.clone(),
+        destination: dto.destination.clone(),
+        questions: dto
+            .questions
+            .iter()
+            .map(structured_question_dto_to_widget)
+            .collect(),
+        status: dto.status.as_str().to_string(),
+        answers: dto
+            .answers
+            .iter()
+            .map(|a| QuestionAnswerWidget {
+                question_id: a.question_id.clone(),
+                selected: a.selected.clone(),
+                other_text: a.other_text.clone(),
+            })
+            .collect(),
+        resolved_by: dto.resolved_by.clone(),
+        created_at: dto.created_at,
+        resolved_at: dto.resolved_at,
+    }
+}
+
+fn question_prompt_widget_to_dto(w: QuestionPromptWidget) -> QuestionPromptDto {
+    let source = match w.source.as_str() {
+        "builder_harness" => QuestionPromptSource::BuilderHarness,
+        _ => QuestionPromptSource::AnvilAgent,
+    };
+    let status = match w.status.as_str() {
+        "answered" => QuestionPromptStatus::Answered,
+        "answered_by_pm" => QuestionPromptStatus::AnsweredByPm,
+        "dismissed" => QuestionPromptStatus::Dismissed,
+        "expired" => QuestionPromptStatus::Expired,
+        _ => QuestionPromptStatus::Pending,
+    };
+    QuestionPromptDto {
+        prompt_id: w.prompt_id,
+        source,
+        title: w.title,
+        summary: w.summary,
+        project_id: w.project_id,
+        harness: w.harness,
+        worker_id: w.worker_id,
+        thread_id: w.thread_id,
+        destination: w.destination,
+        questions: w
+            .questions
+            .into_iter()
+            .map(|q| StructuredQuestionDto {
+                id: q.id,
+                header: q.header,
+                question: q.question,
+                options: q
+                    .options
+                    .into_iter()
+                    .map(|o| QuestionOptionDto {
+                        label: o.label,
+                        description: o.description,
+                        recommended: o.recommended,
+                    })
+                    .collect(),
+                multi_select: q.multi_select,
+                allow_other: q.allow_other,
+                is_secret: q.is_secret,
+            })
+            .collect(),
+        status,
+        answers: w
+            .answers
+            .into_iter()
+            .map(|a| QuestionAnswerDto {
+                question_id: a.question_id,
+                selected: a.selected,
+                other_text: a.other_text,
+            })
+            .collect(),
+        resolved_by: w.resolved_by,
+        created_at: w.created_at,
+        resolved_at: w.resolved_at,
+    }
+}
+
+fn format_question_answers_for_chat(
+    prompt: &QuestionPromptDto,
+    answers: &[QuestionAnswerDto],
+    mask_secrets: bool,
+) -> String {
+    if prompt.questions.len() == 1
+        && let (Some(q), Some(a)) = (prompt.questions.first(), answers.first())
+    {
+        if mask_secrets && q.is_secret {
+            return format!(
+                "{}: ••••••••",
+                q.header.as_deref().unwrap_or(&prompt.title)
+            );
+        }
+        let vals = a.flattened_values();
+        if !vals.is_empty() {
+            return vals.join(", ");
+        }
+    }
+    let mut parts = Vec::new();
+    for q in &prompt.questions {
+        if let Some(a) = answers.iter().find(|ans| ans.question_id == q.id) {
+            let vals = if mask_secrets && q.is_secret {
+                vec!["••••••••".to_string()]
+            } else {
+                a.flattened_values()
+            };
+            if !vals.is_empty() {
+                let label = q.header.as_deref().unwrap_or(q.question.as_str());
+                parts.push(format!("{label}: {}", vals.join(", ")));
+            }
+        }
+    }
+    if parts.is_empty() {
+        answers
+            .iter()
+            .flat_map(QuestionAnswerDto::flattened_values)
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        parts.join("\n")
     }
 }
 

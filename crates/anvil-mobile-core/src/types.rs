@@ -85,6 +85,60 @@ pub struct MobileQueueReceipt {
     pub items: Vec<MobileReceiptItem>,
 }
 
+/// One selectable option inside a structured interactive question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileQuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+    pub recommended: bool,
+}
+
+/// One structured question inside a [`MobileQuestionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileStructuredQuestion {
+    pub id: String,
+    pub header: Option<String>,
+    pub question: String,
+    pub options: Vec<MobileQuestionOption>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    pub is_secret: bool,
+}
+
+/// User- or PM-submitted answer for one question inside a [`MobileQuestionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileQuestionAnswer {
+    pub question_id: String,
+    pub selected: Vec<String>,
+    pub other_text: Option<String>,
+}
+
+/// Inline interactive single-choice / multi-choice / multi-question card attached to an assistant message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileQuestionPrompt {
+    pub prompt_id: String,
+    /// `"anvil_agent"` or `"builder_harness"`.
+    pub source: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub project_id: Option<String>,
+    pub harness: Option<String>,
+    pub worker_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub destination: Option<String>,
+    pub questions: Vec<MobileStructuredQuestion>,
+    /// `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, or `"expired"`.
+    pub status: String,
+    pub answers: Vec<MobileQuestionAnswer>,
+    pub resolved_by: Option<String>,
+    pub created_at_epoch_ms: i64,
+    pub resolved_at_epoch_ms: Option<i64>,
+}
+
 /// One unified item in the mobile chat timeline (durable daemon message or optimistic local send).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "native", derive(uniffi::Record))]
@@ -97,6 +151,8 @@ pub struct MobileChatMessage {
     pub project_id: Option<String>,
     pub lane: Option<String>,
     pub receipts: Vec<MobileQueueReceipt>,
+    #[serde(default)]
+    pub question_prompts: Vec<MobileQuestionPrompt>,
     pub requires_reply: bool,
     pub delivery_state: MobileDeliveryState,
     pub idempotency_key: Option<String>,
@@ -115,6 +171,8 @@ pub struct MobilePendingReply {
     pub content: String,
     pub question: Option<String>,
     pub choices: Vec<String>,
+    #[serde(default)]
+    pub question_prompt: Option<MobileQuestionPrompt>,
     pub created_at_epoch_ms: i64,
 }
 

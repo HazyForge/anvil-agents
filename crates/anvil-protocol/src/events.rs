@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::browser::BrowserHandoffSessionDto;
-use crate::chat::{ChatActivityState, ChatDeliveryItemDto, ChatWidgetDto};
+use crate::chat::{
+    ChatActivityState, ChatDeliveryItemDto, ChatWidgetDto, QuestionPromptDto,
+};
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
 use crate::goals::{GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto};
 use crate::node::{NodeId, NodeRole, PeerInfo};
@@ -132,6 +134,12 @@ pub enum DaemonEvent {
         message_id: String,
         destination: String,
         resolved_by_seq: u64,
+    },
+    /// Durable update whenever a structured single/multi-choice question prompt is created,
+    /// answered (by the user or by the Project Manager), dismissed, or expired.
+    QuestionPromptUpdated {
+        destination: String,
+        prompt: QuestionPromptDto,
     },
 
     // --- Projects Topic ---
@@ -543,6 +551,7 @@ impl DaemonEvent {
             | Self::OutboundDelivered { .. }
             | Self::ChatActivityChanged { .. }
             | Self::PendingReplyResolved { .. }
+            | Self::QuestionPromptUpdated { .. }
             | Self::RuntimeReset
             | Self::RuntimeStateLoaded { .. } => SubscriptionTopic::Chat,
 
@@ -598,7 +607,8 @@ impl DaemonEvent {
             Self::UserMessageAccepted { destination, .. }
             | Self::OutboundDelivered { destination, .. }
             | Self::ChatActivityChanged { destination, .. }
-            | Self::PendingReplyResolved { destination, .. } => Some(destination.as_str()),
+            | Self::PendingReplyResolved { destination, .. }
+            | Self::QuestionPromptUpdated { destination, .. } => Some(destination.as_str()),
             _ => None,
         }
     }

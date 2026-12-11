@@ -137,6 +137,14 @@ final class ChatStore {
         core.replyToPending(pendingMessageId: messageID, replyText: replyText)
     }
 
+    func answerQuestion(promptID: String, answers: [MobileQuestionAnswer]) {
+        core.answerQuestion(promptId: promptID, answers: answers)
+    }
+
+    func dismissQuestion(promptID: String, reason: String? = nil) {
+        core.dismissQuestion(promptId: promptID, reason: reason)
+    }
+
     func loadOlderMessages() {
         core.loadOlderMessages()
     }

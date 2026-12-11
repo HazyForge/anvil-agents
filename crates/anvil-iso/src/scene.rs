@@ -4940,6 +4940,7 @@ impl IsoSceneEngine {
                     _ => {}
                 }
             }
+            VizEvent::QuestionPromptUpdated { .. } => {}
         }
     }
 

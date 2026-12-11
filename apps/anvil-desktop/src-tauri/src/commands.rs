@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
     DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto, PeerFsDiffResponse,
-    PeerFsTreeResponse,
+    PeerFsTreeResponse, QuestionAnswerDto,
 };
 use tauri::{AppHandle, State};
 
@@ -320,6 +320,29 @@ pub async fn execute_goal_dispatch_now(
     dispatch_id: String,
 ) -> Result<GoalDispatchDto, String> {
     engine.execute_goal_dispatch_now(&app, dispatch_id).await
+}
+
+#[tauri::command]
+pub async fn answer_question(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    prompt_id: String,
+    answers: Vec<QuestionAnswerDto>,
+    destination: Option<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .answer_question(&app, prompt_id, answers, destination)
+        .await
+}
+
+#[tauri::command]
+pub async fn dismiss_question(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    prompt_id: String,
+    reason: Option<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine.dismiss_question(&app, prompt_id, reason).await
 }
 
 #[tauri::command]

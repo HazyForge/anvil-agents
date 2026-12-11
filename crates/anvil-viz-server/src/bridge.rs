@@ -17,7 +17,8 @@ use anvil_categorizer::{
 use anvil_iso::{
     BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz,
     OutboundDeliveryTelemetryViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
-    QueueReceiptItemViz, VizEvent, WorktreeViz,
+    QuestionAnswerViz, QuestionOptionViz, QuestionPromptViz, QueueReceiptItemViz,
+    StructuredQuestionViz, VizEvent, WorktreeViz,
 };
 use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
@@ -1742,6 +1743,40 @@ impl LiveBridge {
         let updated = cli.execute_goal_dispatch_now(dispatch_id).await?;
         let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
         Ok(updated)
+    }
+
+    pub async fn list_question_prompts(
+        &self,
+        destination: Option<String>,
+        include_resolved: bool,
+    ) -> Result<Vec<anvil_protocol::QuestionPromptDto>, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Ok(Vec::new());
+        };
+        cli.list_question_prompts(destination, include_resolved).await
+    }
+
+    pub async fn answer_question(
+        &self,
+        prompt_id: String,
+        answers: Vec<anvil_protocol::QuestionAnswerDto>,
+        destination: Option<String>,
+    ) -> Result<anvil_protocol::QuestionPromptDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Answering structured questions requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.answer_question(prompt_id, answers, destination).await
+    }
+
+    pub async fn dismiss_question(
+        &self,
+        prompt_id: String,
+        reason: Option<String>,
+    ) -> Result<anvil_protocol::QuestionPromptDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Dismissing structured questions requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.dismiss_question(prompt_id, reason).await
     }
 
     pub async fn daily_usage_analytics(
@@ -7122,6 +7157,7 @@ fn spawn_wiring_tasks(
                         }
                     }
                     ProjectFloorTrigger::PropertyMissing { .. } => {}
+                    ProjectFloorTrigger::BuilderQuestionRequested { .. } => {}
                     ProjectFloorTrigger::InternalSignal { .. } => {
                         if let Ok(Some(proj)) = reg.get_project(&pid).await
                             && proj.properties.builder_paused
@@ -9320,6 +9356,53 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
                             execute_at: n.execute_at.map(|t| t.to_rfc3339()),
                             remaining_percent_label: n.remaining_percent_label,
                             reset_countdown_label: n.reset_countdown_label,
+                        })
+                    }
+                    ChatWidget::QuestionPrompt(p) => {
+                        ChatWidgetViz::QuestionPrompt(QuestionPromptViz {
+                            prompt_id: p.prompt_id,
+                            source: p.source,
+                            title: p.title,
+                            summary: p.summary,
+                            project_id: p.project_id,
+                            harness: p.harness,
+                            worker_id: p.worker_id,
+                            thread_id: p.thread_id,
+                            destination: p.destination,
+                            questions: p
+                                .questions
+                                .into_iter()
+                                .map(|q| StructuredQuestionViz {
+                                    id: q.id,
+                                    header: q.header,
+                                    question: q.question,
+                                    options: q
+                                        .options
+                                        .into_iter()
+                                        .map(|o| QuestionOptionViz {
+                                            label: o.label,
+                                            description: o.description,
+                                            recommended: o.recommended,
+                                        })
+                                        .collect(),
+                                    multi_select: q.multi_select,
+                                    allow_other: q.allow_other,
+                                    is_secret: q.is_secret,
+                                })
+                                .collect(),
+                            status: p.status,
+                            answers: p
+                                .answers
+                                .into_iter()
+                                .map(|a| QuestionAnswerViz {
+                                    question_id: a.question_id,
+                                    selected: a.selected,
+                                    other_text: a.other_text,
+                                })
+                                .collect(),
+                            resolved_by: p.resolved_by,
+                            created_at: p.created_at.to_rfc3339(),
+                            resolved_at: p.resolved_at.map(|t| t.to_rfc3339()),
                         })
                     }
                 })

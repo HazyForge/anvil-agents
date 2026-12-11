@@ -1118,3 +1118,99 @@ async fn completed_receipt_auto_synthesizes_even_when_composer_omits_receipt_dra
 
     bus.shutdown().await;
 }
+
+#[tokio::test]
+async fn question_prompt_widget_passes_through_outbound_bus_and_preserves_requires_reply() {
+    use anvil_categorizer::{
+        QuestionOptionWidget, QuestionPromptWidget, StructuredQuestionWidget,
+    };
+    use chrono::Utc;
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stub = StubComposer::ok("gpt-6.2-sol", Arc::clone(&calls));
+    stub.emit_receipts = false;
+    let composer: Arc<dyn OutboundComposer> = Arc::new(stub);
+    let bus = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        Some(composer),
+        None,
+        OutboundBatchConfig {
+            quiet_window_ms: 400,
+            max_window_ms: 1500,
+            max_items: 6,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .expect("spawn bus");
+
+    let prompt_widget = QuestionPromptWidget {
+        prompt_id: "qprompt-bus-1".into(),
+        source: "anvil_agent".into(),
+        title: "Choose deployment target".into(),
+        summary: Some("Select one or more environments to deploy.".into()),
+        project_id: Some("hazy-chat".into()),
+        harness: None,
+        worker_id: None,
+        thread_id: None,
+        destination: Some("local_chat".into()),
+        questions: vec![StructuredQuestionWidget {
+            id: "q_env".into(),
+            header: Some("Target".into()),
+            question: "Which environments should we roll out to?".into(),
+            options: vec![
+                QuestionOptionWidget {
+                    label: "Staging".into(),
+                    description: Some("Verify first on staging".into()),
+                    recommended: true,
+                },
+                QuestionOptionWidget {
+                    label: "Production".into(),
+                    description: Some("Ship straight to prod".into()),
+                    recommended: false,
+                },
+            ],
+            multi_select: true,
+            allow_other: true,
+            is_secret: false,
+        }],
+        status: "pending".into(),
+        answers: Vec::new(),
+        resolved_by: None,
+        created_at: Utc::now(),
+        resolved_at: None,
+    };
+
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:hazy-chat",
+            OutboundKind::Question,
+            OutboundFacts::default()
+                .with_subject("Choose deployment target")
+                .with_question("Which environments should we roll out to?")
+                .with_question_id("qprompt-bus-1")
+                .with_choices(["Staging", "Production"]),
+        )
+        .with_project("hazy-chat")
+        .with_requires_reply(true)
+        .with_widget(ChatWidget::QuestionPrompt(prompt_widget.clone())),
+    )
+    .await
+    .unwrap();
+
+    let deliveries = bus.flush_now().await;
+    assert_eq!(deliveries.len(), 1);
+    assert!(deliveries[0].items.iter().any(|i| i.requires_reply));
+    assert!(deliveries[0].telemetry.requires_reply_preserved);
+    let found = deliveries[0].widgets.iter().find_map(|w| match w {
+        ChatWidget::QuestionPrompt(qp) => Some(qp),
+        _ => None,
+    });
+    let qp = found.expect("QuestionPrompt widget must pass through OutboundChatBus intact");
+    assert_eq!(qp.prompt_id, "qprompt-bus-1");
+    assert_eq!(qp.questions.len(), 1);
+    assert!(qp.questions[0].multi_select);
+    assert_eq!(qp.questions[0].options.len(), 2);
+
+    bus.shutdown().await;
+}

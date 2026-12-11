@@ -985,7 +985,59 @@ export interface GoalDispatchNoticeWidget {
   reset_countdown_label?: string | null;
 }
 
-export type ChatWidget = ProjectQueueReceiptWidget | GoalDispatchNoticeWidget;
+export type QuestionPromptSource = "anvil_agent" | "builder_harness";
+export type QuestionPromptStatus =
+  | "pending"
+  | "answered"
+  | "answered_by_pm"
+  | "dismissed"
+  | "expired";
+
+export interface QuestionOption {
+  label: string;
+  description?: string | null;
+  recommended?: boolean;
+}
+
+export interface StructuredQuestion {
+  id: string;
+  header?: string | null;
+  question: string;
+  options: QuestionOption[];
+  multi_select: boolean;
+  allow_other: boolean;
+  is_secret: boolean;
+}
+
+export interface QuestionAnswer {
+  question_id: string;
+  selected: string[];
+  other_text?: string | null;
+}
+
+export interface QuestionPromptWidget {
+  kind: "question_prompt";
+  prompt_id: string;
+  source: QuestionPromptSource;
+  title: string;
+  summary?: string | null;
+  project_id?: string | null;
+  harness?: string | null;
+  worker_id?: string | null;
+  thread_id?: string | null;
+  destination?: string | null;
+  questions: StructuredQuestion[];
+  status: QuestionPromptStatus;
+  answers: QuestionAnswer[];
+  resolved_by?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export type ChatWidget =
+  | ProjectQueueReceiptWidget
+  | GoalDispatchNoticeWidget
+  | QuestionPromptWidget;
 
 export interface OutboundDeliveryTelemetry {
   queue_wait_ms: number;

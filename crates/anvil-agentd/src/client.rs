@@ -12,8 +12,8 @@ use anvil_protocol::{
     ClusterStatus, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame, EventCursor,
     OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto,
     PairingCodeDto, PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto,
-    ProfileSeedMode, ProjectOverviewDto, RuntimeProfileDto, RuntimeSnapshotDto,
-    SubscriptionQuotasSnapshot, SubscriptionTopic,
+    ProfileSeedMode, ProjectOverviewDto, QuestionAnswerDto, QuestionPromptDto, RuntimeProfileDto,
+    RuntimeSnapshotDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -468,6 +468,86 @@ impl DaemonClient {
                 ..
             } => Ok(items),
             other => Err(format!("unexpected pending_replies response: {other:?}")),
+        }
+    }
+
+    pub async fn list_question_prompts(
+        &self,
+        destination: Option<String>,
+        include_resolved: bool,
+    ) -> Result<Vec<QuestionPromptDto>, String> {
+        match self
+            .call(
+                ClientRequest::ListQuestionPrompts {
+                    destination,
+                    include_resolved,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::QuestionPrompts { prompts }),
+                ..
+            } => Ok(prompts),
+            other => Err(format!("unexpected list_question_prompts response: {other:?}")),
+        }
+    }
+
+    pub async fn answer_question(
+        &self,
+        prompt_id: impl Into<String>,
+        answers: Vec<QuestionAnswerDto>,
+        destination: Option<String>,
+    ) -> Result<QuestionPromptDto, String> {
+        match self
+            .call(
+                ClientRequest::AnswerQuestion {
+                    prompt_id: prompt_id.into(),
+                    answers,
+                    destination,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
+                ..
+            } => Ok(prompt),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected answer_question response: {other:?}")),
+        }
+    }
+
+    pub async fn dismiss_question(
+        &self,
+        prompt_id: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<QuestionPromptDto, String> {
+        match self
+            .call(
+                ClientRequest::DismissQuestion {
+                    prompt_id: prompt_id.into(),
+                    reason,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
+                ..
+            } => Ok(prompt),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected dismiss_question response: {other:?}")),
         }
     }
 
