@@ -80,6 +80,10 @@ pub enum ProjectEvent {
         review_status: WorkReviewStatus,
         note: Option<String>,
     },
+    WorkAssignmentUpdated {
+        project_id: ProjectId,
+        work_item: WorkItem,
+    },
     KbUpdated {
         project_id: ProjectId,
         slug: String,

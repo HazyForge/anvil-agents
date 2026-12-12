@@ -2677,17 +2677,34 @@ async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
             (Some(a), Some(b), Some(c)) => format!("{a:.2}/{b:.2}/{c:.2}"),
             _ => "n/a".to_string(),
         };
-        let builders = if n.active_harnesses.is_empty() {
-            format!("{}", n.active_builders)
-        } else {
-            format!("{} ({})", n.active_builders, n.active_harnesses.join(","))
+        let builders = match n.canonical_active_builders() {
+            None => "unavailable".to_string(),
+            Some(count) if n.active_harnesses.is_empty() => format!("{count}"),
+            Some(count) => format!("{count} ({})", n.active_harnesses.join(",")),
         };
-        let disk_avail_pct = n.canonical_disk_available_percent().unwrap_or(0.0);
-        let reserved_gib = n.canonical_disk_reserved_gib();
-        let reserved_note = if reserved_gib >= 0.5 {
-            format!(", {:.1} GiB reserved", reserved_gib)
-        } else {
-            String::new()
+        let disk_str = match n.canonical_disk_available_percent() {
+            None => "n/a".to_string(),
+            Some(disk_avail_pct) => {
+                let reserved_gib = n.canonical_disk_reserved_gib();
+                let used_note = n
+                    .canonical_disk_actual_used_percent()
+                    .map(|u| format!(", {u:.1}% used"))
+                    .unwrap_or_default();
+                let reserved_note = if reserved_gib >= 0.5 {
+                    format!(", {:.1} GiB reserved", reserved_gib)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{:.1}/{:.1} GiB avail ({:.1}% free{}{} on {})",
+                    n.disk_available_gib,
+                    n.disk_total_gib,
+                    disk_avail_pct,
+                    used_note,
+                    reserved_note,
+                    n.disk_path
+                )
+            }
         };
         let shared_note = if n.shared_hardware_peers.is_empty() {
             String::new()
@@ -2695,7 +2712,7 @@ async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
             format!("  [shared CPU/RAM with: {}]", n.shared_hardware_peers.join(", "))
         };
         println!(
-            "  {} [{}] ({} vCPU)  CPU={}  load={}  RAM={:.1}/{:.1} GiB ({:.1}%)  Disk={:.1}/{:.1} GiB avail ({:.1}% free{} on {})  builders={}{}",
+            "  {} [{}] ({} vCPU)  CPU={}  load={}  RAM={:.1}/{:.1} GiB ({:.1}%)  Disk={}  builders={}{}",
             n.node_label,
             n.role,
             n.logical_cpus,
@@ -2704,11 +2721,7 @@ async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
             n.mem_used_mib as f64 / 1024.0,
             n.mem_total_mib as f64 / 1024.0,
             n.mem_used_percent,
-            n.disk_available_gib,
-            n.disk_total_gib,
-            disk_avail_pct,
-            reserved_note,
-            n.disk_path,
+            disk_str,
             builders,
             shared_note
         );

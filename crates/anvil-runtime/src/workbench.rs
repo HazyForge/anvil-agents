@@ -37,8 +37,8 @@ use anvil_protocol::{
 };
 use anvil_tools::CompositionRole;
 use anvil_workers::{
-    DispatchMode, capture_local_workspace_checkpoint,
-    compute_workspace_fingerprint, discover_available_skills, read_project_root_instructions,
+    DispatchMode, capture_local_workspace_checkpoint, discover_available_skills,
+    read_project_root_instructions,
 };
 use chrono::Utc;
 use serde_json::json;
@@ -150,8 +150,9 @@ impl AnvilRuntime {
 
     /// Capture execution spans directly from `CategorizerEvent` telemetry so clicking any AI
     /// building in Iso exposes real inputs, prompts, context, tool calls, tokens, and failures.
-    pub(crate) fn record_categorizer_span(&self, ev: &CategorizerEvent) {
+    pub(crate) fn record_categorizer_span(&self, ev: &CategorizerEvent) -> u64 {
         let now = Utc::now();
+        let mut completed_cached_tokens = 0u64;
         match ev {
             CategorizerEvent::CategorizationStarted {
                 burst_id,
@@ -259,6 +260,7 @@ impl AnvilRuntime {
                     .signed_duration_since(span.started_at)
                     .num_milliseconds()
                     .max(0) as u64;
+                completed_cached_tokens = span.cached_input_tokens;
                 self.persist_span(span);
             }
             CategorizerEvent::CategorizationFailed {
@@ -561,6 +563,7 @@ impl AnvilRuntime {
                     .signed_duration_since(span.started_at)
                     .num_milliseconds()
                     .max(0) as u64;
+                completed_cached_tokens = span.cached_input_tokens;
                 self.persist_span(span);
             }
             CategorizerEvent::ResponderFailed {
@@ -665,6 +668,7 @@ impl AnvilRuntime {
             }
             _ => {}
         }
+        completed_cached_tokens
     }
 
     pub(crate) fn record_builder_span_tool(
@@ -1308,8 +1312,10 @@ impl AnvilRuntime {
         }
 
         // Project root instructions (CLAUDE.md / AGENTS.md) — included only under ProjectOnly/HostDefault
+        // and only read locally when the workspace actually lives on this node (Cross-Node #1).
         if let Some(ref proj) = project
             && let Some(binding) = proj.properties.git_repo.as_acquired()
+            && self.is_local_worker_id(binding.worker_id.as_str())
         {
             if let Some(root_md) = read_project_root_instructions(std::path::Path::new(&binding.path))
                 && !root_md.trim().is_empty()
@@ -1347,6 +1353,7 @@ impl AnvilRuntime {
         let workspace_path = project
             .as_ref()
             .and_then(|p| p.properties.git_repo.as_acquired())
+            .filter(|b| self.is_local_worker_id(b.worker_id.as_str()))
             .map(|b| std::path::Path::new(b.path.as_str()));
         let available_skills = discover_available_skills(workspace_path);
         let bundle_skill_names = bundle.skill_names();
@@ -2579,6 +2586,7 @@ impl AnvilRuntime {
             .iter()
             .map(map_evidence_to_dto)
             .collect();
+        let has_implementation_evidence = item.has_implementation_evidence();
 
         Ok(WorkItemDetailDto {
             project_id: project.id.to_string(),
@@ -2608,6 +2616,8 @@ impl AnvilRuntime {
             verification_evidence,
             checkpoints,
             review_status: item.review_status.as_str().to_string(),
+            delivery_kind: item.delivery_kind.as_str().to_string(),
+            has_implementation_evidence,
             reopen_count: item.reopen_count,
             last_reopen_reason: item.last_reopen_reason,
             created_at: item.created_at,
@@ -2674,10 +2684,22 @@ impl AnvilRuntime {
     ) -> Result<WorkItemDetailDto> {
         let pid = ProjectId::new(project_id);
         let wid = WorkItemId::new(work_item_id);
-        self.registry()
-            .record_verification_evidence(&pid, &wid, map_dto_to_evidence(evidence))
+        let mapped = map_dto_to_evidence(evidence);
+        let saved = self
+            .registry()
+            .record_verification_evidence_with_broadcast(&pid, &wid, mapped.clone(), false)
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        // Cross-Node #3: Persist durable WorkEvidenceRecorded event synchronously BEFORE returning
+        // so an immediate leadership failover never loses freshly attached evidence.
+        if self.leadership().is_writable_leader() {
+            let _ = self.emit_event(DaemonEvent::WorkEvidenceRecorded {
+                project_id: pid.to_string(),
+                work_item_id: wid.to_string(),
+                evidence_json: serde_json::to_value(&mapped).unwrap_or_else(|_| json!({})),
+                work_item_json: serde_json::to_value(&saved).ok(),
+            });
+        }
         self.get_work_item_detail(project_id, work_item_id).await
     }
 
@@ -2715,10 +2737,28 @@ impl AnvilRuntime {
         }
         let pid = ProjectId::new(project_id);
         let wid = WorkItemId::new(work_item_id);
-        self.registry()
-            .set_work_review_status(&pid, &wid, WorkReviewStatus::Approved, note, "operator")
+        let saved = self
+            .registry()
+            .set_work_review_status_with_broadcast(
+                &pid,
+                &wid,
+                WorkReviewStatus::Approved,
+                note.clone(),
+                "operator",
+                false,
+            )
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        // Cross-Node #6: Persist durable WorkReviewChanged event synchronously BEFORE returning.
+        if self.leadership().is_writable_leader() {
+            let _ = self.emit_event(DaemonEvent::WorkReviewChanged {
+                project_id: pid.to_string(),
+                work_item_id: wid.to_string(),
+                review_status: WorkReviewStatus::Approved.as_str().to_string(),
+                note,
+                work_item_json: serde_json::to_value(&saved).ok(),
+            });
+        }
         self.get_work_item_detail(project_id, work_item_id).await
     }
 
@@ -2742,8 +2782,63 @@ impl AnvilRuntime {
     }
 
     // ========================================================================
-    // ANV-19 — Agent Execution Checkpoints & Recovery
+    // ANV-19 / Cross-Node #1 — Agent Execution Checkpoints & Recovery
     // ========================================================================
+
+    pub(crate) fn is_local_worker_id(&self, worker_id: &str) -> bool {
+        let w = worker_id.trim();
+        w.is_empty()
+            || w.eq_ignore_ascii_case("local")
+            || w.eq_ignore_ascii_case(self.identity().node_id.as_str())
+            || w.eq_ignore_ascii_case(&self.identity().label)
+    }
+
+    fn resolve_owner_workspace_path(
+        &self,
+        project: &anvil_projects::Project,
+        worker_id: &str,
+        active_leases: &[anvil_projects::StackLease],
+    ) -> Option<String> {
+        let matches_worker = |candidate: &str| -> bool {
+            let c = candidate.trim();
+            if c.eq_ignore_ascii_case(worker_id) {
+                return true;
+            }
+            self.is_local_worker_id(worker_id) && self.is_local_worker_id(c)
+        };
+
+        // 1. Prefer an active lease's linked worktree path owned by this exact worker.
+        if let Some(wt_path) = active_leases
+            .iter()
+            .filter(|l| matches_worker(l.worker_id.as_str()))
+            .find_map(|l| l.worktree_path.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            return Some(wt_path.to_string());
+        }
+
+        // 2. Prefer an explicit replica entry belonging to this exact worker.
+        if let Some(rep) = project
+            .properties
+            .workspace_replicas
+            .iter()
+            .find(|r| matches_worker(r.worker_id.as_str()))
+            && !rep.path.trim().is_empty()
+        {
+            return Some(rep.path.clone());
+        }
+
+        // 3. Fall back to primary git_repo ONLY if its worker_id matches the checkpoint owner.
+        if let Some(binding) = project.properties.git_repo.as_acquired()
+            && matches_worker(binding.worker_id.as_str())
+            && !binding.path.trim().is_empty()
+        {
+            return Some(binding.path.clone());
+        }
+
+        None
+    }
 
     pub async fn capture_execution_checkpoint(
         &self,
@@ -2764,12 +2859,17 @@ impl AnvilRuntime {
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         let threads = self.registry().list_threads(&pid).await.unwrap_or_default();
+        let active_leases = self
+            .registry()
+            .list_active_leases(&pid)
+            .await
+            .unwrap_or_default();
         let chosen_thread = thread_id
             .and_then(|tid| threads.iter().find(|t| t.thread_id == tid))
             .or_else(|| threads.iter().find(|t| t.status == ThreadStatus::Busy))
             .or_else(|| threads.first());
 
-        let worker_id = chosen_thread
+        let raw_worker_id = chosen_thread
             .map(|t| t.worker_id.to_string())
             .or_else(|| {
                 project
@@ -2779,6 +2879,11 @@ impl AnvilRuntime {
                     .map(|b| b.worker_id.to_string())
             })
             .unwrap_or_else(|| self.identity().node_id.to_string());
+        let worker_id = if self.is_local_worker_id(&raw_worker_id) {
+            self.identity().node_id.to_string()
+        } else {
+            raw_worker_id
+        };
         let harness_kind = chosen_thread
             .map(|t| t.harness_kind.to_string())
             .unwrap_or_else(|| project.properties.preferred_harness.to_string());
@@ -2833,23 +2938,86 @@ impl AnvilRuntime {
         }
 
         let checkpoint_id = format!("cp-{}-{}", project_id, &Uuid::new_v4().simple().to_string()[..8]);
-        let workspace_path = project
-            .properties
-            .git_repo
-            .as_acquired()
-            .map(|b| b.path.clone());
+        let workspace_path = self.resolve_owner_workspace_path(&project, &worker_id, &active_leases);
         let mut git_head = None;
         let mut git_checkpoint_ref = None;
         let mut dirty_files = Vec::new();
         let mut workspace_fingerprint = String::new();
+        let mut workspace_available = true;
+        let mut workspace_unavailable_reason: Option<String> = None;
 
         if let Some(ref ws_path) = workspace_path {
-            if let Ok(snap) = capture_local_workspace_checkpoint(ws_path, &checkpoint_id).await {
-                git_head = snap.git_head;
-                git_checkpoint_ref = snap.git_checkpoint_ref;
-                dirty_files = snap.dirty_files;
-                workspace_fingerprint = snap.fingerprint;
+            if self.is_local_worker_id(&worker_id) {
+                match capture_local_workspace_checkpoint(ws_path, &checkpoint_id).await {
+                    Ok(snap) if snap.exists && snap.is_git_repo => {
+                        git_head = snap.git_head;
+                        git_checkpoint_ref = snap.git_checkpoint_ref;
+                        dirty_files = snap.dirty_files;
+                        workspace_fingerprint = snap.fingerprint;
+                    }
+                    Ok(snap) => {
+                        workspace_available = false;
+                        workspace_unavailable_reason = Some(if !snap.exists {
+                            format!(
+                                "workspace `{ws_path}` does not exist on owning node `{worker_id}`"
+                            )
+                        } else {
+                            format!(
+                                "workspace `{ws_path}` on owning node `{worker_id}` is not a git repository"
+                            )
+                        });
+                    }
+                    Err(e) => {
+                        workspace_available = false;
+                        workspace_unavailable_reason = Some(format!(
+                            "failed to capture checkpoint on owning node `{worker_id}`: {e}"
+                        ));
+                    }
+                }
+            } else if let Some(peer_ops) = self.peer_ops() {
+                // Cross-Node #1: ALWAYS execute checkpoint capture on the remote node that owns the workspace!
+                match peer_ops
+                    .capture_peer_workspace_checkpoint(&worker_id, project_id, ws_path, &checkpoint_id)
+                    .await
+                {
+                    Ok(resp) if resp.ok && resp.exists && resp.is_git_repo => {
+                        git_head = resp.git_head;
+                        git_checkpoint_ref = resp.git_checkpoint_ref;
+                        dirty_files = resp.dirty_files;
+                        workspace_fingerprint = resp.fingerprint;
+                    }
+                    Ok(resp) => {
+                        workspace_available = false;
+                        workspace_unavailable_reason = Some(resp.error.unwrap_or_else(|| {
+                            if !resp.exists {
+                                format!(
+                                    "workspace `{ws_path}` does not exist on owning peer `{worker_id}`"
+                                )
+                            } else {
+                                format!(
+                                    "workspace `{ws_path}` on owning peer `{worker_id}` is not a git repository"
+                                )
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        workspace_available = false;
+                        workspace_unavailable_reason = Some(format!(
+                            "owning peer `{worker_id}` unreachable for checkpoint capture: {e}"
+                        ));
+                    }
+                }
+            } else {
+                workspace_available = false;
+                workspace_unavailable_reason = Some(format!(
+                    "owning peer `{worker_id}` cannot be reached (peer mesh transport unavailable)"
+                ));
             }
+        } else if project.properties.git_repo.is_acquired() {
+            workspace_available = false;
+            workspace_unavailable_reason = Some(format!(
+                "no workspace path bound on owning worker `{worker_id}`"
+            ));
         }
 
         let cp = ExecutionCheckpointDto {
@@ -2870,6 +3038,8 @@ impl AnvilRuntime {
             git_checkpoint_ref,
             dirty_files,
             workspace_fingerprint,
+            workspace_available,
+            workspace_unavailable_reason,
             trigger_reason: reason.to_string(),
             status: "active".to_string(),
             resumed_by_harness: None,
@@ -2897,16 +3067,97 @@ impl AnvilRuntime {
                 RuntimeError::NotFound(format!("checkpoint '{checkpoint_id}' not found"))
             })?;
 
+        let mut workspace_available = true;
+        let mut workspace_unavailable_reason: Option<String> = None;
         let (current_git_head, current_dirty_files, current_fp) = match cp.workspace_path.as_deref()
         {
-            Some(path) => compute_workspace_fingerprint(path)
-                .await
-                .unwrap_or_else(|_| (None, Vec::new(), String::new())),
-            None => (None, Vec::new(), String::new()),
+            Some(path) if self.is_local_worker_id(&cp.worker_id) => {
+                match anvil_workers::compute_workspace_fingerprint_detailed(path).await {
+                    Ok((true, true, head, dirty, fp)) => (head, dirty, fp),
+                    Ok((exists, _, _, _, _)) => {
+                        workspace_available = false;
+                        workspace_unavailable_reason = Some(if !exists {
+                            format!(
+                                "workspace `{path}` does not exist on owning node `{}`",
+                                cp.worker_id
+                            )
+                        } else {
+                            format!(
+                                "workspace `{path}` on owning node `{}` is not a git repository",
+                                cp.worker_id
+                            )
+                        });
+                        (None, Vec::new(), String::new())
+                    }
+                    Err(e) => {
+                        workspace_available = false;
+                        workspace_unavailable_reason = Some(format!(
+                            "failed to inspect workspace `{path}` on `{}`: {e}",
+                            cp.worker_id
+                        ));
+                        (None, Vec::new(), String::new())
+                    }
+                }
+            }
+            Some(path) => {
+                // Cross-Node #1: NEVER inspect leader's local filesystem for a remote worker's checkpoint!
+                if let Some(peer_ops) = self.peer_ops() {
+                    match peer_ops
+                        .assess_peer_workspace_fingerprint(&cp.worker_id, &cp.project_id, path)
+                        .await
+                    {
+                        Ok(resp) if resp.ok && resp.exists && resp.is_git_repo => {
+                            (resp.git_head, resp.dirty_files, resp.fingerprint)
+                        }
+                        Ok(resp) => {
+                            workspace_available = false;
+                            workspace_unavailable_reason = Some(resp.error.unwrap_or_else(|| {
+                                if !resp.exists {
+                                    format!(
+                                        "workspace `{path}` does not exist on owning peer `{}`",
+                                        cp.worker_id
+                                    )
+                                } else {
+                                    format!(
+                                        "workspace `{path}` on owning peer `{}` is not a git repository",
+                                        cp.worker_id
+                                    )
+                                }
+                            }));
+                            (None, Vec::new(), String::new())
+                        }
+                        Err(e) => {
+                            workspace_available = false;
+                            workspace_unavailable_reason = Some(format!(
+                                "owning peer `{}` unreachable for recovery assessment: {e}",
+                                cp.worker_id
+                            ));
+                            (None, Vec::new(), String::new())
+                        }
+                    }
+                } else {
+                    workspace_available = false;
+                    workspace_unavailable_reason = Some(format!(
+                        "owning peer `{}` cannot be reached (peer mesh transport unavailable)",
+                        cp.worker_id
+                    ));
+                    (None, Vec::new(), String::new())
+                }
+            }
+            None => {
+                if !cp.workspace_available {
+                    workspace_available = false;
+                    workspace_unavailable_reason = cp.workspace_unavailable_reason.clone();
+                }
+                (None, Vec::new(), String::new())
+            }
         };
 
-        let workspace_drifted =
-            !cp.workspace_fingerprint.is_empty() && current_fp != cp.workspace_fingerprint;
+        let workspace_drifted = workspace_available
+            && cp.workspace_available
+            && !cp.workspace_fingerprint.is_empty()
+            && !current_fp.is_empty()
+            && current_fp != cp.workspace_fingerprint;
 
         let pid = ProjectId::new(&cp.project_id);
         let items = self.registry().list_work_items(&pid).await.unwrap_or_default();
@@ -2927,26 +3178,43 @@ impl AnvilRuntime {
         }
 
         // Also detect files already present/dirty on disk so the resuming agent does not redo them
-        for f in &current_dirty_files {
-            if !cp.dirty_files.contains(f) {
-                already_succeeded.push(format!("File change already present on disk: {f}"));
+        if workspace_available {
+            for f in &current_dirty_files {
+                if !cp.dirty_files.contains(f) {
+                    already_succeeded.push(format!("File change already present on disk: {f}"));
+                }
             }
         }
+
+        let availability_note = if workspace_available {
+            format!(
+                "HEAD=`{}`, dirty_files=[{}], drifted={}",
+                current_git_head.as_deref().unwrap_or("unknown"),
+                current_dirty_files.join(", "),
+                workspace_drifted
+            )
+        } else {
+            format!(
+                "UNAVAILABLE ({})",
+                workspace_unavailable_reason
+                    .as_deref()
+                    .unwrap_or("workspace owner unreachable")
+            )
+        };
 
         let recommended_resume_prompt = format!(
             "## Resuming From Checkpoint `{}`\n\
              **Objective:** {}\n\
              **Previous Progress:** {}\n\
-             **Workspace State:** HEAD=`{}`, dirty_files=[{}], drifted={}\n\
+             **Workspace State (owner=`{}`):** {}\n\
              **Already Succeeded (verify on disk & DO NOT duplicate):**\n{}\n\
              **Outstanding Actions to Finish:**\n{}\n\
              Verify the current workspace first, keep already-completed work intact, and finish the remaining actions cleanly.",
             cp.checkpoint_id,
             cp.objective,
             cp.progress_summary,
-            current_git_head.as_deref().unwrap_or("unknown"),
-            current_dirty_files.join(", "),
-            workspace_drifted,
+            cp.worker_id,
+            availability_note,
             if already_succeeded.is_empty() {
                 "- (none recorded)".to_string()
             } else {
@@ -2969,6 +3237,8 @@ impl AnvilRuntime {
 
         Ok(CheckpointRecoveryAssessmentDto {
             checkpoint_id: cp.checkpoint_id,
+            workspace_available,
+            workspace_unavailable_reason,
             workspace_drifted,
             current_git_head,
             current_dirty_files,
@@ -2995,7 +3265,7 @@ impl AnvilRuntime {
             })?;
         let assessment = self.assess_checkpoint_recovery(checkpoint_id).await?;
         let pid = ProjectId::new(&cp.project_id);
-        let project = self
+        let mut project = self
             .registry()
             .get_project(&pid)
             .await
@@ -3056,6 +3326,11 @@ impl AnvilRuntime {
                 false,
             )
             .await?;
+            // Re-fetch refreshed project metadata so `target_binding.path` uses the newly synced
+            // destination path rather than the stale source node path (Cross-Node #1).
+            if let Ok(Some(refreshed)) = self.registry().get_project(&pid).await {
+                project = refreshed;
+            }
         }
 
         let mut prompt = assessment.recommended_resume_prompt.clone();
@@ -3082,12 +3357,18 @@ impl AnvilRuntime {
         }
 
         // Attempt direct dispatch if workspace is bound, enforcing single-owner StackLease (AA-003);
-        // fall back to waking the PM floor if direct dispatch cannot acquire ownership.
+        // fall back to waking the PM floor only if no workspace is bound.
         let mut dispatch_note = String::new();
+        let mut direct_dispatch_error: Option<String> = None;
         if let Some(binding) = project.properties.git_repo.as_acquired() {
             let wid_obj = WorkerId::new(&chosen_worker);
             let mut target_binding = binding.clone();
             target_binding.worker_id = wid_obj.clone();
+            if let Some(rep) = project.properties.replica_for_worker(wid_obj.as_str())
+                && !rep.path.trim().is_empty()
+            {
+                target_binding.path = rep.path.clone();
+            }
             let claimed_ids: Vec<WorkItemId> = cp
                 .work_item_ids
                 .iter()
@@ -3102,38 +3383,45 @@ impl AnvilRuntime {
                 project.stack_revision,
                 claimed_ids,
             );
-            lease.baseline_git_head = cp.git_head.clone();
+            lease.baseline_git_head = assessment.current_git_head.clone().or_else(|| cp.git_head.clone());
             lease.note = Some(format!("Resumed from checkpoint {}", cp.checkpoint_id));
             match self.registry().upsert_lease(lease.clone()).await {
                 Ok(()) => {
-                    if let Ok(tracked) = self
+                    match self
                         .workers()
                         .ensure_managed_thread(&pid, &target_binding, chosen_harness, &chosen_model)
                         .await
                     {
-                        if self
-                            .workers()
-                            .dispatch(&pid, &wid_obj, chosen_harness, DispatchMode::Prompt, &prompt)
-                            .await
-                            .is_ok()
-                        {
-                            lease.thread_id = tracked.thread_id;
-                            lease.updated_at = Utc::now();
-                            let _ = self.registry().upsert_lease(lease).await;
-                            dispatch_note = format!(
-                                "Dispatched recovery directly to {chosen_harness} ({chosen_model}) on {chosen_worker}."
-                            );
-                        } else {
-                            lease.state = anvil_projects::LeaseState::Released;
-                            lease.note = Some("Recovery dispatch failed; lease released".to_string());
-                            lease.updated_at = Utc::now();
-                            let _ = self.registry().upsert_lease(lease).await;
+                        Ok(tracked) => {
+                            match self
+                                .workers()
+                                .dispatch(&pid, &wid_obj, chosen_harness, DispatchMode::Prompt, &prompt)
+                                .await
+                            {
+                                Ok(_) => {
+                                    lease.thread_id = tracked.thread_id;
+                                    lease.updated_at = Utc::now();
+                                    let _ = self.registry().upsert_lease(lease).await;
+                                    dispatch_note = format!(
+                                        "Dispatched recovery directly to {chosen_harness} ({chosen_model}) on {chosen_worker}."
+                                    );
+                                }
+                                Err(err) => {
+                                    lease.state = anvil_projects::LeaseState::Released;
+                                    lease.note = Some(format!("Recovery dispatch failed: {err}"));
+                                    lease.updated_at = Utc::now();
+                                    let _ = self.registry().upsert_lease(lease).await;
+                                    direct_dispatch_error = Some(err.to_string());
+                                }
+                            }
                         }
-                    } else {
-                        lease.state = anvil_projects::LeaseState::Released;
-                        lease.note = Some("Recovery thread startup failed; lease released".to_string());
-                        lease.updated_at = Utc::now();
-                        let _ = self.registry().upsert_lease(lease).await;
+                        Err(err) => {
+                            lease.state = anvil_projects::LeaseState::Released;
+                            lease.note = Some(format!("Recovery thread startup failed: {err}"));
+                            lease.updated_at = Utc::now();
+                            let _ = self.registry().upsert_lease(lease).await;
+                            direct_dispatch_error = Some(err.to_string());
+                        }
                     }
                 }
                 Err(conflict_err) => {
@@ -3145,6 +3433,14 @@ impl AnvilRuntime {
             }
         }
         if dispatch_note.is_empty() {
+            if let Some(err_msg) = direct_dispatch_error
+                && !self.is_local_worker_id(&chosen_worker)
+            {
+                return Err(RuntimeError::Internal(format!(
+                    "cannot resume checkpoint '{}' on `{chosen_worker}`: {err_msg}",
+                    cp.checkpoint_id
+                )));
+            }
             let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
                 project_id: pid,
                 reason: format!(
@@ -3696,58 +3992,101 @@ impl AnvilRuntime {
         let node_summaries = self.leadership().cluster_node_summaries();
         let global_ctx = self.registry().global_context().await.unwrap_or_default();
 
-        // Collect active & waiting agents grouped by canonical node_id (AA-004).
+        // Collect active & waiting agents grouped by canonical node_id (ANV-30 / Cross-Node #4).
         let self_node_id = self.identity().node_id.to_string();
         let self_label = self.identity().label.clone();
         let resolve_node_key = |raw: &str| -> String {
-            if raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case(&self_label) {
-                return self_node_id.clone();
-            }
-            if let Some(s) = node_summaries
-                .iter()
-                .find(|n| n.node_id.eq_ignore_ascii_case(raw) || n.label.eq_ignore_ascii_case(raw))
+            // Normalize composite forms like `local:codex` or `peer:<node>:<harness>`
+            let trimmed = raw.trim();
+            let normalized = if let Some(rest) = trimmed.strip_prefix("peer:") {
+                rest.split(':').next().unwrap_or(trimmed)
+            } else if trimmed.starts_with("local:") {
+                "local"
+            } else {
+                trimmed
+            };
+            if normalized.eq_ignore_ascii_case("local")
+                || normalized.eq_ignore_ascii_case(&self_node_id)
+                || normalized.eq_ignore_ascii_case(&self_label)
             {
-                return s.node_id.clone();
+                return self_node_id.to_ascii_lowercase();
             }
-            raw.to_string()
+            if let Some(s) = node_summaries.iter().find(|n| {
+                n.node_id.eq_ignore_ascii_case(normalized)
+                    || n.label.eq_ignore_ascii_case(normalized)
+            }) {
+                return s.node_id.to_ascii_lowercase();
+            }
+            normalized.to_ascii_lowercase()
         };
 
+        // Build lookup of active work item titles per (project_id, work_item_id/fallback) and
+        // deduplicated leader DB threads per (canonical_node_key, project_id, harness).
+        let mut project_active_work: HashMap<String, Vec<(String, String)>> = HashMap::new();
         let mut active_by_node: HashMap<String, Vec<MachineActiveAgentDto>> = HashMap::new();
         let mut waiting_by_node: HashMap<String, usize> = HashMap::new();
 
         for snap in &global_ctx.projects {
             let pid = &snap.project.id;
+            let pid_lower = pid.as_str().to_ascii_lowercase();
+            project_active_work.insert(
+                pid_lower.clone(),
+                snap.stack
+                    .active_items
+                    .iter()
+                    .map(|w| (w.id.to_string(), w.title.clone()))
+                    .collect(),
+            );
             let bound_node = snap
                 .project
                 .properties
                 .git_repo
                 .as_acquired()
                 .map(|b| resolve_node_key(b.worker_id.as_str()))
-                .unwrap_or_else(|| self_node_id.clone());
+                .unwrap_or_else(|| self_node_id.to_ascii_lowercase());
             let waiting_items = snap.stack.queued.len();
             if waiting_items > 0 {
                 *waiting_by_node.entry(bound_node.clone()).or_insert(0) += waiting_items;
             }
             let threads = self.registry().list_threads(pid).await.unwrap_or_default();
+            let mut seen_node_proj_harness: std::collections::HashSet<(String, String, String)> =
+                std::collections::HashSet::new();
             for t in threads {
-                if t.status == ThreadStatus::Busy {
+                if t.status.is_active_turn() {
+                    let nkey = resolve_node_key(t.worker_id.as_str());
+                    let h_str = t.harness_kind.to_string();
+                    if !seen_node_proj_harness.insert((
+                        nkey.clone(),
+                        pid_lower.clone(),
+                        h_str.to_ascii_lowercase(),
+                    )) {
+                        continue;
+                    }
                     let wi = t
                         .active_work_ids
                         .first()
                         .and_then(|id| snap.stack.active_items.iter().find(|w| &w.id == id))
                         .or_else(|| snap.stack.active_items.first());
+                    let backoff_dto = t.provider_backoff.as_ref().map(|b| anvil_protocol::ProviderBackoffDto {
+                        reason: b.reason.clone(),
+                        attempt: b.attempt,
+                        max_attempts: b.max_attempts,
+                        retry_delay_ms: b.retry_delay_ms,
+                        next_retry_at: b.next_retry_at,
+                        updated_at: b.updated_at,
+                    });
                     let entry = MachineActiveAgentDto {
                         project_id: pid.to_string(),
-                        harness: t.harness_kind.to_string(),
+                        harness: h_str,
                         model: t.model.clone(),
-                        status: "busy".to_string(),
+                        status: t.status.as_str().to_string(),
+                        thread_id: Some(t.thread_id.clone()),
+                        turn_id: t.active_turn_id.clone(),
                         work_item_id: wi.map(|w| w.id.to_string()),
                         work_title: wi.map(|w| w.title.clone()),
+                        provider_backoff: backoff_dto,
                     };
-                    active_by_node
-                        .entry(resolve_node_key(t.worker_id.as_str()))
-                        .or_default()
-                        .push(entry);
+                    active_by_node.entry(nkey).or_default().push(entry);
                 }
             }
         }
@@ -3760,9 +4099,10 @@ impl AnvilRuntime {
 
         let mut machines = Vec::new();
         for res in &resources.nodes {
-            let summary = node_summaries
-                .iter()
-                .find(|n| n.node_id == res.node_id || n.label == res.node_label);
+            let summary = node_summaries.iter().find(|n| {
+                n.node_id.eq_ignore_ascii_case(&res.node_id)
+                    || n.label.eq_ignore_ascii_case(&res.node_label)
+            });
             let toolchains = if res.node_id.eq_ignore_ascii_case(&self_node_id) {
                 cluster_status.self_platform.toolchains.clone()
             } else {
@@ -3778,57 +4118,100 @@ impl AnvilRuntime {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&res.node_id);
+            let measured_builders = res.canonical_active_builders();
+            let active_builders_known = measured_builders.is_some();
             let combined_host_active_builders = combined_by_host
                 .get(host_key)
                 .copied()
-                .unwrap_or(res.active_builders);
-            let mut active_agents = active_by_node
-                .get(&res.node_id)
-                .or_else(|| active_by_node.get(&res.node_label))
+                .unwrap_or_else(|| measured_builders.unwrap_or(0));
+
+            let nkey = resolve_node_key(&res.node_id);
+            let db_agents = active_by_node
+                .get(&nkey)
+                .or_else(|| active_by_node.get(&res.node_label.to_ascii_lowercase()))
                 .cloned()
                 .unwrap_or_default();
-            // AA-004: Reconcile Studio's machine capacity view with the executing node's live
-            // active_builders count so CLI, Studio, Doctor, and scheduler agree.
-            if res.online && res.error.is_none() {
-                if res.active_builders > active_agents.len() {
-                    let missing = res.active_builders - active_agents.len();
-                    for idx in 0..missing {
-                        let harness = res
-                            .active_harnesses
-                            .get(idx)
-                            .or_else(|| res.active_harnesses.first())
-                            .cloned()
-                            .unwrap_or_else(|| "builder".to_string());
-                        active_agents.push(MachineActiveAgentDto {
-                            project_id: "active-remote-builder".to_string(),
-                            harness,
-                            model: String::new(),
-                            status: "busy".to_string(),
-                            work_item_id: None,
-                            work_title: None,
+
+            // ANV-30 / Cross-Node #4: Single authoritative active-builder state!
+            // When the executing node reported live structured `active_builder_entries`, consume
+            // them directly (enriched with leader work-item title/ID) so Resources, Capacity, CLI,
+            // Doctor, and Placement ALWAYS agree without dummy placeholders or arbitrary truncation.
+            let active_agents: Vec<MachineActiveAgentDto> = if !active_builders_known {
+                Vec::new()
+            } else if !res.active_builder_entries.is_empty() || measured_builders == Some(0) {
+                res.active_builder_entries
+                    .iter()
+                    .map(|live| {
+                        let matched_db = db_agents.iter().find(|d| {
+                            d.project_id.eq_ignore_ascii_case(&live.project_id)
+                                && d.harness.eq_ignore_ascii_case(&live.harness)
                         });
-                    }
-                } else if active_agents.len() > res.active_builders {
-                    active_agents.truncate(res.active_builders);
-                }
-            }
+                        let fallback_wi = project_active_work
+                            .get(&live.project_id.to_ascii_lowercase())
+                            .and_then(|list| {
+                                live.work_item_id
+                                    .as_deref()
+                                    .and_then(|wid| list.iter().find(|(id, _)| id == wid))
+                                    .or_else(|| list.first())
+                            });
+                        MachineActiveAgentDto {
+                            project_id: live.project_id.clone(),
+                            harness: live.harness.clone(),
+                            model: if !live.model.is_empty() {
+                                live.model.clone()
+                            } else {
+                                matched_db.map(|d| d.model.clone()).unwrap_or_default()
+                            },
+                            status: live.status.clone(),
+                            thread_id: Some(live.thread_id.clone()),
+                            turn_id: live
+                                .turn_id
+                                .clone()
+                                .or_else(|| matched_db.and_then(|d| d.turn_id.clone())),
+                            work_item_id: live
+                                .work_item_id
+                                .clone()
+                                .or_else(|| matched_db.and_then(|d| d.work_item_id.clone()))
+                                .or_else(|| fallback_wi.map(|(id, _)| id.clone())),
+                            work_title: matched_db
+                                .and_then(|d| d.work_title.clone())
+                                .or_else(|| fallback_wi.map(|(_, title)| title.clone())),
+                            provider_backoff: live
+                                .provider_backoff
+                                .clone()
+                                .or_else(|| matched_db.and_then(|d| d.provider_backoff.clone())),
+                        }
+                    })
+                    .collect()
+            } else {
+                // Legacy peer without `active_builder_entries`: fall back to deduplicated DB entries.
+                db_agents
+            };
+            let waiting_backoff_count = active_agents
+                .iter()
+                .filter(|a| a.status == "waiting" || a.provider_backoff.is_some())
+                .count();
             let waiting_count = *waiting_by_node
-                .get(&res.node_id)
-                .or_else(|| waiting_by_node.get(&res.node_label))
-                .unwrap_or(&0);
+                .get(&nkey)
+                .or_else(|| waiting_by_node.get(&res.node_label.to_ascii_lowercase()))
+                .unwrap_or(&0)
+                + waiting_backoff_count;
             let available_harnesses = summary
                 .map(|s| s.harnesses.clone())
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| res.active_harnesses.clone());
-            // AA-009: Use canonical unavailable disk percentage (accounting for fs-reserved blocks)
-            // so Studio capacity pressure matches Cluster Doctor and Telemetry alerts.
+            // AA-009 / ANV-34: Evaluate pressure BEFORE display rounding using exact available %!
             let disk_unavailable_pct = res.canonical_disk_unavailable_percent();
             let disk_available_pct = res.canonical_disk_available_percent();
+            let disk_actual_used_pct = res.canonical_disk_actual_used_percent();
+            let disk_unavailable_exact = res
+                .canonical_disk_available_percent_exact()
+                .map(|avail| (100.0 - avail).clamp(0.0, 100.0));
             let pressure_level = compute_pressure_level(
                 res.online,
                 res.cpu_usage_percent,
-                Some(res.mem_used_percent),
-                disk_unavailable_pct,
+                (res.mem_total_mib > 0).then_some(res.mem_used_percent),
+                disk_unavailable_exact,
             );
             let (availability_score, estimated_availability) = compute_availability(
                 res.online,
@@ -3836,7 +4219,7 @@ impl AnvilRuntime {
                 active_agents.len(),
                 waiting_count,
                 res.cpu_usage_percent,
-                Some(res.mem_used_percent),
+                (res.mem_total_mib > 0).then_some(res.mem_used_percent),
             );
 
             // Filter provider quotas relevant to harnesses available on this machine
@@ -3869,13 +4252,15 @@ impl AnvilRuntime {
                 load_avg_1m: res.load_avg_1m,
                 mem_total_mib: res.mem_total_mib,
                 mem_used_mib: res.mem_used_mib,
-                mem_used_percent: Some(res.mem_used_percent),
+                mem_used_percent: (res.mem_total_mib > 0).then_some(res.mem_used_percent),
                 disk_total_gib: res.disk_total_gib,
                 disk_used_gib: res.disk_used_gib,
                 disk_available_gib: res.disk_available_gib,
                 disk_used_percent: disk_unavailable_pct,
+                disk_actual_used_percent: disk_actual_used_pct,
                 disk_available_percent: disk_available_pct,
                 disk_reserved_gib: res.canonical_disk_reserved_gib(),
+                active_builders_known,
                 physical_host_id: res.physical_host_id.clone(),
                 physical_host_label: res.physical_host_label.clone(),
                 shared_hardware_peers: res.shared_hardware_peers.clone(),
@@ -3946,21 +4331,29 @@ impl AnvilRuntime {
         let candidates: Vec<PlacementCandidateScoreDto> = detailed
             .candidates
             .iter()
-            .map(|c| PlacementCandidateScoreDto {
-                node_id: c.node.node_id.clone(),
-                node_label: c.node.label.clone(),
-                online: c.node.online,
-                eligible: c.eligible,
-                score: c.score,
-                cpu_usage_percent: c.node.telemetry.cpu_used_percent(),
-                mem_used_percent: c.node.telemetry.mem_used_percent(),
-                disk_available_gib: c.node.telemetry.disk_available_gib(),
-                disk_available_percent: c.node.telemetry.disk_available_percent(),
-                active_builders: c.node.telemetry.active_builders,
-                combined_host_active_builders: c.node.telemetry.combined_host_active_builders,
-                has_existing_repo: c.has_existing_repo,
-                has_warm_build_cache: c.has_warm_build_cache,
-                rejection_reason: c.rejection_reason.clone(),
+            .map(|c| {
+                let res_known = res_snap
+                    .nodes
+                    .iter()
+                    .find(|r| r.node_id.eq_ignore_ascii_case(&c.node.node_id))
+                    .is_some_and(|r| r.canonical_active_builders().is_some());
+                PlacementCandidateScoreDto {
+                    node_id: c.node.node_id.clone(),
+                    node_label: c.node.label.clone(),
+                    online: c.node.online,
+                    eligible: c.eligible,
+                    score: c.score,
+                    cpu_usage_percent: c.node.telemetry.cpu_used_percent(),
+                    mem_used_percent: c.node.telemetry.mem_used_percent(),
+                    disk_available_gib: c.node.telemetry.disk_available_gib(),
+                    disk_available_percent: c.node.telemetry.disk_available_percent(),
+                    active_builders: c.node.telemetry.active_builders,
+                    active_builders_known: res_known,
+                    combined_host_active_builders: c.node.telemetry.combined_host_active_builders,
+                    has_existing_repo: c.has_existing_repo,
+                    has_warm_build_cache: c.has_warm_build_cache,
+                    rejection_reason: c.rejection_reason.clone(),
+                }
             })
             .collect();
 

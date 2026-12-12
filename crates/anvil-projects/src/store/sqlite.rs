@@ -13,8 +13,9 @@ use crate::types::{
     AgentProfile, ContextPolicy, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord,
     HarnessKind, LeaseAccess, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectId,
     ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, ScheduledTask, StackLease,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId, WorkItemStatus,
-    WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId, WorkspaceBinding,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem, WorkItemId,
+    WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
+    WorkspaceBinding, infer_work_delivery_kind,
 };
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -41,6 +42,8 @@ struct WorkItemMetadata {
     reopen_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_reopen_reason: Option<String>,
+    #[serde(default)]
+    delivery_kind: WorkDeliveryKind,
 }
 
 impl WorkItemMetadata {
@@ -57,6 +60,7 @@ impl WorkItemMetadata {
             review_status: item.review_status,
             reopen_count: item.reopen_count,
             last_reopen_reason: item.last_reopen_reason.clone(),
+            delivery_kind: item.delivery_kind,
         }
     }
 }
@@ -137,6 +141,8 @@ CREATE TABLE IF NOT EXISTS project_threads (
     ownership TEXT NOT NULL,
     status TEXT NOT NULL,
     active_tool TEXT,
+    active_turn_id TEXT,
+    provider_backoff_json TEXT,
     cursor INTEGER NOT NULL DEFAULT 0,
     rolling_summary TEXT NOT NULL DEFAULT '',
     active_work_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -268,6 +274,14 @@ impl SqliteProjectStore {
         let _ = conn.execute("ALTER TABLE project_threads ADD COLUMN requested_model TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE project_threads ADD COLUMN effective_permissions_json TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE project_threads ADD COLUMN active_turn_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE project_threads ADD COLUMN provider_backoff_json TEXT",
             [],
         );
         Ok(Self {
@@ -434,12 +448,18 @@ impl ProjectStore for SqliteProjectStore {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?;
+            let provider_backoff_json = thread
+                .provider_backoff
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             conn.execute(
                 "INSERT INTO project_threads (
                     project_id, thread_id, worker_id, harness_kind, session_ref, model,
                     requested_model, effective_permissions_json,
-                    ownership, status, active_tool, cursor, rolling_summary, active_work_ids_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    ownership, status, active_tool, active_turn_id, provider_backoff_json,
+                    cursor, rolling_summary, active_work_ids_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(project_id, thread_id) DO UPDATE SET
                    worker_id = excluded.worker_id,
                    harness_kind = excluded.harness_kind,
@@ -450,6 +470,8 @@ impl ProjectStore for SqliteProjectStore {
                    ownership = excluded.ownership,
                    status = excluded.status,
                    active_tool = excluded.active_tool,
+                   active_turn_id = excluded.active_turn_id,
+                   provider_backoff_json = excluded.provider_backoff_json,
                    cursor = excluded.cursor,
                    rolling_summary = excluded.rolling_summary,
                    active_work_ids_json = excluded.active_work_ids_json,
@@ -466,6 +488,8 @@ impl ProjectStore for SqliteProjectStore {
                     thread.ownership.as_str(),
                     thread.status.as_str(),
                     thread.active_tool,
+                    thread.active_turn_id,
+                    provider_backoff_json,
                     thread.cursor as i64,
                     thread.rolling_summary,
                     active_ids_json,
@@ -485,8 +509,8 @@ impl ProjectStore for SqliteProjectStore {
                 .prepare(
                     "SELECT project_id, thread_id, worker_id, harness_kind, session_ref, model,
                             requested_model, effective_permissions_json,
-                            ownership, status, active_tool, cursor, rolling_summary,
-                            active_work_ids_json, updated_at
+                            ownership, status, active_tool, active_turn_id, provider_backoff_json,
+                            cursor, rolling_summary, active_work_ids_json, updated_at
                      FROM project_threads
                      WHERE project_id = ?1
                      ORDER BY CASE ownership WHEN 'managed' THEN 0 ELSE 1 END, updated_at DESC, thread_id ASC",
@@ -505,6 +529,11 @@ impl ProjectStore for SqliteProjectStore {
     }
 
     async fn upsert_lease(&self, lease: &StackLease) -> Result<()> {
+        let _ = self.upsert_lease_returning_displaced(lease).await?;
+        Ok(())
+    }
+
+    async fn upsert_lease_returning_displaced(&self, lease: &StackLease) -> Result<Vec<StackLease>> {
         let lease = lease.clone();
         self.with_conn(move |conn| {
             let tx = conn.transaction().map_err(sqlite_err)?;
@@ -519,6 +548,7 @@ impl ProjectStore for SqliteProjectStore {
             if exists.is_none() {
                 return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
             }
+            let mut displaced: Vec<StackLease> = Vec::new();
             if lease.state.is_open() {
                 // AA-003: Transactionally enforce single execution owner per work item across
                 // distinct open ReadWrite leases on the same project.
@@ -576,6 +606,42 @@ impl ProjectStore for SqliteProjectStore {
                                 other_wid
                             )));
                         }
+                    }
+                }
+
+                // Atomically read & release sibling open leases inside the same transaction (ANV-27)
+                // so every displaced lease is guaranteed to emit a replicated Released event!
+                {
+                    let mut disp_stmt = tx
+                        .prepare(
+                            "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                                    claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                                    role, owned_paths_json, worktree_path, access, skills_json, context_policy,
+                                    created_at, updated_at
+                             FROM project_leases
+                             WHERE project_id = ?1
+                               AND lease_id != ?2
+                               AND worker_id = ?3
+                               AND harness_kind = ?4
+                               AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                        )
+                        .map_err(sqlite_err)?;
+                    let disp_rows = disp_stmt
+                        .query_map(
+                            params![
+                                lease.project_id.as_str(),
+                                &lease.lease_id,
+                                lease.worker_id.as_str(),
+                                lease.harness_kind.as_str(),
+                            ],
+                            map_lease_row,
+                        )
+                        .map_err(sqlite_err)?;
+                    for row in disp_rows {
+                        let mut rel = row.map_err(sqlite_err)??;
+                        rel.state = crate::types::LeaseState::Released;
+                        rel.updated_at = lease.updated_at;
+                        displaced.push(rel);
                     }
                 }
 
@@ -649,7 +715,7 @@ impl ProjectStore for SqliteProjectStore {
             )
             .map_err(sqlite_err)?;
             tx.commit().map_err(sqlite_err)?;
-            Ok(())
+            Ok(displaced)
         })
         .await
     }
@@ -682,12 +748,15 @@ impl ProjectStore for SqliteProjectStore {
                 && let Ok(ex_updated) = chrono::DateTime::parse_from_rfc3339(&ex_updated_str)
                     .map(|d| d.with_timezone(&Utc))
             {
-                if ex_updated > lease.updated_at {
+                let ex_closed = matches!(ex_state_str.as_str(), "settled" | "released");
+                // ANV-27: Never let wall-clock skew drop a legitimate Open -> Closed settlement,
+                // while still rejecting stale replays that attempt to re-open a closed lease
+                // or overwrite a newer state in the same lifecycle phase.
+                if ex_closed && lease.state.is_open() {
                     tx.commit().map_err(sqlite_err)?;
                     return Ok(());
                 }
-                let ex_closed = matches!(ex_state_str.as_str(), "settled" | "released");
-                if ex_closed && lease.state.is_open() && ex_updated >= lease.updated_at {
+                if ex_closed == !lease.state.is_open() && ex_updated > lease.updated_at {
                     tx.commit().map_err(sqlite_err)?;
                     return Ok(());
                 }
@@ -1439,6 +1508,10 @@ impl ProjectStore for SqliteProjectStore {
                     Some(format!("Created by {origin}"))
                 }
             });
+            let agent_name = input.agent_name.unwrap_or(default_agent);
+            let delivery_kind = input
+                .delivery_kind
+                .unwrap_or_else(|| infer_work_delivery_kind(&agent_name, &input.title, &input.prompt));
             let mut item = WorkItem {
                 id: WorkItemId::from_seq(seq),
                 project_id: pid.clone(),
@@ -1446,7 +1519,7 @@ impl ProjectStore for SqliteProjectStore {
                 prompt: input.prompt,
                 status: WorkItemStatus::Queued,
                 priority: input.priority,
-                agent_name: input.agent_name.unwrap_or(default_agent),
+                agent_name,
                 origin: origin.clone(),
                 required_harness: input.required_harness,
                 required_model: input.required_model,
@@ -1465,6 +1538,7 @@ impl ProjectStore for SqliteProjectStore {
                 review_status: WorkReviewStatus::NotReady,
                 reopen_count: 0,
                 last_reopen_reason: None,
+                delivery_kind,
                 created_at: now,
                 updated_at: now,
             };
@@ -2005,13 +2079,18 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackedThr
     let ownership: String = row.get(8)?;
     let status: String = row.get(9)?;
     let active_tool: Option<String> = row.get(10)?;
-    let cursor: i64 = row.get(11)?;
-    let rolling_summary: String = row.get(12)?;
-    let active_work_ids_json: String = row.get(13)?;
-    let updated_at: String = row.get(14)?;
+    let active_turn_id: Option<String> = row.get(11)?;
+    let provider_backoff_json: Option<String> = row.get(12)?;
+    let cursor: i64 = row.get(13)?;
+    let rolling_summary: String = row.get(14)?;
+    let active_work_ids_json: String = row.get(15)?;
+    let updated_at: String = row.get(16)?;
 
     Ok((|| -> Result<TrackedThread> {
         let effective_permissions = effective_permissions_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        let provider_backoff = provider_backoff_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
         Ok(TrackedThread {
@@ -2031,11 +2110,14 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackedThr
             status: match status.as_str() {
                 "idle" => ThreadStatus::Idle,
                 "busy" => ThreadStatus::Busy,
+                "waiting" => ThreadStatus::Waiting,
                 "error" => ThreadStatus::Error,
                 "external" => ThreadStatus::External,
                 _ => ThreadStatus::Unbound,
             },
             active_tool,
+            active_turn_id,
+            provider_backoff,
             cursor: cursor.max(0) as u64,
             rolling_summary,
             active_work_ids: serde_json::from_str(&active_work_ids_json).unwrap_or_default(),
@@ -2095,6 +2177,7 @@ fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkIte
             review_status: meta.review_status,
             reopen_count: meta.reopen_count,
             last_reopen_reason: meta.last_reopen_reason,
+            delivery_kind: meta.delivery_kind,
             created_at: parse_ts(&created_at)?,
             updated_at: parse_ts(&updated_at)?,
         })

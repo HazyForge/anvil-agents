@@ -444,6 +444,24 @@ impl ThreadOwnership {
     }
 }
 
+/// Structured provider retry/backoff state when a builder turn is paused waiting for an
+/// upstream model rate-limit (HTTP 429) or capacity retry (`ANV-33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderBackoffState {
+    /// Human-readable provider reason (e.g. `"HTTP 429 Too Many Requests"`, `"Selected model is at capacity"`).
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_delay_ms: Option<u64>,
+    /// Next retry timestamp when known; `None` means retry time is explicitly unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Live execution state of a tracked builder harness thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -452,6 +470,8 @@ pub enum ThreadStatus {
     Unbound,
     Idle,
     Busy,
+    /// Turn is active in-flight but paused waiting on a provider retry/backoff (`ANV-33`).
+    Waiting,
     Error,
     External,
 }
@@ -462,9 +482,15 @@ impl ThreadStatus {
             Self::Unbound => "unbound",
             Self::Idle => "idle",
             Self::Busy => "busy",
+            Self::Waiting => "waiting",
             Self::Error => "error",
             Self::External => "external",
         }
+    }
+
+    /// True when the builder currently owns an in-flight turn (either actively running or waiting on provider backoff).
+    pub fn is_active_turn(&self) -> bool {
+        matches!(self, Self::Busy | Self::Waiting)
     }
 }
 
@@ -561,6 +587,12 @@ pub struct TrackedThread {
     pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tool: Option<String>,
+    /// Active turn ID reported by the executing worker while a turn is in-flight (`ANV-30`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    /// Active provider retry/backoff metadata when `status == ThreadStatus::Waiting` (`ANV-33`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_backoff: Option<ProviderBackoffState>,
     /// Incremental byte/entry cursor so giant session transcripts are never re-read from zero.
     #[serde(default)]
     pub cursor: u64,
@@ -595,6 +627,8 @@ impl TrackedThread {
             ownership: ThreadOwnership::Managed,
             status: ThreadStatus::Idle,
             active_tool: None,
+            active_turn_id: None,
+            provider_backoff: None,
             cursor: 0,
             rolling_summary: String::new(),
             active_work_ids: Vec::new(),
@@ -622,6 +656,8 @@ impl TrackedThread {
             ownership: ThreadOwnership::External,
             status: ThreadStatus::External,
             active_tool: None,
+            active_turn_id: None,
+            provider_backoff: None,
             cursor: 0,
             rolling_summary: String::new(),
             active_work_ids: Vec::new(),

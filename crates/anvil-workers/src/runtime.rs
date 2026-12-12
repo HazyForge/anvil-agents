@@ -52,6 +52,7 @@ pub struct ManagedRuntimeState {
     pub workspace_path: String,
     pub is_busy: bool,
     pub active_turn_id: Option<String>,
+    pub provider_backoff: Option<anvil_projects::ProviderBackoffState>,
     pub active_tool: Option<String>,
     pub pending_steering: usize,
     pub pending_follow_up: usize,
@@ -89,6 +90,7 @@ impl ManagedRuntimeState {
             workspace_path,
             is_busy: false,
             active_turn_id: None,
+            provider_backoff: None,
             active_tool: None,
             pending_steering: 0,
             pending_follow_up: 0,
@@ -190,6 +192,8 @@ impl ManagedRuntimeState {
             effective_permissions: self.effective_permissions.clone(),
             session_ref: self.session_ref.clone(),
             is_busy: self.is_busy,
+            active_turn_id: self.active_turn_id.clone(),
+            provider_backoff: self.provider_backoff.clone(),
             active_tool: self.active_tool.clone(),
             pending_steering: self.pending_steering,
             pending_follow_up: self.pending_follow_up.max(self.queued_follow_ups.len()),
@@ -202,5 +206,193 @@ impl ManagedRuntimeState {
             last_assistant_text: self.last_assistant_text.clone(),
             updated_at: self.updated_at,
         }
+    }
+}
+
+/// Canonical parser for provider retry / backoff lines emitted on worker stderr
+/// (e.g. Codex `codex_core::responses_retry`, HTTP 429 Too Many Requests, model capacity /
+/// overloaded waits; `ANV-33`).
+///
+/// Extracts `(reason, attempt, max_attempts, retry_delay_ms, next_retry_at)` while explicitly
+/// leaving `next_retry_at = None` whenever no delay/timestamp is present in the log line.
+pub fn parse_provider_backoff_stderr_line(
+    line: &str,
+    now: DateTime<Utc>,
+) -> Option<anvil_projects::ProviderBackoffState> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_retry = lower.contains("responses_retry")
+        || lower.contains("retrying sampling request")
+        || lower.contains("auto_retry")
+        || (lower.contains("retry")
+            && (lower.contains("429")
+                || lower.contains("rate limit")
+                || lower.contains("rate_limit")
+                || lower.contains("at capacity")
+                || lower.contains("overloaded")
+                || lower.contains("too many requests")
+                || lower.contains("backoff")
+                || lower.contains("stream disconnected")))
+        || (lower.contains("rate limit") && lower.contains("wait"));
+    if !looks_like_retry {
+        return None;
+    }
+
+    // Parse attempt / max_attempts from `(1/5 ...)` or `retries=1 max_retries=5` or `attempt 1/5`
+    let mut attempt: Option<u32> = None;
+    let mut max_attempts: Option<u32> = None;
+    if let Some(val) = extract_kv_token(trimmed, "retries=")
+        && let Ok(n) = val.parse::<u32>()
+    {
+        attempt = Some(n);
+    }
+    if let Some(val) = extract_kv_token(trimmed, "max_retries=")
+        && let Ok(n) = val.parse::<u32>()
+    {
+        max_attempts = Some(n);
+    }
+    if attempt.is_none()
+        && let Some((a, m)) = extract_slash_pair(trimmed)
+    {
+        attempt = Some(a);
+        max_attempts = Some(m);
+    }
+
+    // Parse delay from `in 363.996052986s`, `in 145s`, `in 1500ms`, or `retry-after: 30`
+    let retry_delay_ms = extract_retry_delay_ms(&lower);
+    let next_retry_at = retry_delay_ms.and_then(|ms| {
+        chrono::Duration::try_milliseconds(ms as i64).map(|d| now + d)
+    });
+
+    // Extract human-readable provider reason
+    let reason = if let Some(idx) = trimmed.find("sampling_error=") {
+        trimmed[idx + "sampling_error=".len()..].trim().to_string()
+    } else if lower.contains("429") || lower.contains("too many requests") {
+        "HTTP 429 Too Many Requests".to_string()
+    } else if lower.contains("at capacity") {
+        "Selected model is at capacity".to_string()
+    } else if lower.contains("overloaded") {
+        "Provider model overloaded".to_string()
+    } else if lower.contains("rate limit") || lower.contains("rate_limit") {
+        "Provider rate limit reached".to_string()
+    } else {
+        truncate_line(trimmed, 160)
+    };
+
+    Some(anvil_projects::ProviderBackoffState {
+        reason,
+        attempt,
+        max_attempts,
+        retry_delay_ms,
+        next_retry_at,
+        updated_at: now,
+    })
+}
+
+fn extract_kv_token<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let token = rest
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == ';')
+        .next()?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn extract_slash_pair(line: &str) -> Option<(u32, u32)> {
+    for token in line.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',') {
+        if let Some((lhs, rhs)) = token.split_once('/')
+            && !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs.chars().all(|c| c.is_ascii_digit())
+            && rhs.chars().all(|c| c.is_ascii_digit())
+            && let (Ok(a), Ok(b)) = (lhs.parse::<u32>(), rhs.parse::<u32>())
+            && b >= a
+            && b <= 100
+        {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+fn extract_retry_delay_ms(lower: &str) -> Option<u64> {
+    // Match `in <num>ms` or `in <num>s`
+    for marker in [" in ", "retry-after:", "retry-after=", "retry_after="] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = lower[idx + marker.len()..].trim_start();
+            let num_end = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            if num_end > 0
+                && let Ok(val) = rest[..num_end].parse::<f64>()
+                && val.is_finite()
+                && val >= 0.0
+            {
+                let unit = &rest[num_end..];
+                if unit.starts_with("ms") {
+                    return Some(val.round() as u64);
+                } else if unit.starts_with("m") && !unit.starts_with("ms") {
+                    return Some((val * 60_000.0).round() as u64);
+                } else if unit.starts_with('s')
+                    || unit.is_empty()
+                    || unit.starts_with(')')
+                    || unit.starts_with('.')
+                    || unit.starts_with(',')
+                    || unit.starts_with(char::is_whitespace)
+                {
+                    return Some((val * 1000.0).round() as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod anv33_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn anv33_parses_recorded_codex_capacity_and_429_retry_lines_and_unknown_delay() {
+        let now = Utc::now();
+
+        // Exact recorded model-capacity retry (364s delay) from evidence/retries.txt
+        let cap_line = "2026-12-12T10:00:00Z WARN codex_core::responses_retry: stream disconnected - retrying sampling request (1/5 in 363.996052986s) turn_id=turn-cap-1 retries=1 max_retries=5 sampling_error=Selected model is at capacity. Please try a different model.";
+        let cap = parse_provider_backoff_stderr_line(cap_line, now).expect("must parse capacity retry");
+        assert_eq!(cap.attempt, Some(1));
+        assert_eq!(cap.max_attempts, Some(5));
+        assert!(
+            cap.reason.contains("Selected model is at capacity"),
+            "unexpected reason: {}",
+            cap.reason
+        );
+        let cap_delay = cap.retry_delay_ms.expect("delay must be parsed");
+        assert!((363_900..=364_100).contains(&cap_delay), "got {cap_delay}");
+        assert!(cap.next_retry_at.is_some());
+
+        // Exact recorded HTTP 429 retry (145s delay) from evidence/retries.txt
+        let r429_line = "2026-12-12T10:06:10Z WARN codex_core::responses_retry: stream disconnected - retrying sampling request (2/5 in 144.999649024s) turn_id=turn-429-1 retries=2 max_retries=5 sampling_error=exceeded retry limit, last status: 429 Too Many Requests";
+        let r429 = parse_provider_backoff_stderr_line(r429_line, now).expect("must parse 429 retry");
+        assert_eq!(r429.attempt, Some(2));
+        assert_eq!(r429.max_attempts, Some(5));
+        assert!(r429.reason.contains("429 Too Many Requests"), "got {}", r429.reason);
+        let d429 = r429.retry_delay_ms.expect("delay must be parsed");
+        assert!((144_900..=145_100).contains(&d429), "got {d429}");
+        assert!(r429.next_retry_at.is_some());
+
+        // Unknown retry timing must stay explicitly None (`next_retry_at == None`)
+        let unknown_line = "WARN provider retry after 429 Too Many Requests (attempt 3/5)";
+        let unk = parse_provider_backoff_stderr_line(unknown_line, now).expect("must parse unknown-delay retry");
+        assert_eq!(unk.attempt, Some(3));
+        assert_eq!(unk.max_attempts, Some(5));
+        assert!(unk.retry_delay_ms.is_none());
+        assert!(unk.next_retry_at.is_none());
     }
 }

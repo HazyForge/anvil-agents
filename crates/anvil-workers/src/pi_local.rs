@@ -258,6 +258,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         inspect_local_workspace_diff(path).await
     }
 
+    async fn inspect_workspace_diff_with_baseline(
+        &self,
+        path: &str,
+        baseline_commit: Option<&str>,
+    ) -> Result<WorkspaceEvidence> {
+        crate::workspace::inspect_local_workspace_diff_with_baseline(path, baseline_commit).await
+    }
+
     async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding> {
         init_local_git_workspace(&self.worker_id, path).await
     }
@@ -1202,6 +1210,47 @@ pub fn parse_pi_rpc_event(
                 last_assistant_text: None,
             })
         }
+        "auto_retry_start" => {
+            let now = Utc::now();
+            let reason = val
+                .get("errorMessage")
+                .or_else(|| val.get("reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("provider retry backoff")
+                .to_string();
+            let attempt = val
+                .get("attempt")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            let max_attempts = val
+                .get("maxAttempts")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            let retry_delay_ms = val
+                .get("delayMs")
+                .or_else(|| val.get("retryDelayMs"))
+                .and_then(|v| v.as_u64());
+            let next_retry_at = retry_delay_ms
+                .and_then(|ms| chrono::Duration::try_milliseconds(ms as i64).map(|d| now + d));
+            Some(CanonicalThreadEvent::ProviderBackoff {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+                backoff: anvil_projects::ProviderBackoffState {
+                    reason,
+                    attempt,
+                    max_attempts,
+                    retry_delay_ms,
+                    next_retry_at,
+                    updated_at: now,
+                },
+            })
+        }
+        "auto_retry_end" if val.get("success").and_then(|v| v.as_bool()) == Some(true) => {
+            Some(CanonicalThreadEvent::ProviderBackoffCleared {
+                project_id: project_id.clone(),
+                thread_id: thread_id.to_string(),
+            })
+        }
         "auto_retry_end" if val.get("success").and_then(|v| v.as_bool()) == Some(false) => {
             let msg = val
                 .get("finalError")
@@ -1609,12 +1658,23 @@ fn spawn_pi_stdout_reader(
                         st.pending_follow_up = *follow_up_count;
                         st.updated_at = Utc::now();
                     }
+                    CanonicalThreadEvent::ProviderBackoff { backoff, .. } => {
+                        st.is_busy = true;
+                        st.provider_backoff = Some(backoff.clone());
+                        st.updated_at = Utc::now();
+                        st.push_note(format!("provider backoff: {}", backoff.reason));
+                    }
+                    CanonicalThreadEvent::ProviderBackoffCleared { .. } => {
+                        st.provider_backoff = None;
+                        st.updated_at = Utc::now();
+                    }
                     CanonicalThreadEvent::AgentSettled {
                         aborted,
                         last_assistant_text,
                         ..
                     } => {
                         st.is_busy = false;
+                        st.provider_backoff = None;
                         st.active_tool = None;
                         *last_assistant_text = st.last_assistant_text.clone();
                         st.push_note(if *aborted {
@@ -1625,6 +1685,7 @@ fn spawn_pi_stdout_reader(
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
                         st.is_busy = false;
+                        st.provider_backoff = None;
                         st.active_tool = None;
                         st.push_note(format!("pi error: {message}"));
                     }
@@ -1640,6 +1701,7 @@ fn spawn_pi_stdout_reader(
             let mut st = state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
+            st.provider_backoff = None;
             st.active_tool = None;
             (b, st.thread_id.clone())
         };

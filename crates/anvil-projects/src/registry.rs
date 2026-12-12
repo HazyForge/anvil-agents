@@ -37,7 +37,7 @@ impl ProjectRegistry {
         kb: Arc<dyn KnowledgeBase>,
         git: Arc<dyn GitLogReader>,
     ) -> Self {
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(2048);
         Self {
             store,
             kb,
@@ -476,22 +476,7 @@ impl ProjectRegistry {
     /// enabling distinct builders to hold concurrent disjoint leases) and emit [`ProjectEvent::LeaseUpdated`]
     /// for both any displaced sibling open lease and the upserted lease (AA-002).
     pub async fn upsert_lease(&self, lease: StackLease) -> Result<()> {
-        let mut displaced: Vec<StackLease> = Vec::new();
-        if lease.state.is_open()
-            && let Ok(active) = self.store.list_active_leases(&lease.project_id).await
-        {
-            for mut other in active {
-                if other.lease_id != lease.lease_id
-                    && other.worker_id == lease.worker_id
-                    && other.harness_kind == lease.harness_kind
-                {
-                    other.state = crate::types::LeaseState::Released;
-                    other.updated_at = lease.updated_at;
-                    displaced.push(other);
-                }
-            }
-        }
-        self.store.upsert_lease(&lease).await?;
+        let displaced = self.store.upsert_lease_returning_displaced(&lease).await?;
         for rel in displaced {
             let _ = self.events.send(ProjectEvent::LeaseUpdated { lease: rel });
         }
@@ -1051,6 +1036,12 @@ impl ProjectRegistry {
             item.title = title;
         }
         item.updated_at = Utc::now();
+        item.push_lifecycle(
+            "amended",
+            "manager",
+            format!("Amended queued item `{}`", item.title),
+            None,
+        );
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkAmended {
@@ -1089,6 +1080,12 @@ impl ProjectRegistry {
             item.prompt = prompt;
         }
         item.updated_at = Utc::now();
+        item.push_lifecycle(
+            "reprioritized",
+            "manager",
+            format!("Reprioritized queued item to priority {priority}"),
+            None,
+        );
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkAmended {
@@ -1274,6 +1271,17 @@ impl ProjectRegistry {
         id: &WorkItemId,
         evidence: WorkVerificationEvidence,
     ) -> Result<WorkItem> {
+        self.record_verification_evidence_with_broadcast(project_id, id, evidence, true)
+            .await
+    }
+
+    pub async fn record_verification_evidence_with_broadcast(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        evidence: WorkVerificationEvidence,
+        broadcast: bool,
+    ) -> Result<WorkItem> {
         let mut item = self.require_item(project_id, id).await?;
         let summary = format!("[{}] {}: {}", evidence.status, evidence.title, evidence.summary);
         let actor = evidence
@@ -1285,11 +1293,13 @@ impl ProjectRegistry {
         item.push_lifecycle("evidence_recorded", actor, summary, None);
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
-        let _ = self.events.send(ProjectEvent::WorkEvidenceRecorded {
-            project_id: project_id.clone(),
-            work_item_id: item.id.clone(),
-            evidence,
-        });
+        if broadcast {
+            let _ = self.events.send(ProjectEvent::WorkEvidenceRecorded {
+                project_id: project_id.clone(),
+                work_item_id: item.id.clone(),
+                evidence,
+            });
+        }
         Ok(item)
     }
 
@@ -1301,6 +1311,26 @@ impl ProjectRegistry {
         review_status: WorkReviewStatus,
         note: Option<String>,
         actor: impl Into<String>,
+    ) -> Result<WorkItem> {
+        self.set_work_review_status_with_broadcast(
+            project_id,
+            id,
+            review_status,
+            note,
+            actor,
+            true,
+        )
+        .await
+    }
+
+    pub async fn set_work_review_status_with_broadcast(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        review_status: WorkReviewStatus,
+        note: Option<String>,
+        actor: impl Into<String>,
+        broadcast: bool,
     ) -> Result<WorkItem> {
         let mut item = self.require_item(project_id, id).await?;
         item.review_status = review_status;
@@ -1317,12 +1347,14 @@ impl ProjectRegistry {
         item.push_lifecycle(kind, actor, summary, None);
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
-        let _ = self.events.send(ProjectEvent::WorkReviewUpdated {
-            project_id: project_id.clone(),
-            work_item_id: item.id.clone(),
-            review_status,
-            note,
-        });
+        if broadcast {
+            let _ = self.events.send(ProjectEvent::WorkReviewUpdated {
+                project_id: project_id.clone(),
+                work_item_id: item.id.clone(),
+                review_status,
+                note,
+            });
+        }
         Ok(item)
     }
 
@@ -1425,6 +1457,10 @@ impl ProjectRegistry {
         if changed {
             item.updated_at = Utc::now();
             self.store.update_work_item(&item).await?;
+            let _ = self.events.send(ProjectEvent::WorkAssignmentUpdated {
+                project_id: project_id.clone(),
+                work_item: item.clone(),
+            });
         }
         Ok(item)
     }

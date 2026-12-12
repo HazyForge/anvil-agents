@@ -796,6 +796,10 @@ impl PeerMeshManager {
         }
 
         let lease_duration = (self.heartbeat_interval * 3).max(Duration::from_millis(600));
+        // ANV-27: Arm takeover reconciliation barrier BEFORE flipping role to Leader so zero
+        // autonomous dispatches or mutating client writes can slip in before lease ownership
+        // is reconciled across surviving peers.
+        self.runtime.leadership().set_takeover_reconciliation(true);
         if let Some(won_term) = self.runtime.leadership().complete_election_with_lease(
             election_term,
             votes_granted,
@@ -812,9 +816,11 @@ impl PeerMeshManager {
             );
             self.snapshot_synced.store(true, Ordering::SeqCst);
             self.runtime.notify_leadership_changed().await;
+            self.runtime.leadership().set_takeover_reconciliation(false);
             self.runtime.emit_cluster_quorum_changed();
             self.broadcast_heartbeats(peers).await;
         } else {
+            self.runtime.leadership().set_takeover_reconciliation(false);
             self.runtime.emit_cluster_quorum_changed();
         }
     }
@@ -1860,6 +1866,77 @@ impl PeerOpsPort for PeerMeshManager {
         .await
         .map_err(|e| e.to_string())
     }
+
+    async fn capture_peer_workspace_checkpoint(
+        &self,
+        target_node_id: &str,
+        project_id: &str,
+        path: &str,
+        checkpoint_id: &str,
+    ) -> std::result::Result<anvil_protocol::PeerWorkspaceCheckpointResponse, String> {
+        let (_, _, peer_addr) = self
+            .resolve_peer_for_worker(&WorkerId::new(target_node_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let url = format!("{}/v1/peer/workspace/checkpoint", peer_addr.trim_end_matches('/'));
+        let req_body = anvil_protocol::PeerWorkspaceCheckpointRequest {
+            project_id: project_id.to_string(),
+            path: path.to_string(),
+            checkpoint_id: checkpoint_id.to_string(),
+        };
+        let resp = self
+            .with_cluster_token(self.http.post(&url).json(&req_body))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("checkpoint RPC to `{target_node_id}` ({url}) failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "checkpoint RPC to `{target_node_id}` returned HTTP {status}: {text}"
+            ));
+        }
+        resp.json::<anvil_protocol::PeerWorkspaceCheckpointResponse>()
+            .await
+            .map_err(|e| format!("invalid checkpoint RPC response from `{target_node_id}`: {e}"))
+    }
+
+    async fn assess_peer_workspace_fingerprint(
+        &self,
+        target_node_id: &str,
+        project_id: &str,
+        path: &str,
+    ) -> std::result::Result<anvil_protocol::PeerWorkspaceFingerprintResponse, String> {
+        let (_, _, peer_addr) = self
+            .resolve_peer_for_worker(&WorkerId::new(target_node_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let url = format!(
+            "{}/v1/peer/workspace/fingerprint",
+            peer_addr.trim_end_matches('/')
+        );
+        let req_body = anvil_protocol::PeerWorkspaceFingerprintRequest {
+            project_id: project_id.to_string(),
+            path: path.to_string(),
+        };
+        let resp = self
+            .with_cluster_token(self.http.post(&url).json(&req_body))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("fingerprint RPC to `{target_node_id}` ({url}) failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "fingerprint RPC to `{target_node_id}` returned HTTP {status}: {text}"
+            ));
+        }
+        resp.json::<anvil_protocol::PeerWorkspaceFingerprintResponse>()
+            .await
+            .map_err(|e| format!("invalid fingerprint RPC response from `{target_node_id}`: {e}"))
+    }
 }
 
 impl PeerMeshManager {
@@ -2242,6 +2319,8 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                 bundle_bytes_len,
                 bundle_base64,
                 changed_files: local_exp.changed_files,
+                source_branch_refs: local_exp.source_branch_refs,
+                source_tag_refs: local_exp.source_tag_refs,
                 error: None,
             }
         };
@@ -2271,6 +2350,8 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     source_label: Some(src_label.clone()),
                     source_path: Some(exported.resolved_path.clone()),
                     source_changed_files: exported.changed_files.clone(),
+                    source_branch_refs: exported.source_branch_refs.clone(),
+                    source_tag_refs: exported.source_tag_refs.clone(),
                 },
             )
             .await?
@@ -2292,6 +2373,8 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                 force_overwrite: options.force_overwrite,
                 create_backup_ref: options.create_backup_ref,
                 skipped_up_to_date: exported.skipped_up_to_date,
+                source_branch_refs: exported.source_branch_refs.clone(),
+                source_tag_refs: exported.source_tag_refs.clone(),
             };
             let res = apply_local_repo_bundle_with_options(
                 &local_dst,

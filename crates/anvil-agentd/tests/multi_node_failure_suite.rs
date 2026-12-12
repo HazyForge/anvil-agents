@@ -335,6 +335,8 @@ impl WorkerHarnessAdapter for FailureSimAdapter {
             rolling_summary: String::new(),
             last_reasoning_summary: None,
             last_assistant_text: None,
+            active_turn_id: None,
+            provider_backoff: None,
             updated_at: Utc::now(),
         }))
     }
@@ -362,6 +364,8 @@ impl WorkerHarnessAdapter for FailureSimAdapter {
                 rolling_summary: String::new(),
                 last_reasoning_summary: None,
                 last_assistant_text: None,
+                active_turn_id: None,
+                provider_backoff: None,
                 updated_at: Utc::now(),
             })
             .collect()
@@ -598,7 +602,14 @@ async fn aa017_01_leader_shutdown_during_active_execution() {
     }
     assert!(
         lease_replicated,
-        "active lease must replicate to archlinux follower before leader shutdown"
+        "active lease must replicate to archlinux follower before leader shutdown (arch_leases={:?}, arch_cursor={:?}, ubuntu_cursor={:?}, arch_role={:?}, ubuntu_role={:?}, ubuntu_events={:?}, arch_events={:?})",
+        arch.runtime.registry().list_leases(&fault_pid, 10).await,
+        arch.runtime.head_cursor(),
+        ubuntu.runtime.head_cursor(),
+        arch.runtime.leadership().role(),
+        ubuntu.runtime.leadership().role(),
+        ubuntu.runtime.store().all_events_after(0, 50).map(|v| v.into_iter().map(|e| (e.cursor.seq, format!("{:?}", e.event).chars().take(60).collect::<String>())).collect::<Vec<_>>()),
+        arch.runtime.store().all_events_after(0, 50).map(|v| v.into_iter().map(|e| (e.cursor.seq, format!("{:?}", e.event).chars().take(60).collect::<String>())).collect::<Vec<_>>()),
     );
 
     // Kill leader while fault-app is actively executing on Arch!

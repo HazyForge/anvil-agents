@@ -100,6 +100,14 @@ pub struct IncrementalSnapshotDelta {
     pub workspace_sync_conflicts: Vec<anvil_protocol::WorkspaceSyncConflictDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_checkpoints_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_spans_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interventions_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_decisions_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completion_notifications_json: Vec<serde_json::Value>,
 }
 
 /// On-disk record for an immutable snapshot (full or incremental delta, backward-compatible with legacy full files).
@@ -891,6 +899,10 @@ pub fn build_empty_snapshot(
         expected_event_count: Some(0),
         workspace_sync_conflicts: Vec::new(),
         execution_checkpoints_json: Vec::new(),
+        execution_spans_json: Vec::new(),
+        interventions_json: Vec::new(),
+        placement_decisions_json: Vec::new(),
+        completion_notifications_json: Vec::new(),
     }
 }
 
@@ -983,6 +995,10 @@ fn build_incremental_delta(
         expected_event_count: next.expected_event_count,
         workspace_sync_conflicts: next.workspace_sync_conflicts.clone(),
         execution_checkpoints_json: next.execution_checkpoints_json.clone(),
+        execution_spans_json: next.execution_spans_json.clone(),
+        interventions_json: next.interventions_json.clone(),
+        placement_decisions_json: next.placement_decisions_json.clone(),
+        completion_notifications_json: next.completion_notifications_json.clone(),
     })
 }
 
@@ -1037,6 +1053,10 @@ fn apply_incremental_delta(
         expected_event_count: delta.expected_event_count,
         workspace_sync_conflicts: delta.workspace_sync_conflicts,
         execution_checkpoints_json: delta.execution_checkpoints_json,
+        execution_spans_json: delta.execution_spans_json,
+        interventions_json: delta.interventions_json,
+        placement_decisions_json: delta.placement_decisions_json,
+        completion_notifications_json: delta.completion_notifications_json,
     })
 }
 

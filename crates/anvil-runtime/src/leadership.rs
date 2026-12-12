@@ -36,6 +36,8 @@ struct LeadershipState {
     cluster_health: ClusterHealthState,
     degraded_reason: Option<String>,
     pending_reconciliation: Option<ReconciliationSummaryDto>,
+    /// True after winning an election until takeover lease/worker ownership reconciliation finishes (ANV-27).
+    reconciling_takeover: bool,
     peers_by_id: HashMap<NodeId, PeerInfo>,
     peers_by_addr: HashMap<String, NodeId>,
     online_nodes: HashSet<NodeId>,
@@ -107,6 +109,7 @@ impl LeadershipController {
                 cluster_health: ClusterHealthState::Healthy,
                 degraded_reason: None,
                 pending_reconciliation: None,
+                reconciling_takeover: false,
                 peers_by_id: HashMap::new(),
                 peers_by_addr: HashMap::new(),
                 online_nodes,
@@ -204,7 +207,7 @@ impl LeadershipController {
         if !guard.role.is_leader() {
             return false;
         }
-        if guard.pending_reconciliation.is_some() {
+        if guard.pending_reconciliation.is_some() || guard.reconciling_takeover {
             return false;
         }
         if matches!(
@@ -223,6 +226,26 @@ impl LeadershipController {
         } else {
             true
         }
+    }
+
+    /// True when this node holds leadership (even during the brief pre-dispatch takeover
+    /// reconciliation phase before `is_writable_leader()` opens to normal writes).
+    pub fn is_leader_for_takeover_reconciliation(&self) -> bool {
+        let guard = self.state.read().expect("leadership lock");
+        guard.role.is_leader() && guard.pending_reconciliation.is_none()
+    }
+
+    /// Block autonomous execution & mutating writes while takeover ownership reconciliation runs (ANV-27).
+    pub fn set_takeover_reconciliation(&self, active: bool) {
+        let mut guard = self.state.write().expect("leadership lock");
+        guard.reconciling_takeover = active;
+    }
+
+    pub fn is_reconciling_takeover(&self) -> bool {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .reconciling_takeover
     }
 
     /// Current cluster health state (`Healthy`, `DegradedNoQuorum`, `PartitionedSuspended`, `Reconciling`).

@@ -25,13 +25,15 @@ pub use plinth::{GitCommitSummary, GitRepoSnapshot, KbDoc, ProjectPlinthContext}
 pub use project::{Project, default_agent_name};
 pub use stack::ProjectStack;
 pub use work_item::{
-    HUMAN_TRIER_AGENT_NAME, NewWorkItem, SteeringNote, WorkItem, WorkItemStatus,
-    WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, is_human_trier_agent,
+    HUMAN_TRIER_AGENT_NAME, NewWorkItem, SteeringNote, WorkDeliveryKind, WorkItem, WorkItemStatus,
+    WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, infer_work_delivery_kind,
+    is_human_trier_agent,
 };
 pub use worker::{
     ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT,
     EffectiveLaunchPermissions, HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
-    LeaseConflict, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState, StackLease,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding, WorkspaceReplica,
+    LeaseConflict, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState,
+    ProviderBackoffState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkerId,
+    WorkspaceBinding, WorkspaceReplica,
     lease_scope_paths_overlap, normalize_lease_scope_path,
 };

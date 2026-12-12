@@ -386,6 +386,17 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                     title: title.clone(),
                     agent_name: resolved_agent,
                 }],
+                "completed"
+                    if summary.starts_with("Evidence [") || summary.starts_with("Review: ") =>
+                {
+                    // Cross-Node #3/#6: Never overwrite a work item's completion summary in Studio/Iso
+                    // with an evidence or review status note!
+                    vec![VizEvent::WorkProgressUpdated {
+                        project_id: project_id.clone(),
+                        work_id: work_item_id.clone(),
+                        progress: summary.clone(),
+                    }]
+                }
                 "completed" => vec![VizEvent::WorkCompleted {
                     project_id: project_id.clone(),
                     work_id: work_item_id.clone(),
@@ -413,6 +424,55 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 }],
             }
         }
+        DaemonEvent::WorkEvidenceRecorded {
+            project_id,
+            work_item_id,
+            evidence_json,
+            ..
+        } => {
+            let status = evidence_json
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("recorded");
+            let title = evidence_json
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("verification evidence");
+            vec![VizEvent::WorkProgressUpdated {
+                project_id: project_id.clone(),
+                work_id: work_item_id.clone(),
+                progress: format!("Evidence [{status}]: {title}"),
+            }]
+        }
+        DaemonEvent::WorkReviewChanged {
+            project_id,
+            work_item_id,
+            review_status,
+            note,
+            ..
+        } => vec![VizEvent::WorkProgressUpdated {
+            project_id: project_id.clone(),
+            work_id: work_item_id.clone(),
+            progress: match note.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(n) => format!("Review: {review_status} ({n})"),
+                None => format!("Review: {review_status}"),
+            },
+        }],
+        DaemonEvent::WorkAssignmentChanged {
+            project_id,
+            work_item_id,
+            assigned_machine,
+            files_modified,
+            ..
+        } => vec![VizEvent::WorkProgressUpdated {
+            project_id: project_id.clone(),
+            work_id: work_item_id.clone(),
+            progress: format!(
+                "Assigned: {} ({} file(s) modified)",
+                assigned_machine.as_deref().unwrap_or("unassigned"),
+                files_modified.len()
+            ),
+        }],
         DaemonEvent::LeaseChanged {
             project_id,
             lease_id,
@@ -518,6 +578,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             process_contexts,
             allowed_tools,
             model,
+            ..
         } => vec![VizEvent::AgentProfileChanged {
             project_id: project_id.clone(),
             profile_id: profile_id.clone(),
@@ -678,6 +739,8 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             effective_sandbox,
             status,
             active_tool,
+            active_turn_id,
+            provider_backoff,
             rolling_summary,
             ..
         } => vec![VizEvent::BuilderThreadUpdated {
@@ -692,6 +755,13 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             ownership: "managed".to_string(),
             status: status.clone(),
             active_tool: active_tool.clone(),
+            active_turn_id: active_turn_id.clone(),
+            backoff_reason: provider_backoff.as_ref().map(|b| b.reason.clone()),
+            backoff_attempt: provider_backoff.as_ref().and_then(|b| b.attempt),
+            backoff_max_attempts: provider_backoff.as_ref().and_then(|b| b.max_attempts),
+            backoff_next_retry_at: provider_backoff
+                .as_ref()
+                .and_then(|b| b.next_retry_at.map(|ts| ts.to_rfc3339())),
             rolling_summary: rolling_summary.clone(),
         }],
         DaemonEvent::BuilderToolActivity {

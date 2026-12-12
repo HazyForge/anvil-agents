@@ -303,7 +303,17 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                     </div>
                     <div style={{ fontSize: 11, color: "#475569" }}>
                       {n.online
-                        ? `${n.logical_cpus} vCPU · ${n.active_builders} active builder${n.active_builders === 1 ? "" : "s"}${n.active_harnesses.length ? ` (${n.active_harnesses.join(", ")})` : ""}${n.shared_hardware_peers && n.shared_hardware_peers.length > 0 ? ` · shared CPU/RAM w/ ${n.shared_hardware_peers.join(", ")}` : ""}`
+                        ? `${n.logical_cpus} vCPU · ${
+                            n.active_builders_known === false || n.error
+                              ? "builders telemetry unavailable"
+                              : `${n.active_builders} active builder${n.active_builders === 1 ? "" : "s"}${
+                                  n.active_harnesses.length ? ` (${n.active_harnesses.join(", ")})` : ""
+                                }`
+                          }${
+                            n.shared_hardware_peers && n.shared_hardware_peers.length > 0
+                              ? ` · shared CPU/RAM w/ ${n.shared_hardware_peers.join(", ")}`
+                              : ""
+                          }`
                         : "Unreachable"}
                     </div>
                   </div>
@@ -339,7 +349,7 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                           RAM {n.mem_used_percent.toFixed(0)}%
                         </div>
                         <div style={{ fontSize: 10.5, color: "#64748b" }}>
-                          {(n.mem_used_mib / 1024).toFixed(1)}/{(n.mem_total_mib / 1024).toFixed(0)} GiB
+                          {(n.mem_used_mib / 1024).toFixed(1)}/{(n.mem_total_mib / 1024).toFixed(1)} GiB
                         </div>
                         <div style={{ height: 5, borderRadius: 999, background: "#e2e8f0", marginTop: 3 }}>
                           <div
@@ -353,33 +363,85 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                         </div>
                       </div>
                       <div>
-                        <div
-                          style={{
-                            color: n.disk_used_percent >= 90 ? "#dc2626" : "#64748b",
-                            fontWeight: n.disk_used_percent >= 90 ? 700 : 400,
-                          }}
-                        >
-                          Disk{" "}
-                          {n.disk_available_percent != null
-                            ? `${n.disk_available_percent.toFixed(1)}% free`
-                            : `${(100 - n.disk_used_percent).toFixed(1)}% free`}
-                        </div>
-                        <div style={{ fontSize: 10.5, color: "#64748b" }}>
-                          {n.disk_available_gib.toFixed(1)}/{n.disk_total_gib.toFixed(0)} GiB avail
-                        </div>
-                        <div style={{ height: 5, borderRadius: 999, background: "#e2e8f0", marginTop: 3 }}>
-                          <div
-                            style={{
-                              width: `${Math.max(0, Math.min(100, n.disk_used_percent))}%`,
-                              height: "100%",
-                              background: usageTone(n.disk_used_percent),
-                              borderRadius: 999,
-                            }}
-                          />
-                        </div>
+                        {(() => {
+                          const hasDisk = n.disk_total_gib > 0;
+                          const availPct = hasDisk
+                            ? (n.disk_available_percent ?? Math.max(0, 100 - n.disk_used_percent))
+                            : null;
+                          const reservedGib = (n.disk_reserved_bytes ?? 0) / (1024 * 1024 * 1024);
+                          const fillPct = availPct != null ? Math.max(0, Math.min(100, 100 - availPct)) : 0;
+                          return (
+                            <>
+                              <div
+                                style={{
+                                  color: availPct != null && availPct < 10 ? "#dc2626" : "#64748b",
+                                  fontWeight: availPct != null && availPct < 10 ? 700 : 400,
+                                }}
+                              >
+                                Disk {availPct != null ? `${availPct.toFixed(1)}% free` : "n/a"}
+                              </div>
+                              <div style={{ fontSize: 10.5, color: "#64748b" }}>
+                                {hasDisk
+                                  ? `${n.disk_available_gib.toFixed(1)}/${n.disk_total_gib.toFixed(1)} GiB avail${
+                                      reservedGib >= 0.5
+                                        ? ` · ${n.disk_used_gib.toFixed(1)} GiB used (${reservedGib.toFixed(1)} GiB resv)`
+                                        : ""
+                                    }`
+                                  : "disk telemetry unavailable"}
+                              </div>
+                              <div style={{ height: 5, borderRadius: 999, background: "#e2e8f0", marginTop: 3 }}>
+                                <div
+                                  style={{
+                                    width: `${fillPct}%`,
+                                    height: "100%",
+                                    background: hasDisk ? usageTone(fillPct) : "#94a3b8",
+                                    borderRadius: 999,
+                                  }}
+                                />
+                              </div>
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
                   )}
+                  {n.online &&
+                    n.active_builder_entries &&
+                    n.active_builder_entries.some((e) => e.status === "waiting" || e.provider_backoff) && (
+                      <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                        {n.active_builder_entries
+                          .filter((e) => e.status === "waiting" || e.provider_backoff)
+                          .map((e, i) => {
+                            const b = e.provider_backoff;
+                            const att =
+                              b?.attempt != null
+                                ? b.max_attempts != null
+                                  ? `attempt ${b.attempt}/${b.max_attempts}`
+                                  : `attempt ${b.attempt}`
+                                : null;
+                            const nextRetry = b?.next_retry_at
+                              ? `next retry ${new Date(b.next_retry_at).toLocaleTimeString()}`
+                              : "next retry unknown";
+                            return (
+                              <div
+                                key={`${e.project_id}:${e.harness}:${i}`}
+                                style={{
+                                  fontSize: 11,
+                                  padding: "4px 8px",
+                                  borderRadius: 6,
+                                  background: "#fef3c7",
+                                  color: "#92400e",
+                                  border: "1px solid #fcd34d",
+                                }}
+                              >
+                                <strong>WAIT</strong> · {e.project_id} ({e.harness})
+                                {att ? ` · ${att}` : ""} · {nextRetry}
+                                {b?.reason ? ` — ${b.reason}` : ""}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
                 </div>
               ))}
             </div>

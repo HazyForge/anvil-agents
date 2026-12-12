@@ -124,6 +124,16 @@ pub struct BuilderSlotViz {
     pub status: String,
     #[serde(default)]
     pub active_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_next_retry_at: Option<String>,
     #[serde(default)]
     pub rolling_summary: String,
     #[serde(default)]
@@ -1086,6 +1096,8 @@ pub struct DaemonPeerViz {
     pub disk_pct: Option<u32>,
     #[serde(default)]
     pub active_builders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_builders_known: Option<bool>,
     #[serde(default)]
     pub waiting_agents: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1125,6 +1137,8 @@ pub struct DaemonTopologyViz {
     pub self_disk_pct: Option<u32>,
     #[serde(default)]
     pub self_active_builders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_active_builders_known: Option<bool>,
     #[serde(default)]
     pub self_waiting_agents: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3735,6 +3749,11 @@ impl IsoSceneEngine {
                 ownership,
                 status,
                 active_tool,
+                active_turn_id,
+                backoff_reason,
+                backoff_attempt,
+                backoff_max_attempts,
+                backoff_next_retry_at,
                 rolling_summary,
                 ..
             } => {
@@ -3783,11 +3802,32 @@ impl IsoSceneEngine {
                     slot.thread_id = Some(thread_id);
                     slot.status = status.clone();
                     slot.active_tool = active_tool;
+                    slot.active_turn_id = active_turn_id;
+                    if status == "waiting" {
+                        slot.backoff_reason = backoff_reason;
+                        slot.backoff_attempt = backoff_attempt;
+                        slot.backoff_max_attempts = backoff_max_attempts;
+                        slot.backoff_next_retry_at = backoff_next_retry_at;
+                    } else {
+                        slot.backoff_reason = None;
+                        slot.backoff_attempt = None;
+                        slot.backoff_max_attempts = None;
+                        slot.backoff_next_retry_at = None;
+                    }
                     if !rolling_summary.trim().is_empty() {
                         slot.rolling_summary = rolling_summary;
                     }
                     slot.last_active_tick = tick;
-                    proj.last_event_note = Some(format!("{slot_h}: {status}"));
+                    proj.last_event_note = Some(if status == "waiting" {
+                        format!(
+                            "{slot_h}: waiting ({})",
+                            slot.backoff_reason
+                                .as_deref()
+                                .unwrap_or("provider backoff")
+                        )
+                    } else {
+                        format!("{slot_h}: {status}")
+                    });
                     if !proj.node_workspaces.is_empty()
                         || proj.git_repo_state == "acquired"
                         || proj.git_repo_state == "host_offline"
@@ -6786,6 +6826,11 @@ fn ensure_builder_slot<'a>(
             thread_id: None,
             status: fallback_status,
             active_tool: None,
+            active_turn_id: None,
+            backoff_reason: None,
+            backoff_attempt: None,
+            backoff_max_attempts: None,
+            backoff_next_retry_at: None,
             rolling_summary: String::new(),
             role: None,
             owned_paths: Vec::new(),
@@ -6843,6 +6888,11 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
             thread_id: proj.builder_thread_id.clone(),
             status: proj.builder_status.clone(),
             active_tool: proj.builder_active_tool.clone(),
+            active_turn_id: None,
+            backoff_reason: None,
+            backoff_attempt: None,
+            backoff_max_attempts: None,
+            backoff_next_retry_at: None,
             rolling_summary: proj.builder_summary.clone(),
             role: None,
             owned_paths: Vec::new(),

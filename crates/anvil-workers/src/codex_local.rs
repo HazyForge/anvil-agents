@@ -335,6 +335,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         inspect_local_workspace_diff(path).await
     }
 
+    async fn inspect_workspace_diff_with_baseline(
+        &self,
+        path: &str,
+        baseline_commit: Option<&str>,
+    ) -> Result<WorkspaceEvidence> {
+        crate::workspace::inspect_local_workspace_diff_with_baseline(path, baseline_commit).await
+    }
+
     async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding> {
         init_local_git_workspace(&self.worker_id, path).await
     }
@@ -653,7 +661,10 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         }, stdout);
 
         let stderr_task = stderr.map(|err_pipe| {
+            let pid = project_id.clone();
             let pid_str = project_id.to_string();
+            let state_c = Arc::clone(&state);
+            let events_tx_c = self.events_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err_pipe);
                 let mut buf = Vec::new();
@@ -665,6 +676,31 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         debug!(project = %pid_str, "codex stderr: {trimmed}");
+                        if let Some(backoff) =
+                            crate::runtime::parse_provider_backoff_stderr_line(trimmed, Utc::now())
+                        {
+                            let tid = {
+                                let mut st = state_c.write().await;
+                                st.is_busy = true;
+                                st.provider_backoff = Some(backoff.clone());
+                                st.updated_at = Utc::now();
+                                let attempt_tag = match (backoff.attempt, backoff.max_attempts) {
+                                    (Some(a), Some(m)) => format!(" ({a}/{m})"),
+                                    (Some(a), None) => format!(" (attempt {a})"),
+                                    _ => String::new(),
+                                };
+                                st.push_note(format!(
+                                    "provider backoff{attempt_tag}: {}",
+                                    backoff.reason
+                                ));
+                                st.thread_id.clone()
+                            };
+                            let _ = events_tx_c.send(CanonicalThreadEvent::ProviderBackoff {
+                                project_id: pid.clone(),
+                                thread_id: tid,
+                                backoff,
+                            });
+                        }
                     }
                     buf.clear();
                 }
@@ -1023,6 +1059,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             let mut st = proc_handle.state.write().await;
             st.is_busy = false;
             st.active_turn_id = None;
+            st.provider_backoff = None;
             st.active_tool = None;
             st.push_note("aborted by operator/feeder".to_string());
             st.last_assistant_text.clone()
@@ -1452,6 +1489,50 @@ pub fn parse_codex_notification(
                 .and_then(|v| v.as_str())
                 .unwrap_or("codex app-server error")
                 .to_string();
+            let will_retry = params
+                .get("willRetry")
+                .and_then(|v| v.as_bool())
+                .or_else(|| {
+                    params
+                        .get("error")
+                        .and_then(|e| e.get("willRetry"))
+                        .and_then(|v| v.as_bool())
+                })
+                .unwrap_or(false);
+            if will_retry {
+                let now = Utc::now();
+                let retry_delay_ms = params
+                    .get("retryAfterMs")
+                    .or_else(|| params.get("retryDelayMs"))
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        params
+                            .get("retryAfterSeconds")
+                            .and_then(|v| v.as_f64())
+                            .map(|s| (s * 1000.0).round() as u64)
+                    });
+                let next_retry_at = retry_delay_ms.and_then(|ms| {
+                    chrono::Duration::try_milliseconds(ms as i64).map(|d| now + d)
+                });
+                let attempt = params.get("attempt").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let max_attempts = params
+                    .get("maxAttempts")
+                    .or_else(|| params.get("maxRetries"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32);
+                return Some(CanonicalThreadEvent::ProviderBackoff {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    backoff: anvil_projects::ProviderBackoffState {
+                        reason: msg,
+                        attempt,
+                        max_attempts,
+                        retry_delay_ms,
+                        next_retry_at,
+                        updated_at: now,
+                    },
+                });
+            }
             Some(CanonicalThreadEvent::Error {
                 project_id: project_id.clone(),
                 thread_id: thread_id.to_string(),
@@ -2083,11 +2164,23 @@ fn spawn_codex_stdout_reader(
             };
 
             let mut follow_up_to_start: Option<(String, String)> = None;
+            let mut cleared_backoff = false;
             {
                 let mut st = ctx.state.write().await;
                 match &mut canonical {
                     CanonicalThreadEvent::TurnStarted { .. } => {
                         st.is_busy = true;
+                        st.provider_backoff = None;
+                        st.updated_at = Utc::now();
+                    }
+                    CanonicalThreadEvent::ProviderBackoff { backoff, .. } => {
+                        st.is_busy = true;
+                        st.provider_backoff = Some(backoff.clone());
+                        st.updated_at = Utc::now();
+                        st.push_note(format!("provider backoff: {}", backoff.reason));
+                    }
+                    CanonicalThreadEvent::ProviderBackoffCleared { .. } => {
+                        st.provider_backoff = None;
                         st.updated_at = Utc::now();
                     }
                     CanonicalThreadEvent::ToolStarted {
@@ -2095,6 +2188,9 @@ fn spawn_codex_stdout_reader(
                         args_summary,
                         ..
                     } => {
+                        if st.provider_backoff.take().is_some() {
+                            cleared_backoff = true;
+                        }
                         st.is_busy = true;
                         st.active_tool = Some(tool_name.clone());
                         st.tool_calls_since_start += 1;
@@ -2106,6 +2202,9 @@ fn spawn_codex_stdout_reader(
                         result_summary,
                         ..
                     } => {
+                        if st.provider_backoff.take().is_some() {
+                            cleared_backoff = true;
+                        }
                         st.active_tool = None;
                         if *is_error {
                             st.push_note(format!("tool {tool_name} ERROR: {result_summary}"));
@@ -2114,14 +2213,23 @@ fn spawn_codex_stdout_reader(
                         }
                     }
                     CanonicalThreadEvent::PlanUpdated { items, .. } => {
+                        if st.provider_backoff.take().is_some() {
+                            cleared_backoff = true;
+                        }
                         if !items.is_empty() {
                             st.push_note(format!("plan: {}", truncate_line(&items.join("; "), 180)));
                         }
                     }
                     CanonicalThreadEvent::ReasoningUpdated { summary, .. } => {
+                        if st.provider_backoff.take().is_some() {
+                            cleared_backoff = true;
+                        }
                         st.last_reasoning_summary = Some(truncate_line(summary, 320));
                     }
                     CanonicalThreadEvent::AssistantMessage { text, .. } => {
+                        if st.provider_backoff.take().is_some() {
+                            cleared_backoff = true;
+                        }
                         st.last_assistant_text = Some(text.clone());
                         st.push_note(format!("codex: {}", truncate_line(text, 200)));
                     }
@@ -2130,6 +2238,7 @@ fn spawn_codex_stdout_reader(
                         last_assistant_text,
                         ..
                     } => {
+                        st.provider_backoff = None;
                         st.active_turn_id = None;
                         st.active_tool = None;
                         if !*aborted
@@ -2157,6 +2266,7 @@ fn spawn_codex_stdout_reader(
                         }
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
+                        st.provider_backoff = None;
                         st.is_busy = false;
                         st.active_turn_id = None;
                         st.active_tool = None;
@@ -2164,6 +2274,12 @@ fn spawn_codex_stdout_reader(
                     }
                     _ => {}
                 }
+            }
+            if cleared_backoff {
+                let _ = ctx.events_tx.send(CanonicalThreadEvent::ProviderBackoffCleared {
+                    project_id: ctx.project_id.clone(),
+                    thread_id: thread_id.clone(),
+                });
             }
 
             if let Some((tid, next_msg)) = follow_up_to_start {
@@ -2218,6 +2334,7 @@ fn spawn_codex_stdout_reader(
             let b = st.is_busy;
             st.is_busy = false;
             st.active_turn_id = None;
+            st.provider_backoff = None;
             st.active_tool = None;
             (b, st.thread_id.clone())
         };

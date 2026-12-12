@@ -3057,6 +3057,8 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
                 ownership: ThreadOwnership::Managed,
                 status: ThreadStatus::Idle,
                 active_tool: None,
+                active_turn_id: None,
+                provider_backoff: None,
                 cursor: 0,
                 rolling_summary: String::new(),
                 active_work_ids: Vec::new(),
@@ -4318,6 +4320,178 @@ async fn anv11_incompatible_required_models_cannot_share_batch_dispatch() {
     assert!(
         stack.active.is_none() && stack.queued.len() == 2,
         "ANV-11: both tasks must remain queued after rejected incompatible batch dispatch"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_delta_and_qa_guard() {
+    use anvil_project_manager::{
+        PmToolScope, has_settlement_failure_or_question_signal, should_wake_pm_for_periodic_delta,
+    };
+    use anvil_projects::{
+        HarnessKind, LeaseAccess, LeaseState, NewWorkItem, StackLease, WorkVerificationEvidence,
+        WorkerId, WorkspaceBinding,
+    };
+
+    // 1. Cross-Node #8: Verify trigger-scoped tool subsets drop unused schemas dramatically vs Full (30).
+    let full_count = anvil_tools::ProjectManagerTool::ALL
+        .iter()
+        .filter(|&&t| PmToolScope::Full.includes(t))
+        .count();
+    let checkpoint_count = anvil_tools::ProjectManagerTool::ALL
+        .iter()
+        .filter(|&&t| PmToolScope::Checkpoint.includes(t))
+        .count();
+    let stack_count = anvil_tools::ProjectManagerTool::ALL
+        .iter()
+        .filter(|&&t| PmToolScope::StackDispatch.includes(t))
+        .count();
+    assert_eq!(full_count, 30);
+    assert!(checkpoint_count <= 20, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
+    assert!(stack_count <= 18, "StackDispatch scope should cut unused tools, got {stack_count}");
+
+    // 2. Cross-Node #8: Routine mid-turn TDD compiler/test errors must NOT wake PM mid-turn,
+    //    while genuine blockers / direct questions DO wake PM, and final settlement still flags failures!
+    let tdd_delta = "Running cargo test...\nerror[E0308]: mismatched types\ntest result: FAILED. 1 failed";
+    assert!(
+        !should_wake_pm_for_periodic_delta(tdd_delta),
+        "mid-turn TDD compiler/test failure should not wake PM unnecessarily"
+    );
+    assert!(
+        has_settlement_failure_or_question_signal(tdd_delta),
+        "final settlement must still detect test/compile failures"
+    );
+    assert!(should_wake_pm_for_periodic_delta("Blocked: missing API credentials for deploy"));
+    assert!(should_wake_pm_for_periodic_delta("Should I drop the legacy table or keep a backup?"));
+
+    // 3. Cross-Node #8: OutsideStackChanged must perform 0 LLM calls while a single-worktree
+    //    Active ReadWrite whole-workspace lease is already running!
+    let tmp = std::env::temp_dir().join(format!("anvil-cn8-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("stockroom");
+    let binding = WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true);
+    registry
+        .register_project(
+            Project::new("stockroom", "Stockroom")
+                .with_summary("Inventory service")
+                .with_workspace(binding),
+        )
+        .await
+        .unwrap();
+    let mut proj = registry.get_project(&pid).await.unwrap().unwrap();
+    proj.properties.desired_worktree_limit = 1;
+    registry.store().upsert_project(&proj).await.unwrap();
+
+    let wi1 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new(
+                "Add permanent Stockroom concurrency test",
+                "Add a permanent Stockroom test with 20 duplicate receipts and 64 competing holds in server.test.mjs",
+            ),
+        )
+        .await
+        .unwrap();
+    let mut lease = StackLease::new(
+        "lease-cn8-rw",
+        pid.clone(),
+        "thr-active-rw",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![wi1.id.clone()],
+    );
+    lease.access = LeaseAccess::ReadWrite;
+    registry.upsert_lease(lease).await.unwrap();
+
+    let mock_zero = MockModel::new().with_text("should never be called");
+    let org = HarnessProjectOrganizer::new(mock_zero.clone());
+    let (ev_tx, _) = broadcast::channel(32);
+    let res = org
+        .handle_trigger(
+            ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: "work_queued".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert!(res.is_none(), "active exclusive RW lease should suppress redundant OutsideStackChanged wakeup");
+    assert_eq!(mock_zero.recorded_requests().len(), 0);
+
+    // 4. ANV-31: Attach QA-only Human Trier observation to `wi-1` (0 modified files) and verify
+    //    PM `sync_work_status(completed)` refuses closing the coding item from QA observation alone!
+    let mut qa_ev = WorkVerificationEvidence::new(
+        "human_trier",
+        "Human Trier QA (looks_good)",
+        "Ran transient Stockroom check once",
+        "passed",
+    );
+    qa_ev.recorded_by = Some("human_trier".into());
+    registry
+        .record_verification_evidence(&pid, &wi1.id, qa_ev)
+        .await
+        .unwrap();
+
+    // Release lease so checkpoint runs, then test PM trying to close wi-1 without code changes
+    let mut l = registry.list_active_leases(&pid).await.unwrap().pop().unwrap();
+    l.state = LeaseState::Released;
+    registry.upsert_lease(l).await.unwrap();
+
+    let mock_close = MockModel::new()
+        .with_tool_call(
+            "tc_bad_close",
+            "sync_work_status",
+            json!({
+                "work_id": wi1.id.as_str(),
+                "status": "completed",
+                "note": "Human Trier passed"
+            }),
+        )
+        .with_text("Understood, dispatching coding builder instead.");
+    let org_close = HarnessProjectOrganizer::new(mock_close.clone());
+    let _ = org_close
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled:codex".into(),
+                delta_text: "Transient QA run completed.".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    let reqs = mock_close.recorded_requests();
+    assert!(
+        reqs.len() >= 2
+            && reqs[1]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("IMPLEMENTATION EVIDENCE REQUIRED (ANV-31)")),
+        "ANV-31: sync_work_status must block closing coding work from QA-only observation: {:?}",
+        reqs.last()
+    );
+    let wi1_after = registry.get_work_item(&pid, &wi1.id).await.unwrap().unwrap();
+    assert_ne!(
+        wi1_after.status,
+        anvil_projects::WorkItemStatus::Completed,
+        "ANV-31: coding work item must stay OPEN after rejected QA-only close"
+    );
+    // Also verify Checkpoint tool scope was actually applied in the model request!
+    assert!(
+        reqs[0].tools.len() <= 20,
+        "Cross-Node #8: ThreadCheckpoint must send scoped tool subset (<=20), sent {}",
+        reqs[0].tools.len()
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

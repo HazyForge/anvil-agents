@@ -1250,23 +1250,32 @@ export interface ActiveSessionDto {
 
 export interface WorkspaceSyncConflictFileDto {
   path: string;
-  status: string;
-  side: string;
-  detail?: string | null;
+  /** Canonical Rust `conflict_kind`: destination_modified, destination_untracked, destination_deleted,
+   * destination_staged, destination_unmerged, both_modified, commit_diverged, branch_diverged, tag_diverged. */
+  conflict_kind: string;
+  source_status?: string | null;
+  target_status?: string | null;
 }
 
 export interface WorkspaceSyncConflictDto {
   conflict_id: string;
   project_id: string;
   source_worker: string;
+  source_label: string;
+  source_path: string;
   target_worker: string;
+  target_label: string;
   target_path: string;
-  branch?: string | null;
-  source_head_commit?: string | null;
-  target_head_commit?: string | null;
-  baseline_commit?: string | null;
-  target_commits_ahead: number;
+  source_branch?: string | null;
+  target_branch?: string | null;
+  source_head?: string | null;
+  target_head?: string | null;
+  baseline_head?: string | null;
+  baseline_tree_oid?: string | null;
+  source_tree_oid?: string | null;
+  target_tree_oid?: string | null;
   reason: string;
+  destination_commits_ahead: number;
   files: WorkspaceSyncConflictFileDto[];
   detected_at: string;
 }
@@ -1274,8 +1283,8 @@ export interface WorkspaceSyncConflictDto {
 export type WorkspaceSyncResolution =
   | "keep_destination"
   | "backup_target_and_apply_source"
-  | "sync_destination_to_source"
-  | "overwrite_target";
+  | "overwrite_target_with_source"
+  | "sync_destination_to_source";
 
 export type StudioRuntimeModeDto =
   | { kind: "live" }
@@ -1605,6 +1614,7 @@ export interface DaemonPeerViz {
   mem_pct?: number | null;
   disk_pct?: number | null;
   active_builders?: number;
+  active_builders_known?: boolean | null;
   waiting_agents?: number;
   pressure_level?: string | null;
   availability_label?: string | null;
@@ -1625,6 +1635,7 @@ export interface DaemonTopologyViz {
   self_mem_pct?: number | null;
   self_disk_pct?: number | null;
   self_active_builders?: number;
+  self_active_builders_known?: boolean | null;
   self_waiting_agents?: number;
   self_pressure_level?: string | null;
   self_availability_label?: string | null;
@@ -1744,6 +1755,26 @@ export interface SharedHostPoolDto {
   independent_disks_count: number;
 }
 
+export interface ProviderBackoffDto {
+  reason: string;
+  attempt?: number | null;
+  max_attempts?: number | null;
+  retry_delay_ms?: number | null;
+  next_retry_at?: string | null;
+  updated_at: string;
+}
+
+export interface NodeActiveBuilderDto {
+  project_id: string;
+  harness: string;
+  thread_id: string;
+  turn_id?: string | null;
+  model: string;
+  status: string;
+  work_item_id?: string | null;
+  provider_backoff?: ProviderBackoffDto | null;
+}
+
 export interface NodeResourceSnapshot {
   node_id: string;
   node_label: string;
@@ -1766,9 +1797,12 @@ export interface NodeResourceSnapshot {
   disk_available_gib: number;
   disk_used_percent: number;
   disk_available_percent?: number;
+  disk_actual_used_percent?: number | null;
   disk_reserved_bytes?: number;
   active_builders: number;
+  active_builders_known?: boolean;
   active_harnesses: string[];
+  active_builder_entries?: NodeActiveBuilderDto[];
   physical_host_id?: string | null;
   physical_host_label?: string | null;
   shared_hardware_peers?: string[];
@@ -2399,6 +2433,8 @@ export interface WorkItemDetailDto {
   verification_evidence: WorkVerificationEvidenceDto[];
   checkpoints: ExecutionCheckpointDto[];
   review_status: string;
+  delivery_kind?: string;
+  has_implementation_evidence?: boolean;
   reopen_count: number;
   last_reopen_reason?: string | null;
   created_at: string;
@@ -2463,8 +2499,11 @@ export interface MachineActiveAgentDto {
   harness: string;
   model: string;
   status: string;
+  thread_id?: string | null;
+  turn_id?: string | null;
   work_item_id?: string | null;
   work_title?: string | null;
+  provider_backoff?: ProviderBackoffDto | null;
 }
 
 export interface MachineCapacityDto {
@@ -2488,10 +2527,13 @@ export interface MachineCapacityDto {
   disk_available_gib: number;
   disk_used_percent?: number | null;
   disk_available_percent?: number | null;
+  disk_actual_used_percent?: number | null;
   disk_reserved_gib?: number;
   physical_host_id?: string | null;
   physical_host_label?: string | null;
   shared_hardware_peers?: string[];
+  active_builders?: number;
+  active_builders_known?: boolean;
   combined_host_active_builders?: number;
   toolchains?: ToolchainInfo[];
   pressure_level: MachinePressureLevel;
@@ -2514,6 +2556,7 @@ export interface PlacementCandidateScoreDto {
   disk_available_gib?: number | null;
   disk_available_percent?: number | null;
   active_builders: number;
+  active_builders_known?: boolean;
   combined_host_active_builders?: number;
   has_existing_repo?: boolean;
   has_warm_build_cache?: boolean;

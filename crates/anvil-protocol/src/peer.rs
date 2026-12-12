@@ -193,6 +193,18 @@ pub struct PeerRuntimeSnapshot {
     /// Persisted execution checkpoints so surviving nodes can recover interrupted work after failover (AA-003).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_checkpoints_json: Vec<Value>,
+    /// Persisted execution spans so trace/debugger views survive snapshot recovery and failover (Cross-Node #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_spans_json: Vec<Value>,
+    /// Persisted live interventions (Cross-Node #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interventions_json: Vec<Value>,
+    /// Persisted placement decisions (Cross-Node #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_decisions_json: Vec<Value>,
+    /// Persisted outbound completion notifications (Cross-Node #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completion_notifications_json: Vec<Value>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and
@@ -202,6 +214,59 @@ pub struct PeerRepoStateRequest {
     pub project_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+/// Request sent to `POST /v1/peer/workspace/checkpoint` so execution checkpoint capture always runs
+/// on the node that actually owns the workspace filesystem (Cross-Node #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWorkspaceCheckpointRequest {
+    pub project_id: String,
+    pub path: String,
+    pub checkpoint_id: String,
+}
+
+/// Response from `POST /v1/peer/workspace/checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWorkspaceCheckpointResponse {
+    pub ok: bool,
+    pub workspace_path: String,
+    pub exists: bool,
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_checkpoint_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<String>,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request sent to `POST /v1/peer/workspace/fingerprint` so checkpoint recovery assessment always
+/// inspects the node that actually owns the workspace filesystem (Cross-Node #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWorkspaceFingerprintRequest {
+    pub project_id: String,
+    pub path: String,
+}
+
+/// Response from `POST /v1/peer/workspace/fingerprint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWorkspaceFingerprintResponse {
+    pub ok: bool,
+    pub workspace_path: String,
+    pub exists: bool,
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<String>,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One dirty (modified, added, deleted, or untracked) file observed in a peer workspace.
@@ -217,7 +282,8 @@ pub struct WorkspaceDirtyFile {
 pub struct WorkspaceSyncConflictFileDto {
     pub path: String,
     /// `"destination_modified"`, `"destination_untracked"`, `"destination_deleted"`,
-    /// `"both_modified"`, or `"commit_diverged"`.
+    /// `"destination_staged"`, `"destination_unmerged"`, `"both_modified"`,
+    /// `"commit_diverged"`, `"branch_diverged"`, or `"tag_diverged"`.
     pub conflict_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_status: Option<String>,
@@ -360,6 +426,12 @@ pub struct PeerRepoBundleExportResponse {
     pub bundle_base64: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<String>,
+    /// Authoritative source `refs/heads/*` map (`branch -> commit_oid`) for ref preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_branch_refs: std::collections::BTreeMap<String, String>,
+    /// Authoritative source `refs/tags/*` map (`tag -> object_oid`) for tag preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_tag_refs: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -415,6 +487,12 @@ pub struct PeerRepoBundleApplyRequest {
     /// Changed file paths on the source side (enables exact `both_modified` classification on remote peers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_changed_files: Vec<String>,
+    /// Authoritative source `refs/heads/*` map (`branch -> commit_oid`) for ref preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_branch_refs: std::collections::BTreeMap<String, String>,
+    /// Authoritative source `refs/tags/*` map (`tag -> object_oid`) for tag preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_tag_refs: std::collections::BTreeMap<String, String>,
 }
 
 /// Response from `POST /v1/peer/repo/apply`.
@@ -676,11 +754,45 @@ pub struct SubscriptionQuotasSnapshot {
     pub subscriptions: Vec<SubscriptionQuotaDto>,
 }
 
-/// Canonical disk-space breakdown accounting for filesystem-reserved blocks (AA-009).
+/// Structured provider retry/backoff telemetry wire DTO (`ANV-33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderBackoffDto {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Authoritative per-node active builder entry reported by the executing machine (`ANV-30` / Cross-Node #4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeActiveBuilderDto {
+    pub project_id: String,
+    pub harness: String,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    /// `"busy"` (actively executing) or `"waiting"` (paused on provider backoff).
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_backoff: Option<ProviderBackoffDto>,
+}
+
+/// Canonical disk-space breakdown accounting for filesystem-reserved blocks (AA-009 / ANV-34).
 ///
 /// Single shared calculation used across telemetry advisories, Cluster Doctor, CLI, Studio,
 /// and placement scheduling:
 /// - `available_percent = available_bytes / total_bytes * 100.0`
+/// - `actual_used_percent = used_bytes / total_bytes * 100.0` (kept distinct from reserved space!)
 /// - `reserved_bytes = total_bytes.saturating_sub(used_bytes.saturating_add(available_bytes))`
 /// - `effective_used_percent = (total_bytes - available_bytes) / total_bytes * 100.0 = 100.0 - available_percent`
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -693,13 +805,22 @@ pub struct DiskSpaceStats {
     pub used_gib: f64,
     pub available_gib: f64,
     pub reserved_gib: f64,
-    /// `available_bytes / total_bytes * 100.0`, accounting for filesystem-reserved blocks.
+    /// Unrounded `available_bytes / total_bytes * 100.0` for pre-rounding threshold evaluation (ANV-34).
+    #[serde(default)]
+    pub available_percent_exact: f64,
+    /// Unrounded `available_bytes / 1024^3` for pre-rounding threshold evaluation (ANV-34).
+    #[serde(default)]
+    pub available_gib_exact: f64,
+    /// Display-rounded (0.1%) `available_bytes / total_bytes * 100.0`, accounting for reserved blocks.
     pub available_percent: f64,
-    /// `(total_bytes - available_bytes) / total_bytes * 100.0` (100 - available_percent).
+    /// Display-rounded (0.1%) actual `used_bytes / total_bytes * 100.0` (distinct from reserved blocks; ANV-34).
+    #[serde(default)]
+    pub actual_used_percent: f64,
+    /// Display-rounded (0.1%) `(total_bytes - available_bytes) / total_bytes * 100.0` (used + reserved).
     pub effective_used_percent: f64,
 }
 
-/// Compute canonical disk-space metrics from exact byte counts (AA-009).
+/// Compute canonical disk-space metrics from exact byte counts (AA-009 / ANV-34).
 pub fn compute_disk_space_stats(
     total_bytes: u64,
     used_bytes: u64,
@@ -709,14 +830,18 @@ pub fn compute_disk_space_stats(
     let round1 = |v: f64| (v * 10.0).round() / 10.0;
     let clamped_avail = available_bytes.min(total_bytes);
     let reserved_bytes = total_bytes.saturating_sub(used_bytes.saturating_add(clamped_avail));
-    let (available_percent, effective_used_percent) = if total_bytes > 0 {
-        let avail_pct = ((clamped_avail as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0);
-        let avail_r = round1(avail_pct);
-        let used_r = round1((100.0 - avail_pct).clamp(0.0, 100.0));
-        (avail_r, used_r)
-    } else {
-        (0.0, 0.0)
-    };
+    let available_gib_exact = clamped_avail as f64 / BYTES_PER_GIB;
+    let (available_percent_exact, available_percent, actual_used_percent, effective_used_percent) =
+        if total_bytes > 0 {
+            let avail_pct = ((clamped_avail as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+            let actual_used_pct = ((used_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+            let avail_r = round1(avail_pct);
+            let actual_r = round1(actual_used_pct);
+            let eff_used_r = round1((100.0 - avail_pct).clamp(0.0, 100.0));
+            (avail_pct, avail_r, actual_r, eff_used_r)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
     DiskSpaceStats {
         total_bytes,
         used_bytes,
@@ -724,9 +849,12 @@ pub fn compute_disk_space_stats(
         reserved_bytes,
         total_gib: round1(total_bytes as f64 / BYTES_PER_GIB),
         used_gib: round1(used_bytes as f64 / BYTES_PER_GIB),
-        available_gib: round1(clamped_avail as f64 / BYTES_PER_GIB),
+        available_gib: round1(available_gib_exact),
         reserved_gib: round1(reserved_bytes as f64 / BYTES_PER_GIB),
+        available_percent_exact,
+        available_gib_exact,
         available_percent,
+        actual_used_percent,
         effective_used_percent,
     }
 }
@@ -783,13 +911,22 @@ pub struct NodeResourceSnapshot {
     /// Filesystem-reserved bytes (`total - used - available`, e.g. ext4 5% root reserve; AA-009).
     #[serde(default)]
     pub disk_reserved_bytes: u64,
-    /// Canonical available percentage `available_bytes / total_bytes * 100.0` (AA-009).
+    /// Canonical available percentage `available_bytes / total_bytes * 100.0` (AA-009 / ANV-34).
     #[serde(default)]
     pub disk_available_percent: f64,
+    /// Actual used disk percentage `used_bytes / total_bytes * 100.0`, distinct from reserved blocks (ANV-34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_actual_used_percent: Option<f64>,
     #[serde(default)]
     pub active_builders: usize,
+    /// False when telemetry for this node is absent/errored/offline, distinguishing unknown from measured `0` (ANV-30).
+    #[serde(default = "default_true")]
+    pub active_builders_known: bool,
     #[serde(default)]
     pub active_harnesses: Vec<String>,
+    /// Authoritative structured active builder entries reported by the executing node (ANV-30 / Cross-Node #4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_builder_entries: Vec<NodeActiveBuilderDto>,
     /// Deterministic fingerprint of the underlying physical/VM host (AA-011).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_host_id: Option<String>,
@@ -805,9 +942,18 @@ pub struct NodeResourceSnapshot {
 }
 
 impl NodeResourceSnapshot {
-    /// Canonical available disk percentage shared across alerts, Cluster Doctor, CLI, Studio,
-    /// and scheduling (`available_bytes / total_bytes * 100.0`, accounting for reserved space; AA-009).
-    pub fn canonical_disk_available_percent(&self) -> Option<f64> {
+    /// Authoritative active builder count on this node (`Some(n)` when measured, `None` when
+    /// telemetry is absent/offline/errored — distinguishing absent telemetry from measured `0`, ANV-30).
+    pub fn canonical_active_builders(&self) -> Option<usize> {
+        if !self.online || !self.active_builders_known || self.error.is_some() {
+            return None;
+        }
+        Some(self.active_builders)
+    }
+
+    /// Exact (unrounded) canonical available disk percentage for threshold evaluation BEFORE rounding (ANV-34).
+    /// Returns `None` when total filesystem size is unknown or zero.
+    pub fn canonical_disk_available_percent_exact(&self) -> Option<f64> {
         if self.disk_total_bytes > 0 {
             return Some(
                 compute_disk_space_stats(
@@ -815,19 +961,64 @@ impl NodeResourceSnapshot {
                     self.disk_used_bytes,
                     self.disk_available_bytes,
                 )
-                .available_percent,
+                .available_percent_exact,
             );
         }
         if self.disk_total_gib > 0.0 {
-            let pct = ((self.disk_available_gib / self.disk_total_gib) * 100.0).clamp(0.0, 100.0);
+            return Some(((self.disk_available_gib / self.disk_total_gib) * 100.0).clamp(0.0, 100.0));
+        }
+        None
+    }
+
+    /// Exact (unrounded) available disk space in GiB for threshold evaluation BEFORE rounding (ANV-34).
+    /// Returns `None` when total filesystem size is unknown or zero.
+    pub fn canonical_disk_available_gib_exact(&self) -> Option<f64> {
+        if self.disk_total_bytes > 0 {
+            return Some(
+                compute_disk_space_stats(
+                    self.disk_total_bytes,
+                    self.disk_used_bytes,
+                    self.disk_available_bytes,
+                )
+                .available_gib_exact,
+            );
+        }
+        if self.disk_total_gib > 0.0 {
+            return Some(self.disk_available_gib.max(0.0));
+        }
+        None
+    }
+
+    /// Canonical display-rounded (0.1%) available disk percentage shared across alerts, Cluster Doctor,
+    /// CLI, Studio, and scheduling (`available_bytes / total_bytes * 100.0`, accounting for reserved space; AA-009 / ANV-34).
+    pub fn canonical_disk_available_percent(&self) -> Option<f64> {
+        self.canonical_disk_available_percent_exact()
+            .map(|pct| (pct * 10.0).round() / 10.0)
+    }
+
+    /// Actual used disk percentage (`used_bytes / total_bytes * 100.0`, display-rounded 0.1%),
+    /// kept distinct from filesystem-reserved blocks and available space (ANV-34).
+    pub fn canonical_disk_actual_used_percent(&self) -> Option<f64> {
+        if self.disk_total_bytes > 0 {
+            return Some(
+                compute_disk_space_stats(
+                    self.disk_total_bytes,
+                    self.disk_used_bytes,
+                    self.disk_available_bytes,
+                )
+                .actual_used_percent,
+            );
+        }
+        if self.disk_total_gib > 0.0 {
+            let pct = ((self.disk_used_gib / self.disk_total_gib) * 100.0).clamp(0.0, 100.0);
             return Some((pct * 10.0).round() / 10.0);
         }
         None
     }
 
-    /// Canonical effective unavailable disk percentage (`100.0 - canonical_disk_available_percent`).
+    /// Canonical effective unavailable disk percentage (`100.0 - available_percent_exact`, rounded 0.1%).
     pub fn canonical_disk_unavailable_percent(&self) -> Option<f64> {
-        self.canonical_disk_available_percent()
+        self.canonical_disk_available_percent_exact()
             .map(|avail| ((100.0 - avail).clamp(0.0, 100.0) * 10.0).round() / 10.0)
     }
 
@@ -874,6 +1065,12 @@ pub struct OperationalProjectDigest {
     /// `worker_id -> canonical fingerprint (path, branch, head, sync, tree, dirty, sync_generation)`
     #[serde(default)]
     pub replicas: BTreeMap<String, String>,
+    /// Count of persisted execution spans for this project (Cross-Node #2).
+    #[serde(default)]
+    pub execution_spans_count: usize,
+    /// `checkpoint_id -> canonical fingerprint (status, worker_id, git_head, available)` (Cross-Node #2).
+    #[serde(default)]
+    pub checkpoints: BTreeMap<String, String>,
 }
 
 /// Snapshot of a node's materialized operational tables paired with its exact `(term, seq)` cursor (AA-006).
@@ -886,6 +1083,9 @@ pub struct OperationalStateSummaryDto {
     pub state_epoch: u64,
     #[serde(default)]
     pub projects: BTreeMap<String, OperationalProjectDigest>,
+    /// Sorted open workspace sync conflict IDs (ANV-28 / Cross-Node #2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_conflict_ids: Vec<String>,
 }
 
 /// Deduplicated physical-host CPU/RAM resource pool aggregating sibling nodes (e.g. WSL2

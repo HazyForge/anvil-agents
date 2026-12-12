@@ -52,9 +52,9 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // Evidence form (ANV-23)
+  // Evidence form (ANV-23 / ANV-31 canonical backend kinds)
   const [evOpen, setEvOpen] = useState(false);
-  const [evKind, setEvKind] = useState("ui_screenshot");
+  const [evKind, setEvKind] = useState("test_output");
   const [evTitle, setEvTitle] = useState("");
   const [evSummary, setEvSummary] = useState("");
   const [evBefore, setEvBefore] = useState("");
@@ -511,6 +511,28 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                 <div className="wb-iv-head">
                   <div className="wb-section-label">
                     Verification Evidence ({detail.verification_evidence.length})
+                    {detail.delivery_kind && (
+                      <span
+                        className="wb-pill-muted"
+                        style={{ marginLeft: 8, fontWeight: 600 }}
+                      >
+                        {detail.delivery_kind === "qa_only" ? "QA-only" : "Coding delivery"}
+                      </span>
+                    )}
+                    {detail.delivery_kind !== "qa_only" && (
+                      <span
+                        className="wb-pill-muted"
+                        style={{
+                          marginLeft: 6,
+                          background: detail.has_implementation_evidence ? "#dcfce7" : "#fef3c7",
+                          color: detail.has_implementation_evidence ? "#166534" : "#92400e",
+                        }}
+                      >
+                        {detail.has_implementation_evidence
+                          ? "Implementation verified"
+                          : "Implementation evidence pending"}
+                      </span>
+                    )}
                   </div>
                   <div className="wb-btn-row">
                     <button
@@ -571,10 +593,13 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                         value={evKind}
                         onChange={(e) => setEvKind(e.target.value)}
                       >
-                        <option value="ui_screenshot">UI Before/After Screenshots</option>
+                        <option value="test_output">Test Suite Output</option>
+                        <option value="command_check">Command Check</option>
+                        <option value="git_diff">Code Diff Verification</option>
+                        <option value="screenshot_pair">UI Before/After Screenshots</option>
                         <option value="deployment_check">Deployment Version &amp; Behavior</option>
-                        <option value="command_test">Command / Test Check</option>
-                        <option value="diff_review">Code Diff Verification</option>
+                        <option value="human_trier">QA Observation (Human Trier)</option>
+                        <option value="note">Note</option>
                       </select>
                       <input
                         type="text"

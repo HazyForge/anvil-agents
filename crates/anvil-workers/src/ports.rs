@@ -42,6 +42,16 @@ pub trait WorkerHarnessAdapter: Send + Sync {
     /// Gather real `git status`, `git diff --stat`, changed files, and recent commits from `path`.
     async fn inspect_workspace_diff(&self, path: &str) -> Result<WorkspaceEvidence>;
 
+    /// Gather uncommitted AND committed changes since `baseline_commit` (when provided) on the
+    /// executing node so modified-file tracking never misses committed files (Cross-Node #7).
+    async fn inspect_workspace_diff_with_baseline(
+        &self,
+        path: &str,
+        _baseline_commit: Option<&str>,
+    ) -> Result<WorkspaceEvidence> {
+        self.inspect_workspace_diff(path).await
+    }
+
     /// Create (if needed) and initialize a git repository at `path` on this worker.
     async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding>;
 

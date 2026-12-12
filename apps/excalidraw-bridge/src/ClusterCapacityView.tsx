@@ -216,24 +216,37 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
 
                       <div className="wb-meter-row">
                         <span>
-                          Disk ({m.disk_available_gib.toFixed(1)}/{m.disk_total_gib.toFixed(0)} GiB avail
-                          {m.disk_reserved_gib && m.disk_reserved_gib >= 0.5
-                            ? `, ${m.disk_reserved_gib.toFixed(1)} GiB reserved`
-                            : ""}
-                          )
+                          {m.disk_total_gib > 0 ? (
+                            <>
+                              Disk ({m.disk_available_gib.toFixed(1)}/{m.disk_total_gib.toFixed(1)} GiB avail
+                              {m.disk_reserved_gib && m.disk_reserved_gib >= 0.5
+                                ? `, ${m.disk_used_gib.toFixed(1)} GiB used, ${m.disk_reserved_gib.toFixed(1)} GiB resv`
+                                : ""}
+                              )
+                            </>
+                          ) : (
+                            <>Disk (telemetry unavailable)</>
+                          )}
                         </span>
                         <strong>
-                          {m.disk_available_percent != null
+                          {m.disk_total_gib > 0 && m.disk_available_percent != null
                             ? `${m.disk_available_percent.toFixed(1)}% free`
-                            : `${diskP}%`}
+                            : "n/a"}
                         </strong>
                       </div>
                       <div className="wb-meter-track">
                         <div
                           className="wb-meter-fill"
                           style={{
-                            width: `${diskP}%`,
-                            background: diskP > 88 ? "#dc2626" : diskP > 75 ? "#d97706" : "#059669",
+                            width: `${m.disk_total_gib > 0 ? diskP : 0}%`,
+                            background:
+                              m.disk_total_gib <= 0
+                                ? "#94a3b8"
+                                : diskP > 88
+                                  ? "#dc2626"
+                                  : diskP > 75
+                                    ? "#d97706"
+                                    : "#059669",
                           }}
                         />
                       </div>
@@ -241,7 +254,12 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
 
                     <div className="wb-kv-row" style={{ marginTop: 10 }}>
                       <span>
-                        Active Agents: <strong>{m.active_agents.length}</strong>
+                        Active Agents:{" "}
+                        <strong>
+                          {m.active_builders_known === false
+                            ? "unavailable"
+                            : (m.active_builders ?? m.active_agents.length)}
+                        </strong>
                       </span>
                       <span>
                         Waiting: <strong>{m.waiting_agents_count}</strong>
@@ -250,27 +268,62 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
 
                     {m.active_agents.length > 0 && (
                       <div className="wb-list-compact" style={{ marginTop: 6 }}>
-                        {m.active_agents.map((ag, idx) => (
-                          <button
-                            key={`${ag.project_id}:${ag.harness}:${idx}`}
-                            type="button"
-                            className="wb-clickable-row"
-                            onClick={() =>
-                              onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`)
-                            }
-                          >
-                            <div className="wb-iv-head">
-                              <strong>
-                                {ag.project_id} ({ag.harness})
-                              </strong>
-                              <span className="wb-pill-muted">{ag.status}</span>
-                            </div>
-                            <div className="wb-meta-xs">
-                              {ag.model}
-                              {ag.work_title ? ` · ${ag.work_title}` : ""}
-                            </div>
-                          </button>
-                        ))}
+                        {m.active_agents.map((ag, idx) => {
+                          const isWaiting = ag.status === "waiting" || Boolean(ag.provider_backoff);
+                          const b = ag.provider_backoff;
+                          const att =
+                            b?.attempt != null
+                              ? b.max_attempts != null
+                                ? `${b.attempt}/${b.max_attempts}`
+                                : `#${b.attempt}`
+                              : null;
+                          const retryLabel = b?.next_retry_at
+                            ? `next retry ${new Date(b.next_retry_at).toLocaleTimeString()}`
+                            : "next retry unknown";
+                          return (
+                            <button
+                              key={`${ag.project_id}:${ag.harness}:${idx}`}
+                              type="button"
+                              className="wb-clickable-row"
+                              onClick={() =>
+                                onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`)
+                              }
+                            >
+                              <div className="wb-iv-head">
+                                <strong>
+                                  {ag.project_id} ({ag.harness})
+                                </strong>
+                                <span
+                                  className="wb-pill-muted"
+                                  style={
+                                    isWaiting
+                                      ? {
+                                          background: "#fef3c7",
+                                          color: "#92400e",
+                                          border: "1px solid #f59e0b",
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  {isWaiting ? (att ? `WAIT ${att}` : "WAIT") : ag.status}
+                                </span>
+                              </div>
+                              <div className="wb-meta-xs">
+                                {ag.model}
+                                {ag.work_title ? ` · ${ag.work_title}` : ""}
+                                {ag.turn_id ? ` · turn ${ag.turn_id.slice(0, 8)}` : ""}
+                              </div>
+                              {isWaiting && b && (
+                                <div
+                                  className="wb-meta-xs"
+                                  style={{ color: "#92400e", marginTop: 2 }}
+                                >
+                                  Backoff: {b.reason} · {retryLabel}
+                                </div>
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
 

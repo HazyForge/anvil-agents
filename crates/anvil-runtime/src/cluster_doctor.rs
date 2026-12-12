@@ -702,6 +702,12 @@ fn diff_operational_summaries(
             diffs.push(format!("project {pid}: extra project on peer"));
         }
     }
+    if leader.open_conflict_ids != peer.open_conflict_ids {
+        diffs.push(format!(
+            "open workspace sync conflicts mismatch (leader={:?}, peer={:?})",
+            leader.open_conflict_ids, peer.open_conflict_ids
+        ));
+    }
     diffs
 }
 
@@ -731,10 +737,17 @@ fn diff_project_digests(
             leader.preferred_harness, peer.preferred_harness
         ));
     }
+    if leader.execution_spans_count != peer.execution_spans_count {
+        diffs.push(format!(
+            "{pid}: execution_spans count mismatch (leader={}, peer={})",
+            leader.execution_spans_count, peer.execution_spans_count
+        ));
+    }
     diff_named_map(pid, "work_item", &leader.work_items, &peer.work_items, diffs);
     diff_named_map(pid, "thread", &leader.threads, &peer.threads, diffs);
     diff_named_map(pid, "lease", &leader.leases, &peer.leases, diffs);
     diff_named_map(pid, "replica", &leader.replicas, &peer.replicas, diffs);
+    diff_named_map(pid, "checkpoint", &leader.checkpoints, &peer.checkpoints, diffs);
 }
 
 fn diff_named_map(
@@ -761,23 +774,32 @@ fn diff_named_map(
 }
 
 fn resource_health(node: &NodeResourceSnapshot) -> (DoctorSeverity, String) {
-    let disk_free_percent = node.canonical_disk_available_percent();
+    // ANV-34: Evaluate thresholds against EXACT unrounded available % and GiB BEFORE display rounding!
+    let disk_free_exact = node.canonical_disk_available_percent_exact();
+    let disk_free_gib_exact = node.canonical_disk_available_gib_exact();
+    let disk_free_display = node.canonical_disk_available_percent();
     let ram_used_percent = (node.mem_total_mib > 0).then_some(node.mem_used_percent);
-    let mut severity =
-        disk_free_percent.map_or(Warn, |free| disk_severity(free, node.disk_available_gib));
+    let mut severity = match (disk_free_exact, disk_free_gib_exact) {
+        (Some(free_pct), Some(free_gib)) => disk_severity(free_pct, free_gib),
+        _ => Warn,
+    };
     severity = worst_severity(severity, ram_used_percent.map_or(Warn, memory_severity));
-    let disk = disk_free_percent.map_or_else(
+    let disk = disk_free_display.map_or_else(
         || "disk telemetry unavailable".into(),
         |free| {
             let reserved = node.canonical_disk_reserved_gib();
+            let used_note = node
+                .canonical_disk_actual_used_percent()
+                .map(|u| format!(", {u:.1}% used"))
+                .unwrap_or_default();
             if reserved >= 0.5 {
                 format!(
-                    "disk {:.1}/{:.1} GiB avail ({free:.1}% free, {reserved:.1} GiB fs-reserved)",
+                    "disk {:.1}/{:.1} GiB avail ({free:.1}% free{used_note}, {reserved:.1} GiB fs-reserved)",
                     node.disk_available_gib, node.disk_total_gib
                 )
             } else {
                 format!(
-                    "disk {:.1}/{:.1} GiB avail ({free:.1}% free)",
+                    "disk {:.1}/{:.1} GiB avail ({free:.1}% free{used_note})",
                     node.disk_available_gib, node.disk_total_gib
                 )
             }
@@ -787,14 +809,14 @@ fn resource_health(node: &NodeResourceSnapshot) -> (DoctorSeverity, String) {
         || "RAM telemetry unavailable".into(),
         |used| format!("RAM {used:.1}% used"),
     );
-    let builders = if node.active_harnesses.is_empty() {
-        format!("builders={}", node.active_builders)
-    } else {
-        format!(
-            "builders={} ({})",
-            node.active_builders,
-            node.active_harnesses.join(",")
-        )
+    // ANV-30: Distinguish absent builder telemetry from measured 0!
+    let builders = match node.canonical_active_builders() {
+        None => {
+            severity = worst_severity(severity, Warn);
+            "builders=unavailable".to_string()
+        }
+        Some(n) if node.active_harnesses.is_empty() => format!("builders={n}"),
+        Some(n) => format!("builders={n} ({})", node.active_harnesses.join(",")),
     };
     let mut summary = format!("{disk}, {ram}, {builders}");
     if let Some(error) = &node.error {

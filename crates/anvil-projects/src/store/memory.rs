@@ -141,11 +141,17 @@ impl ProjectStore for InMemoryProjectStore {
     }
 
     async fn upsert_lease(&self, lease: &StackLease) -> Result<()> {
+        let _ = self.upsert_lease_returning_displaced(lease).await?;
+        Ok(())
+    }
+
+    async fn upsert_lease_returning_displaced(&self, lease: &StackLease) -> Result<Vec<StackLease>> {
         let mut guard = self.inner.write().await;
         if !guard.projects.contains_key(&lease.project_id) {
             return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
         }
         let list = guard.leases.entry(lease.project_id.clone()).or_default();
+        let mut displaced: Vec<StackLease> = Vec::new();
         if lease.state.is_open() {
             // AA-003: Atomically enforce single execution owner per work item across distinct
             // open ReadWrite leases on the same project.
@@ -187,6 +193,7 @@ impl ProjectStore for InMemoryProjectStore {
                 {
                     other.state = crate::types::LeaseState::Released;
                     other.updated_at = lease.updated_at;
+                    displaced.push(other.clone());
                 }
             }
         }
@@ -195,7 +202,7 @@ impl ProjectStore for InMemoryProjectStore {
         } else {
             list.push(lease.clone());
         }
-        Ok(())
+        Ok(displaced)
     }
 
     async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
@@ -205,13 +212,11 @@ impl ProjectStore for InMemoryProjectStore {
         }
         let list = guard.leases.entry(lease.project_id.clone()).or_default();
         if let Some(existing) = list.iter_mut().find(|l| l.lease_id == lease.lease_id) {
-            if existing.updated_at > lease.updated_at {
+            let ex_closed = !existing.state.is_open();
+            if ex_closed && lease.state.is_open() {
                 return Ok(());
             }
-            if !existing.state.is_open()
-                && lease.state.is_open()
-                && existing.updated_at >= lease.updated_at
-            {
+            if ex_closed == !lease.state.is_open() && existing.updated_at > lease.updated_at {
                 return Ok(());
             }
             *existing = lease.clone();
@@ -525,6 +530,10 @@ impl ProjectStore for InMemoryProjectStore {
                 Some(format!("Created by {origin}"))
             }
         });
+        let agent_name = input.agent_name.unwrap_or(default_agent);
+        let delivery_kind = input.delivery_kind.unwrap_or_else(|| {
+            crate::types::infer_work_delivery_kind(&agent_name, &input.title, &input.prompt)
+        });
         let mut item = WorkItem {
             id: WorkItemId::from_seq(seq),
             project_id: project_id.clone(),
@@ -532,7 +541,7 @@ impl ProjectStore for InMemoryProjectStore {
             prompt: input.prompt,
             status: WorkItemStatus::Queued,
             priority: input.priority,
-            agent_name: input.agent_name.unwrap_or(default_agent),
+            agent_name,
             origin: origin.clone(),
             required_harness: input.required_harness,
             required_model: input.required_model,
@@ -551,6 +560,7 @@ impl ProjectStore for InMemoryProjectStore {
             review_status: crate::types::WorkReviewStatus::NotReady,
             reopen_count: 0,
             last_reopen_reason: None,
+            delivery_kind,
             created_at: now,
             updated_at: now,
         };

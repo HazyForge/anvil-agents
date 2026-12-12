@@ -1216,12 +1216,15 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         }
 
                         if let Some(pid) = target_pid {
-                            finalize_linked_trier_work_items(
+                            let completed_ids = record_trier_outcome_on_linked_work_items(
                                 &rt,
                                 &pid,
                                 &linked_work_ids,
-                                WorkItemStatus::Completed,
-                                &format!("[{verdict}] {}", truncate_chars(&summary, 320)),
+                                &packet_id,
+                                &verdict,
+                                &summary,
+                                &obs_snap,
+                                &steps_snap,
                             )
                             .await;
                             let mut signal = ProjectSignalPacket::new(
@@ -1233,7 +1236,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 format!("human_trier:{verdict}"),
                                 body,
                             );
-                            signal.completed_work_ids = linked_work_ids;
+                            signal.completed_work_ids = completed_ids;
                             let delivered = rt
                                 .floor_tx()
                                 .send(ProjectFloorTrigger::InternalSignal {
@@ -1609,12 +1612,15 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 None,
                 Some(&req.directive),
             );
-            finalize_linked_trier_work_items(
+            let completed_ids = record_trier_outcome_on_linked_work_items(
                 &self.runtime,
                 pid,
                 &req.work_ids,
-                WorkItemStatus::Completed,
-                &format!("[{verdict}] {}", truncate_chars(&fallback_summary, 320)),
+                &auto_id,
+                &verdict,
+                &fallback_summary,
+                &obs_snap,
+                &steps_snap,
             )
             .await;
             let mut signal = ProjectSignalPacket::new(
@@ -1626,7 +1632,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 format!("human_trier:{verdict}"),
                 body,
             );
-            signal.completed_work_ids = req.work_ids.clone();
+            signal.completed_work_ids = completed_ids;
             let _ = self.runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
                 project_id: pid.clone(),
                 signal: Box::new(signal),
@@ -1637,18 +1643,18 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             && !req.work_ids.is_empty()
             && let Some(ref pid) = target_project
         {
-            // Sync mode (`auto_deploy_feedback_packet = false`): still mark linked stack review
-            // checkpoint item(s) Completed cleanly before returning inline to the Project Manager.
-            let sync_note = format!(
-                "[{verdict}] {}",
-                truncate_chars(out.final_message.content.trim(), 320)
-            );
-            finalize_linked_trier_work_items(
+            // Sync mode (`auto_deploy_feedback_packet = false`): record ANV-23 QA observation
+            // evidence and ONLY close QA-only or already-delivered items (`ANV-31`).
+            let sync_pkt_id = format!("trier-sync-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let _ = record_trier_outcome_on_linked_work_items(
                 &self.runtime,
                 pid,
                 &req.work_ids,
-                WorkItemStatus::Completed,
-                &sync_note,
+                &sync_pkt_id,
+                &verdict,
+                out.final_message.content.trim(),
+                &obs_snap,
+                &steps_snap,
             )
             .await;
         }
@@ -1838,12 +1844,15 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                 )
                 .await;
                 if let Err(err) = outcome {
-                    finalize_linked_trier_work_items(
+                    let _ = record_trier_outcome_on_linked_work_items(
                         &runtime,
                         &pid,
                         &linked_work_ids,
-                        WorkItemStatus::Failed,
+                        &pkt_id,
+                        "blocked",
                         &format!("Human Trier error: {}", truncate_chars(&err, 280)),
+                        &[],
+                        &[],
                     )
                     .await;
                     let mut signal = ProjectSignalPacket::new(
@@ -1855,7 +1864,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                         "human_trier:error",
                         format!("Human Trier failed during testing session: {err}"),
                     );
-                    signal.completed_work_ids = linked_work_ids;
+                    signal.completed_work_ids = Vec::new();
                     let _ = runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
                         project_id: pid,
                         signal: Box::new(signal),
@@ -1892,12 +1901,15 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
         {
             Ok(out) => out,
             Err(err) => {
-                finalize_linked_trier_work_items(
+                let _ = record_trier_outcome_on_linked_work_items(
                     &self.runtime,
                     &pid,
                     &linked_work_ids,
-                    WorkItemStatus::Failed,
+                    &packet_id,
+                    "blocked",
                     &format!("Human Trier error: {}", truncate_chars(&err, 280)),
+                    &[],
+                    &[],
                 )
                 .await;
                 return Err(err);
@@ -1938,29 +1950,136 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
     }
 }
 
-/// Transition any linked stack-queued Human Trier QA review work items to their terminal status
-/// (`Completed` / `Failed`) BEFORE waking the Project Manager with the returned Feedback Packet.
-async fn finalize_linked_trier_work_items(
+/// Record structured ANV-23 Human Trier QA observation evidence on linked work items and
+/// transition ONLY eligible items to `Completed` (`ANV-31`).
+///
+/// Rules enforced here:
+/// - Always attaches `WorkVerificationEvidence { kind: "human_trier", ... }` (preserving any
+///   existing completion summary independently).
+/// - A passing QA observation (`verdict == "looks_good"`) closes `qa_only` work items immediately
+///   AND closes `implementation` work items ONLY when `can_qa_close_as_completed()` passes (i.e.
+///   required code/test file changes and passing test evidence are already present).
+/// - A transient QA run on an undelivered coding item leaves that coding item OPEN so the Project
+///   Manager dispatches a builder to deliver the required change.
+/// - Non-passing verdicts (`issues_found`, `blocked`) never mark linked work items `Completed`.
+pub async fn record_trier_outcome_on_linked_work_items(
     runtime: &AnvilRuntime,
     project_id: &ProjectId,
     work_ids: &[String],
-    status: WorkItemStatus,
-    note: &str,
-) {
+    packet_id: &str,
+    verdict: &str,
+    summary: &str,
+    observations: &[HumanTrierObservation],
+    steps_taken: &[HumanTrierStepRecord],
+) -> Vec<String> {
+    let mut completed_ids = Vec::new();
     if work_ids.is_empty() {
-        return;
+        return completed_ids;
     }
     let reg = runtime.registry();
+    let passed = verdict.trim().eq_ignore_ascii_case("looks_good");
+    let ev_status = if passed {
+        "passed"
+    } else if verdict.trim().eq_ignore_ascii_case("issues_found")
+        || verdict.trim().eq_ignore_ascii_case("blocked")
+    {
+        "failed"
+    } else {
+        "info"
+    };
+    let clean_summary = truncate_chars(summary.trim(), 320);
+    let obs_detail = format!(
+        "Packet {packet_id}: verdict={verdict}, steps={}, observations={}",
+        steps_taken.len(),
+        observations.len()
+    );
+
     for wid in work_ids {
         let trimmed = wid.trim();
         if trimmed.is_empty() {
             continue;
         }
         let item_id = WorkItemId::new(trimmed.to_string());
-        let _ = reg
-            .sync_work_status(project_id, &item_id, status, Some(note.to_string()))
-            .await;
+        let mut ev = anvil_projects::WorkVerificationEvidence::new(
+            "human_trier",
+            format!("Human Trier QA ({verdict})"),
+            if clean_summary.is_empty() {
+                obs_detail.clone()
+            } else {
+                clean_summary.clone()
+            },
+            ev_status,
+        );
+        ev.observed_behavior = Some(obs_detail.clone());
+        ev.recorded_by = Some("human_trier".to_string());
+
+        let updated_item = match reg.record_verification_evidence(project_id, &item_id, ev).await {
+            Ok(it) => it,
+            Err(_) => match reg.store().get_work_item(project_id, &item_id).await.ok().flatten() {
+                Some(it) => it,
+                None => continue,
+            },
+        };
+
+        if passed {
+            match updated_item.can_qa_close_as_completed() {
+                Ok(()) => {
+                    let completion_note = format!("[{verdict}] {clean_summary}");
+                    if reg
+                        .sync_work_status(
+                            project_id,
+                            &item_id,
+                            WorkItemStatus::Completed,
+                            Some(completion_note),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        completed_ids.push(trimmed.to_string());
+                    }
+                }
+                Err(guard_reason) => {
+                    // ANV-31: Transient QA observation passed, but coding/test delivery is still
+                    // missing — keep the coding item OPEN (Queued if previously Activated only for QA,
+                    // or preserve Active/Queued) and log an explicit lifecycle note.
+                    let note = format!(
+                        "QA observation recorded ([{verdict}]): {guard_reason}. Coding work remains open until required files/tests are delivered and verified."
+                    );
+                    let keep_status = if updated_item.status == WorkItemStatus::Active
+                        && updated_item.assigned_thread_id.is_none()
+                    {
+                        WorkItemStatus::Queued
+                    } else {
+                        updated_item.status
+                    };
+                    if !matches!(keep_status, WorkItemStatus::Completed | WorkItemStatus::Cancelled)
+                    {
+                        let _ = reg
+                            .sync_work_status(project_id, &item_id, keep_status, Some(note))
+                            .await;
+                    }
+                }
+            }
+        } else {
+            // Non-passing QA verdict (`issues_found` / `blocked`): leave coding work open for fix.
+            let note = format!(
+                "Human Trier QA [{verdict}]: {clean_summary}. Item remains open for follow-up."
+            );
+            let keep_status = if updated_item.status == WorkItemStatus::Active
+                && updated_item.assigned_thread_id.is_none()
+            {
+                WorkItemStatus::Queued
+            } else {
+                updated_item.status
+            };
+            if !matches!(keep_status, WorkItemStatus::Completed | WorkItemStatus::Cancelled) {
+                let _ = reg
+                    .sync_work_status(project_id, &item_id, keep_status, Some(note))
+                    .await;
+            }
+        }
     }
+    completed_ids
 }
 
 /// Format a deterministic, context-rich Feedback Packet Markdown document capturing everything the

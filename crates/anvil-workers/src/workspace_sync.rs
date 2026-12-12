@@ -11,8 +11,9 @@
 //!   tree (with ZERO WIP commits in `git log`) while preserving `.gitignore`d build caches
 //!   (`target/`, `node_modules/`, `DerivedData/`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use anvil_projects::{ProjectId, WorkerId};
 use anvil_protocol::{
@@ -22,6 +23,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -70,6 +72,12 @@ pub struct ExportedRepoBundle {
     pub skipped_up_to_date: bool,
     pub bundle_bytes: Vec<u8>,
     pub changed_files: Vec<String>,
+    /// Authoritative source `refs/heads/*` map (`branch -> commit_oid`) for ref preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_branch_refs: BTreeMap<String, String>,
+    /// Authoritative source `refs/tags/*` map (`tag -> object_oid`) for tag preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_tag_refs: BTreeMap<String, String>,
 }
 
 impl ExportedRepoBundle {
@@ -111,6 +119,12 @@ pub struct ApplyRepoBundleOptions {
     pub create_backup_ref: bool,
     #[serde(default)]
     pub skipped_up_to_date: bool,
+    /// Authoritative source `refs/heads/*` map (`branch -> commit_oid`) for ref preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_branch_refs: BTreeMap<String, String>,
+    /// Authoritative source `refs/tags/*` map (`tag -> object_oid`) for tag preflight even on 0-byte bundles (ANV-26).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_tag_refs: BTreeMap<String, String>,
 }
 
 /// Options controlling conflict handling for [`WorkspaceReplicationPort::replicate_workspace_with_options`].
@@ -368,9 +382,20 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let head_tree = if head_commit.is_some() {
+        git_ok(&p, &["rev-parse", "--verify", "HEAD^{tree}"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     let dirty_files = inspect_dirty_files(&p).await;
     let staged_files = inspect_staged_files(&p).await;
-    let has_staged_changes = !staged_files.is_empty();
+    let real_index = inspect_real_index_state(&p, head_tree.as_deref()).await;
+    let has_staged_changes = !staged_files.is_empty() || real_index.differs_from_head;
     let is_dirty = !dirty_files.is_empty() || has_staged_changes;
     let changed_files_count = dirty_files.len();
     let working_tree_oid = capture_working_tree_oid_readonly(&p, head_commit.is_some()).await.ok();
@@ -382,7 +407,7 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         &p,
         &[
             "for-each-ref",
-            "--format=%(refname) %(objectname)",
+            "--format=%(refname) %(objecttype) %(objectname)",
             "refs/heads",
             "refs/tags",
             "refs/anvil/sync",
@@ -395,6 +420,9 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
             let Some(refname) = parts.next() else {
                 continue;
             };
+            let Some(obj_type) = parts.next() else {
+                continue;
+            };
             let Some(oid) = parts.next() else {
                 continue;
             };
@@ -402,11 +430,9 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
                 if refname.starts_with("refs/anvil/sync/") {
                     latest_sync_commit = Some(oid.to_string());
                 }
-                // Only include commit objects as valid bundle exclusions
-                if git_ok(&p, &["cat-file", "-e", &format!("{oid}^{{commit}}")])
-                    .await
-                    .is_ok()
-                {
+                // Record commit OIDs AND annotated tag object OIDs so source knows which
+                // annotated tag objects already exist on destination (ANV-26).
+                if obj_type == "commit" || obj_type == "tag" {
                     known_set.insert(oid.to_string());
                 }
             }
@@ -594,15 +620,18 @@ pub async fn export_local_repo_bundle(
         }
     }
 
-    // Collect all refs + tip OIDs to include in the bundle.
+    // Collect all refs + tip OIDs + authoritative ref maps to include in the bundle (ANV-26).
     let mut bundle_refs: Vec<String> = Vec::new();
     let mut tip_oids: BTreeSet<String> = BTreeSet::new();
+    let mut source_branch_refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut source_tag_refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut annotated_tag_oids: BTreeSet<String> = BTreeSet::new();
 
     if let Ok(heads_raw) = git_ok(
         &repo_dir,
         &[
             "for-each-ref",
-            "--format=%(refname) %(objectname)",
+            "--format=%(refname) %(objecttype) %(objectname)",
             "refs/heads",
             "refs/tags",
         ],
@@ -611,10 +640,19 @@ pub async fn export_local_repo_bundle(
     {
         for line in heads_raw.lines() {
             let mut parts = line.split_whitespace();
-            if let (Some(r), Some(oid)) = (parts.next(), parts.next()) {
+            if let (Some(r), Some(obj_type), Some(oid)) = (parts.next(), parts.next(), parts.next())
+            {
                 bundle_refs.push(r.to_string());
                 if is_valid_oid(oid) {
                     tip_oids.insert(oid.to_string());
+                    if let Some(br) = r.strip_prefix("refs/heads/") {
+                        source_branch_refs.insert(br.to_string(), oid.to_string());
+                    } else if let Some(tag) = r.strip_prefix("refs/tags/") {
+                        source_tag_refs.insert(tag.to_string(), oid.to_string());
+                        if obj_type == "tag" {
+                            annotated_tag_oids.insert(oid.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -645,10 +683,14 @@ pub async fn export_local_repo_bundle(
             skipped_up_to_date: true,
             bundle_bytes: Vec::new(),
             changed_files,
+            source_branch_refs,
+            source_tag_refs,
         });
     }
 
-    // Fast-path: if target already holds every single tip commit we want to send, skip bundling (0 bytes)!
+    // Fast-path: if target already holds every single tip commit AND annotated tag object we want to send,
+    // skip bundling (0 bytes) while STILL returning authoritative source_branch_refs & source_tag_refs
+    // so destination can preflight/apply ref-only updates & catch ref collisions (ANV-26)!
     let exclude_set: BTreeSet<&str> = exclude_oids.iter().map(String::as_str).collect();
     if !tip_oids.is_empty() && tip_oids.iter().all(|oid| exclude_set.contains(oid.as_str())) {
         return Ok(ExportedRepoBundle {
@@ -664,20 +706,27 @@ pub async fn export_local_repo_bundle(
             skipped_up_to_date: true,
             bundle_bytes: Vec::new(),
             changed_files,
+            source_branch_refs,
+            source_tag_refs,
         });
     }
 
-    // Filter target's exclude_oids to commit objects actually present in our local object DB.
+    // Filter target's exclude_oids strictly to commit objects actually present in our local object DB.
     let mut valid_exclusions: Vec<String> = Vec::new();
     for oid in exclude_oids {
         if is_valid_oid(oid)
-            && git_ok(&repo_dir, &["cat-file", "-e", &format!("{oid}^{{commit}}")])
+            && git_ok(&repo_dir, &["cat-file", "-t", oid])
                 .await
-                .is_ok()
+                .map(|t| t.trim() == "commit")
+                .unwrap_or(false)
         {
             valid_exclusions.push(format!("^{oid}"));
         }
     }
+
+    let missing_annotated_tag = annotated_tag_oids
+        .iter()
+        .any(|oid| !exclude_set.contains(oid.as_str()));
 
     let tmp_bundle =
         std::env::temp_dir().join(format!("anvil-repo-{}.bundle", Uuid::new_v4().simple()));
@@ -687,7 +736,7 @@ pub async fn export_local_repo_bundle(
     let mut skipped_up_to_date = false;
     let mut created_ok = false;
 
-    if !valid_exclusions.is_empty() {
+    if !valid_exclusions.is_empty() && !missing_annotated_tag {
         let mut args: Vec<String> = vec![
             "bundle".into(),
             "create".into(),
@@ -748,6 +797,8 @@ pub async fn export_local_repo_bundle(
         skipped_up_to_date,
         bundle_bytes,
         changed_files,
+        source_branch_refs,
+        source_tag_refs,
     })
 }
 
@@ -924,7 +975,15 @@ pub async fn apply_local_repo_bundle_with_options(
     } else {
         Vec::new()
     };
-    let target_has_staged_changes = !target_staged_before.is_empty();
+    // ANV-25: Inspect and compare the REAL Git index separately from HEAD and working disk!
+    let target_real_index_before = if target_existed_git {
+        inspect_real_index_state(&repo_dir, target_head_tree_before.as_deref()).await
+    } else {
+        RealIndexState::default()
+    };
+    let target_has_unmerged = !target_real_index_before.unmerged_paths.is_empty();
+    let target_has_staged_changes =
+        !target_staged_before.is_empty() || target_real_index_before.differs_from_head;
     let target_tree_before = if target_existed_git {
         capture_working_tree_oid_readonly(&repo_dir, target_head_before.is_some())
             .await
@@ -1017,30 +1076,91 @@ pub async fn apply_local_repo_bundle_with_options(
         None
     };
 
-    // Inspect non-HEAD branches and tags in the fetched bundle BEFORE fast-pathing or mutating
-    // so local commits on non-HEAD branches or divergent local tags are never silently rewound (AA-001).
+    // Merge incoming ref manifest from both bundle refs AND explicit source ref maps so
+    // ref-only updates & collisions pointing to already-known commits are always preflighted (ANV-26).
+    let mut incoming_heads: BTreeMap<String, String> = BTreeMap::new();
+    for (br_name, oid) in &options.source_branch_refs {
+        if is_valid_oid(oid) {
+            incoming_heads.insert(br_name.clone(), oid.clone());
+        }
+    }
+    for (br_name, oid) in &fetched.heads {
+        if is_valid_oid(oid) {
+            incoming_heads.insert(br_name.clone(), oid.clone());
+        }
+    }
+    let mut incoming_tags: BTreeMap<String, String> = BTreeMap::new();
+    for (tag_name, oid) in &options.source_tag_refs {
+        if is_valid_oid(oid) {
+            incoming_tags.insert(tag_name.clone(), oid.clone());
+        }
+    }
+    for (tag_name, oid) in &fetched.tags {
+        if is_valid_oid(oid) {
+            incoming_tags.insert(tag_name.clone(), oid.clone());
+        }
+    }
+
+    // Collect existing destination branches & tags once for complete preflight + D/F collision checks (ANV-26).
+    let mut dest_existing_heads: BTreeMap<String, String> = BTreeMap::new();
+    let mut dest_existing_tags: BTreeMap<String, String> = BTreeMap::new();
+    if target_existed_git
+        && let Ok(raw) = git_ok(
+            &repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/tags",
+            ],
+        )
+        .await
+    {
+        for line in raw.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(r), Some(oid)) = (parts.next(), parts.next())
+                && is_valid_oid(oid)
+            {
+                if let Some(br) = r.strip_prefix("refs/heads/") {
+                    dest_existing_heads.insert(br.to_string(), oid.to_string());
+                } else if let Some(tag) = r.strip_prefix("refs/tags/") {
+                    dest_existing_tags.insert(tag.to_string(), oid.to_string());
+                }
+            }
+        }
+    }
+
+    // Preflight EVERY affected branch & tag BEFORE fast-pathing or mutating ANY ref so local commits
+    // on inactive branches (including target_branch when HEAD is elsewhere!) or changed lightweight /
+    // annotated tags are never silently moved (ANV-26).
     let mut diverged_other_branches: Vec<(String, String, String, usize)> = Vec::new();
     let mut diverged_tags: Vec<(String, String, String)> = Vec::new();
+    let mut df_ref_collisions: Vec<(String, String)> = Vec::new();
     let mut other_refs_need_update = false;
     if target_existed_git {
-        for (br_name, incoming_oid) in &fetched.heads {
-            if target_branch.as_deref() == Some(br_name.as_str()) {
+        for (br_name, incoming_oid) in &incoming_heads {
+            // Check D/F ref collision against existing destination branches (e.g. `foo` vs `foo/bar`).
+            for existing_br in dest_existing_heads.keys() {
+                if refs_have_df_collision(existing_br, br_name) {
+                    df_ref_collisions.push((
+                        format!("refs/heads/{br_name}"),
+                        format!("refs/heads/{existing_br}"),
+                    ));
+                }
+            }
+            // Only skip HEAD's currently checked-out branch when it equals target_branch (handled by HEAD check below).
+            // If destination HEAD is on a DIFFERENT branch or detached, `refs/heads/{target_branch}` MUST be preflighted!
+            let is_currently_checked_out_target = target_branch.as_deref() == Some(br_name.as_str())
+                && target_branch_before.as_deref() == Some(br_name.as_str());
+            if is_currently_checked_out_target {
                 continue;
             }
-            let existing_oid = git_ok(
-                &repo_dir,
-                &["rev-parse", "--verify", &format!("refs/heads/{br_name}^{{commit}}")],
-            )
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| is_valid_oid(s));
-            match existing_oid {
-                Some(dest_oid) if dest_oid == *incoming_oid => {}
+            match dest_existing_heads.get(br_name) {
+                Some(dest_oid) if dest_oid == incoming_oid => {}
                 Some(dest_oid) => {
                     let is_ff = git_ok(
                         &repo_dir,
-                        &["merge-base", "--is-ancestor", &dest_oid, incoming_oid],
+                        &["merge-base", "--is-ancestor", dest_oid, incoming_oid],
                     )
                     .await
                     .is_ok();
@@ -1062,7 +1182,7 @@ pub async fn apply_local_repo_bundle_with_options(
                         .unwrap_or(1);
                         diverged_other_branches.push((
                             br_name.clone(),
-                            dest_oid,
+                            dest_oid.clone(),
                             incoming_oid.clone(),
                             ahead,
                         ));
@@ -1073,19 +1193,19 @@ pub async fn apply_local_repo_bundle_with_options(
                 }
             }
         }
-        for (tag_name, incoming_oid) in &fetched.tags {
-            let existing_oid = git_ok(
-                &repo_dir,
-                &["rev-parse", "--verify", &format!("refs/tags/{tag_name}")],
-            )
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| is_valid_oid(s));
-            match existing_oid {
-                Some(dest_oid) if dest_oid == *incoming_oid => {}
+        for (tag_name, incoming_oid) in &incoming_tags {
+            for existing_tag in dest_existing_tags.keys() {
+                if refs_have_df_collision(existing_tag, tag_name) {
+                    df_ref_collisions.push((
+                        format!("refs/tags/{tag_name}"),
+                        format!("refs/tags/{existing_tag}"),
+                    ));
+                }
+            }
+            match dest_existing_tags.get(tag_name) {
+                Some(dest_oid) if dest_oid == incoming_oid => {}
                 Some(dest_oid) => {
-                    diverged_tags.push((tag_name.clone(), dest_oid, incoming_oid.clone()));
+                    diverged_tags.push((tag_name.clone(), dest_oid.clone(), incoming_oid.clone()));
                 }
                 None => {
                     other_refs_need_update = true;
@@ -1100,6 +1220,7 @@ pub async fn apply_local_repo_bundle_with_options(
         && target_head_before.is_none()
         && target_dirty_before.is_empty()
         && !target_has_staged_changes
+        && !target_has_unmerged
         && (target_branch.is_none() || target_branch_before == target_branch)
     {
         cleanup_incoming_refs(&repo_dir).await;
@@ -1122,9 +1243,11 @@ pub async fn apply_local_repo_bundle_with_options(
     if target_existed_git
         && !empty_repo
         && !target_has_staged_changes
+        && !target_has_unmerged
         && !other_refs_need_update
         && diverged_other_branches.is_empty()
         && diverged_tags.is_empty()
+        && df_ref_collisions.is_empty()
         && target_head_before == target_head_oid
         && desired_source_tree_oid.is_some()
         && target_tree_before == desired_source_tree_oid
@@ -1146,19 +1269,16 @@ pub async fn apply_local_repo_bundle_with_options(
     }
 
     // Divergence & destination-only change protection (unless operator explicitly approved overwrite).
-    if target_existed_git && !options.force_overwrite {
-        // 1. Detect destination-only commits (target HEAD is not an ancestor of incoming HEAD).
-        let mut destination_commits_ahead: usize = 0;
-        let mut target_strictly_behind = false;
+    let mut head_commits_ahead: usize = 0;
+    if target_existed_git {
+        // Compute HEAD divergence (used both for conflict detection and branch backup on force-overwrite).
         match (&target_head_before, &target_head_oid) {
             (Some(th), Some(sh)) if th != sh => {
                 let is_ancestor = git_ok(&repo_dir, &["merge-base", "--is-ancestor", th, sh])
                     .await
                     .is_ok();
-                if is_ancestor {
-                    target_strictly_behind = true;
-                } else {
-                    destination_commits_ahead = git_ok(
+                if !is_ancestor {
+                    head_commits_ahead = git_ok(
                         &repo_dir,
                         &["rev-list", "--count", &format!("{sh}..{th}")],
                     )
@@ -1170,24 +1290,36 @@ pub async fn apply_local_repo_bundle_with_options(
                 }
             }
             (Some(_), None) => {
-                // Destination has commits while source is unborn/empty.
-                destination_commits_ahead = 1;
+                head_commits_ahead = 1;
             }
             _ => {}
         }
+    }
+
+    if target_existed_git && !options.force_overwrite {
+        // 1. Detect destination-only commits (target HEAD is not an ancestor of incoming HEAD).
+        let mut destination_commits_ahead: usize = head_commits_ahead;
+        let target_strictly_behind = match (&target_head_before, &target_head_oid) {
+            (Some(th), Some(sh)) if th != sh && head_commits_ahead == 0 => true,
+            _ => false,
+        };
 
         for (_, _, _, ahead) in &diverged_other_branches {
             destination_commits_ahead = destination_commits_ahead.saturating_add(*ahead);
         }
 
-        // 2. Detect destination-only working-tree modifications, staged index edits, untracked files, or deletions.
+        // 2. Detect destination-only working-tree modifications, staged index edits, unmerged entries, untracked files, or deletions.
         let target_is_dirty = !target_dirty_before.is_empty()
             || (target_head_tree_before.is_some()
                 && target_tree_before.is_some()
                 && target_tree_before != target_head_tree_before);
 
         let mut target_matches_known_sync_baseline = false;
-        if target_is_dirty && !target_has_staged_changes && let Some(ref t_tree) = target_tree_before {
+        if target_is_dirty
+            && !target_has_staged_changes
+            && !target_has_unmerged
+            && let Some(ref t_tree) = target_tree_before
+        {
             if desired_source_tree_oid.as_deref() == Some(t_tree.as_str()) {
                 target_matches_known_sync_baseline = true;
             } else if options.baseline_tree_oid.as_deref() == Some(t_tree.as_str())
@@ -1206,12 +1338,14 @@ pub async fn apply_local_repo_bundle_with_options(
             }
         }
 
-        let has_dest_only_worktree_edits =
-            target_has_staged_changes || (target_is_dirty && !target_matches_known_sync_baseline);
+        let has_dest_only_worktree_edits = target_has_staged_changes
+            || target_has_unmerged
+            || (target_is_dirty && !target_matches_known_sync_baseline);
 
         if destination_commits_ahead > 0
             || has_dest_only_worktree_edits
             || !diverged_tags.is_empty()
+            || !df_ref_collisions.is_empty()
         {
             let mut conflict_files: Vec<WorkspaceSyncConflictFileDto> = Vec::new();
             let mut seen_paths: BTreeSet<String> = BTreeSet::new();
@@ -1221,27 +1355,70 @@ pub async fn apply_local_repo_bundle_with_options(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            let dirty_status_by_path: BTreeMap<String, String> = target_dirty_before
+                .iter()
+                .map(|d| (d.path.clone(), d.status.clone()))
+                .collect();
+
+            for up in &target_real_index_before.unmerged_paths {
+                if seen_paths.insert(up.clone()) {
+                    conflict_files.push(WorkspaceSyncConflictFileDto {
+                        path: up.clone(),
+                        conflict_kind: "destination_unmerged".to_string(),
+                        source_status: source_changed_set
+                            .contains(up)
+                            .then(|| "modified".to_string()),
+                        target_status: Some("unmerged".to_string()),
+                    });
+                }
+            }
 
             for sf in &target_staged_before {
-                let conflict_kind = if source_changed_set.contains(&sf.path) {
+                let conflict_kind = if sf.status == "unmerged" {
+                    "destination_unmerged".to_string()
+                } else if source_changed_set.contains(&sf.path) {
                     "both_modified".to_string()
                 } else {
                     "destination_staged".to_string()
                 };
                 if seen_paths.insert(sf.path.clone()) {
+                    let target_status = if sf.status == "unmerged" {
+                        "unmerged".to_string()
+                    } else if let Some(unstaged_st) = dirty_status_by_path.get(&sf.path)
+                        && unstaged_st != "unmerged"
+                    {
+                        format!("staged_{}, unstaged_{}", sf.status, unstaged_st)
+                    } else {
+                        format!("staged_{}", sf.status)
+                    };
                     conflict_files.push(WorkspaceSyncConflictFileDto {
                         path: sf.path.clone(),
                         conflict_kind,
                         source_status: source_changed_set
                             .contains(&sf.path)
                             .then(|| "modified".to_string()),
-                        target_status: Some(format!("staged_{}", sf.status)),
+                        target_status: Some(target_status),
                     });
                 }
             }
 
+            if target_real_index_before.differs_from_head
+                && target_staged_before.is_empty()
+                && !target_has_unmerged
+                && seen_paths.insert(".git/index".to_string())
+            {
+                conflict_files.push(WorkspaceSyncConflictFileDto {
+                    path: ".git/index".to_string(),
+                    conflict_kind: "destination_staged".to_string(),
+                    source_status: None,
+                    target_status: Some("staged_index_modified".to_string()),
+                });
+            }
+
             for df in &target_dirty_before {
-                let conflict_kind = if source_changed_set.contains(&df.path) {
+                let conflict_kind = if df.status == "unmerged" {
+                    "destination_unmerged".to_string()
+                } else if source_changed_set.contains(&df.path) {
                     "both_modified".to_string()
                 } else {
                     match df.status.as_str() {
@@ -1262,10 +1439,10 @@ pub async fn apply_local_repo_bundle_with_options(
                 }
             }
 
-            if destination_commits_ahead > 0
+            if head_commits_ahead > 0
                 && let (Some(th), Some(sh)) = (&target_head_before, &target_head_oid)
                 && let Ok(diff_out) =
-                    git_ok(&repo_dir, &["diff", "--name-status", &format!("{sh}..{th}")]).await
+                    git_ok(&repo_dir, &["-c", "core.quotepath=false", "diff", "--name-status", &format!("{sh}..{th}")]).await
             {
                 for line in diff_out.lines() {
                     let mut parts = line.split('\t');
@@ -1305,12 +1482,32 @@ pub async fn apply_local_repo_bundle_with_options(
                     });
                 }
             }
+            for (incoming_ref, existing_ref) in &df_ref_collisions {
+                if seen_paths.insert(incoming_ref.clone()) {
+                    conflict_files.push(WorkspaceSyncConflictFileDto {
+                        path: incoming_ref.clone(),
+                        conflict_kind: if incoming_ref.starts_with("refs/tags/") {
+                            "tag_diverged".to_string()
+                        } else {
+                            "branch_diverged".to_string()
+                        },
+                        source_status: Some("ref_name_collision".to_string()),
+                        target_status: Some(format!("collides_with_{existing_ref}")),
+                    });
+                }
+            }
 
             let mut reasons = Vec::new();
+            if target_has_unmerged {
+                reasons.push(format!(
+                    "destination has {} unmerged conflict path(s) in git index",
+                    target_real_index_before.unmerged_paths.len()
+                ));
+            }
             if target_has_staged_changes {
                 reasons.push(format!(
                     "destination has {} staged index change(s) not present in source",
-                    target_staged_before.len()
+                    target_staged_before.len().max(1)
                 ));
             }
             if target_is_dirty && !target_matches_known_sync_baseline {
@@ -1339,6 +1536,14 @@ pub async fn apply_local_repo_bundle_with_options(
                     .collect::<Vec<_>>()
                     .join(", ");
                 reasons.push(format!("local tag(s) diverged: {names}"));
+            }
+            if !df_ref_collisions.is_empty() {
+                let names = df_ref_collisions
+                    .iter()
+                    .map(|(a, b)| format!("{a} vs {b}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                reasons.push(format!("ref namespace collision(s): {names}"));
             }
             if options.skipped_up_to_date && bundle_bytes.is_empty() {
                 reasons.push(
@@ -1408,58 +1613,143 @@ pub async fn apply_local_repo_bundle_with_options(
         });
     }
 
-    // Optional recovery backup ref BEFORE applying an explicit force-overwrite on a divergent repo.
+    // Optional recovery backup BEFORE applying an explicit force-overwrite on a divergent repo.
+    // ANV-25: Preserves BOTH the unstaged working tree (`<backup_ref>`) AND the exact staged Git index
+    // (`<backup_ref>-index`, plus `<backup_ref>-unmerged` for unmerged stages).
+    // ANV-26: Preserves EVERY diverged/overwritten local branch (`<backup_ref>-refs/heads/<br>`) and
+    // lightweight/annotated tag (`<backup_ref>-refs/tags/<tag>`) so full ref recovery is guaranteed!
     let mut backup_ref: Option<String> = None;
-    if target_existed_git
-        && options.force_overwrite
-        && options.create_backup_ref
-        && let Some(ref t_tree) = target_tree_before
-    {
-        if let Ok(backup_oid) =
-            create_sync_snapshot_commit(&repo_dir, t_tree, target_head_before.as_deref()).await
+    if target_existed_git && options.force_overwrite && options.create_backup_ref {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base_ref = format!(
+            "refs/anvil/backup/{}-{}",
+            Utc::now().format("%Y%m%dT%H%M%SZ"),
+            short_id
+        );
+        let mut backup_updates: Vec<(String, String)> = Vec::new();
+        let mut index_backup_oid: Option<String> = None;
+
+        if (target_has_staged_changes
+            || target_real_index_before.index_tree_oid != target_tree_before)
+            && let Some(ref idx_tree) = target_real_index_before.index_tree_oid
         {
-            let short_id = &Uuid::new_v4().simple().to_string()[..8];
-            let ref_name = format!(
-                "refs/anvil/backup/{}-{}",
-                Utc::now().format("%Y%m%dT%H%M%SZ"),
-                short_id
-            );
-            if git_ok(&repo_dir, &["update-ref", &ref_name, &backup_oid])
-                .await
-                .is_ok()
+            let mut idx_parents: Vec<&str> = Vec::new();
+            if let Some(ref h) = target_head_before {
+                idx_parents.push(h.as_str());
+            }
+            if let Ok(idx_oid) = create_sync_snapshot_commit_with_parents(
+                &repo_dir,
+                idx_tree,
+                &idx_parents,
+                "anvil:backup-staged-index",
+            )
+            .await
             {
-                backup_ref = Some(ref_name);
+                backup_updates.push((format!("{base_ref}-index"), idx_oid.clone()));
+                index_backup_oid = Some(idx_oid);
+            }
+        }
+
+        if target_has_unmerged
+            && let Ok(Some(unmerged_oid)) =
+                create_unmerged_stages_backup_commit(&repo_dir, target_head_before.as_deref()).await
+        {
+            backup_updates.push((format!("{base_ref}-unmerged"), unmerged_oid));
+        }
+
+        if let Some(ref t_tree) = target_tree_before {
+            let mut wt_parents: Vec<&str> = Vec::new();
+            if let Some(ref h) = target_head_before {
+                wt_parents.push(h.as_str());
+            }
+            if let Some(ref idx_oid) = index_backup_oid {
+                wt_parents.push(idx_oid.as_str());
+            }
+            if let Ok(backup_oid) = create_sync_snapshot_commit_with_parents(
+                &repo_dir,
+                t_tree,
+                &wt_parents,
+                "anvil:backup-working-tree",
+            )
+            .await
+            {
+                backup_updates.push((base_ref.clone(), backup_oid));
+            }
+        }
+
+        // ANV-26: Save diverged/overwritten branches and tags under `<base_ref>-refs/...`.
+        if head_commits_ahead > 0
+            && let (Some(br), Some(h_oid)) = (&target_branch_before, &target_head_before)
+        {
+            backup_updates.push((format!("{base_ref}-refs/heads/{br}"), h_oid.clone()));
+        }
+        for (br_name, dest_oid, _, _) in &diverged_other_branches {
+            backup_updates.push((
+                format!("{base_ref}-refs/heads/{br_name}"),
+                dest_oid.clone(),
+            ));
+        }
+        for (tag_name, dest_oid, _) in &diverged_tags {
+            backup_updates.push((
+                format!("{base_ref}-refs/tags/{tag_name}"),
+                dest_oid.clone(),
+            ));
+        }
+
+        if !backup_updates.is_empty()
+            && apply_atomic_ref_updates(&repo_dir, &backup_updates, &[]).await.is_ok()
+        {
+            backup_ref = Some(base_ref);
+        }
+    }
+
+    // Remove any D/F-colliding destination refs ONLY after explicit force_overwrite + backup succeeded.
+    let mut refs_to_delete: Vec<String> = Vec::new();
+    if options.force_overwrite && !df_ref_collisions.is_empty() {
+        for (_, existing_ref) in &df_ref_collisions {
+            if !refs_to_delete.contains(existing_ref) {
+                refs_to_delete.push(existing_ref.clone());
             }
         }
     }
 
-    // Safe to promote incoming tags and sync refs now that conflict checks passed!
-    for (tag_name, oid) in &fetched.tags {
-        let _ = git_ok(&repo_dir, &["update-ref", &format!("refs/tags/{tag_name}"), oid]).await;
-    }
-    for (orig_sync_ref, oid) in &fetched.sync_refs {
-        let _ = git_ok(&repo_dir, &["update-ref", orig_sync_ref, oid]).await;
-    }
-
     // Checkout target branch at exact HEAD commit (or prepare unborn branch), preserving
     // `.gitignore`d build caches (`target/`, `node_modules/`) while cleaning stale untracked files.
+    let checkout_branch_opt = target_head_oid
+        .as_ref()
+        .map(|_| target_branch.as_deref().unwrap_or("main").to_string());
+
+    // Build ONE atomic `git update-ref --stdin` transaction for all tags, sync refs, and non-HEAD branches (ANV-26).
+    let mut ref_updates: Vec<(String, String)> = Vec::new();
+    for (tag_name, oid) in &incoming_tags {
+        if git_ok(&repo_dir, &["cat-file", "-e", oid]).await.is_ok() {
+            ref_updates.push((format!("refs/tags/{tag_name}"), oid.clone()));
+        }
+    }
+    for (orig_sync_ref, oid) in &fetched.sync_refs {
+        if git_ok(&repo_dir, &["cat-file", "-e", oid]).await.is_ok() {
+            ref_updates.push((orig_sync_ref.clone(), oid.clone()));
+        }
+    }
+    for (br_name, oid) in &incoming_heads {
+        if checkout_branch_opt.as_deref() != Some(br_name.as_str())
+            && git_ok(&repo_dir, &["cat-file", "-e", oid]).await.is_ok()
+        {
+            ref_updates.push((format!("refs/heads/{br_name}"), oid.clone()));
+        }
+    }
+
+    if !ref_updates.is_empty() || !refs_to_delete.is_empty() {
+        apply_atomic_ref_updates(&repo_dir, &ref_updates, &refs_to_delete).await?;
+    }
+
     if let Some(ref head_oid) = target_head_oid {
-        let checkout_branch = target_branch.as_deref().unwrap_or("main");
+        let checkout_branch = checkout_branch_opt.as_deref().unwrap_or("main");
         git_ok(
             &repo_dir,
             &["checkout", "-f", "-B", checkout_branch, head_oid],
         )
         .await?;
-        // Update all OTHER local branches fetched from the bundle cleanly.
-        for (br_name, oid) in &fetched.heads {
-            if br_name != checkout_branch {
-                let _ = git_ok(
-                    &repo_dir,
-                    &["update-ref", &format!("refs/heads/{br_name}"), oid],
-                )
-                .await;
-            }
-        }
         // Clean stale non-ignored untracked files from any previous sync (keeps gitignored caches!).
         let _ = git_ok(&repo_dir, &["clean", "-fd"]).await;
     } else {
@@ -1635,8 +1925,204 @@ async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Resu
     Ok(result)
 }
 
+#[derive(Debug, Clone, Default)]
+struct RealIndexState {
+    index_tree_oid: Option<String>,
+    unmerged_paths: Vec<String>,
+    differs_from_head: bool,
+}
+
+/// Inspect the REAL `.git/index` separately from `HEAD` and the working tree on disk (ANV-25).
+/// Never mutates `.git/index` or the working tree (`git ls-files --unmerged` and `git write-tree`
+/// only read the index and hash its exact tree object).
+async fn inspect_real_index_state(
+    repo_dir: &Path,
+    head_tree_oid: Option<&str>,
+) -> RealIndexState {
+    let mut unmerged_set: BTreeSet<String> = BTreeSet::new();
+    if let Ok(raw) = git_ok(repo_dir, &["-c", "core.quotepath=false", "ls-files", "--unmerged"]).await
+    {
+        for line in raw.lines() {
+            if let Some((_, path)) = line.split_once('\t') {
+                let trimmed = path.trim().trim_matches('"');
+                if !trimmed.is_empty() {
+                    unmerged_set.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+    let unmerged_paths: Vec<String> = unmerged_set.into_iter().collect();
+    if !unmerged_paths.is_empty() {
+        return RealIndexState {
+            index_tree_oid: None,
+            unmerged_paths,
+            differs_from_head: true,
+        };
+    }
+
+    let index_tree_oid = git_ok(repo_dir, &["write-tree"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_oid(s));
+
+    let differs_from_head = match (index_tree_oid.as_deref(), head_tree_oid) {
+        (Some(idx), Some(head)) => idx != head,
+        (Some(idx), None) => idx != EMPTY_GIT_TREE_OID,
+        (None, _) => false,
+    };
+
+    RealIndexState {
+        index_tree_oid,
+        unmerged_paths,
+        differs_from_head,
+    }
+}
+
+fn is_unmerged_xy(xy: &str) -> bool {
+    matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
+}
+
+/// Returns true if two ref short-names (e.g. `foo` and `foo/bar`) collide in Git's file/directory
+/// ref namespace.
+fn refs_have_df_collision(a: &str, b: &str) -> bool {
+    if a == b || a.is_empty() || b.is_empty() {
+        return false;
+    }
+    (a.len() < b.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'/')
+        || (b.len() < a.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/')
+}
+
+/// Atomically apply ref updates and deletions in ONE `git update-ref --stdin` transaction (ANV-26).
+async fn apply_atomic_ref_updates(
+    repo_dir: &Path,
+    updates: &[(String, String)],
+    deletes: &[String],
+) -> Result<()> {
+    if updates.is_empty() && deletes.is_empty() {
+        return Ok(());
+    }
+    let mut script = String::from("start\n");
+    for refname in deletes {
+        script.push_str(&format!("delete {refname}\n"));
+    }
+    for (refname, oid) in updates {
+        script.push_str(&format!("update {refname} {oid}\n"));
+    }
+    script.push_str("commit\n");
+
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes()).await?;
+        stdin.shutdown().await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(WorkerError::Process(format!(
+            "atomic git update-ref --stdin failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Capture stage 1/2/3 blobs of unmerged index entries into a recoverable backup commit (ANV-25).
+async fn create_unmerged_stages_backup_commit(
+    repo_dir: &Path,
+    parent_commit: Option<&str>,
+) -> Result<Option<String>> {
+    let raw = git_ok(repo_dir, &["-c", "core.quotepath=false", "ls-files", "--unmerged"]).await?;
+    let mut entries: Vec<(String, String, String, String)> = Vec::new();
+    for line in raw.lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(oid), Some(stage)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if is_valid_oid(oid) {
+            entries.push((
+                mode.to_string(),
+                oid.to_string(),
+                stage.to_string(),
+                path.trim().trim_matches('"').to_string(),
+            ));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    let tmp_index =
+        std::env::temp_dir().join(format!("anvil-unmerged-idx-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_file(&tmp_index);
+
+    for (mode, oid, stage, path) in &entries {
+        let backup_path = format!("stage-{stage}/{path}");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("{mode},{oid},{backup_path}"),
+            ])
+            .output()
+            .await?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&tmp_index);
+            return Err(WorkerError::Process(format!(
+                "git update-index failed for unmerged backup: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    }
+
+    let tree_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["write-tree"])
+        .output()
+        .await?;
+    let _ = std::fs::remove_file(&tmp_index);
+    if !tree_out.status.success() {
+        return Err(WorkerError::Process(format!(
+            "git write-tree failed for unmerged backup: {}",
+            String::from_utf8_lossy(&tree_out.stderr).trim()
+        )));
+    }
+    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    let parents: Vec<&str> = parent_commit.into_iter().collect();
+    let oid = create_sync_snapshot_commit_with_parents(
+        repo_dir,
+        &tree_oid,
+        &parents,
+        "anvil:backup-unmerged-stages",
+    )
+    .await?;
+    Ok(Some(oid))
+}
+
 async fn inspect_dirty_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
-    let Ok(raw) = git_ok(repo_dir, &["status", "--porcelain=v1", "-uall"]).await else {
+    let Ok(raw) = git_ok(
+        repo_dir,
+        &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+    )
+    .await
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1654,7 +2140,9 @@ async fn inspect_dirty_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
         if path.is_empty() {
             continue;
         }
-        let status = if xy == "??" {
+        let status = if is_unmerged_xy(xy) {
+            "unmerged"
+        } else if xy == "??" {
             "untracked"
         } else if xy.contains('D') {
             "deleted"
@@ -1674,7 +2162,12 @@ async fn inspect_dirty_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
 }
 
 async fn inspect_staged_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
-    let Ok(raw) = git_ok(repo_dir, &["status", "--porcelain=v1", "-uall"]).await else {
+    let Ok(raw) = git_ok(
+        repo_dir,
+        &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+    )
+    .await
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1682,9 +2175,10 @@ async fn inspect_staged_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
         if line.len() < 4 {
             continue;
         }
+        let xy = &line[..2];
         let bytes = line.as_bytes();
         let x = bytes[0] as char;
-        if x == ' ' || x == '?' || x == '!' {
+        if !is_unmerged_xy(xy) && (x == ' ' || x == '?' || x == '!') {
             continue;
         }
         let raw_path = line[3..].trim();
@@ -1696,13 +2190,17 @@ async fn inspect_staged_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
         if path.is_empty() {
             continue;
         }
-        let status = match x {
-            'A' => "added",
-            'D' => "deleted",
-            'R' => "renamed",
-            'C' => "copied",
-            'U' => "unmerged",
-            _ => "modified",
+        let status = if is_unmerged_xy(xy) {
+            "unmerged"
+        } else {
+            match x {
+                'A' => "added",
+                'D' => "deleted",
+                'R' => "renamed",
+                'C' => "copied",
+                'U' => "unmerged",
+                _ => "modified",
+            }
         };
         out.push(WorkspaceDirtyFile {
             path,
@@ -1911,6 +2409,17 @@ async fn create_sync_snapshot_commit(
     tree_oid: &str,
     parent_commit: Option<&str>,
 ) -> Result<String> {
+    let parents: Vec<&str> = parent_commit.into_iter().collect();
+    create_sync_snapshot_commit_with_parents(repo_dir, tree_oid, &parents, "anvil:sync-snapshot")
+        .await
+}
+
+async fn create_sync_snapshot_commit_with_parents(
+    repo_dir: &Path,
+    tree_oid: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo_dir)
@@ -1920,10 +2429,10 @@ async fn create_sync_snapshot_commit(
         .env("GIT_COMMITTER_EMAIL", "sync@anvil.local")
         .arg("commit-tree")
         .arg(tree_oid);
-    if let Some(parent) = parent_commit {
+    for parent in parents {
         cmd.arg("-p").arg(parent);
     }
-    cmd.arg("-m").arg("anvil:sync-snapshot");
+    cmd.arg("-m").arg(message);
 
     let out = cmd.output().await?;
     if !out.status.success() {
@@ -3002,5 +3511,595 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
         let _ = std::fs::remove_dir_all(&nongit_dst);
+    }
+
+    #[tokio::test]
+    async fn anv25_preserves_staged_content_when_working_file_matches_head_and_backs_up_both() {
+        let base = std::env::temp_dir().join(format!("anvil-anv25-{}", Uuid::new_v4().simple()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        git_ok(&src, &["init", "-b", "main"]).await.unwrap();
+        std::fs::write(src.join("README.md"), "# Minutejar\nbase line\n").unwrap();
+        std::fs::write(src.join("partial.txt"), "base\n").unwrap();
+        std::fs::write(src.join("to_remove.txt"), "keep on disk\n").unwrap();
+        git_commit_all(&src, "initial").await;
+
+        // Initial clean sync into disposable destination
+        let exp0 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &[], true)
+            .await
+            .unwrap();
+        let app0 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp0.branch.as_deref(),
+            exp0.head_commit.as_deref(),
+            exp0.sync_ref.as_deref(),
+            exp0.sync_commit.as_deref(),
+            exp0.has_dirty_snapshot,
+            exp0.empty_repo,
+            &exp0.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp0.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(app0.conflict.is_none());
+
+        // Step 1-2: Append marker to README.md, stage it, save index blob ID, then restore ONLY working file from HEAD.
+        std::fs::write(
+            dst.join("README.md"),
+            "# Minutejar\nbase line\nstaged-marker\n",
+        )
+        .unwrap();
+        git_ok(&dst, &["add", "README.md"]).await.unwrap();
+        let staged_readme_blob = git_ok(&dst, &["rev-parse", ":README.md"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(&dst, &["restore", "--worktree", "--source=HEAD", "README.md"])
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.join("README.md")).unwrap(),
+            "# Minutejar\nbase line\n"
+        );
+        let status_before = git_ok(&dst, &["status", "--porcelain=v1"]).await.unwrap();
+        assert!(
+            status_before.contains("MM README.md"),
+            "expected MM README.md, got: {status_before}"
+        );
+
+        // Step 3: Sync once WITHOUT source changes (no-op) -> must preserve staged blob, working file, and status.
+        let st1 = inspect_local_repo_state(&dst.to_string_lossy())
+            .await
+            .unwrap();
+        let exp1 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &st1.known_oids, true)
+            .await
+            .unwrap();
+        assert!(exp1.skipped_up_to_date);
+        let app1 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp1.branch.as_deref(),
+            exp1.head_commit.as_deref(),
+            exp1.sync_ref.as_deref(),
+            exp1.sync_commit.as_deref(),
+            exp1.has_dirty_snapshot,
+            exp1.empty_repo,
+            &exp1.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp1.working_tree_oid.clone(),
+                baseline_head: app0.head_commit.clone(),
+                baseline_tree_oid: app0.working_tree_oid.clone(),
+                skipped_up_to_date: exp1.skipped_up_to_date,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(app1.skipped_no_op, "no-op sync must not mutate replica");
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", ":README.md"])
+                .await
+                .unwrap()
+                .trim(),
+            staged_readme_blob
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("README.md")).unwrap(),
+            "# Minutejar\nbase line\n"
+        );
+        assert_eq!(
+            git_ok(&dst, &["status", "--porcelain=v1"]).await.unwrap(),
+            status_before
+        );
+
+        // Also add a partially staged file and a staged delete (git rm --cached) on dst.
+        std::fs::write(dst.join("partial.txt"), "base\nstaged-only\n").unwrap();
+        git_ok(&dst, &["add", "partial.txt"]).await.unwrap();
+        let staged_partial_blob = git_ok(&dst, &["rev-parse", ":partial.txt"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(dst.join("partial.txt"), "base\nunstaged-disk\n").unwrap();
+        git_ok(&dst, &["rm", "--cached", "to_remove.txt"])
+            .await
+            .unwrap();
+
+        let status_all_before = git_ok(&dst, &["status", "--porcelain=v1"]).await.unwrap();
+
+        // Step 4: Commit ONLY .gitignore change on source and sync -> must report conflict BEFORE mutation.
+        std::fs::write(src.join(".gitignore"), "*.log\n").unwrap();
+        git_commit_all(&src, "add gitignore").await;
+
+        let st2 = inspect_local_repo_state(&dst.to_string_lossy())
+            .await
+            .unwrap();
+        let exp2 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &st2.known_oids, true)
+            .await
+            .unwrap();
+        let app2 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp2.branch.as_deref(),
+            exp2.head_commit.as_deref(),
+            exp2.sync_ref.as_deref(),
+            exp2.sync_commit.as_deref(),
+            exp2.has_dirty_snapshot,
+            exp2.empty_repo,
+            &exp2.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp2.working_tree_oid.clone(),
+                baseline_head: app0.head_commit.clone(),
+                baseline_tree_oid: app0.working_tree_oid.clone(),
+                skipped_up_to_date: exp2.skipped_up_to_date,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            app2.conflict.is_some(),
+            "ANV-25: incoming .gitignore commit must conflict rather than clobber staged index"
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", ":README.md"])
+                .await
+                .unwrap()
+                .trim(),
+            staged_readme_blob
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", ":partial.txt"])
+                .await
+                .unwrap()
+                .trim(),
+            staged_partial_blob
+        );
+        assert_eq!(
+            git_ok(&dst, &["status", "--porcelain=v1"]).await.unwrap(),
+            status_all_before
+        );
+
+        // Step 5: Backup & apply MUST preserve BOTH staged index versions AND unstaged working tree versions!
+        let app_backup = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp2.branch.as_deref(),
+            exp2.head_commit.as_deref(),
+            exp2.sync_ref.as_deref(),
+            exp2.sync_commit.as_deref(),
+            exp2.has_dirty_snapshot,
+            exp2.empty_repo,
+            &exp2.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp2.working_tree_oid.clone(),
+                baseline_head: app0.head_commit.clone(),
+                baseline_tree_oid: app0.working_tree_oid.clone(),
+                force_overwrite: true,
+                create_backup_ref: true,
+                skipped_up_to_date: exp2.skipped_up_to_date,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let backup_ref = app_backup
+            .backup_ref
+            .expect("ANV-25: backup_ref must be created");
+        // Unstaged working tree in main backup_ref:
+        assert_eq!(
+            git_ok(&dst, &["show", &format!("{backup_ref}:README.md")])
+                .await
+                .unwrap(),
+            "# Minutejar\nbase line\n"
+        );
+        assert_eq!(
+            git_ok(&dst, &["show", &format!("{backup_ref}:partial.txt")])
+                .await
+                .unwrap(),
+            "base\nunstaged-disk\n"
+        );
+        assert_eq!(
+            git_ok(&dst, &["show", &format!("{backup_ref}:to_remove.txt")])
+                .await
+                .unwrap(),
+            "keep on disk\n"
+        );
+        // Staged index tree in `<backup_ref>-index`:
+        let index_backup_ref = format!("{backup_ref}-index");
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", &format!("{index_backup_ref}:README.md")])
+                .await
+                .unwrap()
+                .trim(),
+            staged_readme_blob,
+            "ANV-25: backup must preserve exact staged README.md blob"
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", &format!("{index_backup_ref}:partial.txt")])
+                .await
+                .unwrap()
+                .trim(),
+            staged_partial_blob,
+            "ANV-25: backup must preserve exact staged partial.txt blob"
+        );
+        assert!(
+            git_ok(
+                &dst,
+                &["rev-parse", "--verify", &format!("{index_backup_ref}:to_remove.txt")]
+            )
+            .await
+            .is_err(),
+            "ANV-25: staged delete must be absent from index backup tree"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn anv26_protects_local_branches_and_tags_atomically_and_backs_up_overwritten_refs() {
+        let base = std::env::temp_dir().join(format!("anvil-anv26-{}", Uuid::new_v4().simple()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        git_ok(&src, &["init", "-b", "main"]).await.unwrap();
+        std::fs::write(src.join("app.txt"), "v1\n").unwrap();
+        git_commit_all(&src, "v1").await;
+        git_ok(&src, &["branch", "ff_branch"]).await.unwrap();
+
+        // Sync initial state to dst
+        let exp0 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &[], true)
+            .await
+            .unwrap();
+        let app0 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp0.branch.as_deref(),
+            exp0.head_commit.as_deref(),
+            exp0.sync_ref.as_deref(),
+            exp0.sync_commit.as_deref(),
+            exp0.has_dirty_snapshot,
+            exp0.empty_repo,
+            &exp0.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp0.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(app0.conflict.is_none());
+
+        // On dst: create a destination-only commit on inactive branch `side`, plus lightweight tag `v-light` and annotated tag `v-ann`.
+        let main_br = app0.branch.clone().unwrap();
+        git_ok(&dst, &["checkout", "-b", "side"]).await.unwrap();
+        std::fs::write(dst.join("side.txt"), "dest-side\n").unwrap();
+        git_commit_all(&dst, "dest side commit").await;
+        let dst_side_oid = git_ok(&dst, &["rev-parse", "refs/heads/side"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(&dst, &["tag", "v-light", &dst_side_oid]).await.unwrap();
+        let mut tag_cmd = Command::new("git");
+        tag_cmd
+            .arg("-C")
+            .arg(&dst)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@anvil.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@anvil.local")
+            .args(["tag", "-a", "v-ann", "-m", "dest annotated", &dst_side_oid]);
+        assert!(tag_cmd.output().await.unwrap().status.success());
+        let dst_ann_oid = git_ok(&dst, &["rev-parse", "refs/tags/v-ann"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(&dst, &["checkout", &main_br]).await.unwrap();
+
+        // On src: advance main AND advance ff_branch (fast-forwardable!) AND create colliding side/v-light/v-ann pointing elsewhere.
+        std::fs::write(src.join("app.txt"), "v2\n").unwrap();
+        git_commit_all(&src, "v2 on main").await;
+        let src_main_oid = git_ok(&src, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(&src, &["branch", "-f", "ff_branch", &src_main_oid])
+            .await
+            .unwrap();
+        git_ok(&src, &["branch", "-f", "side", &src_main_oid])
+            .await
+            .unwrap();
+        git_ok(&src, &["tag", "v-light", &src_main_oid]).await.unwrap();
+        let mut src_tag_cmd = Command::new("git");
+        src_tag_cmd
+            .arg("-C")
+            .arg(&src)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@anvil.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@anvil.local")
+            .args(["tag", "-a", "v-ann", "-m", "src annotated", &src_main_oid]);
+        assert!(src_tag_cmd.output().await.unwrap().status.success());
+
+        // Snapshot ALL destination refs + HEAD before refusal.
+        let refs_before = git_ok(
+            &dst,
+            &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"],
+        )
+        .await
+        .unwrap();
+        let head_before = git_ok(&dst, &["rev-parse", "HEAD"]).await.unwrap();
+
+        let st1 = inspect_local_repo_state(&dst.to_string_lossy())
+            .await
+            .unwrap();
+        let exp1 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &st1.known_oids, true)
+            .await
+            .unwrap();
+        let app1 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp1.branch.as_deref(),
+            exp1.head_commit.as_deref(),
+            exp1.sync_ref.as_deref(),
+            exp1.sync_commit.as_deref(),
+            exp1.has_dirty_snapshot,
+            exp1.empty_repo,
+            &exp1.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp1.working_tree_oid.clone(),
+                baseline_head: app0.head_commit.clone(),
+                baseline_tree_oid: app0.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            app1.conflict.is_some(),
+            "ANV-26: divergent branch and tags must conflict before mutating any ref"
+        );
+        // Atomic refusal: EVERY ref and HEAD on dst must be 100% identical before & after!
+        assert_eq!(
+            git_ok(
+                &dst,
+                &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"],
+            )
+            .await
+            .unwrap(),
+            refs_before,
+            "ANV-26: one collision cannot leave partially applied refs (e.g. ff_branch)"
+        );
+        assert_eq!(git_ok(&dst, &["rev-parse", "HEAD"]).await.unwrap(), head_before);
+
+        // Backup & apply MUST back up overwritten branches & tags so they can be recovered!
+        let app_backup = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp1.branch.as_deref(),
+            exp1.head_commit.as_deref(),
+            exp1.sync_ref.as_deref(),
+            exp1.sync_commit.as_deref(),
+            exp1.has_dirty_snapshot,
+            exp1.empty_repo,
+            &exp1.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp1.working_tree_oid.clone(),
+                baseline_head: app0.head_commit.clone(),
+                baseline_tree_oid: app0.working_tree_oid.clone(),
+                force_overwrite: true,
+                create_backup_ref: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let backup_ref = app_backup
+            .backup_ref
+            .expect("ANV-26: backup_ref must be created");
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", &format!("{backup_ref}-refs/heads/side")])
+                .await
+                .unwrap()
+                .trim(),
+            dst_side_oid,
+            "ANV-26: backup must preserve overwritten divergent branch ref"
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", &format!("{backup_ref}-refs/tags/v-light")])
+                .await
+                .unwrap()
+                .trim(),
+            dst_side_oid,
+            "ANV-26: backup must preserve overwritten lightweight tag ref"
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", &format!("{backup_ref}-refs/tags/v-ann")])
+                .await
+                .unwrap()
+                .trim(),
+            dst_ann_oid,
+            "ANV-26: backup must preserve overwritten annotated tag ref"
+        );
+
+        // Also verify zero-new-commit ref-only update (e.g. source moves lightweight tag `v-light` to an existing commit)
+        // when dst already has the commit OID in known_oids!
+        let v1_oid = app0.head_commit.clone().unwrap();
+        git_ok(&src, &["tag", "-f", "v-light", &v1_oid]).await.unwrap();
+        let st2 = inspect_local_repo_state(&dst.to_string_lossy())
+            .await
+            .unwrap();
+        let exp2 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &st2.known_oids, true)
+            .await
+            .unwrap();
+        let app2 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp2.branch.as_deref(),
+            exp2.head_commit.as_deref(),
+            exp2.sync_ref.as_deref(),
+            exp2.sync_commit.as_deref(),
+            exp2.has_dirty_snapshot,
+            exp2.empty_repo,
+            &exp2.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp2.working_tree_oid.clone(),
+                baseline_head: app_backup.head_commit.clone(),
+                baseline_tree_oid: app_backup.working_tree_oid.clone(),
+                skipped_up_to_date: exp2.skipped_up_to_date,
+                source_branch_refs: exp2.source_branch_refs.clone(),
+                source_tag_refs: exp2.source_tag_refs.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            app2.conflict.is_some(),
+            "ANV-26: tag collision pointing to an already-known commit must STILL be detected"
+        );
+
+        // Verify ordinary clean fast-forward + new lightweight & annotated tags apply cleanly!
+        git_ok(&src, &["tag", "-f", "v-light", &src_main_oid]).await.unwrap();
+        std::fs::write(src.join("app.txt"), "v3\n").unwrap();
+        git_commit_all(&src, "v3 on main").await;
+        let src_v3_oid = git_ok(&src, &["rev-parse", "HEAD"]).await.unwrap().trim().to_string();
+        git_ok(&src, &["branch", "-f", "ff_branch", &src_v3_oid]).await.unwrap();
+        git_ok(&src, &["tag", "v-new-light", &src_v3_oid]).await.unwrap();
+        let mut new_ann_cmd = Command::new("git");
+        new_ann_cmd
+            .arg("-C")
+            .arg(&src)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@anvil.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@anvil.local")
+            .args(["tag", "-a", "v-new-ann", "-m", "new annotated on v3", &src_v3_oid]);
+        assert!(new_ann_cmd.output().await.unwrap().status.success());
+        let src_new_ann_oid = git_ok(&src, &["rev-parse", "refs/tags/v-new-ann"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let st3 = inspect_local_repo_state(&dst.to_string_lossy()).await.unwrap();
+        let exp3 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &st3.known_oids, true)
+            .await
+            .unwrap();
+        let app3 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp3.branch.as_deref(),
+            exp3.head_commit.as_deref(),
+            exp3.sync_ref.as_deref(),
+            exp3.sync_commit.as_deref(),
+            exp3.has_dirty_snapshot,
+            exp3.empty_repo,
+            &exp3.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp3.working_tree_oid.clone(),
+                baseline_head: app_backup.head_commit.clone(),
+                baseline_tree_oid: app_backup.working_tree_oid.clone(),
+                skipped_up_to_date: exp3.skipped_up_to_date,
+                source_branch_refs: exp3.source_branch_refs.clone(),
+                source_tag_refs: exp3.source_tag_refs.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            app3.conflict.is_none(),
+            "ANV-26: clean fast-forward + new tags must succeed: {:?}",
+            app3.conflict
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", "refs/heads/ff_branch"]).await.unwrap().trim(),
+            src_v3_oid
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", "refs/tags/v-new-light"]).await.unwrap().trim(),
+            src_v3_oid
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", "refs/tags/v-new-ann"]).await.unwrap().trim(),
+            src_new_ann_oid
+        );
+
+        // Verify destination checked out on DIFFERENT branch (`other`) still protects diverged inactive `refs/heads/main`!
+        git_ok(&dst, &["checkout", "-b", "other"]).await.unwrap();
+        git_ok(&dst, &["checkout", &main_br]).await.unwrap();
+        std::fs::write(dst.join("local_main.txt"), "only on dst main\n").unwrap();
+        git_commit_all(&dst, "dst-only main commit").await;
+        let dst_main_diverged = git_ok(&dst, &["rev-parse", &format!("refs/heads/{main_br}")])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(&dst, &["checkout", "other"]).await.unwrap();
+        // Now dst HEAD is on `other` (which IS an ancestor of src's new main commit!),
+        // while inactive `refs/heads/main` has a destination-only commit!
+        std::fs::write(src.join("app.txt"), "v4\n").unwrap();
+        git_commit_all(&src, "v4 on main").await;
+        let st4 = inspect_local_repo_state(&dst.to_string_lossy()).await.unwrap();
+        let exp4 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &st4.known_oids, true)
+            .await
+            .unwrap();
+        let app4 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp4.branch.as_deref(),
+            exp4.head_commit.as_deref(),
+            exp4.sync_ref.as_deref(),
+            exp4.sync_commit.as_deref(),
+            exp4.has_dirty_snapshot,
+            exp4.empty_repo,
+            &exp4.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp4.working_tree_oid.clone(),
+                baseline_head: app3.head_commit.clone(),
+                baseline_tree_oid: app3.working_tree_oid.clone(),
+                skipped_up_to_date: exp4.skipped_up_to_date,
+                source_branch_refs: exp4.source_branch_refs.clone(),
+                source_tag_refs: exp4.source_tag_refs.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            app4.conflict.is_some(),
+            "ANV-26: diverged inactive target_branch must conflict even when dst HEAD is on another branch"
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", &format!("refs/heads/{main_br}")])
+                .await
+                .unwrap()
+                .trim(),
+            dst_main_diverged
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

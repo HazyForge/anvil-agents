@@ -2945,6 +2945,11 @@ fn default_pi_property_never_fabricates_phantom_second_bay_when_codex_leases_fir
         ownership: "managed".into(),
         status: "busy".into(),
         active_tool: None,
+        active_turn_id: None,
+        backoff_reason: None,
+        backoff_attempt: None,
+        backoff_max_attempts: None,
+        backoff_next_retry_at: None,
         rolling_summary: String::new(),
     });
     assert_eq!(count_bays(&engine.render_scene()), 1);
@@ -4672,6 +4677,11 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
         ownership: "managed".into(),
         status: "idle".into(),
         active_tool: None,
+        active_turn_id: None,
+        backoff_reason: None,
+        backoff_attempt: None,
+        backoff_max_attempts: None,
+        backoff_next_retry_at: None,
         rolling_summary: String::new(),
     });
     engine.apply(anvil_iso::VizEvent::BuilderThreadUpdated {
@@ -4686,6 +4696,11 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
         ownership: "managed".into(),
         status: "idle".into(),
         active_tool: None,
+        active_turn_id: None,
+        backoff_reason: None,
+        backoff_attempt: None,
+        backoff_max_attempts: None,
+        backoff_next_retry_at: None,
         rolling_summary: String::new(),
     });
 
@@ -4965,6 +4980,11 @@ fn multi_node_project_renders_equivalent_platform_islands_with_mounted_workers_a
             ownership: "managed".into(),
             status: "busy".into(),
             active_tool: Some("edit".into()),
+            active_turn_id: None,
+            backoff_reason: None,
+            backoff_attempt: None,
+            backoff_max_attempts: None,
+            backoff_next_retry_at: None,
             rolling_summary: "Editing engine on Arch".into(),
         }
     );
@@ -5254,6 +5274,7 @@ fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
         self_mem_pct: Some(58),
         self_disk_pct: Some(61),
         self_active_builders: 1,
+        self_active_builders_known: Some(true),
         self_waiting_agents: 2,
         self_pressure_level: Some("elevated".into()),
         self_availability_label: Some("Available (1 active)".into()),
@@ -5271,6 +5292,7 @@ fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
             mem_pct: Some(30),
             disk_pct: Some(40),
             active_builders: 0,
+            active_builders_known: Some(true),
             waiting_agents: 0,
             pressure_level: Some("healthy".into()),
             availability_label: Some("Idle · ready now".into()),

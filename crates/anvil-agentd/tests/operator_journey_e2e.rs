@@ -302,6 +302,8 @@ impl WorkerHarnessAdapter for JourneyWorkerAdapter {
             rolling_summary: String::new(),
             last_reasoning_summary: None,
             last_assistant_text: None,
+            active_turn_id: None,
+            provider_backoff: None,
             updated_at: Utc::now(),
         }))
     }
@@ -329,6 +331,8 @@ impl WorkerHarnessAdapter for JourneyWorkerAdapter {
                 rolling_summary: String::new(),
                 last_reasoning_summary: None,
                 last_assistant_text: None,
+                active_turn_id: None,
+                provider_backoff: None,
                 updated_at: Utc::now(),
             })
             .collect()

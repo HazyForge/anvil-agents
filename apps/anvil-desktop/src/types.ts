@@ -473,8 +473,13 @@ export interface NodeResourceSnapshot {
   disk_path: string;
   disk_total_gib: number;
   disk_used_gib: number;
+  disk_available_gib?: number;
   disk_used_percent: number;
+  disk_available_percent?: number;
+  disk_actual_used_percent?: number | null;
+  disk_reserved_bytes?: number;
   active_builders: number;
+  active_builders_known?: boolean;
   active_harnesses: string[];
   sampled_at: string;
   error?: string | null;

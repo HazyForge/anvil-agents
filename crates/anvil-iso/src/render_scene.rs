@@ -8552,6 +8552,7 @@ impl IsoSceneEngine {
             mem_pct: Option<u32>,
             disk_pct: Option<u32>,
             active_builders: usize,
+            active_builders_known: bool,
             waiting_agents: usize,
             pressure_level: Option<&'a str>,
             availability_label: Option<&'a str>,
@@ -8578,6 +8579,7 @@ impl IsoSceneEngine {
             mem_pct: topo.self_mem_pct,
             disk_pct: topo.self_disk_pct,
             active_builders: topo.self_active_builders,
+            active_builders_known: topo.self_active_builders_known.unwrap_or(true),
             waiting_agents: topo.self_waiting_agents,
             pressure_level: topo.self_pressure_level.as_deref(),
             availability_label: topo.self_availability_label.as_deref(),
@@ -8610,6 +8612,7 @@ impl IsoSceneEngine {
                 mem_pct: p.mem_pct,
                 disk_pct: p.disk_pct,
                 active_builders: p.active_builders,
+                active_builders_known: p.active_builders_known.unwrap_or(p.online),
                 waiting_agents: p.waiting_agents,
                 pressure_level: p.pressure_level.as_deref(),
                 availability_label: p.availability_label.as_deref(),
@@ -8863,7 +8866,11 @@ impl IsoSceneEngine {
             }
             bay_fields.push((
                 "Agents".into(),
-                format!("{} active · {} waiting", bay.active_builders, bay.waiting_agents),
+                if bay.active_builders_known {
+                    format!("{} active · {} waiting", bay.active_builders, bay.waiting_agents)
+                } else {
+                    format!("telemetry unavailable · {} waiting", bay.waiting_agents)
+                },
             ));
             if let Some(avail) = bay.availability_label {
                 bay_fields.push(("Availability".into(), avail.to_string()));
@@ -9036,10 +9043,15 @@ impl IsoSceneEngine {
                     Some("elevated") => ("#fef3c7", "#92400e"),
                     _ => ("#dcfce7", "#166534"),
                 };
-                let badge_text = if let Some(avail) = bay.availability_label {
-                    format!("{} act · {} wait · {}", bay.active_builders, bay.waiting_agents, avail)
+                let act_str = if bay.active_builders_known {
+                    format!("{} act", bay.active_builders)
                 } else {
-                    format!("{} act · {} wait", bay.active_builders, bay.waiting_agents)
+                    "act n/a".to_string()
+                };
+                let badge_text = if let Some(avail) = bay.availability_label {
+                    format!("{act_str} · {} wait · {avail}", bay.waiting_agents)
+                } else {
+                    format!("{act_str} · {} wait", bay.waiting_agents)
                 };
                 primitives.push(RenderPrimitive::IsoBadge {
                     id: format!("cluster_node_cap_badge_{idx}"),

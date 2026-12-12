@@ -1119,6 +1119,8 @@ async fn builder_runtime_error_updates_tracked_thread_and_wakes_pm_once_for_dupl
                 ownership: ThreadOwnership::Managed,
                 status: ThreadStatus::Busy,
                 active_tool: None,
+                active_turn_id: None,
+                provider_backoff: None,
                 cursor: 0,
                 rolling_summary: String::new(),
                 active_work_ids: Vec::new(),
@@ -4303,6 +4305,360 @@ async fn aa012_and_aa013_compact_pm_context_token_separation_and_zero_llm_fast_f
         .collect();
     assert_eq!(open_leases.len(), 1);
     assert_eq!(open_leases[0].claimed_work_ids, vec![w3.id.clone()]);
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn anv31_anv32_anv33_qa_evidence_gate_conflict_wire_contract_and_backoff_lifecycle() {
+    use std::sync::Arc;
+    use anvil_projects::{
+        HarnessKind, NewWorkItem, Project, ProjectId, ProviderBackoffState, ThreadStatus,
+        TrackedThread, WorkDeliveryKind, WorkVerificationEvidence, WorkerId, WorkspaceBinding,
+    };
+    use anvil_protocol::{ClientRequest, WorkspaceSyncResolution};
+    use anvil_runtime::human_trier::record_trier_outcome_on_linked_work_items;
+    use anvil_workers::{
+        CanonicalThreadEvent, HarnessCapabilities, WorkspaceCheckResult, WorkspaceEvidence,
+    };
+
+    // --- ANV-32: Verify all 4 Studio conflict resolution wire names decode cleanly ---
+    for (wire, expected) in [
+        (r#""keep_destination""#, WorkspaceSyncResolution::KeepDestination),
+        (r#""backup_target_and_apply_source""#, WorkspaceSyncResolution::BackupTargetAndApplySource),
+        (r#""overwrite_target_with_source""#, WorkspaceSyncResolution::OverwriteTargetWithSource),
+        (r#""sync_destination_to_source""#, WorkspaceSyncResolution::SyncDestinationToSource),
+    ] {
+        let parsed: WorkspaceSyncResolution =
+            serde_json::from_str(wire).expect("resolution wire value must decode");
+        assert_eq!(parsed, expected);
+    }
+
+    let dir = temp_dir("anv31-32-33");
+    let rt = AnvilRuntime::start(test_config(Some(dir.clone()), "node-ubuntu-31"))
+        .await
+        .expect("start runtime");
+
+    let pid = ProjectId::new("stockroom");
+    rt.registry()
+        .register_project(Project::new("stockroom", "Stockroom").with_summary("Inventory service"))
+        .await
+        .unwrap();
+
+    struct BackoffMockAdapter {
+        wid: WorkerId,
+        ev_tx: tokio::sync::broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: tokio::sync::broadcast::Sender<anvil_workers::RawHarnessEmit>,
+    }
+    #[async_trait::async_trait]
+    impl anvil_workers::WorkerHarnessAdapter for BackoffMockAdapter {
+        fn worker_id(&self) -> &WorkerId { &self.wid }
+        fn harness_kind(&self) -> HarnessKind { HarnessKind::Codex }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "gpt-5.4-codex".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _p: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("main".into()), git_remote: None })
+        }
+        async fn inspect_workspace_diff(&self, p: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: p.into(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("main".into()),
+                head_commit: None,
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, p: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(p.to_string()).with_git_verified(true))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+        async fn configure_launch_scope(&self, _: &ProjectId, _: anvil_workers::BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+        async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<anvil_workers::ExternalSessionSummary>> { Ok(vec![]) }
+        async fn ensure_managed_thread(&self, p: &ProjectId, b: &WorkspaceBinding, m: &str) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread::new_managed("thr-codex-backoff", p.clone(), self.wid.clone(), HarnessKind::Codex, b.path.clone(), m.to_string()))
+        }
+        async fn dispatch(&self, _: &ProjectId, _: anvil_workers::DispatchMode, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+        async fn respond_to_user_input(&self, _: &ProjectId, _: &str, _: anvil_workers::BuilderUserInputResolution) -> anvil_workers::Result<()> { Ok(()) }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<anvil_workers::ThreadSnapshot>> { Ok(None) }
+        async fn list_active_snapshots(&self) -> Vec<anvil_workers::ThreadSnapshot> { vec![] }
+        async fn take_delta_since_last_check(&self, _: &ProjectId) -> anvil_workers::Result<Option<(String, anvil_workers::ThreadSnapshot)>> { Ok(None) }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<CanonicalThreadEvent> { self.ev_tx.subscribe() }
+        fn subscribe_raw(&self) -> tokio::sync::broadcast::Receiver<anvil_workers::RawHarnessEmit> { self.raw_tx.subscribe() }
+    }
+    let (mock_ev_tx, _) = tokio::sync::broadcast::channel(32);
+    let (mock_raw_tx, _) = tokio::sync::broadcast::channel(32);
+    rt.workers()
+        .register(Arc::new(BackoffMockAdapter {
+            wid: WorkerId::local(),
+            ev_tx: mock_ev_tx.clone(),
+            raw_tx: mock_raw_tx,
+        }))
+        .await;
+
+    // --- ANV-31: Stockroom permanent test request vs QA-only request ---
+    let wi_coding = rt
+        .registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new(
+                "Add permanent Stockroom concurrency test",
+                "Add a permanent Stockroom test with 20 duplicate receipts and 64 competing holds in server.test.mjs",
+            ),
+        )
+        .await
+        .unwrap();
+    let wi_qa = rt
+        .registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::human_trier_review(
+                "QA smoke check live Stockroom UI",
+                "Exercise live Stockroom endpoints without code changes",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wi_coding.delivery_kind, WorkDeliveryKind::Implementation);
+    assert_eq!(wi_qa.delivery_kind, WorkDeliveryKind::QaOnly);
+
+    // Human Trier runs transient scenario once (`looks_good`) on BOTH items:
+    // - wi_qa (`QaOnly`) MUST complete cleanly without code changes
+    // - wi_coding (`Implementation`, 0 modified files) MUST stay OPEN with `human_trier` QA evidence attached!
+    let completed = record_trier_outcome_on_linked_work_items(
+        &rt,
+        &pid,
+        &[wi_coding.id.to_string(), wi_qa.id.to_string()],
+        "trier-pkt-stockroom-1",
+        "looks_good",
+        "Ran 20 duplicate receipts and 64 competing holds transiently against live server.",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(completed, vec![wi_qa.id.to_string()], "ANV-31: only QA-only item may close without code delivery");
+
+    let coding_after_qa = rt
+        .get_work_item_detail("stockroom", wi_coding.id.as_str())
+        .await
+        .expect("detail");
+    assert_ne!(coding_after_qa.status, "completed", "ANV-31: coding item must remain OPEN after transient QA");
+    assert_eq!(coding_after_qa.delivery_kind, "implementation");
+    assert!(!coding_after_qa.has_implementation_evidence);
+    assert!(
+        coding_after_qa
+            .verification_evidence
+            .iter()
+            .any(|e| e.kind == "human_trier" && e.status == "passed"),
+        "ANV-31: ANV-23 human_trier observation evidence must be recorded"
+    );
+
+    let qa_after = rt
+        .get_work_item_detail("stockroom", wi_qa.id.as_str())
+        .await
+        .expect("qa detail");
+    assert_eq!(qa_after.status, "completed", "ANV-31: QA-only request must still complete without code changes");
+    assert_eq!(qa_after.delivery_kind, "qa_only");
+
+    // Now deliver the permanent test file + passing test suite evidence -> coding item can complete!
+    let _ = rt
+        .registry()
+        .update_work_assignment(
+            &pid,
+            &wi_coding.id,
+            None,
+            Some("thr-codex-1".into()),
+            None,
+            vec!["server.test.mjs".to_string()],
+        )
+        .await
+        .unwrap();
+    let mut suite_ev = WorkVerificationEvidence::new(
+        "test_output",
+        "Stockroom node --test suite (6/6 passed)",
+        "Verified 6th test covering 20 duplicate receipts and 64 competing holds",
+        "passed",
+    );
+    suite_ev.command = Some("node --test server.test.mjs".into());
+    suite_ev.exit_code = Some(0);
+    let _ = rt
+        .registry()
+        .record_verification_evidence(&pid, &wi_coding.id, suite_ev)
+        .await
+        .unwrap();
+
+    let completed_after_delivery = record_trier_outcome_on_linked_work_items(
+        &rt,
+        &pid,
+        &[wi_coding.id.to_string()],
+        "trier-pkt-stockroom-2",
+        "looks_good",
+        "Verified delivered 6th test in server.test.mjs.",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(completed_after_delivery, vec![wi_coding.id.to_string()]);
+    let coding_done = rt
+        .get_work_item_detail("stockroom", wi_coding.id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(coding_done.status, "completed");
+    assert!(coding_done.has_implementation_evidence);
+
+    // --- ANV-33: Provider backoff Waiting state -> Resume -> Abort -> Exhausted Error ---
+    let mut thread = TrackedThread::new_managed(
+        "thr-codex-backoff",
+        pid.clone(),
+        WorkerId::new("node-ubuntu-31"),
+        HarnessKind::Codex,
+        "/tmp/stockroom",
+        "gpt-5.4-codex",
+    );
+    thread.requested_model = Some("gpt-5.4-codex".into());
+    thread.status = ThreadStatus::Busy;
+    thread.active_turn_id = Some("turn-429".into());
+    rt.registry().upsert_thread(thread).await.unwrap();
+
+    // Inject provider backoff directly through the worker event bridge (simulated 429 retry, 145s delay)
+    let backoff = ProviderBackoffState {
+        reason: "exceeded retry limit, last status: 429 Too Many Requests".into(),
+        attempt: Some(1),
+        max_attempts: Some(5),
+        retry_delay_ms: Some(145_000),
+        next_retry_at: Some(chrono::Utc::now() + chrono::Duration::seconds(145)),
+        updated_at: chrono::Utc::now(),
+    };
+    let _ = mock_ev_tx.send(CanonicalThreadEvent::ProviderBackoff {
+        project_id: pid.clone(),
+        thread_id: "thr-codex-backoff".into(),
+        backoff: backoff.clone(),
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let threads_wait = rt.registry().list_threads(&pid).await.unwrap();
+    let tw = threads_wait
+        .iter()
+        .find(|t| t.thread_id == "thr-codex-backoff")
+        .expect("thread exists");
+    assert_eq!(tw.status, ThreadStatus::Waiting, "ANV-33: status must be Waiting, not Busy/RUN");
+    assert_eq!(tw.model, "gpt-5.4-codex", "ANV-33: retry must preserve selected model");
+    let b = tw.provider_backoff.as_ref().expect("backoff state persisted");
+    assert!(b.reason.contains("429"));
+    assert_eq!(b.attempt, Some(1));
+    assert_eq!(b.max_attempts, Some(5));
+    assert!(b.next_retry_at.is_some());
+
+    // Resume after backoff clears -> returns to Busy cleanly
+    let _ = mock_ev_tx.send(CanonicalThreadEvent::ProviderBackoffCleared {
+        project_id: pid.clone(),
+        thread_id: "thr-codex-backoff".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let t_resumed = rt
+        .registry()
+        .list_threads(&pid)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.thread_id == "thr-codex-backoff")
+        .unwrap();
+    assert_eq!(t_resumed.status, ThreadStatus::Busy);
+    assert!(t_resumed.provider_backoff.is_none());
+
+    // Enter backoff with UNKNOWN delay, then abort via ClientRequest::AbortBuilder -> clears cleanly to Idle!
+    let unk_backoff = ProviderBackoffState {
+        reason: "Selected model is at capacity".into(),
+        attempt: Some(2),
+        max_attempts: Some(5),
+        retry_delay_ms: None,
+        next_retry_at: None,
+        updated_at: chrono::Utc::now(),
+    };
+    let _ = mock_ev_tx.send(CanonicalThreadEvent::ProviderBackoff {
+        project_id: pid.clone(),
+        thread_id: "thr-codex-backoff".into(),
+        backoff: unk_backoff,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let t_unk = rt
+        .registry()
+        .list_threads(&pid)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.thread_id == "thr-codex-backoff")
+        .unwrap();
+    assert_eq!(t_unk.status, ThreadStatus::Waiting);
+    assert!(t_unk.provider_backoff.as_ref().unwrap().next_retry_at.is_none());
+
+    let abort_frame = rt
+        .execute_request(
+            anvil_protocol::ClientRequestFrame {
+                request_id: "req-abort-wait".into(),
+                idempotency_key: None,
+                request: ClientRequest::AbortBuilder {
+                    project_id: "stockroom".into(),
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = abort_frame;
+    let t_aborted = rt
+        .registry()
+        .list_threads(&pid)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.thread_id == "thr-codex-backoff")
+        .unwrap();
+    assert_eq!(t_aborted.status, ThreadStatus::Idle, "ANV-33: cancellation during Waiting must transition to Idle");
+    assert!(t_aborted.provider_backoff.is_none());
+
+    // Exhausted retries -> Error clears provider_backoff
+    let _ = mock_ev_tx.send(CanonicalThreadEvent::ProviderBackoff {
+        project_id: pid.clone(),
+        thread_id: "thr-codex-backoff".into(),
+        backoff,
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = mock_ev_tx.send(CanonicalThreadEvent::Error {
+        project_id: pid.clone(),
+        thread_id: "thr-codex-backoff".into(),
+        message: "exceeded retry limit (5/5): 429 Too Many Requests".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let t_err = rt
+        .registry()
+        .list_threads(&pid)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.thread_id == "thr-codex-backoff")
+        .unwrap();
+    assert_eq!(t_err.status, ThreadStatus::Error);
+    assert!(t_err.provider_backoff.is_none());
 
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

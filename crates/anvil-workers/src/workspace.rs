@@ -89,7 +89,20 @@ pub async fn init_local_git_workspace(
     Ok(binding)
 }
 
+/// Special baseline marker indicating the repository was unborn (0 commits) at turn start.
+pub const UNBORN_BASELINE_MARKER: &str = "__anvil_unborn__";
+
 pub async fn inspect_local_workspace_diff(path: &str) -> Result<WorkspaceEvidence> {
+    inspect_local_workspace_diff_with_baseline(path, None).await
+}
+
+/// Inspect live git workspace changes (uncommitted tracked/staged/untracked PLUS committed changes
+/// since `baseline_commit` when provided, or all files in HEAD when `baseline_commit` is
+/// [`UNBORN_BASELINE_MARKER`]) so completed work items never miss committed files (Cross-Node #7).
+pub async fn inspect_local_workspace_diff_with_baseline(
+    path: &str,
+    baseline_commit: Option<&str>,
+) -> Result<WorkspaceEvidence> {
     let trimmed = path.trim();
     let p = PathBuf::from(trimmed);
     if !p.is_dir() {
@@ -135,12 +148,77 @@ pub async fn inspect_local_workspace_diff(path: &str) -> Result<WorkspaceEvidenc
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let status_short = run_git(&p, &["status", "--short", "--untracked-files=all"])
+    let head_full = run_git(&p, &["rev-parse", "--verify", "HEAD^{commit}"])
         .await
-        .unwrap_or_default()
-        .trim_end()
-        .to_string();
-    let changed_files = parse_git_status_changed_files(&status_short);
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let status_short = run_git(
+        &p,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--short",
+            "--untracked-files=all",
+        ],
+    )
+    .await
+    .unwrap_or_default()
+    .trim_end()
+    .to_string();
+    let mut changed_set: BTreeSet<String> = parse_git_status_changed_files(&status_short)
+        .into_iter()
+        .collect();
+
+    let mut committed_stat = String::new();
+    if let (Some(base_raw), Some(cur_full)) = (baseline_commit.map(str::trim), head_full.as_deref()) {
+        if base_raw == UNBORN_BASELINE_MARKER {
+            if let Ok(files_raw) =
+                run_git(&p, &["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "HEAD"])
+                    .await
+            {
+                for line in files_raw.lines() {
+                    let f = line.trim().trim_matches('"');
+                    if !f.is_empty() {
+                        changed_set.insert(f.to_string());
+                    }
+                }
+            }
+            committed_stat = run_git(&p, &["show", "--stat", "--format=", "HEAD"])
+                .await
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+        } else if !base_raw.is_empty()
+            && let Ok(base_full) =
+                run_git(&p, &["rev-parse", "--verify", &format!("{base_raw}^{{commit}}")]).await
+        {
+            let base_full = base_full.trim();
+            if !base_full.is_empty() && base_full != cur_full {
+                let range = format!("{base_full}..HEAD");
+                if let Ok(files_raw) = run_git(
+                    &p,
+                    &["-c", "core.quotepath=false", "diff", "--name-only", &range],
+                )
+                .await
+                {
+                    for line in files_raw.lines() {
+                        let f = line.trim().trim_matches('"');
+                        if !f.is_empty() {
+                            changed_set.insert(f.to_string());
+                        }
+                    }
+                }
+                committed_stat = run_git(&p, &["diff", "--stat", &range])
+                    .await
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+    let changed_files: Vec<String> = changed_set.into_iter().collect();
 
     let unstaged_stat = run_git(&p, &["diff", "--stat"])
         .await
@@ -152,12 +230,17 @@ pub async fn inspect_local_workspace_diff(path: &str) -> Result<WorkspaceEvidenc
         .unwrap_or_default()
         .trim()
         .to_string();
-    let diff_stat = match (unstaged_stat.is_empty(), staged_stat.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => unstaged_stat,
-        (true, false) => format!("[staged]\n{staged_stat}"),
-        (false, false) => format!("{unstaged_stat}\n[staged]\n{staged_stat}"),
-    };
+    let mut stat_parts: Vec<String> = Vec::new();
+    if !unstaged_stat.is_empty() {
+        stat_parts.push(unstaged_stat);
+    }
+    if !staged_stat.is_empty() {
+        stat_parts.push(format!("[staged]\n{staged_stat}"));
+    }
+    if !committed_stat.is_empty() {
+        stat_parts.push(format!("[committed]\n{committed_stat}"));
+    }
+    let diff_stat = stat_parts.join("\n");
 
     let recent_commits = run_git(&p, &["log", "-n", "5", "--oneline"])
         .await
@@ -185,7 +268,7 @@ pub async fn inspect_local_workspace_diff(path: &str) -> Result<WorkspaceEvidenc
     })
 }
 
-/// Captured workspace state for an execution checkpoint (`ANV-19`).
+/// Captured workspace state for an execution checkpoint (`ANV-19` / Cross-Node #1).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceCheckpointSnapshot {
     pub workspace_path: String,
@@ -197,7 +280,7 @@ pub struct WorkspaceCheckpointSnapshot {
     pub fingerprint: String,
 }
 
-/// Deterministic FNV-1a 64-bit hex fingerprint over git HEAD + dirty status + diff stat.
+/// Deterministic FNV-1a 64-bit hex fingerprint over git HEAD + working tree OID + status.
 fn fnv1a64_hex(data: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in data {
@@ -207,20 +290,64 @@ fn fnv1a64_hex(data: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+/// Non-destructively capture the full working tree (tracked + untracked non-ignored files) as a
+/// Git tree OID using a temporary `GIT_INDEX_FILE` so `HEAD`, `.git/index`, and disk are untouched.
+async fn capture_readonly_checkpoint_tree_oid(dir: &Path, has_head: bool) -> Option<String> {
+    let tmp_index = std::env::temp_dir().join(format!(
+        "anvil-cp-idx-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_file(&tmp_index);
+    if has_head {
+        let _ = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["read-tree", "HEAD"])
+            .output()
+            .await;
+    }
+    let add_ok = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["add", "-A"])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let tree_oid = if add_ok {
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["write-tree"])
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp_index);
+    tree_oid
+}
+
 async fn workspace_fingerprint_for_evidence(
     dir: &Path,
     evidence: &WorkspaceEvidence,
+    working_tree_oid: Option<&str>,
 ) -> String {
-    let diff_body = if evidence.exists && evidence.is_git_repo {
-        run_git(dir, &["diff", "HEAD"])
-            .await
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    if !evidence.exists || !evidence.is_git_repo {
+        return String::new();
+    }
+    let diff_body = run_git(dir, &["diff", "HEAD"]).await.unwrap_or_default();
     let payload = format!(
-        "head={}\nstatus={}\ndiff_stat={}\ndiff_body={}",
+        "head={}\ntree={}\nstatus={}\ndiff_stat={}\ndiff_body={}",
         evidence.head_commit.as_deref().unwrap_or("none"),
+        working_tree_oid.unwrap_or("none"),
         evidence.status_short,
         evidence.diff_stat,
         diff_body
@@ -228,22 +355,34 @@ async fn workspace_fingerprint_for_evidence(
     fnv1a64_hex(payload.as_bytes())
 }
 
-/// Compute a fast deterministic workspace state fingerprint (`HEAD` + `git status --short` + `git diff HEAD`)
-/// so checkpoint recovery can detect whether files changed or prior actions already succeeded (`ANV-19`).
-pub async fn compute_workspace_fingerprint(path: &str) -> Result<(Option<String>, Vec<String>, String)> {
+/// Compute a fast deterministic workspace state fingerprint (`HEAD` + full working-tree OID +
+/// `git status --short` + `git diff HEAD`) on the owning node (`ANV-19` / Cross-Node #1).
+/// Returns `(exists, is_git_repo, git_head, dirty_files, fingerprint)` where `fingerprint` is empty
+/// when the workspace directory is missing or not a git repository.
+pub async fn compute_workspace_fingerprint_detailed(
+    path: &str,
+) -> Result<(bool, bool, Option<String>, Vec<String>, String)> {
     let trimmed = path.trim();
     let p = PathBuf::from(trimmed);
     let evidence = inspect_local_workspace_diff(trimmed).await?;
-    let fp = workspace_fingerprint_for_evidence(&p, &evidence).await;
-    Ok((
-        evidence.head_commit,
-        evidence.changed_files,
-        fp,
-    ))
+    if !evidence.exists || !evidence.is_git_repo {
+        return Ok((evidence.exists, evidence.is_git_repo, None, Vec::new(), String::new()));
+    }
+    let tree_oid = capture_readonly_checkpoint_tree_oid(&p, evidence.head_commit.is_some()).await;
+    let fp = workspace_fingerprint_for_evidence(&p, &evidence, tree_oid.as_deref()).await;
+    Ok((true, true, evidence.head_commit, evidence.changed_files, fp))
 }
 
-/// Capture a non-destructive git checkpoint snapshot (HEAD, dirty files, fingerprint, and optional
-/// `refs/anvil/checkpoints/<id>` stash tree ref when dirty) without modifying the working tree (`ANV-19`).
+/// Compute a fast deterministic workspace state fingerprint (`HEAD` + `git status --short` + `git diff HEAD`)
+/// so checkpoint recovery can detect whether files changed or prior actions already succeeded (`ANV-19`).
+pub async fn compute_workspace_fingerprint(path: &str) -> Result<(Option<String>, Vec<String>, String)> {
+    let (_, _, head, dirty, fp) = compute_workspace_fingerprint_detailed(path).await?;
+    Ok((head, dirty, fp))
+}
+
+/// Capture a non-destructive git checkpoint snapshot (HEAD, dirty files, fingerprint, and
+/// `refs/anvil/checkpoints/<id>` capturing BOTH tracked edits AND untracked non-ignored files,
+/// including unborn repos) without modifying `HEAD`, `.git/index`, or the working tree (`ANV-19` / Cross-Node #1).
 pub async fn capture_local_workspace_checkpoint(
     path: &str,
     checkpoint_id: &str,
@@ -251,36 +390,81 @@ pub async fn capture_local_workspace_checkpoint(
     let trimmed = path.trim();
     let p = PathBuf::from(trimmed);
     let evidence = inspect_local_workspace_diff(trimmed).await?;
-    let fingerprint = workspace_fingerprint_for_evidence(&p, &evidence).await;
+    if !evidence.exists || !evidence.is_git_repo {
+        return Ok(WorkspaceCheckpointSnapshot {
+            workspace_path: trimmed.to_string(),
+            exists: evidence.exists,
+            is_git_repo: evidence.is_git_repo,
+            git_head: None,
+            git_checkpoint_ref: None,
+            dirty_files: Vec::new(),
+            fingerprint: String::new(),
+        });
+    }
+
+    let head_full = run_git(&p, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let tree_oid = capture_readonly_checkpoint_tree_oid(&p, head_full.is_some()).await;
+    let fingerprint = workspace_fingerprint_for_evidence(&p, &evidence, tree_oid.as_deref()).await;
     let mut git_checkpoint_ref = None;
-    if evidence.exists && evidence.is_git_repo {
-        let safe_id = sanitize_worktree_slug(checkpoint_id);
-        let ref_name = format!("refs/anvil/checkpoints/{safe_id}");
-        // Non-destructive `git stash create` writes a dangling commit of tracked dirty changes
-        // without touching HEAD or the working tree; pin it under `refs/anvil/checkpoints/*`.
-        let stash_oid = run_git(&p, &["stash", "create"])
+
+    let safe_id = sanitize_worktree_slug(checkpoint_id);
+    let ref_name = format!("refs/anvil/checkpoints/{safe_id}");
+    // Create a full non-destructive snapshot commit from the temp index tree (capturing tracked,
+    // staged, AND untracked non-ignored files even on unborn HEAD); if clean and matching HEAD,
+    // pin HEAD directly.
+    let head_tree = if head_full.is_some() {
+        run_git(&p, &["rev-parse", "--verify", "HEAD^{tree}"])
             .await
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let target_oid = match stash_oid {
-            Some(oid) => Some(oid),
-            None => run_git(&p, &["rev-parse", "HEAD"])
-                .await
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-        };
-        if let Some(oid) = target_oid
-            && run_git(&p, &["update-ref", &ref_name, &oid]).await.is_ok()
-        {
-            git_checkpoint_ref = Some(ref_name);
+    } else {
+        None
+    };
+    let target_oid = if evidence.changed_files.is_empty()
+        && head_full.is_some()
+        && head_tree.is_some()
+        && head_tree == tree_oid
+    {
+        head_full.clone()
+    } else if let Some(ref tree) = tree_oid {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(&p)
+            .env("GIT_AUTHOR_NAME", "Anvil Checkpoint")
+            .env("GIT_AUTHOR_EMAIL", "checkpoint@anvil.local")
+            .env("GIT_COMMITTER_NAME", "Anvil Checkpoint")
+            .env("GIT_COMMITTER_EMAIL", "checkpoint@anvil.local")
+            .arg("commit-tree")
+            .arg(tree);
+        if let Some(ref parent) = head_full {
+            cmd.arg("-p").arg(parent);
         }
+        cmd.arg("-m").arg(format!("anvil:checkpoint:{safe_id}"));
+        cmd.output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| head_full.clone())
+    } else {
+        head_full.clone()
+    };
+
+    if let Some(oid) = target_oid
+        && run_git(&p, &["update-ref", &ref_name, &oid]).await.is_ok()
+    {
+        git_checkpoint_ref = Some(ref_name);
     }
+
     Ok(WorkspaceCheckpointSnapshot {
         workspace_path: trimmed.to_string(),
-        exists: evidence.exists,
-        is_git_repo: evidence.is_git_repo,
+        exists: true,
+        is_git_repo: true,
         git_head: evidence.head_commit,
         git_checkpoint_ref,
         dirty_files: evidence.changed_files,

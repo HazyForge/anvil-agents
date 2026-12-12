@@ -2539,6 +2539,38 @@ impl DaemonStore {
         })
     }
 
+    pub fn list_all_execution_spans(&self) -> Result<Vec<ExecutionSpanDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT span_json FROM execution_spans ORDER BY started_at ASC")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&row.map_err(sqlite_err)?)
+                {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn count_execution_spans_for_project(&self, project_id: &str) -> Result<usize> {
+        self.with_conn(|conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM execution_spans WHERE project_id = ?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            Ok(count.max(0) as usize)
+        })
+    }
+
     pub fn upsert_execution_checkpoint(&self, cp: &ExecutionCheckpointDto) -> Result<()> {
         let json = serde_json::to_string(cp)?;
         let created = format_ts(&cp.created_at);
@@ -2725,6 +2757,146 @@ impl DaemonStore {
                         out.push(c);
                     }
                 }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn replace_workspace_sync_conflicts(
+        &self,
+        conflicts: &[anvil_protocol::WorkspaceSyncConflictDto],
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            tx.execute("DELETE FROM workspace_sync_conflicts", [])
+                .map_err(sqlite_err)?;
+            for conflict in conflicts {
+                let json = serde_json::to_string(conflict)?;
+                let detected = format_ts(&conflict.detected_at);
+                tx.execute(
+                    "INSERT INTO workspace_sync_conflicts (
+                        conflict_id, project_id, detected_at, conflict_json
+                     ) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        &conflict.conflict_id,
+                        &conflict.project_id,
+                        &detected,
+                        &json
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    /// Rebuild the open workspace sync conflict set deterministically from durable
+    /// `workspace_sync_conflict_detected` and `workspace_sync_conflict_resolved` events in
+    /// `daemon_events` by `conflict_id` (ANV-28).
+    pub fn rebuild_open_workspace_sync_conflicts_from_events(
+        &self,
+    ) -> Result<Vec<anvil_protocol::WorkspaceSyncConflictDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT event_json FROM daemon_events
+                     WHERE event_kind IN ('workspace_sync_conflict_detected', 'workspace_sync_conflict_resolved')
+                     ORDER BY seq ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut open: std::collections::BTreeMap<String, anvil_protocol::WorkspaceSyncConflictDto> =
+                std::collections::BTreeMap::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(ev) = serde_json::from_str::<DaemonEvent>(&raw) {
+                    match ev {
+                        DaemonEvent::WorkspaceSyncConflictDetected { conflict } => {
+                            open.insert(conflict.conflict_id.clone(), conflict);
+                        }
+                        DaemonEvent::WorkspaceSyncConflictResolved { conflict_id, .. } => {
+                            open.remove(&conflict_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut out: Vec<_> = open.into_values().collect();
+            out.sort_by(|a, b| b.detected_at.cmp(&a.detected_at));
+            Ok(out)
+        })
+    }
+
+    pub fn list_all_interventions(&self) -> Result<Vec<InterventionRecordDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT intervention_json FROM interventions ORDER BY created_at ASC")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(r) = serde_json::from_str::<InterventionRecordDto>(&row.map_err(sqlite_err)?)
+                {
+                    out.push(r);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_all_placement_decisions(&self) -> Result<Vec<PlacementDecisionRecordDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT decision_json FROM placement_decisions ORDER BY created_at ASC")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(d) =
+                    serde_json::from_str::<PlacementDecisionRecordDto>(&row.map_err(sqlite_err)?)
+                {
+                    out.push(d);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_all_completion_notifications(
+        &self,
+    ) -> Result<Vec<(String, String, Option<String>, DateTime<Utc>)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, work_item_id, message_id, delivered_at
+                     FROM completion_notifications
+                     ORDER BY delivered_at ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (pid, wid, mid, ts_str) = row.map_err(sqlite_err)?;
+                let ts = chrono::DateTime::parse_from_rfc3339(&ts_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                out.push((pid, wid, mid, ts));
             }
             Ok(out)
         })
@@ -2939,6 +3111,9 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::QuestionPromptUpdated { .. } => "question_prompt_updated",
         DaemonEvent::ProjectUpserted { .. } => "project_upserted",
         DaemonEvent::WorkItemChanged { .. } => "work_item_changed",
+        DaemonEvent::WorkEvidenceRecorded { .. } => "work_evidence_recorded",
+        DaemonEvent::WorkReviewChanged { .. } => "work_review_changed",
+        DaemonEvent::WorkAssignmentChanged { .. } => "work_assignment_changed",
         DaemonEvent::LeaseChanged { .. } => "lease_changed",
         DaemonEvent::SpecialistAgentUpdated { .. } => "specialist_agent_updated",
         DaemonEvent::ProjectSignalEmitted { .. } => "project_signal_emitted",

@@ -59,8 +59,9 @@ impl IsoSceneEngine {
         let base_z = base_z_override.unwrap_or(0.0);
         let slot_offline = host_offline || slot.status == "host_offline";
         let slot_err = !slot_offline && slot.status == "error";
+        let slot_waiting = !slot_offline && slot.status == "waiting";
         let slot_busy = !slot_offline && slot.status == "busy";
-        let slot_settled = !slot_busy && slot.lease_state.as_deref() == Some("settled");
+        let slot_settled = !slot_busy && !slot_waiting && slot.lease_state.as_deref() == Some("settled");
         let sig_pal = harness_bay_palette(&slot.harness);
         let sig_accent = harness_accent_hex(&slot.harness);
         let slot_worker_display =
@@ -79,6 +80,16 @@ impl IsoSceneEngine {
             "OFFLINE".to_string()
         } else if proj.builder_paused {
             "PAUSED".to_string()
+        } else if slot_waiting {
+            if let Some(att) = slot.backoff_attempt {
+                if let Some(max) = slot.backoff_max_attempts {
+                    format!("WAIT · RETRY {att}/{max}")
+                } else {
+                    format!("WAIT · RETRY #{att}")
+                }
+            } else {
+                "WAIT · BACKOFF".to_string()
+            }
         } else if slot_is_ro {
             format!("RO · {}", slot.status.to_uppercase())
         } else {
@@ -120,6 +131,8 @@ impl IsoSceneEngine {
             badge: bay_badge,
             accent: if slot_err || slot_offline {
                 "#dc2626".into()
+            } else if slot_waiting {
+                "#d97706".into()
             } else if slot_busy {
                 "#ea580c".into()
             } else {
@@ -177,6 +190,28 @@ impl IsoSceneEngine {
                         .unwrap_or_else(|| "none".into()),
                 ),
                 (
+                    "Provider Backoff".into(),
+                    if slot_waiting {
+                        let reason = slot
+                            .backoff_reason
+                            .as_deref()
+                            .unwrap_or("provider retry wait");
+                        let att = match (slot.backoff_attempt, slot.backoff_max_attempts) {
+                            (Some(a), Some(m)) => format!(" · attempt {a}/{m}"),
+                            (Some(a), None) => format!(" · attempt {a}"),
+                            _ => String::new(),
+                        };
+                        let retry = slot
+                            .backoff_next_retry_at
+                            .as_deref()
+                            .map(|r| format!(" · next retry {r}"))
+                            .unwrap_or_else(|| " · next retry unknown".to_string());
+                        format!("{reason}{att}{retry}")
+                    } else {
+                        "none".into()
+                    },
+                ),
+                (
                     "Claimed Items".into(),
                     if slot.claimed_work_ids.is_empty() {
                         "(none)".into()
@@ -217,6 +252,8 @@ impl IsoSceneEngine {
             .unwrap_or(&slot.model);
         let builder_tag_status = if slot_offline || slot_err {
             "failed"
+        } else if slot_waiting {
+            "waiting"
         } else if slot_busy {
             "calling"
         } else if builder_bound {
@@ -234,6 +271,13 @@ impl IsoSceneEngine {
             Some(format!("{role_prefix}unbound · cluster"))
         } else if proj.builder_paused {
             Some(format!("{role_prefix}paused @ {slot_worker_display}"))
+        } else if slot_waiting {
+            let att = match (slot.backoff_attempt, slot.backoff_max_attempts) {
+                (Some(a), Some(m)) => format!(" ({a}/{m})"),
+                (Some(a), None) => format!(" (#{a})"),
+                _ => String::new(),
+            };
+            Some(format!("{role_prefix}WAIT backoff{att} @ {slot_worker_display}"))
         } else if let Some(ref tool) = slot.active_tool {
             Some(format!(
                 "{role_prefix}{}… @ {slot_worker_display}",

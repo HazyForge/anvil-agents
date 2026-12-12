@@ -284,6 +284,34 @@ pub trait PeerOpsPort: Send + Sync {
             .to_string())
     }
 
+    /// Capture an execution checkpoint snapshot on the remote peer that actually owns the workspace
+    /// (`POST /v1/peer/workspace/checkpoint`) so the leader never inspects its own filesystem for
+    /// a remote worker's path (Cross-Node #1).
+    async fn capture_peer_workspace_checkpoint(
+        &self,
+        target_node_id: &str,
+        _project_id: &str,
+        _path: &str,
+        _checkpoint_id: &str,
+    ) -> std::result::Result<anvil_protocol::PeerWorkspaceCheckpointResponse, String> {
+        Err(format!(
+            "remote workspace owner `{target_node_id}` is unreachable (PeerOpsPort unavailable)"
+        ))
+    }
+
+    /// Compute a workspace recovery fingerprint on the remote peer that actually owns the workspace
+    /// (`POST /v1/peer/workspace/fingerprint`) (Cross-Node #1).
+    async fn assess_peer_workspace_fingerprint(
+        &self,
+        target_node_id: &str,
+        _project_id: &str,
+        _path: &str,
+    ) -> std::result::Result<anvil_protocol::PeerWorkspaceFingerprintResponse, String> {
+        Err(format!(
+            "remote workspace owner `{target_node_id}` is unreachable (PeerOpsPort unavailable)"
+        ))
+    }
+
     /// Inspect read-only node resources (CPU, RAM, disk, active builders) and/or signed-in
     /// subscription quotas on a remote cluster peer (`POST /v1/peer/telemetry`).
     async fn inspect_peer_telemetry(

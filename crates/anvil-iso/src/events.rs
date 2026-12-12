@@ -790,6 +790,16 @@ pub enum VizEvent {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backoff_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backoff_attempt: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backoff_max_attempts: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backoff_next_retry_at: Option<String>,
         #[serde(default)]
         rolling_summary: String,
     },

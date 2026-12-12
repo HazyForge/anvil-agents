@@ -1,6 +1,46 @@
 import React, { useState } from "react";
 import { bridgeApi } from "./client";
-import type { WorkspaceSyncConflictDto, WorkspaceSyncResolution } from "./types";
+import type {
+  WorkspaceSyncConflictDto,
+  WorkspaceSyncConflictFileDto,
+  WorkspaceSyncResolution,
+} from "./types";
+
+export function formatConflictKindLabel(kind: string): string {
+  switch (kind) {
+    case "destination_modified":
+      return "Modified";
+    case "destination_untracked":
+      return "Untracked";
+    case "destination_deleted":
+      return "Deleted";
+    case "destination_staged":
+      return "Staged";
+    case "destination_unmerged":
+      return "Unmerged";
+    case "both_modified":
+      return "Both Modified";
+    case "commit_diverged":
+      return "Committed";
+    case "branch_diverged":
+      return "Branch Diverged";
+    case "tag_diverged":
+      return "Tag Diverged";
+    default:
+      return kind ? kind.replace(/_/g, " ") : "Diverged";
+  }
+}
+
+export function formatConflictFileDetail(f: WorkspaceSyncConflictFileDto): string {
+  const parts: string[] = [];
+  if (f.source_status) {
+    parts.push(`source: ${f.source_status.replace(/_/g, " ")}`);
+  }
+  if (f.target_status) {
+    parts.push(`target: ${f.target_status.replace(/_/g, " ")}`);
+  }
+  return parts.join(" · ");
+}
 
 interface SyncConflictsModalProps {
   open: boolean;
@@ -31,10 +71,11 @@ export const SyncConflictsModal: React.FC<SyncConflictsModalProps> = ({
     resolution: WorkspaceSyncResolution
   ) => {
     if (readOnly) return;
+    const targetDisplay = conflict.target_label || conflict.target_worker;
     if (
-      resolution === "overwrite_target" &&
+      resolution === "overwrite_target_with_source" &&
       !window.confirm(
-        `Force overwrite ${conflict.target_worker}:${conflict.target_path}? Destination-only edits and untracked files will be discarded.`
+        `Force overwrite ${targetDisplay}:${conflict.target_path}? Destination-only edits, staged changes, and untracked files will be discarded without a backup.`
       )
     ) {
       return;
@@ -42,9 +83,17 @@ export const SyncConflictsModal: React.FC<SyncConflictsModalProps> = ({
     setBusyId(conflict.conflict_id);
     setError(null);
     try {
-      await bridgeApi.resolveWorkspaceSyncConflict(conflict.conflict_id, resolution);
+      const resp = await bridgeApi.resolveWorkspaceSyncConflict(
+        conflict.conflict_id,
+        resolution
+      );
+      const serverMsg =
+        resp?.result && typeof resp.result.message === "string"
+          ? resp.result.message
+          : null;
       onNotify(
-        `Resolved sync conflict on ${conflict.project_id} (${resolution.replace(/_/g, " ")})`
+        serverMsg ||
+          `Resolved sync conflict on ${conflict.project_id} (${resolution.replace(/_/g, " ")})`
       );
       onResolved();
     } catch (err) {
@@ -161,14 +210,14 @@ export const SyncConflictsModal: React.FC<SyncConflictsModalProps> = ({
                     <div>
                       <strong style={{ fontSize: 14, color: "#9a3412" }}>{c.project_id}</strong>{" "}
                       <span style={{ fontSize: 12, color: "#78350f" }}>
-                        {c.source_worker} → {c.target_worker} ({c.target_path})
+                        {c.source_label || c.source_worker} → {c.target_label || c.target_worker} ({c.target_path})
                       </span>
                     </div>
                     <span style={{ fontSize: 11, color: "#92400e" }}>
-                      {c.target_commits_ahead > 0
-                        ? `${c.target_commits_ahead} destination commit(s) ahead · `
+                      {c.destination_commits_ahead > 0
+                        ? `${c.destination_commits_ahead} destination commit(s) ahead · `
                         : ""}
-                      {c.files.length} file(s) affected
+                      {c.files.length} item(s) affected
                     </span>
                   </div>
 
@@ -187,20 +236,22 @@ export const SyncConflictsModal: React.FC<SyncConflictsModalProps> = ({
                         fontSize: 11,
                       }}
                     >
-                      {c.files.map((f, idx) => (
-                        <div
-                          key={`${f.path}-${idx}`}
-                          style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "2px 0" }}
-                        >
-                          <span>
-                            <strong>[{f.status}]</strong> {f.path}
-                          </span>
-                          <span style={{ color: "#64748b" }}>
-                            {f.side}
-                            {f.detail ? ` — ${f.detail}` : ""}
-                          </span>
-                        </div>
-                      ))}
+                      {c.files.map((f, idx) => {
+                        const detail = formatConflictFileDetail(f);
+                        return (
+                          <div
+                            key={`${f.path}-${idx}`}
+                            style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "2px 0" }}
+                          >
+                            <span>
+                              <strong>[{formatConflictKindLabel(f.conflict_kind)}]</strong> {f.path}
+                            </span>
+                            <span style={{ color: "#64748b" }}>
+                              {detail || f.conflict_kind}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -229,7 +280,7 @@ export const SyncConflictsModal: React.FC<SyncConflictsModalProps> = ({
                     <button
                       className="btn"
                       disabled={readOnly || !connected || busy}
-                      onClick={() => void handleResolve(c, "overwrite_target")}
+                      onClick={() => void handleResolve(c, "overwrite_target_with_source")}
                       style={{ color: "#b91c1c", borderColor: "#fca5a5" }}
                     >
                       Overwrite Target

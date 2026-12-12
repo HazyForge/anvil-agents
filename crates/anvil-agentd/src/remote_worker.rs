@@ -48,6 +48,8 @@ pub enum PeerWorkerRpcRequest {
     InspectWorkspaceDiff {
         harness: HarnessKind,
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        baseline_commit: Option<String>,
     },
     InitGitWorkspace {
         harness: HarnessKind,
@@ -209,9 +211,18 @@ pub async fn execute_peer_worker_rpc(
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
             }
         }
-        PeerWorkerRpcRequest::InspectWorkspaceDiff { harness, path } => {
+        PeerWorkerRpcRequest::InspectWorkspaceDiff {
+            harness,
+            path,
+            baseline_commit,
+        } => {
             match workers
-                .inspect_workspace_diff(&local_wid, harness, &path)
+                .inspect_workspace_diff_with_baseline(
+                    &local_wid,
+                    harness,
+                    &path,
+                    baseline_commit.as_deref(),
+                )
                 .await
             {
                 Ok(ev) => PeerWorkerRpcResponse::ok_val(ev),
@@ -358,6 +369,8 @@ pub async fn execute_peer_worker_rpc(
                             t.requested_model = snap.requested_model;
                             t.effective_permissions = snap.effective_permissions;
                             t.rolling_summary = snap.rolling_summary;
+                            t.active_turn_id = snap.active_turn_id;
+                            t.provider_backoff = snap.provider_backoff;
                             t
                         }
                         None => runtime
@@ -384,7 +397,11 @@ pub async fn execute_peer_worker_rpc(
                             }),
                     };
                     thread.worker_id = self_wid.clone();
-                    thread.status = anvil_projects::ThreadStatus::Busy;
+                    thread.status = if thread.provider_backoff.is_some() {
+                        anvil_projects::ThreadStatus::Waiting
+                    } else {
+                        anvil_projects::ThreadStatus::Busy
+                    };
                     thread.updated_at = chrono::Utc::now();
                     let _ = runtime.registry().store().upsert_thread(&thread).await;
                     PeerWorkerRpcResponse::ok_val(status)
@@ -491,10 +508,13 @@ async fn clear_local_thread_busy(
         for mut t in threads {
             if t.harness_kind == harness
                 && (t.worker_id == *self_wid || t.worker_id.is_local())
-                && t.status == anvil_projects::ThreadStatus::Busy
+                && t.status.is_active_turn()
             {
                 t.worker_id = self_wid.clone();
                 t.status = anvil_projects::ThreadStatus::Idle;
+                t.active_tool = None;
+                t.active_turn_id = None;
+                t.provider_backoff = None;
                 t.updated_at = chrono::Utc::now();
                 let _ = runtime.registry().store().upsert_thread(&t).await;
             }
@@ -508,6 +528,32 @@ pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: Axum
     let self_wid = WorkerId::new(runtime.identity().node_id.as_str());
     let mut canonical_rx = runtime.workers().subscribe_local();
     let mut raw_rx = runtime.workers().subscribe_local_raw();
+
+    // ANV-30 / ANV-33: On WS connect/reconnect, immediately replay active live turn and provider
+    // backoff states so the leader recovers any Waiting/Busy transition missed while disconnected.
+    for snap in runtime.workers().list_local_active_snapshots().await {
+        if !snap.is_busy {
+            continue;
+        }
+        let catchup_ev = if let Some(backoff) = snap.provider_backoff {
+            CanonicalThreadEvent::ProviderBackoff {
+                project_id: snap.project_id,
+                thread_id: snap.thread_id,
+                backoff,
+            }
+        } else {
+            CanonicalThreadEvent::TurnStarted {
+                project_id: snap.project_id,
+                thread_id: snap.thread_id,
+            }
+        };
+        let frame = PeerWorkerEventFrame::Canonical { event: catchup_ev };
+        if let Ok(txt) = serde_json::to_string(&frame) {
+            if socket.send(AxumWsMessage::Text(txt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
 
     loop {
         tokio::select! {
@@ -859,9 +905,18 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
     }
 
     async fn inspect_workspace_diff(&self, path: &str) -> WorkerResult<WorkspaceEvidence> {
+        self.inspect_workspace_diff_with_baseline(path, None).await
+    }
+
+    async fn inspect_workspace_diff_with_baseline(
+        &self,
+        path: &str,
+        baseline_commit: Option<&str>,
+    ) -> WorkerResult<WorkspaceEvidence> {
         self.call_rpc(PeerWorkerRpcRequest::InspectWorkspaceDiff {
             harness: self.harness_kind,
             path: path.to_string(),
+            baseline_commit: baseline_commit.map(str::to_string),
         })
         .await
     }

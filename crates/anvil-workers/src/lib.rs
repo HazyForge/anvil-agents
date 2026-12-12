@@ -68,7 +68,7 @@ pub use pi_sessions::{
 };
 pub use ports::WorkerHarnessAdapter;
 pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerHostEntry, WorkerRegistry};
-pub use runtime::{HarnessCapabilities, ManagedRuntimeState};
+pub use runtime::{HarnessCapabilities, ManagedRuntimeState, parse_provider_backoff_stderr_line};
 pub use skills::{
     AvailableSkillInfo, BuilderLaunchScope, ResolvedSkill, describe_harness_isolation,
     discover_available_skills, read_project_root_instructions, render_composed_skills_markdown,
@@ -81,11 +81,13 @@ pub use types::{
     RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
 };
 pub use workspace::{
-    WorkspaceCheckpointSnapshot, capture_local_workspace_checkpoint,
-    compute_workspace_fingerprint, create_local_git_worktree, init_local_git_workspace,
-    inspect_local_workspace_diff, inspect_local_worktrees, parse_git_status_changed_files,
-    remove_local_git_worktree, resolve_cli_binary, sanitize_worktree_slug,
-    summarize_touched_areas, validate_git_branch_name, verify_local_workspace,
+    UNBORN_BASELINE_MARKER, WorkspaceCheckpointSnapshot, capture_local_workspace_checkpoint,
+    compute_workspace_fingerprint, compute_workspace_fingerprint_detailed, create_local_git_worktree,
+    init_local_git_workspace, inspect_local_workspace_diff,
+    inspect_local_workspace_diff_with_baseline, inspect_local_worktrees,
+    parse_git_status_changed_files, remove_local_git_worktree, resolve_cli_binary,
+    sanitize_worktree_slug, summarize_touched_areas, validate_git_branch_name,
+    verify_local_workspace,
 };
 pub use workspace_sync::{
     AppliedPathArchive, AppliedRepoBundle, ApplyRepoBundleOptions, DEFAULT_MAX_PATH_ARCHIVE_BYTES,

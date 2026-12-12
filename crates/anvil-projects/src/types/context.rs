@@ -140,6 +140,12 @@ pub struct NodePlacementTelemetry {
     /// Canonical available disk percentage in tenths of a percent (`0..=1000` => `0.0%..=100.0%`; AA-009).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_available_tenths_pct: Option<u16>,
+    /// Exact available disk bytes for pre-rounding threshold evaluation (ANV-34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_bytes: Option<u64>,
+    /// Exact total disk bytes for pre-rounding threshold evaluation (ANV-34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_bytes: Option<u64>,
     /// Observed CPU usage in tenths of a percent (`0..=1000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_used_tenths_pct: Option<u16>,
@@ -149,6 +155,9 @@ pub struct NodePlacementTelemetry {
     /// Active builders currently running on this specific node.
     #[serde(default)]
     pub active_builders: usize,
+    /// Whether `active_builders` came from live measured telemetry (`Some(false)` = telemetry unavailable; ANV-30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_builders_known: Option<bool>,
     /// Combined active builders running across ALL sibling nodes sharing `physical_host_id` (AA-011).
     #[serde(default)]
     pub combined_host_active_builders: usize,
@@ -161,12 +170,41 @@ pub struct NodePlacementTelemetry {
 }
 
 impl NodePlacementTelemetry {
+    /// Exact available GiB (unrounded, for threshold checks before display rounding; ANV-34).
+    pub fn disk_available_gib_exact(&self) -> Option<f64> {
+        if let Some(bytes) = self.disk_available_bytes {
+            if self.disk_total_bytes.is_some_and(|t| t > 0) {
+                return Some(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+        self.disk_available_mib.map(|m| m as f64 / 1024.0)
+    }
+
     pub fn disk_available_gib(&self) -> Option<f64> {
-        self.disk_available_mib.map(|m| ((m as f64 / 1024.0) * 10.0).round() / 10.0)
+        self.disk_available_gib_exact()
+            .map(|g| (g * 10.0).round() / 10.0)
+    }
+
+    /// Exact available disk percentage (unrounded, `available / total * 100`, ANV-34).
+    pub fn disk_available_percent_exact(&self) -> Option<f64> {
+        if let (Some(avail), Some(total)) = (self.disk_available_bytes, self.disk_total_bytes) {
+            if total > 0 {
+                return Some(((avail as f64 / total as f64) * 100.0).clamp(0.0, 100.0));
+            }
+            return None;
+        }
+        if let (Some(avail), Some(total)) = (self.disk_available_mib, self.disk_total_mib) {
+            if total > 0 {
+                return Some(((avail as f64 / total as f64) * 100.0).clamp(0.0, 100.0));
+            }
+            return None;
+        }
+        self.disk_available_tenths_pct.map(|t| (t as f64) / 10.0)
     }
 
     pub fn disk_available_percent(&self) -> Option<f64> {
-        self.disk_available_tenths_pct.map(|t| (t as f64) / 10.0)
+        self.disk_available_percent_exact()
+            .map(|p| (p * 10.0).round() / 10.0)
     }
 
     pub fn cpu_used_percent(&self) -> Option<f64> {
@@ -598,8 +636,8 @@ pub fn resolve_node_placement_detailed(
         .any(|n| n.telemetry.disk_available_mib.is_some());
     let has_healthy_disk_alternative = online_nodes.iter().any(|n| {
         let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
-        let gib = n.telemetry.disk_available_gib().unwrap_or(100.0);
-        let pct = n.telemetry.disk_available_percent().unwrap_or(50.0);
+        let gib = n.telemetry.disk_available_gib_exact().unwrap_or(100.0);
+        let pct = n.telemetry.disk_available_percent_exact().unwrap_or(50.0);
         caps_ok && gib >= 10.0 && pct >= 8.0
     });
 
@@ -611,8 +649,8 @@ pub fn resolve_node_placement_detailed(
             || (required_refs.contains(&"macos")
                 && required_refs.len() <= 2
                 && node.has_capability("macos"));
-        let disk_gib = node.telemetry.disk_available_gib();
-        let disk_pct = node.telemetry.disk_available_percent();
+        let disk_gib = node.telemetry.disk_available_gib_exact();
+        let disk_pct = node.telemetry.disk_available_percent_exact();
         let cpu = node.telemetry.cpu_used_percent();
         let mem = node.telemetry.mem_used_percent();
         let has_repo = project_id.is_some_and(|pid| node.telemetry.has_existing_repo(pid));
@@ -716,13 +754,28 @@ pub fn resolve_node_placement_detailed(
         if let Some(m) = mem {
             score -= (m * 0.30) as i32;
         }
-        let own_builders = node.telemetry.active_builders;
-        let combined_builders = node
-            .telemetry
-            .combined_host_active_builders
-            .max(own_builders);
+        let builders_known = node.telemetry.active_builders_known.unwrap_or(true);
+        let own_builders = if builders_known {
+            node.telemetry.active_builders
+        } else {
+            0
+        };
+        let combined_builders = if builders_known {
+            node.telemetry
+                .combined_host_active_builders
+                .max(own_builders)
+        } else {
+            node.telemetry.combined_host_active_builders
+        };
         let sibling_builders = combined_builders.saturating_sub(own_builders);
-        score -= (own_builders as i32) * 14;
+        if !builders_known {
+            notes.push("active builder telemetry unavailable".to_string());
+        } else {
+            score -= (own_builders as i32) * 14;
+            if own_builders > 0 {
+                notes.push(format!("{own_builders} active builder(s) on node"));
+            }
+        }
         if sibling_builders > 0 {
             score -= (sibling_builders as i32) * 7;
             notes.push(format!(
@@ -1132,9 +1185,12 @@ mod tests {
             disk_available_mib: Some(5836), // ~5.7 GiB
             disk_total_mib: Some(1_024_000),
             disk_available_tenths_pct: Some(6), // 0.6%
+            disk_available_bytes: None,
+            disk_total_bytes: None,
             cpu_used_tenths_pct: Some(150),
             mem_used_tenths_pct: Some(300),
             active_builders: 0,
+            active_builders_known: Some(true),
             combined_host_active_builders: 0,
             existing_repo_projects: vec!["forgeplan".into()],
             warm_cache_projects: vec!["forgeplan".into()],
@@ -1144,9 +1200,12 @@ mod tests {
             disk_available_mib: Some(972_800), // ~950 GiB
             disk_total_mib: Some(1_024_000),
             disk_available_tenths_pct: Some(943), // 94.3%
+            disk_available_bytes: None,
+            disk_total_bytes: None,
             cpu_used_tenths_pct: Some(150),
             mem_used_tenths_pct: Some(300),
             active_builders: 0,
+            active_builders_known: Some(true),
             combined_host_active_builders: 0,
             existing_repo_projects: vec![],
             warm_cache_projects: vec![],

@@ -4554,6 +4554,8 @@ async fn aa004_remote_builder_activity_transitions_0_2_1_0_consistently_across_a
                 ownership: ThreadOwnership::Managed,
                 status: ThreadStatus::Idle,
                 active_tool: None,
+                active_turn_id: None,
+                provider_backoff: None,
                 cursor: 0,
                 rolling_summary: String::new(),
                 active_work_ids: Vec::new(),
@@ -4598,6 +4600,8 @@ async fn aa004_remote_builder_activity_transitions_0_2_1_0_consistently_across_a
                 session_ref: "/tmp".into(),
                 is_busy,
                 active_tool: is_busy.then(|| "shell".into()),
+                active_turn_id: None,
+                provider_backoff: None,
                 pending_steering: 0,
                 pending_follow_up: 0,
                 tool_calls_since_start: 1,
@@ -4625,6 +4629,8 @@ async fn aa004_remote_builder_activity_transitions_0_2_1_0_consistently_across_a
                     session_ref: "/tmp".into(),
                     is_busy,
                     active_tool: is_busy.then(|| "shell".into()),
+                    active_turn_id: None,
+                    provider_backoff: None,
                     pending_steering: 0,
                     pending_follow_up: 0,
                     tool_calls_since_start: 1,
@@ -5381,4 +5387,1283 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
     daemon_arch.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
+}
+
+async fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .await
+        .expect("git command");
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {:?}: {}",
+        args,
+        dir,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_when_offline() {
+    use anvil_projects::{ProjectId, WorkerId, WorkspaceBinding};
+
+    let dir_wsl = temp_dir("cn1-ckpt-wsl");
+    let dir_arch = temp_dir("cn1-ckpt-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-ubuntu-cn1",
+        port_wsl,
+        vec![addr_arch.clone()],
+        None,
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.advertise_addr = Some(addr_wsl.clone());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+    cfg_wsl.heartbeat_interval = Duration::from_millis(120);
+    cfg_wsl.replication_interval = Duration::from_millis(80);
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start ubuntu leader");
+
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    for _ in 0..50 {
+        if wsl_client.health().await.ok().is_some_and(|h| h.role.is_leader()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-cn1",
+        port_arch,
+        vec![addr_wsl.clone()],
+        None,
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.advertise_addr = Some(addr_arch.clone());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.heartbeat_interval = Duration::from_millis(120);
+    cfg_arch.replication_interval = Duration::from_millis(80);
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch follower");
+
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        if cluster.peers.iter().any(|p| p.label == "archlinux" && p.online) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Create a git repository owned by Arch (`freightmap`) with committed + uncommitted files.
+    let arch_repo = dir_arch.join("freightmap");
+    std::fs::create_dir_all(arch_repo.join("src")).unwrap();
+    run_git(&arch_repo, &["init", "-b", "main"]).await;
+    run_git(&arch_repo, &["config", "user.email", "arch@anvil.test"]).await;
+    run_git(&arch_repo, &["config", "user.name", "Arch Builder"]).await;
+    std::fs::write(arch_repo.join("src/routes.rs"), "pub fn routes() -> u32 { 1 }\n").unwrap();
+    run_git(&arch_repo, &["add", "-A"]).await;
+    run_git(&arch_repo, &["commit", "-m", "arch initial freightmap"]).await;
+    let arch_head = run_git(&arch_repo, &["rev-parse", "HEAD"]).await;
+    // Dirty modified + untracked file on Arch
+    std::fs::write(arch_repo.join("src/routes.rs"), "pub fn routes() -> u32 { 2 }\n").unwrap();
+    std::fs::write(arch_repo.join("src/dispatch.rs"), "pub fn dispatch() {}\n").unwrap();
+
+    // Register project on Ubuntu leader pointing at Arch worker
+    let pid = ProjectId::new("freightmap");
+    daemon_wsl
+        .runtime
+        .registry()
+        .register_project(anvil_projects::Project::new("freightmap", "Freightmap").with_summary("Logistics app"))
+        .await
+        .unwrap();
+    let mut binding = WorkspaceBinding::on_worker(
+        WorkerId::new("node-arch-cn1"),
+        arch_repo.to_string_lossy().to_string(),
+    );
+    binding.verified_git = true;
+    daemon_wsl
+        .runtime
+        .registry()
+        .bind_workspace(&pid, binding)
+        .await
+        .unwrap();
+
+    // 1. Leader captures checkpoint -> MUST execute on Arch via peer mesh RPC!
+    let cp = daemon_wsl
+        .runtime
+        .capture_execution_checkpoint("freightmap", Some("thr-arch-1"), "manual_checkpoint")
+        .await
+        .expect("capture remote checkpoint");
+    assert!(cp.workspace_available, "online remote workspace must be available");
+    assert_eq!(cp.worker_id, "node-arch-cn1");
+    let cp_head = cp.git_head.as_deref().expect("remote checkpoint must capture Arch HEAD");
+    assert!(
+        arch_head.starts_with(cp_head) && cp_head.len() >= 7,
+        "CN#1: expected Arch commit {arch_head}, got {cp_head}"
+    );
+    assert!(
+        cp.dirty_files.iter().any(|f| f.contains("routes.rs"))
+            && cp.dirty_files.iter().any(|f| f.contains("dispatch.rs")),
+        "CN#1: remote checkpoint must capture Arch's dirty & untracked files, got: {:?}",
+        cp.dirty_files
+    );
+    let cp_ref = cp.git_checkpoint_ref.as_deref().expect("checkpoint ref must be created on Arch");
+    let resolved_ref = run_git(&arch_repo, &["rev-parse", "--verify", cp_ref]).await;
+    assert!(!resolved_ref.is_empty(), "checkpoint git ref must exist inside Arch's repository");
+
+    // 2. Recovery assessment while Arch is online and unchanged -> clean & available!
+    let assess_ok = daemon_wsl
+        .runtime
+        .assess_checkpoint_recovery(&cp.checkpoint_id)
+        .await
+        .expect("assess remote checkpoint");
+    assert!(assess_ok.workspace_available);
+    assert!(!assess_ok.workspace_drifted);
+
+    // 3. Shut down Arch -> leader MUST return explicit `workspace_available = false` instead of
+    //    falling back to leader's own filesystem (even though `arch_repo` path exists on this Linux host!).
+    daemon_arch.shutdown().await;
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        if cluster.peers.iter().any(|p| p.label == "archlinux" && !p.online) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let cp_offline = daemon_wsl
+        .runtime
+        .capture_execution_checkpoint("freightmap", Some("thr-arch-1"), "offline_test")
+        .await
+        .expect("offline capture returns explicit unavailable checkpoint");
+    assert!(
+        !cp_offline.workspace_available,
+        "CN#1: offline owner node MUST report workspace_available=false (never inspect leader's local FS at the same path!)"
+    );
+    assert!(cp_offline.workspace_unavailable_reason.is_some());
+    assert!(cp_offline.git_head.is_none());
+
+    let assess_offline = daemon_wsl
+        .runtime
+        .assess_checkpoint_recovery(&cp.checkpoint_id)
+        .await
+        .expect("offline assess returns explicit unavailable assessment");
+    assert!(!assess_offline.workspace_available);
+    assert!(assess_offline.workspace_unavailable_reason.is_some());
+
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}
+
+#[tokio::test]
+async fn anv27_28_29_cn2_3_6_7_complete_state_replication_conflicts_replicas_and_active_failover() {
+    use anvil_projects::{
+        HarnessKind, LeaseAccess, LeaseState, NewWorkItem, ProjectId, StackLease, WorkItemStatus,
+        WorkReviewStatus, WorkVerificationEvidence, WorkerId, WorkspaceBinding,
+    };
+    use anvil_protocol::{
+        ClientRequest, DaemonEvent, WorkspaceSyncConflictDto, WorkspaceSyncConflictFileDto,
+        WorkspaceSyncResolution,
+    };
+
+    let dir_wsl = temp_dir("full-repl-wsl");
+    let dir_arch = temp_dir("full-repl-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-ubuntu-full",
+        port_wsl,
+        vec![addr_arch.clone()],
+        None,
+    );
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.advertise_addr = Some(addr_wsl.clone());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+    cfg_wsl.heartbeat_interval = Duration::from_millis(120);
+    cfg_wsl.replication_interval = Duration::from_millis(80);
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start ubuntu leader");
+
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    for _ in 0..50 {
+        if wsl_client.health().await.ok().is_some_and(|h| h.role.is_leader()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-full",
+        port_arch,
+        vec![addr_wsl.clone()],
+        None,
+    );
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.advertise_addr = Some(addr_arch.clone());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.heartbeat_interval = Duration::from_millis(120);
+    cfg_arch.replication_interval = Duration::from_millis(80);
+    let daemon_arch = DaemonServer::start(cfg_arch.clone()).await.expect("start arch follower");
+
+    for _ in 0..80 {
+        let cluster = daemon_wsl.runtime.cluster_status().await;
+        if cluster.peers.iter().any(|p| p.label == "archlinux" && p.online) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Create a real Git repo on Ubuntu & sync to Arch so we test CN#7 (baseline diff capture) + ANV-29 (replicas)
+    let wsl_repo = dir_wsl.join("roomledger");
+    std::fs::create_dir_all(wsl_repo.join("src")).unwrap();
+    run_git(&wsl_repo, &["init", "-b", "main"]).await;
+    run_git(&wsl_repo, &["config", "user.email", "ubuntu@anvil.test"]).await;
+    run_git(&wsl_repo, &["config", "user.name", "Ubuntu Builder"]).await;
+    std::fs::write(wsl_repo.join("README.md"), "# Roomledger\n").unwrap();
+    run_git(&wsl_repo, &["add", "-A"]).await;
+    run_git(&wsl_repo, &["commit", "-m", "initial roomledger"]).await;
+    let base_head = run_git(&wsl_repo, &["rev-parse", "HEAD"]).await;
+
+    let pid = ProjectId::new("roomledger");
+    daemon_wsl
+        .runtime
+        .registry()
+        .register_project(anvil_projects::Project::new("roomledger", "Roomledger").with_summary("Booking ledger"))
+        .await
+        .unwrap();
+    let mut binding = WorkspaceBinding::on_worker(
+        WorkerId::new("node-ubuntu-full"),
+        wsl_repo.to_string_lossy().to_string(),
+    );
+    binding.verified_git = true;
+    daemon_wsl
+        .runtime
+        .registry()
+        .bind_workspace(&pid, binding)
+        .await
+        .unwrap();
+
+    // Commit 2 new files AND leave 1 uncommitted file -> test CN#7 baseline diff capture!
+    std::fs::write(wsl_repo.join("src/server.js"), "export const ok = true;\n").unwrap();
+    std::fs::write(wsl_repo.join("src/server.test.js"), "console.log('pass');\n").unwrap();
+    run_git(&wsl_repo, &["add", "-A"]).await;
+    run_git(&wsl_repo, &["commit", "-m", "add roomledger server and tests"]).await;
+    std::fs::write(wsl_repo.join("NOTES.md"), "uncommitted note\n").unwrap();
+
+    let w1 = daemon_wsl
+        .runtime
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("Build Roomledger API", "Create server and test suite"))
+        .await
+        .unwrap();
+    let w2 = daemon_wsl
+        .runtime
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("Active build item", "Second work item for active lease test"))
+        .await
+        .unwrap();
+
+    // Capture baseline diff (CN#7)
+    let (captured_files, _) = anvil_project_manager::capture_settlement_workspace_evidence_with_baseline(
+        &daemon_wsl.runtime.registry(),
+        &daemon_wsl.runtime.workers(),
+        &pid,
+        &WorkerId::local(),
+        HarnessKind::Codex,
+        wsl_repo.to_string_lossy().as_ref(),
+        &[w1.id.clone()],
+        Some("thr-roomledger-1"),
+        Some(base_head.as_str()),
+    )
+    .await;
+    assert!(
+        captured_files.iter().any(|f| f.contains("server.js"))
+            && captured_files.iter().any(|f| f.contains("server.test.js"))
+            && captured_files.iter().any(|f| f.contains("NOTES.md")),
+        "CN#7: baseline diff must capture BOTH committed and uncommitted files, got: {captured_files:?}"
+    );
+
+    // Complete w1 with rich original summary + structured verification evidence + settled lease + assignment (CN#2, CN#3, CN#5, CN#6)
+    let orig_summary = "Implemented Roomledger booking API, SQLite holds, and 4 passing unit tests.";
+    let _ = daemon_wsl
+        .runtime
+        .registry()
+        .update_work_assignment(
+            &pid,
+            &w1.id,
+            Some("node-ubuntu-full".into()),
+            Some("thr-roomledger-1".into()),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let _ = daemon_wsl
+        .runtime
+        .registry()
+        .sync_work_status(
+            &pid,
+            &w1.id,
+            WorkItemStatus::Completed,
+            Some(orig_summary.to_string()),
+        )
+        .await
+        .unwrap();
+    let mut ev = WorkVerificationEvidence::new(
+        "test_output",
+        "Independent roomledger check on archlinux",
+        "4/4 tests passed with exit 0",
+        "passed",
+    );
+    ev.command = Some("node --test src/server.test.js".into());
+    ev.exit_code = Some(0);
+    ev.recorded_by = Some("operator".into());
+    let _ = daemon_wsl
+        .runtime
+        .registry()
+        .record_verification_evidence(&pid, &w1.id, ev)
+        .await
+        .unwrap();
+
+    // Settled lease for w1 + Active lease for w2 (ANV-27 / CN#5)
+    let mut settled_lease = StackLease::new(
+        "lease-roomledger-settled",
+        pid.clone(),
+        "thr-roomledger-1",
+        WorkerId::new("node-ubuntu-full"),
+        HarnessKind::Codex,
+        1,
+        vec![w1.id.clone()],
+    );
+    settled_lease.access = LeaseAccess::ReadWrite;
+    settled_lease.state = LeaseState::Settled;
+    daemon_wsl.runtime.registry().upsert_lease(settled_lease).await.unwrap();
+
+    let mut active_lease = StackLease::new(
+        "lease-roomledger-active",
+        pid.clone(),
+        "thr-roomledger-2",
+        WorkerId::new("node-ubuntu-full"),
+        HarnessKind::Claude,
+        2,
+        vec![w2.id.clone()],
+    );
+    active_lease.access = LeaseAccess::ReadWrite;
+    daemon_wsl.runtime.registry().upsert_lease(active_lease).await.unwrap();
+
+    // Sync workspace Ubuntu -> Arch (dirty, then no-op, then committed) for ANV-29!
+    let arch_repo = dir_arch.join("roomledger");
+    let _ = wsl_client
+        .sync_project_workspace(
+            "roomledger",
+            "archlinux",
+            Some("ubuntu-wsl".into()),
+            Some(arch_repo.to_string_lossy().to_string()),
+            false,
+        )
+        .await
+        .expect("sync dirty ubuntu -> arch");
+    let _ = wsl_client
+        .sync_project_workspace("roomledger", "archlinux", Some("ubuntu-wsl".into()), None, false)
+        .await
+        .expect("sync no-op ubuntu -> arch");
+    run_git(&wsl_repo, &["add", "-A"]).await;
+    run_git(&wsl_repo, &["commit", "-m", "commit notes"]).await;
+    let _ = wsl_client
+        .sync_project_workspace("roomledger", "archlinux", Some("ubuntu-wsl".into()), None, false)
+        .await
+        .expect("sync committed ubuntu -> arch");
+
+    // ANV-28: Emit 3 sync conflicts and resolve 2 of them on leader -> 1 open conflict must replicate and survive restart/promotion!
+    let mk_conflict = |cid: &str, path: &str| WorkspaceSyncConflictDto {
+        conflict_id: cid.to_string(),
+        project_id: "roomledger".to_string(),
+        source_worker: "node-ubuntu-full".to_string(),
+        source_label: "ubuntu-wsl".to_string(),
+        source_path: wsl_repo.to_string_lossy().to_string(),
+        target_worker: "node-arch-full".to_string(),
+        target_label: "archlinux".to_string(),
+        target_path: arch_repo.to_string_lossy().to_string(),
+        source_branch: Some("main".into()),
+        target_branch: Some("main".into()),
+        source_head: None,
+        target_head: None,
+        baseline_head: None,
+        baseline_tree_oid: None,
+        source_tree_oid: None,
+        target_tree_oid: None,
+        reason: format!("Local changes in {path} on archlinux"),
+        destination_commits_ahead: 1,
+        files: vec![WorkspaceSyncConflictFileDto {
+            path: path.to_string(),
+            conflict_kind: "destination_modified".to_string(),
+            source_status: Some("modified".into()),
+            target_status: Some("modified".into()),
+        }],
+        detected_at: chrono::Utc::now(),
+    };
+    for (cid, path) in [
+        ("conf-1", "a.txt"),
+        ("conf-2", "b.txt"),
+        ("conf-3", "README.md"),
+    ] {
+        let c = mk_conflict(cid, path);
+        daemon_wsl.runtime.record_workspace_sync_conflict(c.clone());
+        let _ = daemon_wsl
+            .runtime
+            .emit_event(DaemonEvent::WorkspaceSyncConflictDetected { conflict: c });
+    }
+    let _ = wsl_client
+        .call(
+            ClientRequest::ResolveWorkspaceSyncConflict {
+                conflict_id: "conf-1".into(),
+                resolution: WorkspaceSyncResolution::KeepDestination,
+            },
+            None,
+        )
+        .await
+        .expect("resolve conf-1");
+    let _ = wsl_client
+        .call(
+            ClientRequest::ResolveWorkspaceSyncConflict {
+                conflict_id: "conf-2".into(),
+                resolution: WorkspaceSyncResolution::KeepDestination,
+            },
+            None,
+        )
+        .await
+        .expect("resolve conf-2");
+
+    // Wait for Arch follower to catch up to leader cursor!
+    let leader_seq = daemon_wsl.runtime.head_cursor().seq;
+    for _ in 0..100 {
+        if daemon_arch.runtime.head_cursor().seq >= leader_seq {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(daemon_arch.runtime.head_cursor().seq, leader_seq);
+
+    // Compare operational digests on Ubuntu vs Arch at equal cursor (CN#2, CN#3, CN#5, CN#6, ANV-28, ANV-29)!
+    let u_sum = daemon_wsl.runtime.build_operational_state_summary().await;
+    let a_sum = daemon_arch.runtime.build_operational_state_summary().await;
+    assert_eq!(u_sum.open_conflict_ids, vec!["conf-3".to_string()]);
+    assert_eq!(a_sum.open_conflict_ids, vec!["conf-3".to_string()], "ANV-28: follower must see exact same 1 open conflict");
+
+    let u_proj = &u_sum.projects["roomledger"];
+    let a_proj = &a_sum.projects["roomledger"];
+    assert_eq!(u_proj.leases, a_proj.leases, "ANV-27/CN#5: leases must match identically on leader & follower");
+    assert_eq!(u_proj.work_items, a_proj.work_items, "CN#2/CN#3/CN#6/CN#7: work items (evidence, lifecycle, review, assignment, files, summary) must match identically");
+    assert_eq!(u_proj.replicas, a_proj.replicas, "ANV-29: both workspace replicas + sync_generation + tree hash must match identically");
+
+    // Verify CN#3 specifically: original result_summary preserved untouched & evidence intact on Arch!
+    let arch_w1 = daemon_arch
+        .runtime
+        .registry()
+        .get_work_item(&pid, &w1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(arch_w1.result_summary.as_deref(), Some(orig_summary));
+    assert_eq!(arch_w1.review_status, WorkReviewStatus::PendingReview);
+    assert_eq!(arch_w1.assigned_thread_id.as_deref(), Some("thr-roomledger-1"));
+    assert!(
+        arch_w1
+            .verification_evidence
+            .iter()
+            .any(|e| e.kind == "test_output" && e.exit_code == Some(0)),
+        "CN#3: structured test_output evidence must survive replication"
+    );
+    assert!(
+        arch_w1.files_modified.iter().any(|f| f.contains("server.js")),
+        "CN#7: files_modified must replicate to follower"
+    );
+    assert!(arch_w1.lifecycle_history.len() >= 4, "CN#6: full lifecycle history must replicate");
+
+    // ANV-29 idempotency: replaying the last WorkspaceReplicated event twice MUST NOT advance generation!
+    let gen_before = daemon_arch
+        .runtime
+        .registry()
+        .get_project(&pid)
+        .await
+        .unwrap()
+        .unwrap()
+        .properties
+        .workspace_replicas
+        .iter()
+        .map(|r| (r.worker_id.to_string(), r.sync_generation))
+        .collect::<Vec<_>>();
+    let all_envs = daemon_arch.runtime.store().all_events_after(0, 500).unwrap();
+    if let Some(last_rep_env) = all_envs
+        .iter()
+        .rev()
+        .find(|e| matches!(e.event, DaemonEvent::WorkspaceReplicated { .. }))
+    {
+        let _ = daemon_arch.runtime.apply_replicated_event(last_rep_env.clone()).await;
+        let _ = daemon_arch.runtime.apply_replicated_event(last_rep_env.clone()).await;
+    }
+    let gen_after = daemon_arch
+        .runtime
+        .registry()
+        .get_project(&pid)
+        .await
+        .unwrap()
+        .unwrap()
+        .properties
+        .workspace_replicas
+        .iter()
+        .map(|r| (r.worker_id.to_string(), r.sync_generation))
+        .collect::<Vec<_>>();
+    assert_eq!(gen_before, gen_after, "ANV-29: double-replaying WorkspaceReplicated must NOT advance sync_generation");
+
+    // ANV-28 + ANV-27 failover: kill Ubuntu leader, restart Arch, promote Arch, verify open conflict survives & resolves cleanly, AND active lease reconciles!
+    daemon_wsl.shutdown().await;
+    daemon_arch.shutdown().await;
+
+    let mut cfg_arch_restart = cfg_arch;
+    cfg_arch_restart.peers = Vec::new();
+    let daemon_arch_promoted = DaemonServer::start(cfg_arch_restart)
+        .await
+        .expect("restart & promote arch");
+    let promoted_client = DaemonClient::unix(daemon_arch_promoted.socket_path.as_ref().unwrap());
+    for _ in 0..60 {
+        if promoted_client.health().await.ok().is_some_and(|h| h.role.is_leader()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(promoted_client.health().await.unwrap().role.is_leader());
+
+    // ANV-28: Open conflict `conf-3` MUST still be listed with exact file details after restart & promotion!
+    let open_after_promote = daemon_arch_promoted.runtime.list_workspace_sync_conflicts(Some("roomledger"));
+    assert_eq!(open_after_promote.len(), 1);
+    assert_eq!(open_after_promote[0].conflict_id, "conf-3");
+    assert_eq!(open_after_promote[0].files[0].path, "README.md");
+
+    // Resolve `conf-3` with KeepDestination -> zero open conflicts, README untouched!
+    let readme_before = std::fs::read_to_string(arch_repo.join("README.md")).unwrap();
+    let _ = promoted_client
+        .call(
+            ClientRequest::ResolveWorkspaceSyncConflict {
+                conflict_id: "conf-3".into(),
+                resolution: WorkspaceSyncResolution::KeepDestination,
+            },
+            None,
+        )
+        .await
+        .expect("resolve conf-3 on promoted leader");
+    assert!(
+        daemon_arch_promoted
+            .runtime
+            .list_workspace_sync_conflicts(Some("roomledger"))
+            .is_empty(),
+        "ANV-28: zero open conflicts after resolving last conflict"
+    );
+    assert_eq!(std::fs::read_to_string(arch_repo.join("README.md")).unwrap(), readme_before);
+
+    // Verify work item evidence, summary, and review_status STILL intact after restart + promotion!
+    let promoted_w1 = daemon_arch_promoted
+        .runtime
+        .registry()
+        .get_work_item(&pid, &w1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(promoted_w1.result_summary.as_deref(), Some(orig_summary));
+    assert_eq!(promoted_w1.review_status, WorkReviewStatus::PendingReview);
+    assert!(promoted_w1.verification_evidence.iter().any(|e| e.kind == "test_output"));
+
+    // Verify active lease from dead Ubuntu node was reconciled (released/requeued — NOT left orphaned Active!)
+    let promoted_active_leases = daemon_arch_promoted
+        .runtime
+        .registry()
+        .list_active_leases(&pid)
+        .await
+        .unwrap();
+    assert!(
+        promoted_active_leases.is_empty(),
+        "ANV-27: orphaned active lease from dead leader must be reconciled on takeover, found: {promoted_active_leases:?}"
+    );
+
+    daemon_arch_promoted.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}
+
+#[tokio::test]
+async fn anv30_cn4_simultaneous_builders_2_1_0_consistent_across_resources_capacity_doctor_and_offline() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
+    use anvil_workers::{
+        BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+        ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter,
+    };
+
+    struct LiveControllableAdapter {
+        worker_id: WorkerId,
+        harness: HarnessKind,
+        busy: Arc<std::sync::Mutex<HashMap<ProjectId, Option<String>>>>,
+        ev_tx: tokio::sync::broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: tokio::sync::broadcast::Sender<RawHarnessEmit>,
+    }
+
+    impl LiveControllableAdapter {
+        fn new(worker_id: WorkerId, harness: HarnessKind) -> Self {
+            let (ev_tx, _) = tokio::sync::broadcast::channel(64);
+            let (raw_tx, _) = tokio::sync::broadcast::channel(64);
+            Self {
+                worker_id,
+                harness,
+                busy: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                ev_tx,
+                raw_tx,
+            }
+        }
+        fn set_running(&self, pid: &ProjectId, turn_id: Option<&str>) {
+            let mut g = self.busy.lock().unwrap();
+            match turn_id {
+                Some(t) => {
+                    g.insert(pid.clone(), Some(t.to_string()));
+                }
+                None => {
+                    g.insert(pid.clone(), None);
+                }
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerHarnessAdapter for LiveControllableAdapter {
+        fn worker_id(&self) -> &WorkerId { &self.worker_id }
+        fn harness_kind(&self) -> HarnessKind { self.harness }
+        fn capabilities(&self) -> anvil_workers::HarnessCapabilities {
+            anvil_workers::HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "gpt-5.4-codex".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _p: &str) -> anvil_workers::Result<anvil_workers::WorkspaceCheckResult> {
+            Ok(anvil_workers::WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("main".into()), git_remote: None })
+        }
+        async fn inspect_workspace_diff(&self, p: &str) -> anvil_workers::Result<anvil_workers::WorkspaceEvidence> {
+            Ok(anvil_workers::WorkspaceEvidence {
+                workspace_path: p.into(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("main".into()),
+                head_commit: None,
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, p: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(p.to_string()).with_git_verified(true))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+        async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+        async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> { Ok(vec![]) }
+        async fn ensure_managed_thread(&self, pid: &ProjectId, b: &WorkspaceBinding, m: &str) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread::new_managed(format!("live-{}-{pid}", self.harness), pid.clone(), self.worker_id.clone(), self.harness, b.path.clone(), m.to_string()))
+        }
+        async fn dispatch(&self, pid: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> {
+            self.set_running(pid, Some("turn-dispatched"));
+            Ok("dispatched".into())
+        }
+        async fn respond_to_user_input(&self, _: &ProjectId, _: &str, _: BuilderUserInputResolution) -> anvil_workers::Result<()> { Ok(()) }
+        async fn abort(&self, pid: &ProjectId) -> anvil_workers::Result<()> {
+            self.set_running(pid, None);
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn thread_snapshot(&self, pid: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            let g = self.busy.lock().unwrap();
+            let Some(turn_opt) = g.get(pid) else { return Ok(None); };
+            Ok(Some(ThreadSnapshot {
+                project_id: pid.clone(),
+                thread_id: format!("live-{}-{pid}", self.harness),
+                worker_id: self.worker_id.clone(),
+                harness_kind: self.harness,
+                model: "gpt-5.4-codex".into(),
+                requested_model: Some("gpt-5.4-codex".into()),
+                effective_permissions: None,
+                session_ref: "/tmp".into(),
+                is_busy: turn_opt.is_some(),
+                active_tool: turn_opt.as_ref().map(|_| "bash".into()),
+                active_turn_id: turn_opt.clone(),
+                provider_backoff: None,
+                pending_steering: 0,
+                pending_follow_up: 0,
+                tool_calls_since_start: 1,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                rolling_summary: String::new(),
+                last_reasoning_summary: None,
+                last_assistant_text: None,
+                updated_at: chrono::Utc::now(),
+            }))
+        }
+        async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+            let g = self.busy.lock().unwrap();
+            g.iter()
+                .map(|(pid, turn_opt)| ThreadSnapshot {
+                    project_id: pid.clone(),
+                    thread_id: format!("live-{}-{pid}", self.harness),
+                    worker_id: self.worker_id.clone(),
+                    harness_kind: self.harness,
+                    model: "gpt-5.4-codex".into(),
+                    requested_model: Some("gpt-5.4-codex".into()),
+                    effective_permissions: None,
+                    session_ref: "/tmp".into(),
+                    is_busy: turn_opt.is_some(),
+                    active_tool: turn_opt.as_ref().map(|_| "bash".into()),
+                    active_turn_id: turn_opt.clone(),
+                    provider_backoff: None,
+                    pending_steering: 0,
+                    pending_follow_up: 0,
+                    tool_calls_since_start: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    rolling_summary: String::new(),
+                    last_reasoning_summary: None,
+                    last_assistant_text: None,
+                    updated_at: chrono::Utc::now(),
+                })
+                .collect()
+        }
+        async fn take_delta_since_last_check(&self, pid: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(self.thread_snapshot(pid).await?.map(|s| (String::new(), s)))
+        }
+        async fn shutdown_project(&self, pid: &ProjectId) -> anvil_workers::Result<()> {
+            self.set_running(pid, None);
+            Ok(())
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<CanonicalThreadEvent> { self.ev_tx.subscribe() }
+        fn subscribe_raw(&self) -> tokio::sync::broadcast::Receiver<RawHarnessEmit> { self.raw_tx.subscribe() }
+    }
+
+    let dir_wsl = temp_dir("anv30-wsl");
+    let dir_arch = temp_dir("anv30-arch");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+
+    let mut cfg_wsl = fast_node_config(dir_wsl.clone(), "node-ubuntu-30", port_wsl, vec![addr_arch.clone()], None);
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.advertise_addr = Some(addr_wsl.clone());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+    cfg_wsl.heartbeat_interval = Duration::from_millis(120);
+    cfg_wsl.replication_interval = Duration::from_millis(80);
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start ubuntu leader");
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    for _ in 0..50 {
+        if wsl_client.health().await.ok().is_some_and(|h| h.role.is_leader()) { break; }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let mut cfg_arch = fast_node_config(dir_arch.clone(), "node-arch-30", port_arch, vec![addr_wsl.clone()], None);
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.advertise_addr = Some(addr_arch.clone());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.heartbeat_interval = Duration::from_millis(120);
+    cfg_arch.replication_interval = Duration::from_millis(80);
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch follower");
+
+    for _ in 0..80 {
+        if daemon_wsl.runtime.cluster_status().await.peers.iter().any(|p| p.label == "archlinux" && p.online) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for (id, name) in [("freightmap", "Freightmap"), ("roomledger", "Roomledger"), ("rangepack", "Rangepack")] {
+        daemon_wsl
+            .runtime
+            .registry()
+            .register_project(anvil_projects::Project::new(id, name).with_summary("test"))
+            .await
+            .unwrap();
+    }
+
+    let wsl_adapter = Arc::new(LiveControllableAdapter::new(WorkerId::local(), HarnessKind::Codex));
+    let arch_adapter = Arc::new(LiveControllableAdapter::new(WorkerId::local(), HarnessKind::Codex));
+    daemon_wsl.runtime.workers().register(wsl_adapter.clone()).await;
+    daemon_arch.runtime.workers().register(arch_adapter.clone()).await;
+
+    // Start 1 Ubuntu builder (`rangepack`) + 2 Arch builders (`freightmap`, `roomledger`) simultaneously!
+    wsl_adapter.set_running(&ProjectId::new("rangepack"), Some("turn-u1"));
+    arch_adapter.set_running(&ProjectId::new("freightmap"), Some("turn-a1"));
+    arch_adapter.set_running(&ProjectId::new("roomledger"), Some("turn-a2"));
+
+    // 1. Both Resources AND Capacity (ANV-22) AND Placement MUST agree: Ubuntu=1, Arch=2, Total=3!
+    let res = daemon_wsl.runtime.inspect_node_resources(None).await;
+    let u_res = res.nodes.iter().find(|n| n.node_label == "ubuntu-wsl").unwrap();
+    let a_res = res.nodes.iter().find(|n| n.node_label == "archlinux").unwrap();
+    assert_eq!(u_res.canonical_active_builders(), Some(1), "Ubuntu Resources must report 1");
+    assert_eq!(a_res.canonical_active_builders(), Some(2), "Arch Resources must report 2 (never 0!)");
+    assert_eq!(a_res.active_builder_entries.len(), 2);
+    assert!(a_res.active_builder_entries.iter().any(|e| e.turn_id.as_deref() == Some("turn-a1")));
+    assert!(a_res.active_builder_entries.iter().any(|e| e.turn_id.as_deref() == Some("turn-a2")));
+
+    let cap = daemon_wsl.runtime.get_cluster_capacity_report(false).await.unwrap();
+    let u_cap = cap.machines.iter().find(|m| m.node_label == "ubuntu-wsl").unwrap();
+    let a_cap = cap.machines.iter().find(|m| m.node_label == "archlinux").unwrap();
+    assert!(u_cap.active_builders_known);
+    assert!(a_cap.active_builders_known);
+    assert_eq!(u_cap.active_agents.len(), 1, "Capacity MUST include Ubuntu=1 (never omit local node!)");
+    assert_eq!(a_cap.active_agents.len(), 2, "Capacity MUST match Resources with Arch=2");
+
+    let placement = daemon_wsl
+        .runtime
+        .evaluate_and_record_placement(Some("rangepack"), None, None, None, "Build feature")
+        .await;
+    let u_cand = placement.candidates.iter().find(|c| c.node_label == "ubuntu-wsl").unwrap();
+    let a_cand = placement.candidates.iter().find(|c| c.node_label == "archlinux").unwrap();
+    assert_eq!(u_cand.active_builders, 1, "Placement must use same Ubuntu=1 count");
+    assert_eq!(a_cand.active_builders, 2, "Placement must use same Arch=2 count");
+
+    // 2. Finish Arch builder #1 -> verify 2 -> 1!
+    arch_adapter.set_running(&ProjectId::new("freightmap"), None);
+    let res_2_1 = daemon_wsl.runtime.inspect_node_resources(None).await;
+    let a_res_1 = res_2_1.nodes.iter().find(|n| n.node_label == "archlinux").unwrap();
+    assert_eq!(a_res_1.canonical_active_builders(), Some(1), "Arch must transition 2 -> 1");
+
+    // 3. Finish Arch builder #2 -> verify 1 -> 0!
+    arch_adapter.set_running(&ProjectId::new("roomledger"), None);
+    let res_1_0 = daemon_wsl.runtime.inspect_node_resources(None).await;
+    let a_res_0 = res_1_0.nodes.iter().find(|n| n.node_label == "archlinux").unwrap();
+    assert_eq!(a_res_0.canonical_active_builders(), Some(0), "Arch must transition 1 -> 0 (measured zero)");
+    assert!(a_res_0.active_builders_known);
+
+    // 4. Cancel Ubuntu builder -> verify 1 -> 0 immediately!
+    wsl_adapter.set_running(&ProjectId::new("rangepack"), None);
+    let res_u0 = daemon_wsl.runtime.inspect_node_resources(None).await;
+    let u_res_0 = res_u0.nodes.iter().find(|n| n.node_label == "ubuntu-wsl").unwrap();
+    assert_eq!(u_res_0.canonical_active_builders(), Some(0));
+
+    // 5. Shut down Arch -> verify offline Arch distinguishes absent telemetry (`None`) from measured zero (`Some(0)`)!
+    daemon_arch.shutdown().await;
+    for _ in 0..80 {
+        if daemon_wsl.runtime.cluster_status().await.peers.iter().any(|p| p.label == "archlinux" && !p.online) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let res_offline = daemon_wsl.runtime.inspect_node_resources(None).await;
+    let a_off = res_offline.nodes.iter().find(|n| n.node_label == "archlinux").unwrap();
+    assert!(!a_off.active_builders_known);
+    assert_eq!(a_off.canonical_active_builders(), None, "ANV-30: absent telemetry must be None, distinct from measured Some(0)");
+
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+}
+
+#[tokio::test]
+async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect() {
+    use std::collections::HashMap;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use anvil_projects::{
+        HarnessKind, LeaseAccess, LeaseState, NewWorkItem, ProjectId, StackLease, TrackedThread,
+        WorkItemStatus, WorkVerificationEvidence, WorkerId, WorkspaceBinding,
+    };
+    use anvil_workers::{
+        BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+        ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter,
+    };
+
+    struct DisposableEffectAdapter {
+        worker_id: WorkerId,
+        busy: Arc<std::sync::Mutex<HashMap<ProjectId, Option<String>>>>,
+        ev_tx: tokio::sync::broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: tokio::sync::broadcast::Sender<RawHarnessEmit>,
+    }
+
+    impl DisposableEffectAdapter {
+        fn new(worker_id: WorkerId) -> Self {
+            let (ev_tx, _) = tokio::sync::broadcast::channel(32);
+            let (raw_tx, _) = tokio::sync::broadcast::channel(32);
+            Self {
+                worker_id,
+                busy: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                ev_tx,
+                raw_tx,
+            }
+        }
+        fn set_busy(&self, pid: &ProjectId, turn_id: Option<&str>) {
+            self.busy
+                .lock()
+                .unwrap()
+                .insert(pid.clone(), turn_id.map(str::to_string));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerHarnessAdapter for DisposableEffectAdapter {
+        fn worker_id(&self) -> &WorkerId { &self.worker_id }
+        fn harness_kind(&self) -> HarnessKind { HarnessKind::Codex }
+        fn capabilities(&self) -> anvil_workers::HarnessCapabilities {
+            anvil_workers::HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "gpt-5.4-codex".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _p: &str) -> anvil_workers::Result<anvil_workers::WorkspaceCheckResult> {
+            Ok(anvil_workers::WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("main".into()), git_remote: None })
+        }
+        async fn inspect_workspace_diff(&self, p: &str) -> anvil_workers::Result<anvil_workers::WorkspaceEvidence> {
+            Ok(anvil_workers::WorkspaceEvidence {
+                workspace_path: p.into(), exists: true, is_git_repo: true, branch: Some("main".into()),
+                head_commit: None, status_short: String::new(), diff_stat: String::new(),
+                changed_files: Vec::new(), recent_commits: Vec::new(), worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, p: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(p.to_string()).with_git_verified(true))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+        async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+        async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> { Ok(vec![]) }
+        async fn ensure_managed_thread(&self, pid: &ProjectId, b: &WorkspaceBinding, m: &str) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread::new_managed(format!("thr-effect-{pid}"), pid.clone(), self.worker_id.clone(), HarnessKind::Codex, b.path.clone(), m.to_string()))
+        }
+        async fn dispatch(&self, pid: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> {
+            self.set_busy(pid, Some("turn-effect"));
+            Ok("dispatched".into())
+        }
+        async fn respond_to_user_input(&self, _: &ProjectId, _: &str, _: BuilderUserInputResolution) -> anvil_workers::Result<()> { Ok(()) }
+        async fn abort(&self, pid: &ProjectId) -> anvil_workers::Result<()> {
+            self.set_busy(pid, None);
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn thread_snapshot(&self, pid: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            let g = self.busy.lock().unwrap();
+            let Some(turn_opt) = g.get(pid) else { return Ok(None); };
+            Ok(Some(ThreadSnapshot {
+                project_id: pid.clone(),
+                thread_id: format!("thr-effect-{pid}"),
+                worker_id: self.worker_id.clone(),
+                harness_kind: HarnessKind::Codex,
+                model: "gpt-5.4-codex".into(),
+                requested_model: Some("gpt-5.4-codex".into()),
+                effective_permissions: None,
+                session_ref: "/tmp".into(),
+                is_busy: turn_opt.is_some(),
+                active_tool: turn_opt.as_ref().map(|_| "disposable_job".into()),
+                active_turn_id: turn_opt.clone(),
+                provider_backoff: None,
+                pending_steering: 0,
+                pending_follow_up: 0,
+                tool_calls_since_start: 1,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                rolling_summary: "running disposable side-effect job".into(),
+                last_reasoning_summary: None,
+                last_assistant_text: None,
+                updated_at: chrono::Utc::now(),
+            }))
+        }
+        async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+            let g = self.busy.lock().unwrap();
+            g.iter()
+                .map(|(pid, turn_opt)| ThreadSnapshot {
+                    project_id: pid.clone(),
+                    thread_id: format!("thr-effect-{pid}"),
+                    worker_id: self.worker_id.clone(),
+                    harness_kind: HarnessKind::Codex,
+                    model: "gpt-5.4-codex".into(),
+                    requested_model: Some("gpt-5.4-codex".into()),
+                    effective_permissions: None,
+                    session_ref: "/tmp".into(),
+                    is_busy: turn_opt.is_some(),
+                    active_tool: turn_opt.as_ref().map(|_| "disposable_job".into()),
+                    active_turn_id: turn_opt.clone(),
+                    provider_backoff: None,
+                    pending_steering: 0,
+                    pending_follow_up: 0,
+                    tool_calls_since_start: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    rolling_summary: "running disposable side-effect job".into(),
+                    last_reasoning_summary: None,
+                    last_assistant_text: None,
+                    updated_at: chrono::Utc::now(),
+                })
+                .collect()
+        }
+        async fn take_delta_since_last_check(&self, pid: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(self.thread_snapshot(pid).await?.map(|s| (String::new(), s)))
+        }
+        async fn shutdown_project(&self, pid: &ProjectId) -> anvil_workers::Result<()> {
+            self.set_busy(pid, None);
+            Ok(())
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<CanonicalThreadEvent> { self.ev_tx.subscribe() }
+        fn subscribe_raw(&self) -> tokio::sync::broadcast::Receiver<RawHarnessEmit> { self.raw_tx.subscribe() }
+    }
+
+    let dir_wsl = temp_dir("anv27-ab-wsl");
+    let dir_arch = temp_dir("anv27-ab-arch");
+    let dir_cold = temp_dir("anv27-ab-cold");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let port_cold = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+
+    let mut cfg_wsl = fast_node_config(dir_wsl.clone(), "node-ubuntu-ab", port_wsl, vec![addr_arch.clone()], None);
+    cfg_wsl.node_label = Some("ubuntu-wsl".into());
+    cfg_wsl.advertise_addr = Some(addr_wsl.clone());
+    cfg_wsl.failover_policy = FailoverPolicy::Availability;
+    cfg_wsl.heartbeat_interval = Duration::from_millis(120);
+    cfg_wsl.replication_interval = Duration::from_millis(80);
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start ubuntu leader");
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    for _ in 0..50 {
+        if wsl_client.health().await.ok().is_some_and(|h| h.role.is_leader()) { break; }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let mut cfg_arch = fast_node_config(dir_arch.clone(), "node-arch-ab", port_arch, vec![addr_wsl.clone()], None);
+    cfg_arch.node_label = Some("archlinux".into());
+    cfg_arch.advertise_addr = Some(addr_arch.clone());
+    cfg_arch.failover_policy = FailoverPolicy::Availability;
+    cfg_arch.heartbeat_interval = Duration::from_millis(120);
+    cfg_arch.replication_interval = Duration::from_millis(80);
+    cfg_arch.election_timeout = Duration::from_millis(500);
+    let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch follower");
+    let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+
+    for _ in 0..80 {
+        if daemon_wsl.runtime.cluster_status().await.peers.iter().any(|p| p.label == "archlinux" && p.online) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Register disposable job project + 1 settled lease + 1 live active build lease owned by Arch!
+    let pid = ProjectId::new("side-effect-job");
+    daemon_wsl
+        .runtime
+        .registry()
+        .register_project(anvil_projects::Project::new("side-effect-job", "Side Effect Job"))
+        .await
+        .unwrap();
+    let w_done = daemon_wsl
+        .runtime
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("Setup job", "Completed prior setup"))
+        .await
+        .unwrap();
+    let _ = daemon_wsl
+        .runtime
+        .registry()
+        .sync_work_status(&pid, &w_done.id, WorkItemStatus::Completed, Some("Setup complete".into()))
+        .await
+        .unwrap();
+    let _ = daemon_wsl
+        .runtime
+        .registry()
+        .record_verification_evidence(
+            &pid,
+            &w_done.id,
+            WorkVerificationEvidence::new("test_output", "Setup verification", "ok", "passed"),
+        )
+        .await
+        .unwrap();
+    let mut settled = StackLease::new(
+        "lease-setup-settled",
+        pid.clone(),
+        "thr-setup-1",
+        WorkerId::new("node-ubuntu-ab"),
+        HarnessKind::Codex,
+        1,
+        vec![w_done.id.clone()],
+    );
+    settled.state = LeaseState::Settled;
+    daemon_wsl.runtime.registry().upsert_lease(settled).await.unwrap();
+
+    let w_active = daemon_wsl
+        .runtime
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("Countable side effect", "Append exactly one marker line"))
+        .await
+        .unwrap();
+    let _ = daemon_wsl
+        .runtime
+        .registry()
+        .sync_work_status(&pid, &w_active.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+
+    // Start live disposable job on Arch BEFORE interrupting Ubuntu leader!
+    let arch_adapter = Arc::new(DisposableEffectAdapter::new(WorkerId::local()));
+    daemon_arch.runtime.workers().register(arch_adapter.clone()).await;
+    arch_adapter.set_busy(&pid, Some("turn-disposable-1"));
+
+    let active_lease = StackLease::new(
+        "lease-effect-live",
+        pid.clone(),
+        format!("thr-effect-{pid}"),
+        WorkerId::new("node-arch-ab"),
+        HarnessKind::Codex,
+        2,
+        vec![w_active.id.clone()],
+    );
+    daemon_wsl.runtime.registry().upsert_lease(active_lease).await.unwrap();
+
+    let effect_count = Arc::new(AtomicUsize::new(0));
+    let effect_file = dir_arch.join("countable-effect.log");
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+    let eff_cnt_bg = effect_count.clone();
+    let eff_file_bg = effect_file.clone();
+    let arch_adapter_bg = arch_adapter.clone();
+    let pid_bg = pid.clone();
+    let job_handle = tokio::spawn(async move {
+        let _ = finish_rx.await;
+        // Perform the countable side effect exactly once and finish the live turn!
+        eff_cnt_bg.fetch_add(1, Ordering::SeqCst);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&eff_file_bg)
+            .unwrap();
+        use std::io::Write;
+        writeln!(f, "effect-executed-by-node-arch-ab").unwrap();
+        arch_adapter_bg.set_busy(&pid_bg, None);
+    });
+
+    // Wait for Arch follower to replicate both leases!
+    let leader_seq = daemon_wsl.runtime.head_cursor().seq;
+    for _ in 0..100 {
+        if daemon_arch.runtime.head_cursor().seq >= leader_seq {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 1. Verify SNAPSHOT RECOVERY on a brand-new cold node matches Ubuntu's leases & work state!
+    let snapshot = daemon_wsl.runtime.export_snapshot().await.expect("export leader snapshot");
+    let cfg_cold = fast_node_config(dir_cold.clone(), "node-cold-ab", port_cold, vec![], None);
+    let daemon_cold = DaemonServer::start(cfg_cold).await.expect("start cold node");
+    daemon_cold.runtime.apply_snapshot(snapshot).await.expect("apply snapshot to cold node");
+    let u_sum = daemon_wsl.runtime.build_operational_state_summary().await;
+    let c_sum = daemon_cold.runtime.build_operational_state_summary().await;
+    assert_eq!(
+        u_sum.projects["side-effect-job"].leases,
+        c_sum.projects["side-effect-job"].leases,
+        "ANV-27: snapshot recovery must preserve exact lease IDs, owners, claimed items, and states"
+    );
+    assert_eq!(
+        u_sum.projects["side-effect-job"].work_items,
+        c_sum.projects["side-effect-job"].work_items,
+        "ANV-27/CN#2: snapshot recovery must preserve work items and verification evidence"
+    );
+    daemon_cold.shutdown().await;
+
+    // 2. Interrupt the leader MID-BUILD while Arch's disposable job is actively executing!
+    daemon_wsl.shutdown().await;
+
+    // Wait for Arch to detect leader loss, promote to Leader, and complete takeover reconciliation!
+    let mut arch_promoted = false;
+    for _ in 0..120 {
+        if arch_client.health().await.ok().is_some_and(|h| h.role.is_leader())
+            && !daemon_arch.runtime.leadership().is_reconciling_takeover()
+        {
+            arch_promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(arch_promoted, "Arch must promote to leader and complete takeover reconciliation");
+
+    // Verify SINGLE VALID OWNER preserved (NOT released, NOT re-queued, NOT duplicated!)
+    let live_leases = daemon_arch.runtime.registry().list_active_leases(&pid).await.unwrap();
+    assert_eq!(live_leases.len(), 1, "ANV-27: live active build lease on surviving worker must be adopted intact");
+    assert_eq!(live_leases[0].lease_id, "lease-effect-live");
+    assert_eq!(live_leases[0].worker_id.as_str(), "node-arch-ab");
+    assert_eq!(live_leases[0].claimed_work_ids, vec![w_active.id.clone()]);
+    assert_eq!(live_leases[0].state, LeaseState::Active);
+
+    // Competing builder dispatch MUST be refused while the adopted exclusive RW lease is live!
+    let mut competing_lease = StackLease::new(
+        "lease-duplicate-competitor",
+        pid.clone(),
+        "thr-duplicate-competitor",
+        WorkerId::new("node-arch-ab"),
+        HarnessKind::Claude,
+        3,
+        vec![w_active.id.clone()],
+    );
+    competing_lease.access = LeaseAccess::ReadWrite;
+    let competing = daemon_arch
+        .runtime
+        .registry()
+        .upsert_lease(competing_lease)
+        .await;
+    assert!(
+        competing.is_err(),
+        "ANV-27: competing builder must NOT acquire duplicate RW lease while adopted active build is running"
+    );
+
+    // Complete the disposable job and settle its lease -> assert EXACTLY ONE countable side effect!
+    let _ = finish_tx.send(());
+    job_handle.await.unwrap();
+    let mut settled_live = live_leases[0].clone();
+    settled_live.state = LeaseState::Settled;
+    daemon_arch.runtime.registry().upsert_lease(settled_live).await.unwrap();
+
+    assert_eq!(effect_count.load(Ordering::SeqCst), 1, "ANV-27: countable side effect must execute exactly once");
+    let lines: Vec<String> = std::fs::read_to_string(&effect_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 1, "ANV-27: side-effect file must contain exactly 1 line (zero duplicate effects)");
+    assert!(daemon_arch.runtime.registry().list_active_leases(&pid).await.unwrap().is_empty());
+
+    daemon_arch.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+    let _ = std::fs::remove_dir_all(&dir_arch);
+    let _ = std::fs::remove_dir_all(&dir_cold);
 }

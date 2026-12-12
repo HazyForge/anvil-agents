@@ -230,6 +230,66 @@ struct ProjectAgentVizHook {
     last_action_summary: Arc<Mutex<Option<String>>>,
     accumulated_input_tokens: Arc<AtomicU64>,
     accumulated_output_tokens: Arc<AtomicU64>,
+    accumulated_cached_input_tokens: Arc<AtomicU64>,
+}
+
+/// Trigger-scoped PM tool subset to eliminate sending all 30 tool schemas (~30 KB) on narrow
+/// background invocations (`Cross-Node #8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PmToolScope {
+    /// Full 30-tool set (user directives, builder errors, mid-turn builder questions, internal signals).
+    Full,
+    /// Post-settlement / progress checkpoint (omits unrelated property/profile/edit CRUD tools).
+    Checkpoint,
+    /// Outside stack dispatch (`OutsideStackChanged`; omits todo CRUD, profile/schedule/question tools).
+    StackDispatch,
+}
+
+impl PmToolScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Checkpoint => "checkpoint",
+            Self::StackDispatch => "stack_dispatch",
+        }
+    }
+
+    pub fn includes(self, tool: ProjectManagerTool) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Checkpoint => !matches!(
+                tool,
+                ProjectManagerTool::ReprioritizeTodo
+                    | ProjectManagerTool::SteerWork
+                    | ProjectManagerTool::CancelTodo
+                    | ProjectManagerTool::UpdateProjectSummary
+                    | ProjectManagerTool::DismissProperty
+                    | ProjectManagerTool::InvokeAgent
+                    | ProjectManagerTool::ResolveBuilderQuestion
+                    | ProjectManagerTool::BindWorkspace
+                    | ProjectManagerTool::InitGitWorkspace
+                    | ProjectManagerTool::SetBuilderHarness
+                    | ProjectManagerTool::ConsultSideThread
+            ),
+            Self::StackDispatch => !matches!(
+                tool,
+                ProjectManagerTool::AddTodo
+                    | ProjectManagerTool::ReprioritizeTodo
+                    | ProjectManagerTool::SteerWork
+                    | ProjectManagerTool::CancelTodo
+                    | ProjectManagerTool::UpdateProjectSummary
+                    | ProjectManagerTool::DismissProperty
+                    | ProjectManagerTool::ReadThreadEntries
+                    | ProjectManagerTool::InvokeAgent
+                    | ProjectManagerTool::ScheduleTask
+                    | ProjectManagerTool::ResolveBuilderQuestion
+                    | ProjectManagerTool::SetBuilderHarness
+                    | ProjectManagerTool::AbortBuilder
+                    | ProjectManagerTool::ConsultSideThread
+                    | ProjectManagerTool::NegotiateWithBuilder
+            ),
+        }
+    }
 }
 
 #[async_trait]
@@ -248,6 +308,15 @@ impl Hook for ProjectAgentVizHook {
                 .fetch_add(u.input_tokens, Ordering::Relaxed);
             self.accumulated_output_tokens
                 .fetch_add(u.output_tokens, Ordering::Relaxed);
+        }
+        if let Some(cached) = response
+            .message
+            .metadata
+            .get("cached_input_tokens")
+            .and_then(|v| v.as_u64())
+        {
+            self.accumulated_cached_input_tokens
+                .fetch_add(cached, Ordering::Relaxed);
         }
         Ok(HookAction::Continue)
     }
@@ -612,6 +681,26 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         self
     }
 
+    /// Render scoped cluster context with incremental delta omission on consecutive background
+    /// turns when cluster topology and sibling projects have not changed (`Cross-Node #8`).
+    fn render_incremental_cluster_context(
+        &self,
+        project_id: &ProjectId,
+        global_context: &anvil_projects::GlobalProjectContext,
+    ) -> String {
+        let full = render_scoped_cluster_context(global_context, project_id);
+        let h = fnv1a_64(full.as_bytes());
+        if let Ok(mut map) = self.last_context_hashes.lock() {
+            let entry = map.entry(project_id.clone()).or_default();
+            if entry.get("cluster_ctx_section") == Some(&h) {
+                return "(cluster topology & sibling projects unchanged since prior turn)\n"
+                    .to_string();
+            }
+            entry.insert("cluster_ctx_section".to_string(), h);
+        }
+        full
+    }
+
     /// Execute one unified Project Floor Agent run (stack tools + property steward + builder feeder).
     #[allow(clippy::too_many_arguments)]
     async fn execute_floor_run(
@@ -622,6 +711,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         source_message_ids: Vec<String>,
         user_prompt: String,
         is_user_directive: bool,
+        tool_scope: PmToolScope,
         default_target_worker: Option<String>,
         registry: &ProjectRegistry,
         events: &broadcast::Sender<CategorizerEvent>,
@@ -637,6 +727,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let last_action_summary = Arc::new(Mutex::new(None));
         let accumulated_input_tokens = Arc::new(AtomicU64::new(0));
         let accumulated_output_tokens = Arc::new(AtomicU64::new(0));
+        let accumulated_cached_input_tokens = Arc::new(AtomicU64::new(0));
         let accepted_mutations: Arc<Mutex<Vec<(String, ReceiptActionKind)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let completed_work_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -655,6 +746,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             last_action_summary: Arc::clone(&last_action_summary),
             accumulated_input_tokens: Arc::clone(&accumulated_input_tokens),
             accumulated_output_tokens: Arc::clone(&accumulated_output_tokens),
+            accumulated_cached_input_tokens: Arc::clone(&accumulated_cached_input_tokens),
         };
 
         let pm_composed = compose_project_contexts(
@@ -700,7 +792,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         };
 
         // --- 1. Outside Stack Tools ---
-        {
+        if tool_scope.includes(ProjectManagerTool::AddTodo) {
             let reg = registry.clone();
             let pid = project_id.clone();
             let src_msgs = source_message_ids.clone();
@@ -714,10 +806,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "title": { "type": "string", "description": "Concise task title" },
                             "prompt": { "type": "string", "description": "Clear actionable directive for the coding builder" },
                             "priority": { "type": "integer", "description": "Priority integer (0=normal, 5=high, 10=urgent)" },
-                            "agent_name": { "type": ["string", "null"], "description": "Optional target harness/role: a coding builder ('codex', 'claude', 'agy', 'pi') OR 'human_trier' to queue a black-box Human Trier QA review checkpoint at this exact priority position in the stack (e.g. grouped after 2–3 related coding items, or after a single unverified UI item — by PM discretion, never mechanically after every item)." },
-                            "origin": { "type": ["string", "null"], "description": "Optional origin tag: omit/'user' for user requests, 'internal:pm_qa_review' for discretionary stack-queued Human Trier review checkpoints, or 'internal:<source_id>' when queueing from a Docking Pad / Scheduler / Specialist signal" },
-                            "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "ONLY set when the user, scheduler, or specialist EXPLICITLY demanded a specific harness — leave null for normal requests so PM can choose any working live-authenticated harness on the target node!" },
-                            "required_model": { "type": ["string", "null"], "description": "ONLY set when the user, scheduler, or specialist EXPLICITLY demanded a specific model — leave null for normal requests!" }
+                            "agent_name": { "type": ["string", "null"], "description": "Optional target harness/role: a coding builder ('codex', 'claude', 'agy', 'pi') OR 'human_trier' for QA review." },
+                            "delivery_kind": { "type": ["string", "null"], "enum": ["implementation", "qa_only", null], "description": "Optional delivery requirement ('implementation' requires delivered code/test changes; 'qa_only' allows completion from QA observation alone)." },
+                            "origin": { "type": ["string", "null"], "description": "Optional origin tag ('user', 'internal:pm_qa_review', or 'internal:<source_id>')" },
+                            "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "ONLY set when explicitly demanded; otherwise null." },
+                            "required_model": { "type": ["string", "null"], "description": "ONLY set when explicitly demanded; otherwise null." }
                         },
                         "required": ["title", "prompt", "priority"],
                         "additionalProperties": false
@@ -735,6 +828,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let mut new_item = NewWorkItem::new(title, prompt)
                             .with_priority(priority)
                             .with_source_messages(src_msgs);
+                        if let Some(dk) = args["delivery_kind"]
+                            .as_str()
+                            .and_then(anvil_projects::WorkDeliveryKind::parse_loose)
+                        {
+                            new_item = new_item.with_delivery_kind(dk);
+                        }
                         if let Some(req_h) = args["required_harness"]
                             .as_str()
                             .map(str::trim)
@@ -789,7 +888,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        {
+        if tool_scope.includes(ProjectManagerTool::ReprioritizeTodo) {
             let reg = registry.clone();
             let pid = project_id.clone();
             let accepted = Arc::clone(&accepted_mutations);
@@ -845,7 +944,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        {
+        if tool_scope.includes(ProjectManagerTool::SteerWork) {
             let reg = registry.clone();
             let pid = project_id.clone();
             let src_msgs = source_message_ids;
@@ -894,7 +993,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        {
+        if tool_scope.includes(ProjectManagerTool::CancelTodo) {
             let reg = registry.clone();
             let pid = project_id.clone();
             builder = builder.tool_fn(
@@ -935,6 +1034,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         {
             let reg = registry.clone();
             let pid = project_id.clone();
+            let workers = self.workers.clone();
             let completed_flag = Arc::clone(&completed_work_in_run);
             let completed_ids = Arc::clone(&completed_work_ids);
             builder = builder.tool_fn(
@@ -954,6 +1054,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 move |args: Value, _ctx: RunContext| {
                     let reg = reg.clone();
                     let pid = pid.clone();
+                    let workers = workers.clone();
                     let completed_flag = Arc::clone(&completed_flag);
                     let completed_ids = Arc::clone(&completed_ids);
                     async move {
@@ -976,6 +1077,73 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 st.all_active().into_iter().any(|w| w.id == work_id)
                                     || st.queued.iter().any(|w| w.id == work_id)
                             });
+                        // Cross-Node #7: If completing an item whose files_modified is still empty,
+                        // capture baseline-aware modified files on the executing node before completion!
+                        if status == WorkItemStatus::Completed
+                            && let Some(ref workers) = workers
+                            && let Ok(Some(existing_wi)) = reg.get_work_item(&pid, &work_id).await
+                            && existing_wi.files_modified.is_empty()
+                            && !existing_wi.is_human_trier_review()
+                            && let Ok(Some(proj)) = reg.get_project(&pid).await
+                            && let Some(binding) = proj.properties.git_repo.as_acquired()
+                        {
+                            let leases = reg.list_leases(&pid, 12).await.unwrap_or_default();
+                            let matched_lease = leases
+                                .iter()
+                                .find(|l| l.claimed_work_ids.contains(&work_id))
+                                .or_else(|| leases.iter().find(|l| l.state.is_open()));
+                            let exec_worker = matched_lease
+                                .map(|l| l.worker_id.clone())
+                                .unwrap_or_else(|| binding.worker_id.clone());
+                            let exec_harness = matched_lease
+                                .map(|l| l.harness_kind)
+                                .unwrap_or(proj.properties.preferred_harness);
+                            let exec_path = matched_lease
+                                .and_then(|l| l.worktree_path.as_deref())
+                                .unwrap_or(binding.path.as_str());
+                            let baseline = matched_lease
+                                .and_then(|l| l.baseline_git_head.as_deref());
+                            let thread_id = matched_lease
+                                .map(|l| l.thread_id.as_str())
+                                .filter(|s| !s.is_empty());
+                            let _ = capture_settlement_workspace_evidence_with_baseline(
+                                &reg,
+                                &workers,
+                                &pid,
+                                &exec_worker,
+                                exec_harness,
+                                exec_path,
+                                &[work_id.clone()],
+                                thread_id,
+                                baseline,
+                            )
+                            .await;
+                        }
+                        // ANV-31: Refuse closing an `implementation` coding item from QA observation
+                        // alone when no code/test changes have been delivered yet!
+                        if status == WorkItemStatus::Completed
+                            && let Ok(Some(cur_item)) = reg.store().get_work_item(&pid, &work_id).await
+                            && !cur_item.is_qa_only()
+                            && !cur_item.has_delivered_code_changes()
+                        {
+                            let has_qa_only_ev = cur_item
+                                .verification_evidence
+                                .iter()
+                                .any(|e| e.is_qa_observation_only())
+                                && !cur_item
+                                    .verification_evidence
+                                    .iter()
+                                    .any(|e| !e.is_qa_observation_only() && e.is_passed());
+                            if has_qa_only_ev
+                                || (cur_item.requires_test_delivery()
+                                    && cur_item.assigned_thread_id.is_none())
+                            {
+                                return Ok(ToolOutput::error(format!(
+                                    "IMPLEMENTATION EVIDENCE REQUIRED (ANV-31): Cannot mark coding item '{}' (`{}`) completed from QA observation alone with 0 delivered file changes. Dispatch a coding builder to implement/verify the required code or test changes first.",
+                                    cur_item.id, cur_item.title
+                                )));
+                            }
+                        }
                         match reg
                             .sync_work_status(&pid, &work_id, status, note)
                             .await
@@ -1004,7 +1172,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        {
+        if tool_scope.includes(ProjectManagerTool::UpdateProjectSummary) {
             let reg = registry.clone();
             let pid = project_id.clone();
             builder = builder.tool_fn(
@@ -1060,7 +1228,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         );
 
         // --- 2. Property Steward Tools ---
-        {
+        if tool_scope.includes(ProjectManagerTool::DismissProperty) {
             let reg = registry.clone();
             let pid = project_id.clone();
             builder = builder.tool_fn(
@@ -1242,7 +1410,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        {
+        if tool_scope.includes(ProjectManagerTool::ReadThreadEntries) {
             let reg = registry.clone();
             let pid = project_id.clone();
             builder = builder.tool_fn(
@@ -1641,7 +1809,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         }
 
         // --- 2c. Floor Specialist Agent Invocation (Hub-and-Spoke) ---
-        {
+        if tool_scope.includes(ProjectManagerTool::InvokeAgent) {
             let reg = registry.clone();
             let pid = project_id.clone();
             let spec_fallback_model = self.model.clone();
@@ -1763,7 +1931,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        {
+        if tool_scope.includes(ProjectManagerTool::ScheduleTask) {
             let reg = registry.clone();
             let pid = project_id.clone();
             builder = builder.tool_fn(
@@ -2431,6 +2599,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             work_ids: linked_work_ids.clone(),
                             delivery_mode,
                         };
+                        let mut undelivered_coding_ids: Vec<String> = Vec::new();
+                        for wid in &linked_work_ids {
+                            if let Ok(Some(it)) = reg
+                                .store()
+                                .get_work_item(&pid, &WorkItemId::new(wid.clone()))
+                                .await
+                                && !it.is_qa_only()
+                                && !it.has_delivered_code_changes()
+                            {
+                                undelivered_coding_ids.push(wid.clone());
+                            }
+                        }
                         match port.dispatch_human_trier(req, &ev_tx).await {
                             Ok(report) => Ok(ToolOutput::text(
                                 serde_json::to_string_pretty(&json!({
@@ -2439,6 +2619,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "dispatched_async": report.dispatched_async,
                                     "verdict": report.verdict,
                                     "work_ids": linked_work_ids,
+                                    "undelivered_coding_work_ids": undelivered_coding_ids,
+                                    "qa_delivery_note": if undelivered_coding_ids.is_empty() {
+                                        serde_json::Value::Null
+                                    } else {
+                                        json!("Linked coding work item(s) have no delivered file changes yet; Human Trier records QA observation evidence only and will leave them OPEN until a coding builder delivers and verifies the required changes (ANV-31).")
+                                    },
                                     "target_node": target_node,
                                     "model": report.model,
                                     "tool_calls_executed": report.tool_calls_executed,
@@ -2468,7 +2654,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         }
 
         // --- 2e. Builder Mid-Turn Question Triage (`resolve_builder_question`) ---
-        {
+        if tool_scope.includes(ProjectManagerTool::ResolveBuilderQuestion) {
             let pid = project_id.clone();
             let bq_port = self.builder_questions.clone();
             let active_dest = active_chat_dest.clone();
@@ -2697,7 +2883,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 );
             }
 
-            {
+            if tool_scope.includes(ProjectManagerTool::BindWorkspace) {
                 let reg = registry.clone();
                 let pid = project_id.clone();
                 let w = workers.clone();
@@ -2784,7 +2970,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 );
             }
 
-            {
+            if tool_scope.includes(ProjectManagerTool::InitGitWorkspace) {
                 let reg = registry.clone();
                 let pid = project_id.clone();
                 let w = workers.clone();
@@ -2873,7 +3059,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 );
             }
 
-            {
+            if tool_scope.includes(ProjectManagerTool::SetBuilderHarness) {
                 let reg = registry.clone();
                 let pid = project_id.clone();
                 builder = builder.tool_fn(
@@ -3101,7 +3287,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 );
             }
 
-            {
+            if tool_scope.includes(ProjectManagerTool::AbortBuilder) {
                 let reg = registry.clone();
                 let pid = project_id.clone();
                 let w = workers.clone();
@@ -3267,7 +3453,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 );
             }
 
-            {
+            if tool_scope.includes(ProjectManagerTool::ConsultSideThread) {
                 let reg = registry.clone();
                 let pid = project_id.clone();
                 let w = workers.clone();
@@ -3322,7 +3508,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 );
             }
 
-            {
+            if tool_scope.includes(ProjectManagerTool::NegotiateWithBuilder) {
                 let reg = registry.clone();
                 let pid = project_id.clone();
                 let w = workers.clone();
@@ -4151,7 +4337,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        if self.workers.is_some() && self.outbound.is_some() {
+        if tool_scope == PmToolScope::Full && self.workers.is_some() && self.outbound.is_some() {
             debug_assert_eq!(
                 registered_tools.len(),
                 ProjectManagerTool::ALL.len(),
@@ -4212,7 +4398,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 {
                     "id": "pm:tool_schemas",
                     "category": "instructions",
-                    "title": format!("Registered PM tool schemas ({})", registered_tools.len()),
+                    "title": format!("Registered PM tool schemas ({}, scope={})", registered_tools.len(), tool_scope.as_str()),
                     "source": "anvil-project-manager/tools",
                     "chars": tool_schema_chars,
                     "estimated_tokens": tool_tok,
@@ -4281,13 +4467,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     ),
                 };
                 let in_tok = accumulated_input_tokens.load(Ordering::Relaxed);
+                let cached_tok = accumulated_cached_input_tokens
+                    .load(Ordering::Relaxed)
+                    .min(in_tok);
                 return Ok(ProjectOrganizerOutput {
                     summary,
                     model: configured_model,
                     input_tokens: in_tok,
                     output_tokens: accumulated_output_tokens.load(Ordering::Relaxed),
-                    cached_input_tokens: 0,
-                    uncached_input_tokens: in_tok,
+                    cached_input_tokens: cached_tok,
+                    uncached_input_tokens: in_tok.saturating_sub(cached_tok),
                     tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
                     mutated_stack: mutated_stack.load(Ordering::SeqCst),
                     published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
@@ -4320,6 +4509,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             .get("cached_input_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
+            .max(accumulated_cached_input_tokens.load(Ordering::Relaxed))
             .min(total_input_tokens);
         let uncached_input_tokens = total_input_tokens.saturating_sub(cached_input_tokens);
 
@@ -4393,7 +4583,11 @@ pub(crate) async fn render_builder_context_snapshot(
         proj.stack_revision
     ));
 
-    if let Some(w) = workers {
+    if let Some(w) = workers
+        && readonly
+    {
+        // Only include full worker-host listing in standalone read-only snapshots; PM prompts
+        // already receive `render_scoped_cluster_context` once so hosts are not duplicated (`Cross-Node #8`).
         let hosts = w.list_worker_hosts().await;
         if !hosts.is_empty() {
             let formatted: Vec<String> = hosts
@@ -4862,6 +5056,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             req.source_message_ids,
             user_prompt,
             true,
+            PmToolScope::Full,
             advised_target_worker,
             registry,
             events,
@@ -4922,17 +5117,17 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     context_preview: plinth_text.clone(),
                 });
 
+                let cluster_ctx = self.render_incremental_cluster_context(&project_id, &live_global);
                 let prompt = format!(
-                    "## Trigger: Property Steward Check (`{property}` is MISSING)\n\
+                    "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                     ## Scoped Cluster Context\n{cluster_ctx}\n\
+                     ## Trigger: Property Steward Check (`{property}` is MISSING)\n\
                      Project `{project_id}` needs `{property}` before launching its coding builder.\n\
                      Ask the user concisely via `publish_update` (kind=\"question\", requires_reply=true) whether they want to:\n\
                      1) bind an existing local/remote repo path,\n\
                      2) initialize a fresh isolated scratch git repo, or\n\
                      3) permanently dismiss git tracking for this project.\n\
-                     Do NOT guess a real path.\n\n\
-                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                     ## Scoped Cluster Context\n{}\n",
-                    render_scoped_cluster_context(&live_global, &project_id)
+                     Do NOT guess a real path.\n",
                 );
 
                 match self
@@ -4943,6 +5138,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        PmToolScope::Full,
                         None,
                         registry,
                         events,
@@ -5161,47 +5357,53 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 } else {
                     delta_text.trim()
                 };
+                let has_precaptured_diff = delta_body.contains("Pre-captured Workspace Diff")
+                    || delta_body.contains("git_diff");
+                let cluster_ctx = self.render_incremental_cluster_context(&project_id, &live_global);
                 let prompt = if is_builder_error {
                     format!(
-                        "## Trigger: Builder Runtime Error Recovery ({reason})\n\
-                         Builder `{checkpoint_harness}` on `{project_id}` failed with a runtime error and is NO LONGER running. You MUST actively recover or route this error — NEVER stop silently or call `leave_undisturbed` while work is stranded!\n\n\
+                        "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## Scoped Cluster Context\n{cluster_ctx}\n\
+                         ## Trigger: Builder Runtime Error Recovery ({reason})\n\
+                         Builder `{checkpoint_harness}` on `{project_id}` failed with a runtime error and is NO LONGER running. You MUST actively recover or route this error — NEVER stop silently or call `leave_undisturbed` while work is stranded!\n\
+                         Live stack, leases, and builder state are already embedded above (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\n\
                          Follow these recovery steps strictly:\n\
-                         1) Stage 1: Call `inspect_working_thread` first to inspect the errored thread, active `StackLease`, worker node, and affected work item(s).\n\
-                         2) Release the failed lease & return unfinished work to `queued` so nothing stays stuck on a dead lease:\n\
+                         1) Release the failed lease & return unfinished work to `queued` so nothing stays stuck on a dead lease:\n\
                             - Call `broker_lease(state=\"released\", harness=\"{checkpoint_harness}\", claimed_work_ids=[...], note=\"Released after builder runtime error\")`\n\
-                            - Call `sync_work_status(work_id=..., status=\"queued\", note=...)` for each unfinished claimed work item (unless Stage 1/2 proves it already completed).\n\
-                         3) Route the failure based on its exact root cause:\n\
+                            - Call `sync_work_status(work_id=..., status=\"queued\", note=...)` for each unfinished claimed work item (unless workspace diff proves it already completed).\n\
+                         2) Route the failure based on its exact root cause:\n\
                             - **Auth / login / expired or reused token (`refresh_token_reused`, 401/403, unauthenticated), missing CLI/toolchain/browser, remote host startup/env failure, or harness crash:**\n\
-                              Call `consult_system_ops(topic=\"builder_recovery\", target_node=<worker_id>, delivery_mode=\"async_packet\", directive=...)` IMMEDIATELY with **full diagnostic context**:\n\
-                              - Exact `target_node` and workspace path,\n\
-                              - Exact failing harness (`{checkpoint_harness}`) and model,\n\
-                              - Exact **verbatim error message** from the builder,\n\
-                              - Whether a specific `required_harness` is locked or another live-verified harness on that node is acceptable,\n\
-                              - Ask System Ops to diagnose the actual issue at hand and take whatever action is necessary on that machine (live-verify harness auth with a real 1-turn check, fix env/CLI issues, switch to a live-verified harness if permitted, start detached device-code login like `codex login --device-auth`, OR install browser/`cua-driver` and open a Live Browser Handoff if browser interaction or loopback OAuth is required).\n\
+                              Call `consult_system_ops(topic=\"builder_recovery\", target_node=<worker_id>, delivery_mode=\"async_packet\", directive=...)` IMMEDIATELY with **full diagnostic context** (exact `target_node`, workspace path, failing harness `{checkpoint_harness}`, model, verbatim error message, and whether `required_harness` is locked).\n\
                               Do NOT bounce a raw error to the user before System Ops investigates and prepares the fix/sign-in flow!\n\
                             - **Only if System Ops ALREADY returned a `MANUAL_BLOCKER:` for this exact error (or it is purely a user-intent ambiguity):**\n\
                               Do NOT re-delegate in a loop — call `publish_update(kind=\"blocker\", requires_reply=true)` preserving any exact device code, clickable verification/OAuth URL, and Live Browser Handoff instructions verbatim.\n\n\
                          {specialist_section}\
-                         ## Builder Runtime Error Details\n{delta_body}\n\n\
-                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## Scoped Cluster Context\n{}\n",
-                        render_scoped_cluster_context(&live_global, &project_id)
+                         ## Builder Runtime Error Details\n{delta_body}\n",
                     )
                 } else {
+                    let diff_guidance = if has_precaptured_diff {
+                        "Pre-captured workspace diff evidence is already embedded below (skip redundant `inspect_workspace_diff` unless deeper hunk inspection is required)."
+                    } else {
+                        "Verify completion claims via `inspect_workspace_diff` only when workspace changes are not already evident."
+                    };
                     format!(
-                        "## Trigger: Builder Thread Checkpoint ({reason})\n\
-                         Live stack, leases, and builder summary for `{project_id}` are embedded below (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\
-                         - Verify completion claims via `inspect_workspace_diff` when settling, reconcile via `sync_work_status` + `broker_lease`, and publish `publish_update(kind=\"result\")` ONLY for work transitioned to `completed` in THIS run (preserving caveats verbatim).\n\
+                        "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## Scoped Cluster Context\n{cluster_ctx}\n\
+                         ## Trigger: Builder Thread Checkpoint ({reason})\n\
+                         Live stack, leases, and builder summary for `{project_id}` are embedded above (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\
+                         - {diff_guidance} Reconcile via `sync_work_status` + `broker_lease`, and publish `publish_update(kind=\"result\")` ONLY for work transitioned to `completed` in THIS run (preserving caveats verbatim).\n\
                          - If fixable cross-node/missing-path blocker occurred, sync via `sync_path_between_nodes` or `consult_system_ops` and re-dispatch.\n\
                          - If builder is IDLE with unblocked queued work remaining (and not paused / `waiting_for_user`), dispatch next coding item(s) via `feed_builder` (or `dispatch_human_trier` if top queued item is `agent=human_trier`). If BUSY and progressing cleanly, call `leave_undisturbed`.\n\n\
                          {specialist_section}\
-                         ## New Thread Delta Since Last Check\n{delta_body}\n\n\
-                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## Scoped Cluster Context\n{}\n",
-                        render_scoped_cluster_context(&live_global, &project_id)
+                         ## New Thread Delta Since Last Check\n{delta_body}\n",
                     )
                 };
 
+                let checkpoint_scope = if is_builder_error {
+                    PmToolScope::Full
+                } else {
+                    PmToolScope::Checkpoint
+                };
                 match self
                     .execute_floor_run(
                         call_id.clone(),
@@ -5210,6 +5412,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        checkpoint_scope,
                         None,
                         registry,
                         events,
@@ -5277,6 +5480,19 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 {
                     return Ok(None);
                 }
+                // Cross-Node #8: Do not wake the full-context PM on routine `OutsideStackChanged`
+                // while an active single-worktree ReadWrite whole-workspace builder lease is
+                // already running — AA-013 fast-dispatch will automatically pick up the next
+                // queued item with 0 PM tokens once the active turn settles.
+                let has_exclusive_active_rw_lease = proj.properties.desired_worktree_limit <= 1
+                    && active_leases.iter().any(|l| {
+                        l.state == LeaseState::Active
+                            && l.access == LeaseAccess::ReadWrite
+                            && l.owned_paths.is_empty()
+                    });
+                if has_exclusive_active_rw_lease && !top_is_human_trier {
+                    return Ok(None);
+                }
 
                 let _inbox_guard = self
                     .acquire_pm_inbox_turn(
@@ -5307,6 +5523,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 {
                     return Ok(None);
                 }
+                let has_exclusive_active_rw_lease = proj.properties.desired_worktree_limit <= 1
+                    && active_leases.iter().any(|l| {
+                        l.state == LeaseState::Active
+                            && l.access == LeaseAccess::ReadWrite
+                            && l.owned_paths.is_empty()
+                    });
+                if has_exclusive_active_rw_lease && !top_is_human_trier {
+                    return Ok(None);
+                }
 
                 let live_global = registry.global_context().await.unwrap_or_default();
                 let plinth_text = render_project_plinth(registry, &project_id).await;
@@ -5325,15 +5550,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     context_preview: plinth_text.clone(),
                 });
 
+                let cluster_ctx = self.render_incremental_cluster_context(&project_id, &live_global);
                 let prompt = format!(
-                    "## Trigger: Outside Stack / Workspace Ready ({reason})\n\
-                     Inspect `{project_id}`'s Outside Stack and managed builder state.\n\
+                    "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                     ## Scoped Cluster Context\n{cluster_ctx}\n\
+                     ## Trigger: Outside Stack / Workspace Ready ({reason})\n\
+                     Live stack, leases, and builder state for `{project_id}` are embedded above (skip redundant `inspect_working_thread`).\n\
                      - If the top queued stack item is a **Human Trier QA checkpoint** (`agent=human_trier`) and no active coding builder is modifying the workspace, call `dispatch_human_trier(work_id=..., goal=...)` (NEVER pass `agent=human_trier` items to `feed_builder`!).\n\
                      - Otherwise, if the builder is IDLE and queued/active coding work is waiting, call `feed_builder` with the next 1..N cohesive coding items **ahead of** any queued `human_trier` review checkpoint so QA runs cleanly after that batch finishes.\n\
-                     - If the builder is already BUSY on non-conflicting work, call `leave_undisturbed` (or `queue_follow_up`).\n\n\
-                     ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                     ## Scoped Cluster Context\n{}\n",
-                    render_scoped_cluster_context(&live_global, &project_id)
+                     - If the builder is already BUSY on non-conflicting work, call `leave_undisturbed` (or `queue_follow_up`).\n",
                 );
 
                 match self
@@ -5344,6 +5569,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        PmToolScope::StackDispatch,
                         None,
                         registry,
                         events,
@@ -5536,57 +5762,59 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     signal.source_kind == ProjectSignalSourceKind::SystemOps;
                 let is_human_trier_return =
                     signal.source_kind == ProjectSignalSourceKind::HumanTrier;
+                let cluster_ctx = self.render_incremental_cluster_context(&project_id, &live_global);
                 let prompt = if is_system_ops_return {
                     format!(
-                        "## Trigger: System Ops Agent Return Packet (`lane_ops` -> `{project_id}` DOCK · {} · source=`{}`)\n\
-                         You previously delegated a host/environment/peer ops packet to the System Ops & Cluster Gate (`lane_ops`) instead of interrupting the user. System Ops has now finished and delivered its report back to your Docking Pad!\n\
+                        "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## Scoped Cluster Context\n{cluster_ctx}\n\
+                         ## Trigger: System Ops Agent Return Packet (`lane_ops` -> `{project_id}` DOCK · {} · source=`{}`)\n\
+                         You previously delegated a host/environment/peer ops packet to the System Ops & Cluster Gate (`lane_ops`). System Ops has now delivered its report back to your Docking Pad!\n\
                          - Packet label: {}\n\
                          - System Ops Report:\n{}\n\n\
                          ## Instructions For Project Manager\n\
-                         1. FIRST call `inspect_working_thread` to verify open/queued work items, workspace bindings, active leases, AND whether any builder thread is actually `busy` vs `idle`.\n\
+                         1. Live stack, workspace bindings, leases, and builder state are already embedded above (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\
                          2. CRITICAL: NEVER call `leave_undisturbed` if no builder is actually `busy` and queued/pending work still needs to run!\n\
-                         3. If System Ops confirmed the target environment/node is now `READY:` (with a live-verified harness), IMMEDIATELY proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user! If System Ops noted that a specific harness (e.g. `codex`) passed live verification on that node while the project's default harness (`pi`) is unauthenticated, explicitly pass `harness=\"codex\"` (the live-verified harness) to `feed_builder` (unless a work item has a conflicting hard `required_harness`).\n\
-                         4. If System Ops reported `MANUAL_BLOCKER:` (or failed before the target environment was ready and no builder is running), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` — **MUST preserve verbatim any exact device code, clickable verification/OAuth URL, detached login status, and Live Browser Handoff session/instructions** from the System Ops report so the user can complete sign-in in one click (never drop the code or tell the user to SSH in manually when System Ops already started the login flow or opened a Live Browser Handoff!).\n\
-                         5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host/auth issue emerged.\n\n\
-                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## Scoped Cluster Context\n{}\n",
+                         3. If System Ops confirmed the target environment/node is now `READY:` (with a live-verified harness), IMMEDIATELY proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user! If System Ops noted a live-verified harness while the default harness is unauthenticated, explicitly pass that harness to `feed_builder` (unless a conflicting hard `required_harness` is set).\n\
+                         4. If System Ops reported `MANUAL_BLOCKER:` (or failed before the target environment was ready and no builder is running), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` — **MUST preserve verbatim any exact device code, clickable verification/OAuth URL, detached login status, and Live Browser Handoff session/instructions**.\n\
+                         5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host/auth issue emerged.\n",
                         signal.trigger_reason,
                         signal.source_id,
                         signal.source_label,
                         signal.summary,
-                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 } else if is_human_trier_return {
                     let completed_trier_ids = if signal.completed_work_ids.is_empty() {
-                        "(ad-hoc dispatch)".to_string()
+                        "(none auto-closed — any linked coding items without delivered code/test files remain OPEN per ANV-31)".to_string()
                     } else {
                         signal.completed_work_ids.join(", ")
                     };
                     format!(
-                        "## Trigger: Human Trier QA Feedback Packet (`human_trier` -> `{project_id}` DOCK · {} · source=`{}`)\n\
-                         The **Human Trier** just finished testing `{project_id}` from a real human user's perspective and deployed this Feedback Packet directly to your Docking Pad! You now have the complete context of what the Trier just did, what it saw, and any bugs/UX friction/questions it noticed.\n\
+                        "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## Scoped Cluster Context\n{cluster_ctx}\n\
+                         ## Trigger: Human Trier QA Feedback Packet (`human_trier` -> `{project_id}` DOCK · {} · source=`{}`)\n\
+                         The **Human Trier** finished black-box QA on `{project_id}` and recorded structured `human_trier` QA observation evidence.\n\
                          - Packet label: {}\n\
-                         - Linked stack review item(s) already marked Completed: `{completed_trier_ids}`\n\
+                         - Linked stack item(s) actually marked Completed: `{completed_trier_ids}`\n\
+                         - IMPORTANT (ANV-31): A transient QA observation alone NEVER satisfies a coding/test-delivery requirement. If any linked coding item remains OPEN with 0 delivered files, dispatch a coding builder (`feed_builder`) to write and verify the permanent code/test changes before completing it!\n\
                          - Required `origin` tag if you enqueue follow-up changes from this packet: `\"{internal_origin}\"`\n\n\
                          ## Full Human Trier Session Context & Feedback\n{}\n\n\
                          ## Instructions For Project Manager (YOU Decide Whether Changes Are Needed)\n\
-                         1. FIRST call `inspect_working_thread` to verify open/queued work items and active builder leases so you do not duplicate ongoing work or clash with an active builder.\n\
-                         2. Evaluate the Human Trier's exact steps, screenshots/visual observations, console/terminal errors, and findings carefully:\n\
-                            - **If real bugs, crashes, broken flows, or clear visual/UX regressions need fixing:** enqueue concrete work item(s) via `add_todo(..., origin=\"{internal_origin}\")` referencing the Trier's exact repro steps and evidence, and dispatch a builder (`feed_builder`) when safe (or queue for after any conflicting active lease). By discretion, you may optionally queue ONE follow-up `add_todo(..., agent_name=\"human_trier\", origin=\"internal:pm_qa_review\")` review item *after* the fix batch if visual re-verification is needed (not after every single trivial tweak).\n\
-                            - **If the Trier surfaced genuine product/design ambiguity or an open question needing the human user's decision:** call `schedule_task(action=\"ask_question\", title=..., question=..., context_summary=..., choices?, after_secs=1)` (or `publish_update(kind=\"question\", requires_reply=true)`) — the user's answer will deterministically re-route straight back to YOU with the question context!\n\
-                            - **If everything tested cleanly (`looks_good`) and no changes are needed:** if further unblocked coding items sit below the completed review on your Outside Stack and no builder is busy, feed them via `feed_builder`; otherwise call `keep_stack_unchanged` and optionally share a crisp plain-English summary via `publish_update(kind=\"result\")`.\n\
-                         3. Do NOT immediately re-dispatch the exact same Human Trier test in a loop unless code changes actually landed first.\n\n\
-                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## Scoped Cluster Context\n{}\n",
+                         1. Live stack, leases, and builder state are already embedded above (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\
+                         2. Evaluate the Human Trier's exact findings:\n\
+                            - **If bugs, regressions, or undelivered coding/test items remain open:** enqueue concrete follow-up work via `add_todo(..., origin=\"{internal_origin}\")` if needed and dispatch a coding builder (`feed_builder`).\n\
+                            - **If the Trier surfaced genuine product/design ambiguity:** call `schedule_task(action=\"ask_question\", ...)` or `publish_update(kind=\"question\", requires_reply=true)`.\n\
+                            - **If everything tested cleanly (`looks_good`) and no coding items remain open:** dispatch remaining queued work via `feed_builder` or call `keep_stack_unchanged`.\n\
+                         3. Do NOT immediately re-dispatch the exact same Human Trier test in a loop unless code changes actually landed first.\n",
                         signal.trigger_reason,
                         signal.source_id,
                         signal.source_label,
                         signal.summary,
-                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 } else {
                     format!(
-                        "## Trigger: Courier Docking Pad Delivery ({} · {} · source=`{}`)\n\
+                        "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## Scoped Cluster Context\n{cluster_ctx}\n\
+                         ## Trigger: Courier Docking Pad Delivery ({} · {} · source=`{}`)\n\
                          A Courier delivered this packet to `{project_id}`'s Docking Pad (`DOCK`) from the Global Scheduler / Shared Read-Only Agent Hall (not from user chat / Splitter).\n\
                          - Packet summary: {}\n\
                          - Completed batch work IDs: [{}]\n\
@@ -5595,15 +5823,10 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          {}\
                          {}\
                          ## Instructions For Project Manager\n\
-                         1. FIRST call `inspect_working_thread` to check active leases and open work items so you NEVER duplicate work someone is already doing or interrupt an active `read_write` builder prematurely.\n\
-                         2. Exercise situational judgment: if this is an impatient/early recurring check asking whether to start a post-work review (e.g. `grill-me`) while a builder is STILL actively implementing prerequisite work, hold off cleanly (`leave_undisturbed` or `keep_stack_unchanged` — do NOT start the review early and do NOT spam Chat). Once the prerequisite work is completed and settled, accept the envelope!\n\
-                         3. If accepting/enqueuing work (and remember: if a specific `harness` or `model` was requested, you MUST oblige — pass `required_harness` / `required_model` to `add_todo` and exact `harness` / `model` to `feed_builder`!):\n\
-                            - `add_todo(title=..., prompt=..., priority=..., agent_name=<harness>, required_harness=<if specified>, required_model=<if specified>, origin=\"{internal_origin}\")`\n\
-                            - `feed_builder(work_ids=[<new wi-N>], harness=<harness>, model=<if specified>, access=<access>, role=<role>, skills=<skills>, prompt=...)`\n\
-                            - If this fulfilled a one-purpose recurring interval listed under `Active Global Scheduler Tasks`, call `schedule_task(action=\"cancel\", task_id=<sched-...>)` so it stops firing once fulfilled.\n\
-                         4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\n\
-                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## Scoped Cluster Context\n{}\n",
+                         1. Live stack, leases, and builder state are already embedded above (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\
+                         2. Exercise situational judgment: if this is an impatient/early recurring check asking whether to start a post-work review while a builder is STILL actively implementing prerequisite work, hold off cleanly (`leave_undisturbed` or `keep_stack_unchanged`).\n\
+                         3. If accepting/enqueuing work (obliging any explicit `required_harness` / `required_model`), use `add_todo` + `feed_builder`, and cancel one-purpose recurring intervals via `schedule_task(action=\"cancel\", task_id=...)` once fulfilled.\n\
+                         4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n",
                         signal.source_kind.as_str(),
                         signal.trigger_reason,
                         signal.source_id,
@@ -5616,7 +5839,6 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             format!("## Read-Only Specialist Agent Report\n{specialist_report_md}\n")
                         },
                         proposed_block,
-                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 };
 
@@ -5628,6 +5850,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         Vec::new(),
                         prompt,
                         false,
+                        PmToolScope::Full,
                         None,
                         registry,
                         events,
@@ -5743,19 +5966,20 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         }
                     }
 
+                    let cluster_ctx =
+                        self.render_incremental_cluster_context(&project_id, &live_global);
                     let prompt = format!(
-                        "## Trigger: Live Mid-Turn Builder Question (`{harness}` on `{worker_id}` · thread `{thread_id}`)\n\
+                        "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## Scoped Cluster Context\n{cluster_ctx}\n\
+                         ## Trigger: Live Mid-Turn Builder Question (`{harness}` on `{worker_id}` · thread `{thread_id}`)\n\
                          Your running coding builder paused mid-turn waiting for a structured answer (`request_id`: `{request_id}`).\n\
                          - Title: {title}\n\
                          ## Builder's Structured Question(s)\n{qs_md}\n\
                          ## Instructions For Project Manager\n\
-                         1. Check the project's KB, Outside Stack, active lease, and recent user instructions below.\n\
+                         1. Check the project's KB, Outside Stack, active lease, and recent user instructions above.\n\
                          2. **If you ALREADY have authoritative context** to answer accurately (the user or KB already decided this): call `resolve_builder_question(request_id=\"{request_id}\", action=\"answer\", answers=[...], rationale=...)` — this immediately resumes the builder without bothering the user! Do NOT call `publish_update` unless needed.\n\
                          3. **If this requires genuine human judgment, preference, or information you do not have**: call `resolve_builder_question(request_id=\"{request_id}\", action=\"proxy_to_user\", user_note=...)` — Anvil will immediately surface the builder's exact interactive option card to the user in Chat and pause the lease until they submit their selection. (Do NOT call `publish_update` separately when using `proxy_to_user` — Anvil publishes the interactive card automatically!)\n\
-                         4. You MUST call `resolve_builder_question` for `{request_id}` in this turn.\n\n\
-                         ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## Scoped Cluster Context\n{}\n",
-                        render_scoped_cluster_context(&live_global, &project_id)
+                         4. You MUST call `resolve_builder_question` for `{request_id}` in this turn.\n",
                     );
 
                     match self
@@ -5766,6 +5990,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             Vec::new(),
                             prompt,
                             false,
+                            PmToolScope::Full,
                             None,
                             registry,
                             events,
@@ -6223,21 +6448,49 @@ pub fn has_settlement_failure_or_question_signal(text: &str) -> bool {
 }
 
 /// Decide whether a periodic `scheduled_tick` checkpoint should wake the full-context Project
-/// Manager while a builder is actively running (`AA-012`).
+/// Manager while a builder is actively running (`AA-012` / `Cross-Node #8`).
 ///
-/// Healthy in-progress deltas do NOT wake the PM LLM (avoiding wasted context/tokens just to call
-/// `leave_undisturbed`); only deltas containing error/blocker/question signals or stall warnings
-/// wake the PM proactively. Completion, errors, and builder questions already trigger immediately.
+/// Healthy in-progress deltas — AND routine mid-turn TDD compiler/test errors that the active
+/// builder is already iterating on — do NOT wake the PM LLM (avoiding wasted ~20-50k PM tokens
+/// per turn just to call `leave_undisturbed`). Only genuine external blockers, auth/disk/host
+/// failures, or direct user/PM questions wake the PM proactively mid-turn; final settlement still
+/// checks full `has_settlement_failure_or_question_signal`.
 pub fn should_wake_pm_for_periodic_delta(delta: &str) -> bool {
     let trimmed = delta.trim();
     if trimmed.is_empty() {
         return false;
     }
-    has_settlement_failure_or_question_signal(trimmed)
+    let lower = trimmed.to_ascii_lowercase();
+    let mid_turn_blocker_markers = [
+        "cannot proceed",
+        "need your input",
+        "needs user input",
+        "waiting for user",
+        "blocked:",
+        "blocker:",
+        "permission denied",
+        "no space left on device",
+        "refresh_token_reused",
+        "401 unauthorized",
+        "command not found",
+        "compilation failed",
+        "missing dependency",
+        "yanked",
+        "conflict:",
+    ];
+    if mid_turn_blocker_markers.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    if let Some(last_line) = trimmed.lines().rev().find(|l| !l.trim().is_empty()) {
+        if last_line.trim().ends_with('?') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Capture live workspace diff evidence (`files_modified` + `git_diff` `WorkVerificationEvidence`)
-/// onto the specified work items right when a builder settles (`AA-015`).
+/// onto the specified work items right when a builder settles (`AA-015` / Cross-Node #7).
 pub async fn capture_settlement_workspace_evidence(
     reg: &ProjectRegistry,
     workers: &WorkerRegistry,
@@ -6248,11 +6501,42 @@ pub async fn capture_settlement_workspace_evidence(
     work_ids: &[WorkItemId],
     thread_id: Option<&str>,
 ) -> Vec<String> {
+    capture_settlement_workspace_evidence_with_baseline(
+        reg,
+        workers,
+        pid,
+        worker_id,
+        harness,
+        workspace_path,
+        work_ids,
+        thread_id,
+        None,
+    )
+    .await
+    .0
+}
+
+/// Capture uncommitted AND committed workspace diff evidence against `baseline_commit` on the
+/// executing node (Cross-Node #7), returning `(changed_files, optional_diff_summary)`.
+///
+/// Only records a `"git_diff"` verification evidence entry when real file changes exist
+/// (never fabricates a passed diff from an older commit on 0-file runs — ANV-31).
+pub async fn capture_settlement_workspace_evidence_with_baseline(
+    reg: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    pid: &ProjectId,
+    worker_id: &WorkerId,
+    harness: HarnessKind,
+    workspace_path: &str,
+    work_ids: &[WorkItemId],
+    thread_id: Option<&str>,
+    baseline_commit: Option<&str>,
+) -> (Vec<String>, Option<String>) {
     let Ok(ev) = workers
-        .inspect_workspace_diff(worker_id, harness, workspace_path)
+        .inspect_workspace_diff_with_baseline(worker_id, harness, workspace_path, baseline_commit)
         .await
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let files = ev.changed_files.clone();
     let branch_label = ev.branch.as_deref().unwrap_or("HEAD");
@@ -6261,6 +6545,7 @@ pub async fn capture_settlement_workspace_evidence(
         .as_deref()
         .map(|h| &h[..h.len().min(12)])
         .unwrap_or("unborn");
+    let has_real_diff = !files.is_empty() || !ev.diff_stat.trim().is_empty();
     let summary = if !ev.diff_stat.trim().is_empty() {
         format!(
             "Workspace `{}` ({branch_label} @ {head_short}): {}",
@@ -6269,14 +6554,10 @@ pub async fn capture_settlement_workspace_evidence(
         )
     } else if !files.is_empty() {
         format!(
-            "Workspace `{}` ({branch_label} @ {head_short}): {} changed file(s)",
+            "Workspace `{}` ({branch_label} @ {head_short}): {} changed file(s): {}",
             ev.workspace_path,
-            files.len()
-        )
-    } else if !ev.recent_commits.is_empty() {
-        format!(
-            "Workspace `{}` ({branch_label} @ {head_short}): latest commit {}",
-            ev.workspace_path, ev.recent_commits[0]
+            files.len(),
+            files.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
         )
     } else {
         String::new()
@@ -6293,18 +6574,23 @@ pub async fn capture_settlement_workspace_evidence(
                 files.clone(),
             )
             .await;
-        if !summary.is_empty() {
+        if has_real_diff && !summary.is_empty() {
             let evidence = anvil_projects::WorkVerificationEvidence {
                 id: format!("ev-diff-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
                 kind: "git_diff".to_string(),
                 title: format!("Workspace diff on {worker_id}"),
                 summary: summary.clone(),
                 status: "passed".to_string(),
-                before_artifact: None,
+                before_artifact: baseline_commit.map(str::to_string),
                 after_artifact: Some(ev.workspace_path.clone()),
                 running_version: ev.head_commit.clone(),
                 observed_behavior: Some(format!("{} file(s) changed", files.len())),
-                command: Some("git status --short && git diff --stat".to_string()),
+                command: Some(match baseline_commit {
+                    Some(base) if !base.is_empty() && base != anvil_workers::UNBORN_BASELINE_MARKER => {
+                        format!("git diff --name-only {base}..HEAD && git status --short")
+                    }
+                    _ => "git status --short && git diff --stat".to_string(),
+                }),
                 exit_code: Some(0),
                 recorded_by: Some(format!("runtime:{harness}")),
                 recorded_at: chrono::Utc::now(),
@@ -6312,7 +6598,21 @@ pub async fn capture_settlement_workspace_evidence(
             let _ = reg.record_verification_evidence(pid, wid, evidence).await;
         }
     }
-    files
+
+    let prompt_snippet = if has_real_diff {
+        Some(format!(
+            "Pre-captured workspace diff on `{worker_id}` ({branch_label} @ {head_short}): {} file(s) changed [{}]\n{}",
+            files.len(),
+            files.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
+            ev.diff_stat.trim()
+        ))
+    } else {
+        Some(format!(
+            "Pre-captured workspace diff on `{worker_id}` ({branch_label} @ {head_short}): 0 files changed since baseline."
+        ))
+    };
+
+    (files, prompt_snippet)
 }
 
 /// Deterministic zero-LLM post-settlement follow-up dispatcher (`AA-013`).
@@ -6433,20 +6733,36 @@ pub async fn try_fast_dispatch_next_queued_item(
     }
     let next_item = next_item?;
 
-    // Capture workspace diff evidence for the settling items before releasing & re-dispatching.
+    // Capture baseline-aware workspace diff evidence on the ACTUAL executing worker & worktree
+    // before releasing the lease & re-dispatching (AA-015 / Cross-Node #7).
+    let settling_lease = active_leases
+        .iter()
+        .find(|l| l.harness_kind == harness && l.state.is_open());
+    let exec_worker = settling_lease
+        .map(|l| l.worker_id.clone())
+        .unwrap_or_else(|| binding.worker_id.clone());
+    let exec_path = settling_lease
+        .and_then(|l| l.worktree_path.as_deref())
+        .unwrap_or(binding.path.as_str());
+    let exec_baseline = settling_lease.and_then(|l| l.baseline_git_head.as_deref());
+    let exec_thread_id = settling_lease
+        .map(|l| l.thread_id.as_str())
+        .filter(|s| !s.is_empty());
     let settling_ids: Vec<WorkItemId> = active_on_harness.iter().map(|w| w.id.clone()).collect();
     let files_modified = if !settling_ids.is_empty() {
-        capture_settlement_workspace_evidence(
+        capture_settlement_workspace_evidence_with_baseline(
             reg,
             workers,
             pid,
-            &binding.worker_id,
+            &exec_worker,
             harness,
-            &binding.path,
+            exec_path,
             &settling_ids,
-            None,
+            exec_thread_id,
+            exec_baseline,
         )
         .await
+        .0
     } else {
         Vec::new()
     };
@@ -6620,37 +6936,70 @@ async fn dispatch_to_builder(
                             conflict.destination_commits_ahead
                         )));
                     }
-                    let sync_gen = proj.properties.next_sync_generation();
-                    let synced_at = chrono::Utc::now();
+                    let existing_src_rep = proj
+                        .properties
+                        .replica_for_worker(report.source_worker.as_str());
+                    let existing_dst_rep = proj
+                        .properties
+                        .replica_for_worker(report.target_worker.as_str());
+                    let already_synced_same_gen = report.skipped_no_op
+                        && report.skipped_up_to_date
+                        && matches!(
+                            (existing_src_rep, existing_dst_rep),
+                            (Some(s), Some(t))
+                                if s.sync_generation > 0
+                                    && s.sync_generation == t.sync_generation
+                                    && s.path == report.source_path
+                                    && t.path == report.target_path
+                                    && s.branch == report.branch
+                                    && t.branch == report.branch
+                                    && s.head_commit == report.head_commit
+                                    && t.head_commit == report.head_commit
+                                    && s.sync_commit == report.sync_commit
+                                    && t.sync_commit == report.sync_commit
+                                    && s.working_tree_oid == report.working_tree_oid
+                                    && t.working_tree_oid == report.working_tree_oid
+                                    && s.has_dirty_snapshot == report.has_dirty_snapshot
+                                    && t.has_dirty_snapshot == report.has_dirty_snapshot
+                        );
                     let src_label = workers.worker_label_for(&report.source_worker).await;
-                    let src_rep = WorkspaceReplica {
-                        worker_id: report.source_worker.clone(),
-                        worker_label: src_label.clone(),
-                        path: report.source_path.clone(),
-                        branch: report.branch.clone(),
-                        head_commit: report.head_commit.clone(),
-                        sync_commit: report.sync_commit.clone(),
-                        has_dirty_snapshot: report.has_dirty_snapshot,
-                        sync_generation: sync_gen,
-                        working_tree_oid: report.working_tree_oid.clone(),
-                        last_synced_at: synced_at,
-                    };
-                    let dst_rep = WorkspaceReplica {
-                        worker_id: report.target_worker.clone(),
-                        worker_label: report.target_label.clone(),
-                        path: report.target_path.clone(),
-                        branch: report.branch.clone(),
-                        head_commit: report.head_commit.clone(),
-                        sync_commit: report.sync_commit.clone(),
-                        has_dirty_snapshot: report.has_dirty_snapshot,
-                        sync_generation: sync_gen,
-                        working_tree_oid: report.working_tree_oid.clone(),
-                        last_synced_at: synced_at,
-                    };
-                    let _ = reg
-                        .record_workspace_sync_pair(pid, Some(src_rep), dst_rep.clone(), true)
-                        .await;
-                    base_binding = dst_rep.to_binding();
+                    if already_synced_same_gen {
+                        if let Some(t) = existing_dst_rep {
+                            base_binding = t.to_binding();
+                            let _ = reg.record_workspace_replica(pid, t.clone(), true).await;
+                        }
+                    } else {
+                        let sync_gen = proj.properties.next_sync_generation();
+                        let synced_at = chrono::Utc::now();
+                        let src_rep = WorkspaceReplica {
+                            worker_id: report.source_worker.clone(),
+                            worker_label: src_label.clone(),
+                            path: report.source_path.clone(),
+                            branch: report.branch.clone(),
+                            head_commit: report.head_commit.clone(),
+                            sync_commit: report.sync_commit.clone(),
+                            has_dirty_snapshot: report.has_dirty_snapshot,
+                            sync_generation: sync_gen,
+                            working_tree_oid: report.working_tree_oid.clone(),
+                            last_synced_at: synced_at,
+                        };
+                        let dst_rep = WorkspaceReplica {
+                            worker_id: report.target_worker.clone(),
+                            worker_label: report.target_label.clone(),
+                            path: report.target_path.clone(),
+                            branch: report.branch.clone(),
+                            head_commit: report.head_commit.clone(),
+                            sync_commit: report.sync_commit.clone(),
+                            has_dirty_snapshot: report.has_dirty_snapshot,
+                            sync_generation: sync_gen,
+                            working_tree_oid: report.working_tree_oid.clone(),
+                            last_synced_at: synced_at,
+                        };
+                        let _ = reg
+                            .record_workspace_sync_pair(pid, Some(src_rep), dst_rep.clone(), true)
+                            .await;
+                        base_binding = dst_rep.to_binding();
+                    }
                     let dirty_tag = if report.has_dirty_snapshot {
                         format!(", {} dirty file(s) preserved", report.restored_files_count)
                     } else {
@@ -6856,12 +7205,23 @@ async fn dispatch_to_builder(
         .flatten()
         .map(|p| p.stack_revision)
         .unwrap_or(proj.stack_revision);
+    let baseline_inspect_path = resolved_wt_path
+        .as_deref()
+        .unwrap_or(binding.path.as_str());
     let baseline_head = if mode == DispatchMode::Prompt {
         workers
-            .inspect_workspace_diff(&binding.worker_id, harness, &binding.path)
+            .inspect_workspace_diff(&base_binding.worker_id, harness, baseline_inspect_path)
             .await
             .ok()
-            .and_then(|ev| ev.head_commit)
+            .and_then(|ev| {
+                if ev.head_commit.is_some() {
+                    ev.head_commit
+                } else if ev.exists && ev.is_git_repo {
+                    Some(anvil_workers::UNBORN_BASELINE_MARKER.to_string())
+                } else {
+                    None
+                }
+            })
     } else {
         None
     };
@@ -6898,7 +7258,9 @@ async fn dispatch_to_builder(
                 existing.context_policy = cp;
             }
             existing.stack_revision = latest_rev;
-            if existing.baseline_git_head.is_none() {
+            // Cross-Node #7: Advance baseline commit on every fresh Prompt dispatch so sequential
+            // turns on a reused lease diff strictly against THIS turn's starting HEAD.
+            if baseline_head.is_some() {
                 existing.baseline_git_head = baseline_head;
             }
             existing.updated_at = chrono::Utc::now();
@@ -7679,16 +8041,31 @@ pub async fn build_stack_contract_markdown_for_harness(
     ));
     md.push_str("  3. Report the verified merge commit so the linked worktree & branch can be cleanly removed (or remove them directly when authorized). Escalate ONLY on genuine semantic conflicts or unresolvable test failures.\n\n");
 
-    let ws_path_for_docs = my_lease
+    let ws_is_local = my_lease
         .as_ref()
-        .and_then(|l| l.worktree_path.as_deref())
+        .map(|l| l.worker_id.as_str() == LOCAL_WORKER_ID)
         .or_else(|| {
             snap.project
                 .properties
                 .git_repo
                 .as_acquired()
-                .map(|b| b.path.as_str())
-        });
+                .map(|b| b.worker_id.as_str() == LOCAL_WORKER_ID)
+        })
+        .unwrap_or(false);
+    let ws_path_for_docs = if ws_is_local {
+        my_lease
+            .as_ref()
+            .and_then(|l| l.worktree_path.as_deref())
+            .or_else(|| {
+                snap.project
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.path.as_str())
+            })
+    } else {
+        None
+    };
 
     if effective_policy == ContextPolicy::ProjectOnly
         && let Some(ws_path) = ws_path_for_docs
@@ -7794,7 +8171,11 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
     if !req.history_tail.is_empty() {
         prompt.push_str("## Recent Conversation\n");
         for m in req.history_tail.iter().rev().take(6).rev() {
-            prompt.push_str(&format!("- [{}] {}\n", m.sender, m.content));
+            prompt.push_str(&format!(
+                "- [{}] {}\n",
+                m.sender,
+                truncate_str(m.content.trim(), 360)
+            ));
         }
         prompt.push('\n');
     }

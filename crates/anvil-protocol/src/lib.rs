@@ -53,18 +53,19 @@ pub use ops::{
     OpsCodeNodeResult, OpsPolicySummary, OpsStreamKind, PeerOpsWsClientFrame, PeerOpsWsServerFrame,
 };
 pub use peer::{
-    ClusterResourcesSnapshot, DiskSpaceStats, NodeResourceSnapshot, OperationalProjectDigest,
-    OperationalStateSummaryDto, PeerChatActivity, PeerEventsResponse,
+    ClusterResourcesSnapshot, DiskSpaceStats, NodeActiveBuilderDto, NodeResourceSnapshot,
+    OperationalProjectDigest, OperationalStateSummaryDto, PeerChatActivity, PeerEventsResponse,
     PeerFileVisualDiff, PeerForwardRequest, PeerForwardResponse, PeerFsApplyRequest,
     PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsExportRequest,
     PeerFsExportResponse, PeerFsTreeEntry, PeerFsTreeRequest, PeerFsTreeResponse,
     PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerTelemetryRequest,
-    PeerTelemetryResponse, PeerVoteRequest, PeerVoteResponse, PeerWorktreeInfo, QuotaWindowDto,
+    PeerTelemetryResponse, PeerVoteRequest, PeerVoteResponse, PeerWorkspaceCheckpointRequest,
+    PeerWorkspaceCheckpointResponse, PeerWorkspaceFingerprintRequest,
+    PeerWorkspaceFingerprintResponse, PeerWorktreeInfo, ProviderBackoffDto, QuotaWindowDto,
     ReplicatedKbDoc, SharedHostPoolDto, SubscriptionQuotaDto, SubscriptionQuotasSnapshot,
-    TelemetryThresholdBreach,
-    TelemetryWatchConfig, WorkspaceDirtyFile, WorkspaceSyncConflictDto,
+    TelemetryThresholdBreach, TelemetryWatchConfig, WorkspaceDirtyFile, WorkspaceSyncConflictDto,
     WorkspaceSyncConflictFileDto, WorkspaceSyncResolution, compute_disk_space_stats,
 };
 pub use profiles::{

@@ -207,6 +207,40 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         work_item_json: Option<serde_json::Value>,
     },
+    /// First-class replicated verification evidence attachment (Cross-Node #3).
+    /// Stored and replayed independently of `result_summary` so completion summaries are never overwritten.
+    WorkEvidenceRecorded {
+        project_id: String,
+        work_item_id: String,
+        evidence_json: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_json: Option<serde_json::Value>,
+    },
+    /// First-class replicated review-state transition (`PendingReview`, `Approved`, `Reopened`, etc.) (Cross-Node #6).
+    WorkReviewChanged {
+        project_id: String,
+        work_item_id: String,
+        review_status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_json: Option<serde_json::Value>,
+    },
+    /// First-class replicated thread/machine assignment & modified-file tracking (Cross-Node #2 & #7).
+    WorkAssignmentChanged {
+        project_id: String,
+        work_item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assigned_machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assigned_thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files_modified: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_json: Option<serde_json::Value>,
+    },
     LeaseChanged {
         project_id: String,
         lease_id: String,
@@ -298,6 +332,8 @@ pub enum DaemonEvent {
         allowed_tools: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_json: Option<serde_json::Value>,
     },
     ComposableContextChanged {
         context_id: String,
@@ -446,6 +482,10 @@ pub enum DaemonEvent {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_backoff: Option<crate::peer::ProviderBackoffDto>,
         rolling_summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_json: Option<serde_json::Value>,
@@ -664,6 +704,9 @@ impl DaemonEvent {
 
             Self::ProjectUpserted { .. }
             | Self::WorkItemChanged { .. }
+            | Self::WorkEvidenceRecorded { .. }
+            | Self::WorkReviewChanged { .. }
+            | Self::WorkAssignmentChanged { .. }
             | Self::LeaseChanged { .. }
             | Self::SpecialistAgentUpdated { .. }
             | Self::ProjectSignalEmitted { .. }
@@ -744,6 +787,9 @@ impl DaemonEvent {
             | Self::RuntimeStateLoaded { .. }
             | Self::ProjectUpserted { .. }
             | Self::WorkItemChanged { .. }
+            | Self::WorkEvidenceRecorded { .. }
+            | Self::WorkReviewChanged { .. }
+            | Self::WorkAssignmentChanged { .. }
             | Self::LeaseChanged { .. }
             | Self::AgentProfileChanged { .. }
             | Self::ComposableContextChanged { .. }

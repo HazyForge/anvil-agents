@@ -847,6 +847,7 @@ pub async fn sample_local_node_resources(
     disk_path: &Path,
     active_builders: usize,
     active_harnesses: Vec<String>,
+    active_builder_entries: Vec<anvil_protocol::NodeActiveBuilderDto>,
 ) -> NodeResourceSnapshot {
     let nid = node_id.to_string();
     let label = node_label.to_string();
@@ -861,6 +862,7 @@ pub async fn sample_local_node_resources(
             &disk_pb,
             active_builders,
             active_harnesses,
+            active_builder_entries,
         )
     })
     .await
@@ -892,8 +894,11 @@ pub async fn sample_local_node_resources(
         disk_available_bytes: 0,
         disk_reserved_bytes: 0,
         disk_available_percent: 0.0,
+        disk_actual_used_percent: None,
         active_builders,
+        active_builders_known: false,
         active_harnesses: Vec::new(),
+        active_builder_entries: Vec::new(),
         physical_host_id: None,
         physical_host_label: None,
         shared_hardware_peers: Vec::new(),
@@ -988,7 +993,7 @@ pub fn compute_shared_host_pools(
             .reduce(f64::max);
         let combined_active_builders: usize = member_indices
             .iter()
-            .map(|&i| nodes[i].active_builders)
+            .map(|&i| nodes[i].canonical_active_builders().unwrap_or(0))
             .sum();
 
         pools.push(anvil_protocol::SharedHostPoolDto {
@@ -1015,6 +1020,7 @@ fn sample_local_node_resources_blocking(
     disk_path: &Path,
     active_builders: usize,
     active_harnesses: Vec<String>,
+    active_builder_entries: Vec<anvil_protocol::NodeActiveBuilderDto>,
 ) -> NodeResourceSnapshot {
     let logical_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1080,8 +1086,11 @@ fn sample_local_node_resources_blocking(
         disk_available_bytes: disk.available_bytes,
         disk_reserved_bytes: disk.reserved_bytes,
         disk_available_percent: disk.available_percent,
+        disk_actual_used_percent: (disk.total_bytes > 0).then_some(disk.actual_used_percent),
         active_builders,
+        active_builders_known: true,
         active_harnesses,
+        active_builder_entries,
         physical_host_id,
         physical_host_label,
         shared_hardware_peers: Vec::new(),
@@ -1327,13 +1336,17 @@ impl TelemetryThresholdWatcher {
                     .unwrap_or_else(|| format!("{} (+{})", node.node_label, node.shared_hardware_peers.join(", ")))
             };
 
-            // 1. Low disk free % (strictly per-node; canonical available_bytes / total_bytes; AA-009)
+            // 1. Low disk free % (strictly per-node; evaluate exact available_bytes / total_bytes
+            // BEFORE rounding so boundary cases like 7.96% never escape a < 8.0% threshold; ANV-34).
             if cfg.disk_free_warn_percent > 0.0
-                && let Some(free_pct) = node.canonical_disk_available_percent()
+                && let Some(free_pct_exact) = node.canonical_disk_available_percent_exact()
             {
+                let free_pct_display = node
+                    .canonical_disk_available_percent()
+                    .unwrap_or(free_pct_exact);
                 let key = format!("disk_low:{}", node.node_id);
-                let breached = free_pct < cfg.disk_free_warn_percent;
-                let recovered = free_pct >= cfg.disk_free_warn_percent + buf;
+                let breached = free_pct_exact < cfg.disk_free_warn_percent;
+                let recovered = free_pct_exact >= cfg.disk_free_warn_percent + buf;
                 if self.step_alert(&key, breached, recovered, req, cooldown, now) {
                     let reserved_gib = node.canonical_disk_reserved_gib();
                     let reserved_note = if reserved_gib >= 0.5 {
@@ -1341,18 +1354,23 @@ impl TelemetryThresholdWatcher {
                     } else {
                         String::new()
                     };
+                    let used_note = node
+                        .canonical_disk_actual_used_percent()
+                        .map(|u| format!(", {u:.1}% used"))
+                        .unwrap_or_default();
                     breaches.push(TelemetryThresholdBreach {
                         alert_key: key,
                         kind: "disk_low".to_string(),
                         subject: node.node_label.clone(),
-                        measured_percent: free_pct,
+                        measured_percent: free_pct_display,
                         threshold_percent: cfg.disk_free_warn_percent,
                         detail: format!(
-                            "Node `{}` disk available dropped to {:.1}% ({:.1} GiB available / {:.1} GiB total{} on {}, threshold < {:.1}%)",
+                            "Node `{}` disk available dropped to {:.1}% ({:.1} GiB available / {:.1} GiB total{}{} on {}, threshold < {:.1}%)",
                             node.node_label,
-                            free_pct,
+                            free_pct_display,
                             node.disk_available_gib,
                             node.disk_total_gib,
+                            used_note,
                             reserved_note,
                             node.disk_path,
                             cfg.disk_free_warn_percent
@@ -1690,8 +1708,11 @@ mod tests {
                     disk_available_bytes: st.available_bytes,
                     disk_reserved_bytes: st.reserved_bytes,
                     disk_available_percent: st.available_percent,
+                    disk_actual_used_percent: Some(st.actual_used_percent),
                     active_builders: 0,
+                    active_builders_known: true,
                     active_harnesses: Vec::new(),
+                    active_builder_entries: Vec::new(),
                     physical_host_id: Some("wsl2-shared-1".into()),
                     physical_host_label: Some("WSL2 Shared VM".into()),
                     shared_hardware_peers: Vec::new(),
@@ -1788,8 +1809,11 @@ mod tests {
                 disk_available_bytes: 0,
                 disk_reserved_bytes: 0,
                 disk_available_percent: 100.0 - disk_used,
+                disk_actual_used_percent: Some(disk_used),
                 active_builders: 1,
+                active_builders_known: true,
                 active_harnesses: vec!["codex".into()],
+                active_builder_entries: Vec::new(),
                 physical_host_id: Some("wsl2-shared-1".into()),
                 physical_host_label: Some("WSL2 Shared VM".into()),
                 shared_hardware_peers: Vec::new(),
@@ -1925,8 +1949,11 @@ mod tests {
                 disk_available_bytes: 0,
                 disk_reserved_bytes: 0,
                 disk_available_percent: 0.6,
+                disk_actual_used_percent: Some(94.2),
                 active_builders: 1,
+                active_builders_known: true,
                 active_harnesses: vec!["pi".into()],
+                active_builder_entries: Vec::new(),
                 physical_host_id: Some("wsl2-abc123".into()),
                 physical_host_label: Some("WSL2 Shared VM (DESKTOP)".into()),
                 shared_hardware_peers: Vec::new(),
@@ -1959,8 +1986,11 @@ mod tests {
                 disk_available_bytes: 0,
                 disk_reserved_bytes: 0,
                 disk_available_percent: 94.3,
+                disk_actual_used_percent: Some(0.6),
                 active_builders: 2,
+                active_builders_known: true,
                 active_harnesses: vec!["codex".into()],
+                active_builder_entries: Vec::new(),
                 physical_host_id: Some("wsl2-abc123".into()),
                 physical_host_label: Some("WSL2 Shared VM (DESKTOP)".into()),
                 shared_hardware_peers: Vec::new(),
@@ -1998,5 +2028,136 @@ mod tests {
         assert_eq!(fired.iter().filter(|b| b.kind == "disk_low").count(), 1, "only Ubuntu disk is low");
         assert_eq!(fired.iter().filter(|b| b.kind == "memory_high").count(), 1, "shared RAM must alert ONCE, not twice");
         assert_eq!(fired.iter().filter(|b| b.kind == "cpu_high").count(), 1, "shared CPU must alert ONCE, not twice");
+    }
+
+    #[test]
+    fn anv34_reserved_blocks_1_5_gib_on_1006_9_gib_consistent_across_stats_watcher_and_pre_rounding() {
+        // Exact ANV-34 repro: 1.5 GiB available on a 1,006.9 GiB filesystem with ~5% reserved blocks!
+        let gib: f64 = 1024.0 * 1024.0 * 1024.0;
+        let total_bytes = (1006.9 * gib).round() as u64;
+        let avail_bytes = (1.5 * gib).round() as u64;
+        let reserved_bytes = (50.8 * gib).round() as u64;
+        let used_bytes = total_bytes.saturating_sub(avail_bytes + reserved_bytes);
+
+        let st = anvil_protocol::compute_disk_space_stats(total_bytes, used_bytes, avail_bytes);
+        // Must report ~0.1% available (NOT ~5.2% naive free!), while keeping actual_used_percent distinct (~94.8%)!
+        assert!(
+            (st.available_percent - 0.1).abs() < 0.06,
+            "expected ~0.1% available, got {}",
+            st.available_percent
+        );
+        assert!(
+            st.actual_used_percent < 96.0 && st.actual_used_percent > 93.0,
+            "actual_used_percent must stay distinct from reserved space, got {}",
+            st.actual_used_percent
+        );
+        assert!(st.reserved_bytes > 0);
+
+        // Pre-rounding threshold check: 7.96% exact available rounds to 8.0% for display,
+        // but MUST still breach an 8.0% warning threshold BEFORE rounding!
+        let pre_round_total = 100_000_000_000u64;
+        let pre_round_avail = 7_960_000_000u64; // 7.96% exact
+        let pre_st = anvil_protocol::compute_disk_space_stats(
+            pre_round_total,
+            pre_round_total - pre_round_avail,
+            pre_round_avail,
+        );
+        assert_eq!(pre_st.available_percent, 8.0, "display rounds to 8.0%");
+        assert!(pre_st.available_percent_exact < 8.0, "exact value must stay < 8.0%");
+
+        let mut watcher = TelemetryThresholdWatcher::new();
+        let cfg = TelemetryWatchConfig {
+            enabled: true,
+            disk_free_warn_percent: 8.0,
+            consecutive_samples_required: 1,
+            cooldown_secs: 600,
+            ..TelemetryWatchConfig::default()
+        };
+        let snap = ClusterResourcesSnapshot {
+            sampled_at: Utc::now().to_rfc3339(),
+            nodes: vec![
+                NodeResourceSnapshot {
+                    node_id: "node-preround".into(),
+                    node_label: "preround-node".into(),
+                    role: "leader".into(),
+                    online: true,
+                    logical_cpus: 8,
+                    cpu_usage_percent: Some(5.0),
+                    load_avg_1m: None,
+                    load_avg_5m: None,
+                    load_avg_15m: None,
+                    mem_total_mib: 16000,
+                    mem_used_mib: 4000,
+                    mem_available_mib: 12000,
+                    mem_used_percent: 25.0,
+                    swap_total_mib: 0,
+                    swap_used_mib: 0,
+                    disk_path: "/".into(),
+                    disk_total_gib: pre_st.total_gib,
+                    disk_used_gib: pre_st.used_gib,
+                    disk_available_gib: pre_st.available_gib,
+                    disk_used_percent: pre_st.effective_used_percent,
+                    disk_total_bytes: pre_st.total_bytes,
+                    disk_used_bytes: pre_st.used_bytes,
+                    disk_available_bytes: pre_st.available_bytes,
+                    disk_reserved_bytes: pre_st.reserved_bytes,
+                    disk_available_percent: pre_st.available_percent,
+                    disk_actual_used_percent: Some(pre_st.actual_used_percent),
+                    active_builders: 0,
+                    active_builders_known: true,
+                    active_harnesses: Vec::new(),
+                    active_builder_entries: Vec::new(),
+                    physical_host_id: None,
+                    physical_host_label: None,
+                    shared_hardware_peers: Vec::new(),
+                    sampled_at: Utc::now().to_rfc3339(),
+                    error: None,
+                },
+                // Zero-total unknown disk must NEVER emit a false low-disk warning!
+                NodeResourceSnapshot {
+                    node_id: "node-zero".into(),
+                    node_label: "zero-disk-node".into(),
+                    role: "follower".into(),
+                    online: true,
+                    logical_cpus: 8,
+                    cpu_usage_percent: Some(5.0),
+                    load_avg_1m: None,
+                    load_avg_5m: None,
+                    load_avg_15m: None,
+                    mem_total_mib: 16000,
+                    mem_used_mib: 4000,
+                    mem_available_mib: 12000,
+                    mem_used_percent: 25.0,
+                    swap_total_mib: 0,
+                    swap_used_mib: 0,
+                    disk_path: String::new(),
+                    disk_total_gib: 0.0,
+                    disk_used_gib: 0.0,
+                    disk_available_gib: 0.0,
+                    disk_used_percent: 0.0,
+                    disk_total_bytes: 0,
+                    disk_used_bytes: 0,
+                    disk_available_bytes: 0,
+                    disk_reserved_bytes: 0,
+                    disk_available_percent: 0.0,
+                    disk_actual_used_percent: None,
+                    active_builders: 0,
+                    active_builders_known: true,
+                    active_harnesses: Vec::new(),
+                    active_builder_entries: Vec::new(),
+                    physical_host_id: None,
+                    physical_host_label: None,
+                    shared_hardware_peers: Vec::new(),
+                    sampled_at: Utc::now().to_rfc3339(),
+                    error: None,
+                },
+            ],
+            shared_host_pools: Vec::new(),
+        };
+        assert_eq!(snap.nodes[1].canonical_disk_available_percent(), None);
+        let breaches = watcher.evaluate_resources(&cfg, &snap, std::time::Instant::now());
+        assert_eq!(breaches.len(), 1, "only preround-node (<8.0% exact) should breach, not zero-disk-node: {breaches:?}");
+        assert_eq!(breaches[0].subject, "preround-node");
+        assert_eq!(breaches[0].kind, "disk_low");
     }
 }

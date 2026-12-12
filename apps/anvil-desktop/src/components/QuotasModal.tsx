@@ -152,7 +152,10 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
                         <span className="telemetry-title">{node.node_label}</span>
                       </div>
                       <span className="mono-chip">
-                        {node.role} · {node.active_builders} builders
+                        {node.role} ·{" "}
+                        {node.active_builders_known === false || node.error
+                          ? "builders unavailable"
+                          : `${node.active_builders} builders`}
                       </span>
                     </div>
 
@@ -198,14 +201,21 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
                       <div className="meter-labels">
                         <span>Disk ({node.disk_path || "/"})</span>
                         <span className="mono-val">
-                          {node.disk_used_gib.toFixed(1)} / {node.disk_total_gib.toFixed(1)} GiB (
-                          {Math.round(node.disk_used_percent)}%)
+                          {node.disk_total_gib > 0 ? (
+                            <>
+                              {(node.disk_available_gib ?? Math.max(0, node.disk_total_gib - node.disk_used_gib)).toFixed(1)}{" "}
+                              / {node.disk_total_gib.toFixed(1)} GiB avail (
+                              {(node.disk_available_percent ?? Math.max(0, 100 - node.disk_used_percent)).toFixed(1)}% free)
+                            </>
+                          ) : (
+                            "n/a"
+                          )}
                         </span>
                       </div>
                       <div className="meter-track">
                         <div
-                          className={`meter-fill tone-${usageTone(node.disk_used_percent)}`}
-                          style={{ width: `${Math.min(100, node.disk_used_percent)}%` }}
+                          className={`meter-fill tone-${usageTone(node.disk_total_gib > 0 ? node.disk_used_percent : 0)}`}
+                          style={{ width: `${node.disk_total_gib > 0 ? Math.min(100, node.disk_used_percent) : 0}%` }}
                         />
                       </div>
                     </div>

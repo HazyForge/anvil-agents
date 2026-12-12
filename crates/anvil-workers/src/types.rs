@@ -174,6 +174,17 @@ pub enum CanonicalThreadEvent {
         request_id: String,
         cancelled: bool,
     },
+    /// Emitted when an active builder turn enters provider retry/backoff (e.g. HTTP 429 or model at capacity; ANV-33).
+    ProviderBackoff {
+        project_id: ProjectId,
+        thread_id: String,
+        backoff: anvil_projects::ProviderBackoffState,
+    },
+    /// Emitted when an active builder turn resumes work after a provider backoff delay (ANV-33).
+    ProviderBackoffCleared {
+        project_id: ProjectId,
+        thread_id: String,
+    },
     Error {
         project_id: ProjectId,
         thread_id: String,
@@ -196,6 +207,8 @@ impl CanonicalThreadEvent {
             | Self::TokenUsageReported { project_id, .. }
             | Self::UserInputRequested { project_id, .. }
             | Self::UserInputResolved { project_id, .. }
+            | Self::ProviderBackoff { project_id, .. }
+            | Self::ProviderBackoffCleared { project_id, .. }
             | Self::Error { project_id, .. } => project_id,
         }
     }
@@ -215,6 +228,12 @@ pub struct ThreadSnapshot {
     pub effective_permissions: Option<EffectiveLaunchPermissions>,
     pub session_ref: String,
     pub is_busy: bool,
+    /// Active turn ID reported by the executing worker while a turn is in-flight (`ANV-30`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    /// Active provider retry/backoff metadata when waiting on rate-limit/capacity retry (`ANV-33`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_backoff: Option<anvil_projects::ProviderBackoffState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tool: Option<String>,
     pub pending_steering: usize,

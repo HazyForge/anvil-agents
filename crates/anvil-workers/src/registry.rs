@@ -698,6 +698,19 @@ impl WorkerRegistry {
             .await
     }
 
+    pub async fn inspect_workspace_diff_with_baseline(
+        &self,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        path: &str,
+        baseline_commit: Option<&str>,
+    ) -> Result<WorkspaceEvidence> {
+        self.adapter_for(worker_id, harness)
+            .await?
+            .inspect_workspace_diff_with_baseline(path, baseline_commit)
+            .await
+    }
+
     pub async fn init_git_workspace(
         &self,
         worker_id: &WorkerId,
@@ -855,12 +868,13 @@ impl WorkerRegistry {
 
     /// Enumerate live snapshots across all local harness adapters on this node (AA-003 / AA-004).
     pub async fn list_local_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+        let local_ids = self.local_worker_ids.read().await.clone();
         let local_adapters: Vec<Arc<dyn WorkerHarnessAdapter>> = self
             .adapters
             .read()
             .await
             .iter()
-            .filter(|((wid, _), _)| wid.is_local())
+            .filter(|((wid, _), _)| wid.is_local() || local_ids.contains(wid))
             .map(|(_, adapter)| Arc::clone(adapter))
             .collect();
         let mut out = Vec::new();
@@ -873,12 +887,13 @@ impl WorkerRegistry {
     /// Gracefully shut down all currently running local managed builder processes on this node (AA-003).
     pub async fn shutdown_all_local_projects(&self) {
         let snapshots = self.list_local_active_snapshots().await;
+        let local_ids = self.local_worker_ids.read().await.clone();
         let local_adapters: Vec<Arc<dyn WorkerHarnessAdapter>> = self
             .adapters
             .read()
             .await
             .iter()
-            .filter(|((wid, _), _)| wid.is_local())
+            .filter(|((wid, _), _)| wid.is_local() || local_ids.contains(wid))
             .map(|(_, adapter)| Arc::clone(adapter))
             .collect();
         let mut seen = std::collections::HashSet::new();

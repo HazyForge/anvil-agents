@@ -230,6 +230,14 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         inspect_local_workspace_diff(path).await
     }
 
+    async fn inspect_workspace_diff_with_baseline(
+        &self,
+        path: &str,
+        baseline_commit: Option<&str>,
+    ) -> Result<WorkspaceEvidence> {
+        crate::workspace::inspect_local_workspace_diff_with_baseline(path, baseline_commit).await
+    }
+
     async fn init_git_workspace(&self, path: &str) -> Result<WorkspaceBinding> {
         init_local_git_workspace(&self.worker_id, path).await
     }
@@ -574,6 +582,9 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
 
         let stderr_task = stderr.map(|err_pipe| {
             let pid_str = project_id.to_string();
+            let err_pid = project_id.clone();
+            let err_state = Arc::clone(&state);
+            let err_events_tx = self.events_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err_pipe);
                 let mut buf = Vec::new();
@@ -585,6 +596,21 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         debug!(project = %pid_str, "claude stderr: {trimmed}");
+                        if let Some(backoff) =
+                            crate::runtime::parse_provider_backoff_stderr_line(trimmed, Utc::now())
+                        {
+                            let tid = {
+                                let mut st = err_state.write().await;
+                                st.provider_backoff = Some(backoff.clone());
+                                st.push_note(format!("provider backoff: {}", backoff.reason));
+                                st.thread_id.clone()
+                            };
+                            let _ = err_events_tx.send(CanonicalThreadEvent::ProviderBackoff {
+                                project_id: err_pid.clone(),
+                                thread_id: tid,
+                                backoff,
+                            });
+                        }
                     }
                     buf.clear();
                 }
@@ -843,6 +869,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             st.pending_steering = 0;
             st.is_busy = false;
             st.active_tool = None;
+            st.active_turn_id = None;
+            st.provider_backoff = None;
             st.push_note("aborted by operator/feeder".to_string());
             (st.thread_id.clone(), st.last_assistant_text.clone())
         };
@@ -896,6 +924,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             let mut st = proc_handle.state.write().await;
             st.is_busy = false;
             st.active_tool = None;
+            st.active_turn_id = None;
+            st.provider_backoff = None;
         }
         let st = proc_handle.state.read().await;
         Ok(Some(st.snapshot(project_id, &self.worker_id)))
@@ -915,6 +945,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 let mut st = proc_handle.state.write().await;
                 st.is_busy = false;
                 st.active_tool = None;
+                st.active_turn_id = None;
+                st.provider_backoff = None;
                 continue;
             }
             let st = proc_handle.state.read().await;
@@ -943,6 +975,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 let b = st.is_busy;
                 st.is_busy = false;
                 st.active_tool = None;
+                st.active_turn_id = None;
+                st.provider_backoff = None;
                 (b, st.thread_id.clone(), st.last_assistant_text.clone())
             };
             proc_handle.shutdown().await;
@@ -1432,14 +1466,27 @@ fn spawn_claude_stdout_reader(
                         args_summary,
                         ..
                     } => {
-                        let mut st = ctx.state.write().await;
-                        st.is_busy = true;
-                        st.active_tool = Some(tool_name.clone());
-                        st.tool_calls_since_start += 1;
-                        st.push_note(format!(
-                            "tool {tool_name}: {}",
-                            truncate_line(args_summary, 140)
-                        ));
+                        let cleared = {
+                            let mut st = ctx.state.write().await;
+                            st.is_busy = true;
+                            st.active_tool = Some(tool_name.clone());
+                            st.tool_calls_since_start += 1;
+                            st.push_note(format!(
+                                "tool {tool_name}: {}",
+                                truncate_line(args_summary, 140)
+                            ));
+                            if st.provider_backoff.take().is_some() {
+                                Some(st.thread_id.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(tid) = cleared {
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::ProviderBackoffCleared {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: tid,
+                            });
+                        }
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::ToolFinished {
@@ -1468,13 +1515,27 @@ fn spawn_claude_stdout_reader(
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::AssistantMessage { text, .. } => {
-                        let mut st = ctx.state.write().await;
-                        st.last_assistant_text = Some(text.clone());
-                        st.push_note(format!("claude: {}", truncate_line(text, 160)));
+                        let cleared = {
+                            let mut st = ctx.state.write().await;
+                            st.last_assistant_text = Some(text.clone());
+                            st.push_note(format!("claude: {}", truncate_line(text, 160)));
+                            if st.provider_backoff.take().is_some() {
+                                Some(st.thread_id.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(tid) = cleared {
+                            let _ = ctx.events_tx.send(CanonicalThreadEvent::ProviderBackoffCleared {
+                                project_id: ctx.project_id.clone(),
+                                thread_id: tid,
+                            });
+                        }
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
                         let mut st = ctx.state.write().await;
+                        st.provider_backoff = None;
                         st.push_note(format!("claude error: {}", truncate_line(message, 160)));
                         let _ = ctx.events_tx.send(ev);
                     }
@@ -1498,6 +1559,8 @@ fn spawn_claude_stdout_reader(
                                 *aborted || explicitly_aborted
                             };
                             st.active_tool = None;
+                            st.active_turn_id = None;
+                            st.provider_backoff = None;
                             st.pending_steering = 0;
                             thread_id = st.thread_id.clone();
 
@@ -1578,6 +1641,8 @@ fn spawn_claude_stdout_reader(
             let b = st.is_busy;
             st.is_busy = false;
             st.active_tool = None;
+            st.active_turn_id = None;
+            st.provider_backoff = None;
             b
         };
         if was_busy {

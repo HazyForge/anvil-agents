@@ -2012,6 +2012,7 @@ impl LiveBridge {
             &disk_path,
             0,
             Vec::new(),
+            Vec::new(),
         )
         .await;
         let mut nodes = vec![snap];
@@ -2622,6 +2623,9 @@ impl LiveBridge {
                             mem_pct: cap.and_then(|m| m.mem_used_percent.map(|v| v.round() as u32)),
                             disk_pct: cap.and_then(|m| m.disk_used_percent.map(|v| v.round() as u32)),
                             active_builders: cap.map(|m| m.active_agents.len()).unwrap_or(0),
+                            active_builders_known: Some(
+                                cap.is_some_and(|m| m.active_builders_known),
+                            ),
                             waiting_agents: cap.map(|m| m.waiting_agents_count).unwrap_or(0),
                             pressure_level: cap.map(|m| format!("{:?}", m.pressure_level).to_lowercase()),
                             availability_label: cap.map(|m| m.estimated_availability.clone()),
@@ -2654,6 +2658,7 @@ impl LiveBridge {
             self_mem_pct: self_cap.and_then(|m| m.mem_used_percent.map(|v| v.round() as u32)),
             self_disk_pct: self_cap.and_then(|m| m.disk_used_percent.map(|v| v.round() as u32)),
             self_active_builders: self_cap.map(|m| m.active_agents.len()).unwrap_or(0),
+            self_active_builders_known: Some(self_cap.is_some_and(|m| m.active_builders_known)),
             self_waiting_agents: self_cap.map(|m| m.waiting_agents_count).unwrap_or(0),
             self_pressure_level: self_cap.map(|m| format!("{:?}", m.pressure_level).to_lowercase()),
             self_availability_label: self_cap.map(|m| m.estimated_availability.clone()),
@@ -8461,6 +8466,11 @@ fn spawn_wiring_tasks(
                             ownership: "managed".to_string(),
                             status: "idle".to_string(),
                             active_tool: None,
+                            active_turn_id: None,
+                            backoff_reason: None,
+                            backoff_attempt: None,
+                            backoff_max_attempts: None,
+                            backoff_next_retry_at: None,
                             rolling_summary: String::new(),
                         })
                     }
@@ -8482,6 +8492,62 @@ fn spawn_wiring_tasks(
                             ownership: "managed".to_string(),
                             status: "busy".to_string(),
                             active_tool: None,
+                            active_turn_id: None,
+                            backoff_reason: None,
+                            backoff_attempt: None,
+                            backoff_max_attempts: None,
+                            backoff_next_retry_at: None,
+                            rolling_summary: String::new(),
+                        })
+                    }
+                    CanonicalThreadEvent::ProviderBackoff {
+                        project_id,
+                        thread_id,
+                        backoff,
+                    } => {
+                        let (wid, harness) = project_worker_and_harness(&reg, &project_id).await;
+                        Some(VizEvent::BuilderThreadUpdated {
+                            project_id: project_id.to_string(),
+                            thread_id,
+                            worker_id: wid.to_string(),
+                            harness: harness.to_string(),
+                            model: String::new(),
+                            requested_model: None,
+                            effective_access: None,
+                            effective_sandbox: None,
+                            ownership: "managed".to_string(),
+                            status: "waiting".to_string(),
+                            active_tool: None,
+                            active_turn_id: None,
+                            backoff_reason: Some(backoff.reason),
+                            backoff_attempt: backoff.attempt,
+                            backoff_max_attempts: backoff.max_attempts,
+                            backoff_next_retry_at: backoff.next_retry_at.map(|ts| ts.to_rfc3339()),
+                            rolling_summary: String::new(),
+                        })
+                    }
+                    CanonicalThreadEvent::ProviderBackoffCleared {
+                        project_id,
+                        thread_id,
+                    } => {
+                        let (wid, harness) = project_worker_and_harness(&reg, &project_id).await;
+                        Some(VizEvent::BuilderThreadUpdated {
+                            project_id: project_id.to_string(),
+                            thread_id,
+                            worker_id: wid.to_string(),
+                            harness: harness.to_string(),
+                            model: String::new(),
+                            requested_model: None,
+                            effective_access: None,
+                            effective_sandbox: None,
+                            ownership: "managed".to_string(),
+                            status: "busy".to_string(),
+                            active_tool: None,
+                            active_turn_id: None,
+                            backoff_reason: None,
+                            backoff_attempt: None,
+                            backoff_max_attempts: None,
+                            backoff_next_retry_at: None,
                             rolling_summary: String::new(),
                         })
                     }
@@ -8617,6 +8683,11 @@ fn spawn_wiring_tasks(
                             ownership: "managed".to_string(),
                             status: "idle".to_string(),
                             active_tool: None,
+                            active_turn_id: None,
+                            backoff_reason: None,
+                            backoff_attempt: None,
+                            backoff_max_attempts: None,
+                            backoff_next_retry_at: None,
                             rolling_summary: last_assistant_text.unwrap_or_default(),
                         })
                     }
@@ -8657,6 +8728,11 @@ fn spawn_wiring_tasks(
                             ownership: "managed".to_string(),
                             status: "error".to_string(),
                             active_tool: None,
+                            active_turn_id: None,
+                            backoff_reason: None,
+                            backoff_attempt: None,
+                            backoff_max_attempts: None,
+                            backoff_next_retry_at: None,
                             rolling_summary: message,
                         })
                     }
@@ -8824,7 +8900,7 @@ fn spawn_wiring_tasks(
                                 proj.properties.preferred_harness,
                             )
                             .await
-                            && !delta.trim().is_empty()
+                            && anvil_project_manager::should_wake_pm_for_periodic_delta(&delta)
                         {
                             let _ = ftx.send(ProjectFloorTrigger::ThreadCheckpoint {
                                 project_id: proj.id,
@@ -10343,6 +10419,17 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
             ownership: thread.ownership.as_str().to_string(),
             status: thread.status.as_str().to_string(),
             active_tool: thread.active_tool,
+            active_turn_id: thread.active_turn_id,
+            backoff_reason: thread.provider_backoff.as_ref().map(|b| b.reason.clone()),
+            backoff_attempt: thread.provider_backoff.as_ref().and_then(|b| b.attempt),
+            backoff_max_attempts: thread
+                .provider_backoff
+                .as_ref()
+                .and_then(|b| b.max_attempts),
+            backoff_next_retry_at: thread
+                .provider_backoff
+                .as_ref()
+                .and_then(|b| b.next_retry_at.map(|ts| ts.to_rfc3339())),
             rolling_summary: thread.rolling_summary,
         },
         ProjectEvent::WorkQueued {
@@ -10448,6 +10535,18 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
             project_id: project_id.to_string(),
             work_id: work_item_id.to_string(),
             progress: note.unwrap_or_else(|| format!("Review: {}", review_status.as_str())),
+        },
+        ProjectEvent::WorkAssignmentUpdated {
+            project_id,
+            work_item,
+        } => VizEvent::WorkProgressUpdated {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            progress: format!(
+                "Assigned: {} ({} file(s) modified)",
+                work_item.assigned_machine.as_deref().unwrap_or("unassigned"),
+                work_item.files_modified.len()
+            ),
         },
         ProjectEvent::KbUpdated { project_id, slug } => VizEvent::KbUpdated {
             project_id: project_id.to_string(),

@@ -46,6 +46,13 @@ pub trait ProjectStore: Send + Sync {
     /// transactionally rejecting overlapping `claimed_work_ids` across distinct open ReadWrite owners).
     async fn upsert_lease(&self, lease: &StackLease) -> Result<()>;
 
+    /// Atomically upsert a `StackLease` AND return the exact sibling leases displaced to `Released`
+    /// inside the same storage transaction (preventing TOCTOU dropped release events — ANV-27).
+    async fn upsert_lease_returning_displaced(&self, lease: &StackLease) -> Result<Vec<StackLease>> {
+        self.upsert_lease(lease).await?;
+        Ok(Vec::new())
+    }
+
     /// Idempotent, side-effect-free lease replication upsert (AA-002): preserves exact timestamps,
     /// does not mutate sibling leases, and ignores stale updates with older `updated_at` or attempts
     /// to re-open an already closed lease at `<= updated_at`.

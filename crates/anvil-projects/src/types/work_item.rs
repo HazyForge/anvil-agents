@@ -113,6 +113,103 @@ impl WorkVerificationEvidence {
             recorded_at: Utc::now(),
         }
     }
+
+    /// True when this evidence record represents a QA observation / narrative note rather than
+    /// verified delivery of workspace code/test changes (ANV-31).
+    pub fn is_qa_observation_only(&self) -> bool {
+        matches!(
+            self.kind.trim().to_ascii_lowercase().as_str(),
+            "human_trier" | "note" | "specialist_report" | "qa_observation"
+        )
+    }
+
+    /// True when this evidence record represents a passing check/artifact (`status == "passed"`).
+    pub fn is_passed(&self) -> bool {
+        self.status.eq_ignore_ascii_case("passed")
+    }
+}
+
+/// Whether a work item requires delivered repository/code changes or is a pure QA/inspection task (`ANV-31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkDeliveryKind {
+    /// Requires delivered code, test, config, or doc changes before completion.
+    #[default]
+    Implementation,
+    /// Pure QA check, black-box trial, or read-only audit — can complete without code changes.
+    QaOnly,
+}
+
+impl WorkDeliveryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Implementation => "implementation",
+            Self::QaOnly => "qa_only",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "implementation" | "code" | "coding" | "change" => Some(Self::Implementation),
+            "qa_only" | "qa-only" | "qa" | "verification_only" | "audit_only" => Some(Self::QaOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Infer whether a work item is `QaOnly` vs `Implementation` when `delivery_kind` was not
+/// explicitly specified (`ANV-31`).
+pub fn infer_work_delivery_kind(agent_name: &str, title: &str, prompt: &str) -> WorkDeliveryKind {
+    let combined = format!("{title} {prompt}").to_ascii_lowercase();
+    let asks_for_delivery = [
+        "permanent",
+        "add a test",
+        "add test",
+        "write a test",
+        "write test",
+        "create a test",
+        "regression test",
+        "unit test",
+        "integration test",
+        "implement",
+        "refactor",
+        "fix the bug",
+        "edit ",
+        "modify ",
+        "update the code",
+        "add endpoint",
+        "add feature",
+        ".test.",
+        ".spec.",
+        "_test.rs",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw));
+    if asks_for_delivery {
+        return WorkDeliveryKind::Implementation;
+    }
+    if is_human_trier_agent(agent_name) {
+        return WorkDeliveryKind::QaOnly;
+    }
+    let qa_only_signal = [
+        "qa only",
+        "qa-only",
+        "read-only audit",
+        "without code changes",
+        "without changing code",
+        "do not modify code",
+        "smoke test only",
+        "verify live",
+        "manual qa",
+        "human trier review",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw));
+    if qa_only_signal {
+        WorkDeliveryKind::QaOnly
+    } else {
+        WorkDeliveryKind::Implementation
+    }
 }
 
 /// Durable navigable history record on a work item (`ANV-18`).
@@ -196,6 +293,9 @@ pub struct NewWorkItem {
     /// Upstream work items that this work item depends on (`ANV-18`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<WorkItemId>,
+    /// Explicit delivery requirement (`implementation` vs `qa_only`; `ANV-31`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_kind: Option<WorkDeliveryKind>,
 }
 
 impl NewWorkItem {
@@ -212,6 +312,7 @@ impl NewWorkItem {
             original_request: None,
             creation_reason: None,
             depends_on: Vec::new(),
+            delivery_kind: None,
         }
     }
 
@@ -223,6 +324,12 @@ impl NewWorkItem {
         Self::new(title, prompt)
             .with_agent(HUMAN_TRIER_AGENT_NAME)
             .with_origin("internal:pm_qa_review")
+            .with_delivery_kind(WorkDeliveryKind::QaOnly)
+    }
+
+    pub fn with_delivery_kind(mut self, kind: WorkDeliveryKind) -> Self {
+        self.delivery_kind = Some(kind);
+        self
     }
 
     pub fn with_priority(mut self, priority: i32) -> Self {
@@ -348,6 +455,9 @@ pub struct WorkItem {
     pub reopen_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reopen_reason: Option<String>,
+    /// Whether this item requires delivered code/test changes (`implementation`) or is `qa_only` (`ANV-31`).
+    #[serde(default)]
+    pub delivery_kind: WorkDeliveryKind,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -365,6 +475,113 @@ impl WorkItem {
                 .required_harness
                 .as_deref()
                 .is_some_and(is_human_trier_agent)
+    }
+
+    /// True when this work item is explicitly QA/verification-only and can complete without code changes (`ANV-31`).
+    pub fn is_qa_only(&self) -> bool {
+        self.delivery_kind == WorkDeliveryKind::QaOnly
+    }
+
+    /// True when this work item has delivered workspace file changes (either `files_modified` or passing `git_diff` evidence).
+    pub fn has_delivered_code_changes(&self) -> bool {
+        !self.files_modified.is_empty()
+            || self.verification_evidence.iter().any(|e| {
+                e.kind.eq_ignore_ascii_case("git_diff") && e.is_passed()
+            })
+    }
+
+    /// True when this work item has a passing non-QA verification check (`test_output`, `command_check`, `deployment_check`, or `screenshot_pair`).
+    pub fn has_passing_verification_check(&self) -> bool {
+        self.verification_evidence.iter().any(|e| {
+            e.is_passed()
+                && matches!(
+                    e.kind.trim().to_ascii_lowercase().as_str(),
+                    "test_output" | "command_check" | "deployment_check" | "screenshot_pair"
+                )
+        })
+    }
+
+    /// True when this `Implementation` item specifically requests a permanent test / test suite change (`ANV-31`).
+    pub fn requires_test_delivery(&self) -> bool {
+        if self.is_qa_only() {
+            return false;
+        }
+        let haystack = format!(
+            "{} {} {}",
+            self.title,
+            self.prompt,
+            self.original_request.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        [
+            "permanent",
+            "add a test",
+            "add test",
+            "write a test",
+            "write test",
+            "create a test",
+            "regression test",
+            "unit test",
+            "integration test",
+            "test case",
+            "test suite",
+            ".test.",
+            ".spec.",
+            "_test.rs",
+        ]
+        .iter()
+        .any(|kw| haystack.contains(kw))
+    }
+
+    /// True when a modified test file was delivered on this item (`ANV-31`).
+    pub fn has_modified_test_file(&self) -> bool {
+        self.files_modified.iter().any(|path| {
+            let p = path.to_ascii_lowercase();
+            p.contains("test") || p.contains("spec")
+        })
+    }
+
+    /// True when this item has sufficient implementation evidence to satisfy its delivery requirement (`ANV-31`).
+    pub fn has_implementation_evidence(&self) -> bool {
+        if self.is_qa_only() {
+            return true;
+        }
+        if !self.has_delivered_code_changes() {
+            return false;
+        }
+        if self.requires_test_delivery() {
+            return self.has_modified_test_file() && self.has_passing_verification_check();
+        }
+        true
+    }
+
+    /// Check whether a passing QA observation (e.g. Human Trier `looks_good`) is allowed to close
+    /// this work item as `Completed` (`ANV-31`).
+    pub fn can_qa_close_as_completed(&self) -> std::result::Result<(), String> {
+        if self.is_qa_only() {
+            return Ok(());
+        }
+        if !self.has_delivered_code_changes() {
+            return Err(format!(
+                "QA observation alone cannot close coding item '{}' ({}): no delivered file changes recorded yet",
+                self.id, self.title
+            ));
+        }
+        if self.requires_test_delivery() {
+            if !self.has_modified_test_file() {
+                return Err(format!(
+                    "QA observation alone cannot close test-delivery item '{}' ({}): no modified test file recorded yet",
+                    self.id, self.title
+                ));
+            }
+            if !self.has_passing_verification_check() {
+                return Err(format!(
+                    "QA observation alone cannot close test-delivery item '{}' ({}): no passing test_output/command_check suite evidence recorded yet",
+                    self.id, self.title
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Append a structured lifecycle event to this work item's permanent history.

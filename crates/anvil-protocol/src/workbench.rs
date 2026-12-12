@@ -573,6 +573,10 @@ pub struct WorkItemDetailDto {
     #[serde(default)]
     pub checkpoints: Vec<ExecutionCheckpointDto>,
     pub review_status: String,
+    #[serde(default = "default_delivery_kind")]
+    pub delivery_kind: String,
+    #[serde(default)]
+    pub has_implementation_evidence: bool,
     pub reopen_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reopen_reason: Option<String>,
@@ -583,6 +587,10 @@ pub struct WorkItemDetailDto {
 // ============================================================================
 // ANV-19 — Agent Execution Checkpoints & Recovery
 // ============================================================================
+
+fn default_true_workbench() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionCheckpointDto {
@@ -613,6 +621,11 @@ pub struct ExecutionCheckpointDto {
     pub dirty_files: Vec<String>,
     #[serde(default)]
     pub workspace_fingerprint: String,
+    /// False when the workspace's owning node was unreachable or the repo did not exist on that node (Cross-Node #1).
+    #[serde(default = "default_true_workbench")]
+    pub workspace_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_unavailable_reason: Option<String>,
     /// `"manual"`, `"periodic"`, `"pre_intervention"`, `"worker_error"`, `"host_offline"`, `"quota_exhausted"`.
     pub trigger_reason: String,
     /// `"active"`, `"resumed"`, `"superseded"`.
@@ -627,6 +640,11 @@ pub struct ExecutionCheckpointDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointRecoveryAssessmentDto {
     pub checkpoint_id: String,
+    /// False when the workspace's owning node could not be reached or the repository is unavailable (Cross-Node #1).
+    #[serde(default = "default_true_workbench")]
+    pub workspace_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_unavailable_reason: Option<String>,
     pub workspace_drifted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_git_head: Option<String>,
@@ -772,9 +790,15 @@ pub struct MachineActiveAgentDto {
     pub model: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_backoff: Option<crate::peer::ProviderBackoffDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -804,10 +828,16 @@ pub struct MachineCapacityDto {
     pub disk_available_gib: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_used_percent: Option<f64>,
+    /// Actual used disk percentage (`used_bytes / total_bytes * 100`), distinct from reserved blocks (ANV-34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_actual_used_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_available_percent: Option<f64>,
     #[serde(default)]
     pub disk_reserved_gib: f64,
+    /// False when telemetry for this node is absent/errored/offline (distinguishing unknown from measured `0`, ANV-30).
+    #[serde(default = "default_true_workbench")]
+    pub active_builders_known: bool,
     /// Physical-host fingerprint shared by sibling nodes (e.g. WSL2 Ubuntu + Arch; AA-011).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_host_id: Option<String>,
@@ -849,6 +879,8 @@ pub struct PlacementCandidateScoreDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_available_percent: Option<f64>,
     pub active_builders: usize,
+    #[serde(default = "default_true_workbench")]
+    pub active_builders_known: bool,
     #[serde(default)]
     pub combined_host_active_builders: usize,
     #[serde(default)]
@@ -906,4 +938,8 @@ pub struct HistoricalBranchResultDto {
     pub branched_at_seq: Option<u64>,
     pub switched: bool,
     pub summary: String,
+}
+
+fn default_delivery_kind() -> String {
+    "implementation".to_string()
 }

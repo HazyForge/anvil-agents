@@ -229,6 +229,9 @@ pub fn build_http_router(state: HttpState) -> Router {
         // Peer-to-peer read-only workspace FS tree, git worktrees, and visual diff inspection
         .route("/v1/peer/fs/tree", post(peer_fs_tree))
         .route("/v1/peer/fs/diff", post(peer_fs_diff))
+        // Peer-to-peer execution checkpoint capture & recovery fingerprint on workspace owner (Cross-Node #1)
+        .route("/v1/peer/workspace/checkpoint", post(peer_workspace_checkpoint))
+        .route("/v1/peer/workspace/fingerprint", post(peer_workspace_fingerprint))
         // Peer-to-peer read-only node resources & subscription quota telemetry
         .route("/v1/peer/telemetry", post(peer_telemetry))
         .layer(cors)
@@ -1493,7 +1496,13 @@ fn authorize_leader_fencing(state: &HttpState, headers: &HeaderMap) -> Result<()
                 ));
             }
         }
-        anvil_protocol::NodeRole::Electing { .. } => {}
+        anvil_protocol::NodeRole::Electing { term } => {
+            // ANV-27: Reject mutating execution RPCs while node has no established leader/election in progress.
+            return Err((
+                StatusCode::CONFLICT,
+                format!("fenced mutating RPC: peer is currently electing at term {term}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -2046,6 +2055,8 @@ async fn peer_repo_export(
                 bundle_bytes_len,
                 bundle_base64,
                 changed_files: exp.changed_files,
+                source_branch_refs: exp.source_branch_refs,
+                source_tag_refs: exp.source_tag_refs,
                 error: None,
             };
             (
@@ -2069,6 +2080,100 @@ async fn peer_repo_export(
                 bundle_bytes_len: 0,
                 bundle_base64: String::new(),
                 changed_files: Vec::new(),
+                source_branch_refs: Default::default(),
+                source_tag_refs: Default::default(),
+                error: Some(err.to_string()),
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
+}
+
+async fn peer_workspace_checkpoint(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<anvil_protocol::PeerWorkspaceCheckpointRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "ok": false, "error": "unauthorized peer" })));
+    }
+    let resolved = resolve_peer_repo_path(&state, &req.project_id, Some(req.path.as_str()));
+    match anvil_workers::capture_local_workspace_checkpoint(&resolved, &req.checkpoint_id).await {
+        Ok(snap) => {
+            let body = anvil_protocol::PeerWorkspaceCheckpointResponse {
+                ok: true,
+                workspace_path: snap.workspace_path,
+                exists: snap.exists,
+                is_git_repo: snap.is_git_repo,
+                git_head: snap.git_head,
+                git_checkpoint_ref: snap.git_checkpoint_ref,
+                dirty_files: snap.dirty_files,
+                fingerprint: snap.fingerprint,
+                error: None,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => {
+            let body = anvil_protocol::PeerWorkspaceCheckpointResponse {
+                ok: false,
+                workspace_path: resolved,
+                exists: false,
+                is_git_repo: false,
+                git_head: None,
+                git_checkpoint_ref: None,
+                dirty_files: Vec::new(),
+                fingerprint: String::new(),
+                error: Some(err.to_string()),
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
+}
+
+async fn peer_workspace_fingerprint(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<anvil_protocol::PeerWorkspaceFingerprintRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "ok": false, "error": "unauthorized peer" })));
+    }
+    let resolved = resolve_peer_repo_path(&state, &req.project_id, Some(req.path.as_str()));
+    match anvil_workers::compute_workspace_fingerprint_detailed(&resolved).await {
+        Ok((exists, is_git_repo, git_head, dirty_files, fingerprint)) => {
+            let body = anvil_protocol::PeerWorkspaceFingerprintResponse {
+                ok: true,
+                workspace_path: resolved,
+                exists,
+                is_git_repo,
+                git_head,
+                dirty_files,
+                fingerprint,
+                error: None,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => {
+            let body = anvil_protocol::PeerWorkspaceFingerprintResponse {
+                ok: false,
+                workspace_path: resolved,
+                exists: false,
+                is_git_repo: false,
+                git_head: None,
+                dirty_files: Vec::new(),
+                fingerprint: String::new(),
                 error: Some(err.to_string()),
             };
             (
@@ -2129,6 +2234,8 @@ async fn peer_repo_apply(
         force_overwrite: req.force_overwrite,
         create_backup_ref: req.create_backup_ref,
         skipped_up_to_date: req.skipped_up_to_date,
+        source_branch_refs: req.source_branch_refs.clone(),
+        source_tag_refs: req.source_tag_refs.clone(),
     };
 
     match anvil_workers::apply_local_repo_bundle_with_options(

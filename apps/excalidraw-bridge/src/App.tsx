@@ -1225,12 +1225,17 @@ interface ProjectTimelineSpan {
   startStep: number;
   endStep: number;
   active: boolean;
+  kind?: "running" | "waiting";
   workId?: string;
+  backoffReason?: string;
+  backoffAttempt?: number;
+  backoffMaxAttempts?: number;
+  backoffNextRetryAt?: string;
 }
 
 interface ProjectTimelineMilestone {
   step: number;
-  kind: "edit" | "done" | "checkpoint" | "feed";
+  kind: "edit" | "done" | "checkpoint" | "feed" | "backoff";
   label: string;
   color: string;
 }
@@ -1289,6 +1294,8 @@ function buildParallelTimeline(events: VizEvent[]): {
     const tr = ensureTrack(pid);
     tr.totalEvents += 1;
 
+    const isBuilderWait =
+      ev.type === "builder_thread_updated" && ev.status === "waiting";
     const isBuilderStart =
       ev.type === "feeder_dispatched" ||
       ev.type === "work_activated" ||
@@ -1299,16 +1306,66 @@ function buildParallelTimeline(events: VizEvent[]): {
       ev.type === "work_completed" ||
       ev.type === "work_cancelled" ||
       ev.type === "work_failed" ||
+      (ev.type === "builder_thread_updated" &&
+        (ev.status === "idle" || ev.status === "error")) ||
       (ev.type === "builder_checkpoint_received" &&
         typeof ev.reason === "string" &&
         (ev.reason.includes("settled") || ev.reason.includes("idle")));
 
-    if (isBuilderStart || (isBuilderActivity && !openSpanByProject.has(pid))) {
+    if (isBuilderWait) {
+      const existing = openSpanByProject.get(pid);
+      if (existing && existing.kind !== "waiting") {
+        existing.endStep = Math.max(existing.startStep, step - 1);
+        existing.active = false;
+        openSpanByProject.delete(pid);
+      }
+      const waitSpan = openSpanByProject.get(pid);
+      const bReason = typeof ev.backoff_reason === "string" ? ev.backoff_reason : undefined;
+      const bAtt = typeof ev.backoff_attempt === "number" ? ev.backoff_attempt : undefined;
+      const bMax = typeof ev.backoff_max_attempts === "number" ? ev.backoff_max_attempts : undefined;
+      const bNext =
+        typeof ev.backoff_next_retry_at === "string" ? ev.backoff_next_retry_at : undefined;
+      if (!waitSpan) {
+        const span: ProjectTimelineSpan = {
+          startStep: step,
+          endStep: step,
+          active: true,
+          kind: "waiting",
+          backoffReason: bReason,
+          backoffAttempt: bAtt,
+          backoffMaxAttempts: bMax,
+          backoffNextRetryAt: bNext,
+        };
+        tr.spans.push(span);
+        openSpanByProject.set(pid, span);
+      } else {
+        waitSpan.endStep = step;
+        waitSpan.backoffReason = bReason ?? waitSpan.backoffReason;
+        waitSpan.backoffAttempt = bAtt ?? waitSpan.backoffAttempt;
+        waitSpan.backoffMaxAttempts = bMax ?? waitSpan.backoffMaxAttempts;
+        waitSpan.backoffNextRetryAt = bNext ?? waitSpan.backoffNextRetryAt;
+      }
+      tr.milestones.push({
+        step,
+        kind: "backoff",
+        label: `#${step} WAIT (${bReason ?? "provider backoff"}${
+          bAtt != null ? (bMax != null ? ` ${bAtt}/${bMax}` : ` #${bAtt}`) : ""
+        })`,
+        color: "#d97706",
+      });
+    } else if (isBuilderStart || (isBuilderActivity && !openSpanByProject.has(pid))) {
+      const existing = openSpanByProject.get(pid);
+      if (existing && existing.kind === "waiting") {
+        existing.endStep = Math.max(existing.startStep, step - 1);
+        existing.active = false;
+        openSpanByProject.delete(pid);
+      }
       if (!openSpanByProject.has(pid)) {
         const span: ProjectTimelineSpan = {
           startStep: step,
           endStep: step,
           active: true,
+          kind: "running",
           workId: typeof ev.work_id === "string" ? ev.work_id : undefined,
         };
         tr.spans.push(span);
@@ -2357,10 +2414,15 @@ export default function App() {
     if (!wasmReady || !bridge || typeof bridge.set_daemon_topology_bundle_json !== "function") {
       return;
     }
-    const machineById = new Map(
-      (capacityReport?.machines ?? []).map((m) => [m.node_id, m])
-    );
-    const selfCap = daemonHealth ? machineById.get(daemonHealth.node.node_id) : undefined;
+    const machineByKey = new Map<string, NonNullable<typeof capacityReport>["machines"][number]>();
+    for (const m of capacityReport?.machines ?? []) {
+      machineByKey.set(m.node_id.toLowerCase(), m);
+      if (m.node_label) machineByKey.set(m.node_label.toLowerCase(), m);
+    }
+    const selfCap = daemonHealth
+      ? machineByKey.get(daemonHealth.node.node_id.toLowerCase()) ??
+        machineByKey.get(daemonHealth.node.label.toLowerCase())
+      : undefined;
     const payload = activeRecording
       ? activeRecording.daemonTopology ?? null
       : daemonAttached && daemonHealth
@@ -2389,12 +2451,15 @@ export default function App() {
               typeof selfCap?.disk_used_percent === "number"
                 ? Math.round(selfCap.disk_used_percent)
                 : null,
-            self_active_builders: selfCap?.active_agents.length ?? 0,
+            self_active_builders: selfCap?.active_builders ?? selfCap?.active_agents.length ?? 0,
+            self_active_builders_known: selfCap?.active_builders_known ?? true,
             self_waiting_agents: selfCap?.waiting_agents_count ?? 0,
             self_pressure_level: selfCap?.pressure_level ?? null,
             self_availability_label: selfCap?.estimated_availability ?? null,
             peers: (daemonCluster?.peers ?? []).map((p) => {
-              const pCap = machineById.get(p.node_id);
+              const pCap =
+                machineByKey.get(p.node_id.toLowerCase()) ??
+                machineByKey.get(p.label.toLowerCase());
               return {
                 node_id: p.node_id,
                 label: p.label,
@@ -2417,7 +2482,8 @@ export default function App() {
                   typeof pCap?.disk_used_percent === "number"
                     ? Math.round(pCap.disk_used_percent)
                     : null,
-                active_builders: pCap?.active_agents.length ?? 0,
+                active_builders: pCap?.active_builders ?? pCap?.active_agents.length ?? 0,
+                active_builders_known: pCap?.active_builders_known ?? p.online,
                 waiting_agents: pCap?.waiting_agents_count ?? 0,
                 pressure_level: pCap?.pressure_level ?? null,
                 availability_label: pCap?.estimated_availability ?? null,
@@ -2705,8 +2771,12 @@ export default function App() {
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
-        ev.type === "work_enqueued" ||
+        ev.type === "work_queued" ||
         ev.type === "work_activated" ||
+        ev.type === "work_failed" ||
+        ev.type === "work_cancelled" ||
+        ev.type === "work_amended" ||
+        ev.type === "work_progress_updated" ||
         ev.type === "question_prompt_updated" ||
         ev.type === "builder_tool_activity"
       ) {
@@ -6117,7 +6187,12 @@ export default function App() {
                 <div className="timeline-swimlanes">
                   {parallelTimeline.tracks.map((tr) => {
                     const total = Math.max(1, timelineEvents.length);
-                    const isBusyAtCursor = activeParallelAtCursor.includes(tr.projectId);
+                    const activeSpanAtCursor = tr.spans.find(
+                      (sp) => timelineCursor >= sp.startStep && timelineCursor <= sp.endStep
+                    );
+                    const isWaitingAtCursor = activeSpanAtCursor?.kind === "waiting";
+                    const isBusyAtCursor =
+                      !isWaitingAtCursor && activeParallelAtCursor.includes(tr.projectId);
                     const playheadPct = Math.min(100, (timelineCursor / total) * 100);
                     return (
                       <div className="swimlane-row" key={tr.projectId}>
@@ -6136,13 +6211,38 @@ export default function App() {
                             style={{ background: tr.color }}
                           />
                           <span className="swimlane-name">{tr.projectId}</span>
-                          {isBusyAtCursor && (
+                          {isWaitingAtCursor ? (
                             <span
                               className="swimlane-live-pill"
-                              style={{ background: tr.color }}
+                              style={{ background: "#d97706", color: "#fff" }}
+                              title={`Provider backoff: ${
+                                activeSpanAtCursor?.backoffReason ?? "waiting for retry"
+                              }${
+                                activeSpanAtCursor?.backoffAttempt != null
+                                  ? activeSpanAtCursor?.backoffMaxAttempts != null
+                                    ? ` · attempt ${activeSpanAtCursor.backoffAttempt}/${activeSpanAtCursor.backoffMaxAttempts}`
+                                    : ` · attempt ${activeSpanAtCursor.backoffAttempt}`
+                                  : ""
+                              } · next retry: ${
+                                activeSpanAtCursor?.backoffNextRetryAt
+                                  ? new Date(activeSpanAtCursor.backoffNextRetryAt).toLocaleTimeString()
+                                  : "unknown"
+                              }`}
                             >
-                              RUN
+                              {activeSpanAtCursor?.backoffAttempt != null &&
+                              activeSpanAtCursor?.backoffMaxAttempts != null
+                                ? `WAIT ${activeSpanAtCursor.backoffAttempt}/${activeSpanAtCursor.backoffMaxAttempts}`
+                                : "WAIT"}
                             </span>
+                          ) : (
+                            isBusyAtCursor && (
+                              <span
+                                className="swimlane-live-pill"
+                                style={{ background: tr.color }}
+                              >
+                                RUN
+                              </span>
+                            )
                           )}
                         </button>
                         <div
@@ -6179,6 +6279,7 @@ export default function App() {
                               1.5,
                               ((span.endStep - span.startStep + 1) / total) * 100
                             );
+                            const isWaitSpan = span.kind === "waiting";
                             return (
                               <div
                                 key={`sp-${sIdx}`}
@@ -6186,9 +6287,19 @@ export default function App() {
                                 style={{
                                   left: `${leftPct}%`,
                                   width: `${widthPct}%`,
-                                  background: tr.color,
+                                  background: isWaitSpan
+                                    ? "repeating-linear-gradient(45deg, #f59e0b, #f59e0b 4px, #d97706 4px, #d97706 8px)"
+                                    : tr.color,
                                 }}
-                                title={`${tr.projectId} active builder (#${span.startStep}..#${span.endStep})`}
+                                title={
+                                  isWaitSpan
+                                    ? `${tr.projectId} waiting on provider backoff (#${span.startStep}..#${span.endStep}): ${span.backoffReason ?? "retry wait"} · next retry: ${
+                                        span.backoffNextRetryAt
+                                          ? new Date(span.backoffNextRetryAt).toLocaleTimeString()
+                                          : "unknown"
+                                      }`
+                                    : `${tr.projectId} active builder (#${span.startStep}..#${span.endStep})`
+                                }
                               />
                             );
                           })}
